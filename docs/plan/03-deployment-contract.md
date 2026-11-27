@@ -19,7 +19,7 @@ flowchart LR
     Workers --> Runners[Isolated runner pools]
 ```
 
-Setup selects one history backend for the whole installation. On one machine, compatible application roles can run together; the database remains a managed separate process. CI execution is isolated even when it shares a physical host. In a cluster, application roles can run separately and scale independently, while the data services gain their qualified redundancy configurations.
+The planned setup selector will persist one history backend for the whole installation. The current setup provisions the Git baseline. On one machine, compatible application roles can run together; the database remains a managed separate process. CI execution is isolated even when it shares a physical host. In a cluster, application roles can run separately and scale independently, while the data services gain their qualified redundancy configurations.
 
 This diagram describes ownership and data flow, not mandatory network hops. In-process implementations may avoid serialization, but must preserve the same command semantics, error meanings, authorization, and idempotency contracts as remote implementations.
 
@@ -56,7 +56,7 @@ Compare the two candidates against the same external goal: the same logical tran
 
 In Hybrid the Git service is the only authority allowed to change repository refs. Product workers submit intents; they do not write directly to repository directories.
 
-A future push protocol must validate and durably place required objects before publishing committed refs. A three-voter Git group is a proposed configuration, not an implemented guarantee. Its log, object durability, membership changes, snapshots, garbage collection, and read consistency need one coherent design.
+The existing single-node push uses the native Git journal and durable ref transaction. M5 proposes a three-voter Git group for Hybrid. Its acknowledgement boundary, snapshots, membership and recovery still require failure tests on independent machines. [Single-node protocol](../decisions/0003-git-push-and-repository-lifecycle.md) · [Replication design](../decisions/0010-git-replication.md)
 
 A merge intent identifies the repository, source object ID, expected target object ID, merge method, candidate result, policy generation, and operation ID. The final branch mutation must compare against the expected target and reject stale work. Checks and approvals must bind to the relevant candidate and policy version. A stale candidate is recomputed and revalidated; a retry cannot silently merge different code.
 

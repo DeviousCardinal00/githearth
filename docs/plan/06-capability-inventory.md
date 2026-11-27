@@ -1,6 +1,6 @@
 # Baseline capability inventory
 
-Baseline: 2026-10-27; updated 2026-11-15. All rows below are required unless marked optional. A milestone allocation is a scope commitment, not implementation status. M1–M4 are verified experimental as of 2026-11-14; [the status section](#status-of-m1m4-allocations-2026-11-14) records which parts of rows allocated to them are delivered and which moved to M4.1. No future row is implicitly complete.
+The table allocates required capabilities by milestone. The M1–M4 table below preserves the November 14 snapshot. For current outcomes through M4.2, the release hold and the planned installation modes, see the [roadmap status](04-forge-roadmap.md#sequence-and-dependencies) and [candidate evidence](../verification/m4-2-followup.md).
 
 A row closes when UI/API, permission boundaries, error/pagination behavior, data/export/restore, diagnostics and appropriate tests exist. Integrations may satisfy scanner/protocol outcomes if openly usable, documented and tested. Every compatibility target receives a source-version/feature fixture matrix.
 
@@ -17,7 +17,7 @@ A row closes when UI/API, permission boundaries, error/pagination behavior, data
 | Git browsing | Files/trees, commits, diffs, blame, history, compare, archives | M2, M9 | Giant/binary files, object formats, path bounds |
 | Git operations | Forks, protected refs, signing policy, housekeeping; mirrors and imports in M12 | M3–M5, M12 | Mirror credentials; GC; race/crash behavior |
 | Review | Requests/drafts, threaded reviews, suggestions, approvals, reviewers/code owners | M3 | Exact revision binding; stale approval policy |
-| Merge | Methods, conflicts, checks, queue, auto-merge, candidate-tested queue | M3, M6 | Expected target, policy version, duplicate workers, the merged candidate |
+| Merge | Methods, conflicts, checks, queue, auto-merge, candidate-tested queue | M3, M4.3, M6 | Expected target, policy version, duplicate workers, Hybrid candidate binding and isolated CI on the merged candidate |
 | Issues | CRUD, comments, templates/forms, labels, assignments, milestones, dependencies | M2, M8 | Atomic comments/events; privacy and pagination |
 | Planning | Boards/tables, fields, iterations, roadmaps, time tracking, saved views | M8 | Large boards and cross-repo access |
 | Community | Discussions/Q&A, wiki/docs, reactions, mentions, moderation | M8 | Rich content, privacy, export |
@@ -84,7 +84,7 @@ Checked against the code on `main` at `747c65c`. "Delivered" means implemented w
 
 Rows added on 2026-11-15 and allocated in the table above: secrets at rest and key rotation, scoped short-lived tokens, per-organization rate limits and fairness (M4.2); self-service sign-up, email verification and recovery, and account and organization deletion (M11a); rolling upgrade with adjacent-version skew (M5).
 
-Repository restore and mirrors were the two required rows without a build list or a case. Both are now scheduled: repository restore in M4.1 (case U23c) and mirrors in M12, each with a build item and exit criteria in the [roadmap](04-forge-roadmap.md). The per-repository storage quota does not count merge-created objects or fork copies; M4.1's housekeeping work makes it count total repository bytes.
+The November 14 inventory identified two missing acceptance cases. Repository restore subsequently shipped in M4.1 with U23c, and M4.1 housekeeping now accounts for total repository bytes. Scheduled Git mirrors remain a Hybrid M12 deliverable. [M4.1 sign-off](../verification/m4-1-signoff.md) · [Portability tasks](08-delivery-backlog.md#delivery-18)
 
 ## Cross-cutting completion contract
 

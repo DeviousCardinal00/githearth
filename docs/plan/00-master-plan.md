@@ -1,6 +1,6 @@
 # GitHearth master plan
 
-Revised November 27, 2026. The deployed Git baseline is verified through the tested M4.2 workflows, with the M4.1 natural-retention observation tracked separately. The next implementation milestones are M4.3 for Hybrid and M4.4 for Scion only. [Release evidence](../verification/m4-2-followup.md) · [Delivery backlog](08-delivery-backlog.md#delivery-phases)
+The private deployment runs the experimental Git baseline. M4.2's four follow-up conditions passed for the recorded recovery point and workload. Candidate `e34105d` remains on hold until published Cedar and SSH dependencies replace both active `chrono` paths and the replacement candidate passes the release checks. The M4.1 case audit tracks the natural-retention observation and the U09 setup discrepancy. A failed database check can leave the generated configuration and SSH host key on disk. [Release evidence](../verification/m4-2-followup.md) · [Delivery backlog](08-delivery-backlog.md#delivery-phases)
 
 ## 1. Objective
 
@@ -74,11 +74,11 @@ A successful merge must identify the exact target revision, source revision, pol
 
 Authorization is checked by the service that owns the resource. Search indexes, cache contents, package digests, and replica placement do not confer access. Critical revocation behavior is explicit, including in-flight work.
 
-Export includes product metadata and large objects as well as Git history. Restore is tested independently of backup creation. Telemetry that reports to the project is disabled by default; local operational metrics remain available.
+Export includes product metadata, large objects and each installation's authoritative history. Hybrid exports Git history. Scion only exports changesets, contents and named refs. Restore is tested independently of backup creation. Telemetry that reports to the project is disabled by default; local operational metrics remain available.
 
 ## 7. Release strategy
 
-The roadmap progresses through engineering foundations; single-node storage; collaborative forge; a platform slice for objects, tokens, secrets and fairness; the identity slice; isolated CI; the distributed foundation; packages and delivery; planning and discovery; application security; enterprise operations; ecosystem and portability; and full baseline qualification. AI and remote development are optional later modules whose hosting and implementation have not been selected.
+After the Git foundation through M4.2, phases 8–10 deliver Hybrid (M4.3) and phases 11–12 deliver Scion only (M4.4). M11a identity work runs alongside both. Phases 13–21 deliver isolated CI, distributed qualification, packages and delivery, search, planning, portability, security, enterprise operations and stable qualification, in that order. Phase 22 covers optional modules such as AI and remote development. [Milestone prerequisites](04-forge-roadmap.md#sequence-and-dependencies)
 
 Every production feature ships with UI/API behavior, permissions, export/restore behavior, telemetry, operational documentation, and tests appropriate to its risk. A checkbox in the UI does not make a feature complete.
 
@@ -88,7 +88,7 @@ An early single-node release may be useful before distributed mode is production
 
 The plan deliberately provides milestone gates instead of promising full parity within a few months. Delivery estimates use measured effort and available capacity. Maintenance continues after each release. The unknowns with the greatest schedule impact are native Git integration, replicated write correctness, CI compatibility, and disaster recovery.
 
-Before assigning calendar dates, finish the foundation experiments, measure available weekly engineering time, and estimate the next two milestones. Reforecast after each completed milestone. Preserve the full product scope while allowing evidence to change implementation choices and sequencing.
+Estimate the next two milestones using measured weekly engineering capacity and the open qualification work. Reforecast after each completed milestone.
 
 ## 9. How to use this plan
 

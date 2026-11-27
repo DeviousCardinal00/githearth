@@ -29,7 +29,7 @@ Additional candidates must have a permissive or otherwise acceptable open-source
 
 ## Gate C: confirm the production metadata engine
 
-Local screening has provisionally selected PostgreSQL for the next implementation milestone; see [ADR 0001](../decisions/0001-metadata-database.md). The checks below qualify the production commitment and may reopen that decision.
+Local screening provisionally selected PostgreSQL for M1. The checks below qualify the production commitment and may reopen that decision. [ADR 0001](../decisions/0001-metadata-database.md)
 
 Before a durable product commitment, resolve the remaining risks that could reverse the local result:
 
@@ -46,17 +46,11 @@ The outcome is an architecture decision containing the chosen engine, measured a
 
 ## Gate D: independent Git foundation
 
-The Rust workspace may progress alongside database screening. The first prototype establishes stable repository/object identifiers, a local read contract, bare-repository creation, reference listing, and bounded blob reads through native Git. Test against a real local Git push and malformed identifiers.
-
-Next add process deadlines/output limits, explicit configuration, structured logging, repository lifecycle metadata, object-format detection, and API contracts. Choose a journal/ref-transaction design before exposing a product push endpoint. Native receive-pack must not acknowledge a distributed write before GitHearth's durability requirement is met.
-
-The current reader is operator-only and assumes the operator owns the storage directory. It is not an adversarial multi-user filesystem sandbox. A production storage daemon needs a more complete process and filesystem trust model.
+The first prototype implemented stable repository and object identifiers, a local read contract and bounded native Git reads under an operator-owned storage root. M1–M4 subsequently delivered process and output limits, configuration, repository lifecycle, journaled ref updates and authenticated Git over HTTP and SSH. The distributed acknowledgement boundary still requires M5 qualification. [M2 verification](../verification/m2-workflow.md) · [Git replication design](../decisions/0010-git-replication.md)
 
 ## Gate E: first integrated product slice
 
-After the provisional metadata decision, implement an experimental slice with repository lifecycle, identity and permissions, read APIs, code browsing, and a push transaction integration spike. Include migrations, backups, audit events, and operational diagnostics. Only then add issues/reviews and the merge coordinator on the selected transaction model. Production release remains gated on the qualification work in Gate C.
-
-The first distributed slice adds replica membership, data catch-up, committed reference ordering, fencing, routing, and tested node failure. Expand CI, planning, delivery, enterprise capabilities, security, and ecosystem features using these established contracts.
+The integrated Git application now includes repository lifecycle, identity, code browsing, issues, reviews, merge coordination, audit, backup and diagnostics. The planned source modes build on these workflows. Single-node CI is phase 13. Phase 14 qualifies distributed storage and metadata for each supported source mode. Gate C remains open for production.
 
 The initial coding gate was specified in [M1](05-first-milestone.md). The next delivery gates on the current build are [installation and live verification](08-delivery-backlog.md#delivery-8), [Hybrid](08-delivery-backlog.md#delivery-10) and [Scion only](08-delivery-backlog.md#delivery-12). The full sequence and required capability families are now recorded in [the roadmap](04-forge-roadmap.md) and [inventory](06-capability-inventory.md). The [qualification/decision register](07-qualification-and-decisions.md) identifies when each remaining choice becomes blocking. These replace the earlier instruction to wait for more planning after the local screening.
 

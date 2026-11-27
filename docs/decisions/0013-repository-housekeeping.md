@@ -2,21 +2,18 @@
 
 Date: 2026-11-15.
 
-Status: **proposed for M4.1**. Defines which objects scheduled maintenance may
-delete, how it is excluded from every concurrent writer, and how a run that is
-interrupted at any step finishes its work without losing a reachable object.
-It corrects the grace period ADR 0004 assumed and settles ADR 0008's open
-question about a fork's object store.
+The M4.1 implementation runs scheduled housekeeping with the live-set, grace
+period and writer exclusion described here. Its sign-off recorded a qualification
+on observing natural pin expiry. The live witness is tracked under U19.
+[M4.1 sign-off](../verification/m4-1-signoff.md) · [Retention evidence](../verification/m4-2-followup.md#live-pin-retention)
 
 ## Context
 
-Every repository is created with `gc.auto = 0` (ADR 0003), so nothing repacks
-loose objects or removes unreachable ones. Deleting a branch therefore frees no
-space, and `docs/operations/quota.md` refers to "scheduled repository
-maintenance" that does not exist. Roadmap M4.1 lists repository housekeeping:
-"scheduled repack and pruning of unreachable objects as a durable job, safe
-against concurrent pushes, merges, quarantine and forks; quota accounting
-reflects the result."
+Before M4.1, every repository was created with `gc.auto = 0` (ADR 0003), so nothing repacked
+loose objects or removed unreachable ones. Deleting a branch therefore freed no
+space. M4.1 added a durable housekeeping job to reclaim expired objects safely
+alongside pushes, merges, quarantine and forks. Quota accounting uses the
+result of the run. [Housekeeping runbook](../operations/housekeeping.md)
 
 A wrong decision here is destructive: objects an accepted push or a merge still
 needs are unreachable for a while, and once pruned they cannot be recovered
@@ -194,7 +191,7 @@ object that was reachable until yesterday can sit in a year-old pack, so
 deleting on the pack's age would skip the grace period. **`git repack -A -d`**
 is what makes the grace period real:
 
-1. **Snapshot (`-A`, not `-a`).** `git repack -A -d -q --write-midx` repacks
+1. **Snapshot (`-A`, not `-a`).** `git repack -A -d -n -q --write-midx` repacks
    reachable history into one pack, indexed by a multi-pack index. `-A`
    *loosens* every unreachable packed object: it writes it as a loose file.
    Git copies the source pack's modification time onto that file, so the run
@@ -306,7 +303,7 @@ switch changes nothing.
 | --- | --- |
 | Resolve keep points and pins, compute live set | nothing changed |
 | Live-set walk larger than `housekeeping_max_live_set_bytes` | nothing changed: the run fails before the scan, and the job retries |
-| Snapshot (`repack -A -d --write-midx`) | old packs, the new pack, or both; all valid; the multi-pack index is rebuilt by the next run. `-A` has loosened unreachable packed objects into fresh loose files (all valid) |
+| Snapshot (`repack -A -d -n --write-midx`) | old packs, the new pack, or both; all valid; the multi-pack index is rebuilt by the next run. `-A` has loosened unreachable packed objects into fresh loose files (all valid) |
 | Deletion pass (scan and unlink share one deadline created after the snapshot) | some doomed loose objects removed, the rest for the next run; every removed object was unreachable and past the grace period. A failed unlink fails the run |
 | Verification (`fsck --full`, `rev-list --objects --all`) | nothing recorded; the next run repeats the whole sequence |
 

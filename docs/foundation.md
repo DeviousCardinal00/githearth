@@ -1,6 +1,6 @@
 # M1: experimental server foundation
 
-The `githearth-server` binary runs independently of the existing local `githearth` Git prototype. M1 provides PostgreSQL migrations, one-time administrator bootstrap, password login, expiring/revocable bearer sessions, and membership-scoped organizations. Git HTTP/SSH hosting, issues, pull requests and reviews, the server-rendered UI, forks, protection rules and single-node operations are implemented and documented in the sections below. It has no public account registration, CI execution, packaging/security scanning, or replicated storage. SMTP notification and verification email are delivered when configured ([operations/email](operations/email.md)); the SPF/DKIM/DMARC and bounce baseline, and public sign-up, are not part of M4.1.
+The `githearth-server` binary runs independently of the local `githearth` storage CLI. M1 introduced PostgreSQL migrations, one-time administrator bootstrap, password login, expiring and revocable bearer sessions, and membership-scoped organizations. The sections below also cover Git HTTP and SSH hosting, issues, pull requests and reviews, the server-rendered UI, forks, protection rules and single-node operations. Public registration, CI execution, packages, security scanning and replicated storage remain on the roadmap. Each installation can configure SMTP for notification and verification email. The operator runbook describes the SPF, DKIM, DMARC and bounce requirements for future sign-up. [Email operations](operations/email.md)
 
 ## Local Docker Compose
 
@@ -27,7 +27,7 @@ Compose mounts the separate `installation-keys` volume at
 `/var/lib/githearth-keys`. Keep a protected off-host copy of this volume for
 restore. It contains the installation key and owner data keys.
 
-Bootstrap succeeds once. Repeating it fails with an explicit message and never updates an existing administrator or password. It takes a transaction-scoped database lock, creates the account and audit/outbox records atomically, and requires schema migration first. There is no password reset or account provisioning command in M1. Bootstrap is an operator command, never an HTTP route. Passwords are accepted only on stdin, never as CLI options.
+Bootstrap succeeds once. Repeating it fails with an explicit message and preserves the existing administrator and password. It takes a transaction-scoped database lock, creates the account and audit/outbox records atomically, and requires schema migration first. The bootstrap command accepts the password only on stdin. After bootstrap, an administrator can create accounts and reset passwords through the application. [Account operations](operations/accounts.md)
 
 Compose starts PostgreSQL, runs a one-shot service that creates the installation key if absent and applies migrations, generates an SSH host key, then starts the app. A failed migration or key generation prevents app startup. Application serving itself does not apply migrations, keeping schema changes an explicit operator action. The image runs as an unprivileged user and handles SIGINT/SIGTERM. Shutdown drains admitted requests; HTTP and SQL work have separate deadlines.
 
@@ -124,7 +124,7 @@ Usernames are lowercase ASCII letters/digits/underscore/hyphen, 3–64 bytes; or
 
 Passwords use salted Argon2id version 19 with explicitly pinned memory 19,456 KiB (19 MiB), 2 iterations, 1 lane, and a 32-byte output. Session tokens contain 256 random bits and only their SHA-256 digests are stored. Tokens expire according to the PostgreSQL clock. New authorization checks after a committed logout reject that token; a request already admitted may finish within configured deadlines. Organization reads load the organization and then authorize `organization.read` through the Cedar engine ([ADR 0002](decisions/0002-authorization.md)); a denial returns the same 404 as a missing organization. Organization lists filter by membership in SQL. M1 has no tenant-admin bypass. Responses use `Cache-Control: no-store`. JSON logs include matched route, method, status, duration, and `client_ip` (the TCP peer, or the resolved client IP when behind a trusted proxy), never credentials, request bodies, raw URIs/queries, SQL bind values, or driver error text. Access logs on a future proxy must follow the same policy.
 
-M1 does not implement operation-ID replay for organization creation. A deadline or connection loss can leave a commit outcome unknown; inspect the member-visible organization list and slug before retrying. Reusing a committed slug returns 409. Durable command replay, session cleanup/quotas, backups/restore automation, and production abuse controls remain later work. No HA or capacity claim is made.
+Organization creation has no operation-ID replay. A deadline or connection loss can leave a commit outcome unknown. Inspect the member-visible organization list and slug before retrying. Reusing a committed slug returns 409. See the operator runbooks for current [backup and restore](operations/backup-restore.md) and [abuse controls](operations/abuse.md).
 
 ## Verification
 
@@ -160,7 +160,7 @@ docker compose exec -T postgres dropdb -U githearth githearth_test
 
 The contract covers an uninitialized schema, fresh migration, repeated migration, readiness migration/checksum mismatch, unknown migration and missing relation, concurrent and duplicate bootstrap preserving the original credentials, Argon2id storage, correct/wrong/missing-user login, hashed token storage, authenticated identity, absent/malformed bearer credentials, invalid organization input, cursor pagination without duplicates/omissions, two-user organization isolation (including platform-admin nonmembership), pagination bounds, duplicate slug, atomic rollback after a forced final outbox failure, logout, token expiry, oversized bodies, absence of public registration, and dependency outage via closing the application pool. Actual PostgreSQL process stop/restart is also testable with `docker compose stop postgres` (live stays 200, ready becomes 503) and `docker compose start postgres` (ready recovers after reconnection). These tests do not establish power-loss durability, HA, load capacity, or backup recoverability.
 
-Migration files are embedded and versioned through SQLx. Never edit an applied migration; add the next version and test upgrading from the previous schema. Back up the database before migrations. M1 has no automatic down migration or backup/restore tooling. Use a dedicated migration owner and a least-privilege application role before production deployment; the local Compose fixture deliberately uses one development database owner.
+Migration files are embedded and versioned through SQLx. Add a new version for every schema change and test upgrading from the previous schema. Take an encrypted backup before migrating. Migrations are forward-only, so rollback requires restoring that backup and starting the previous binary. Use a dedicated migration owner and a least-privilege application role for deployments. The local Compose fixture uses a single development database owner. [Upgrade runbook](operations/upgrade.md)
 
 ## M2 verification
 
@@ -223,14 +223,14 @@ Registration does not require proof that the caller holds the private key, as on
 
 ## Notifications
 
-In-app notifications are the first real handlers on the [ADR 0006](decisions/0006-durable-jobs.md) job runner. A merge that a pull request author did not perform themselves, and a review submitted by someone else, each enqueue a job inside the domain transaction; the handler loads the current rows by ID, skips self-notifications, and inserts one `notifications` row keyed idempotently on `(event_id, account_id)`. Job payloads carry IDs only (the audit event id or review id and the pull request id), never titles or bodies, so retained `dead` jobs keep no private data.
+The outbox relay delivers merge, review and review-request events to the durable notification job. The handler loads the current rows by ID and deduplicates by the source operation, review or review request and recipient. Job payloads carry IDs without titles or bodies. [Durable jobs](decisions/0006-durable-jobs.md) · [Outbox delivery](operations/outbox.md)
 
 | Endpoint | Behavior |
 | --- | --- |
 | `GET /api/v1/user/notifications` | Session bearer only (an access token gets 403); lists up to 50, newest first; optional `?unread=true`; each item has `id, kind, pull_request_id, actor_username (nullable), created_at, read_at`. No titles or repository names are returned — the client fetches those through the pull request API, which enforces read access, so a notification never leaks a repository the user lost access to |
 | `POST /api/v1/user/notifications/{id}/read` | Session bearer only; sets `read_at` and returns 204; idempotent; 404 for an unknown id or another account's notification |
 
-The two kinds are `pull_request.merged` and `pull_request.reviewed`. The recipient is always the pull request author, and a notification is skipped when the author is the one who merged or reviewed. The `notifications` table's `actor_id` set to null when the acting account is deleted, `pull_request_id` cascades on pull request deletion, and `account_id` cascades on account deletion.
+The three kinds are `pull_request.merged`, `pull_request.reviewed` and `pull_request.review_requested`. Merge and review notifications go to the pull request author, and a review request goes to the requested reviewer. The handler skips self-notifications. Deleting the acting account clears `actor_id`. Deleting the pull request or recipient account removes the corresponding notification.
 
 ### Email delivery and preferences
 
@@ -260,8 +260,8 @@ Per-account preferences are managed at
 A missing preference row means enabled. The API, queue and sender read the
 same `notification_preferences` table. An already muted kind queues no email.
 If a kind is muted while an intent is queued for retry, the sender closes that
-intent and keeps the in-app notification. Preferences cover notification email
-only; verification and reset mail are transactional.
+intent and keeps the in-app notification. Verification and self-service
+recovery mail use separate transactional flows.
 
 ## Email verification
 
@@ -272,8 +272,9 @@ rule as other administrator actions) requests a link with
 validated, and stored as the account's primary address only while it is
 unverified. A duplicate address is refused by the unique index `0049` as
 `409 {"error":"email address is already in use"}`, naming no account, username
-or id. Replacing an already verified address is the identity slice's
-change-of-address flow and is refused here.
+or id. To replace a verified address, use
+`POST /api/v1/me/email-change`. The original address remains active until
+the user confirms the new one.
 
 The response is `202` with `expires_at` and **no token**. The outbox consumer
 mints a 256-bit token, stores only its SHA-256 in `email_verifications` and

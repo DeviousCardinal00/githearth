@@ -31,21 +31,21 @@ returns the plaintext exactly once. A scoped request carries a `resource_set`,
 }
 ```
 
-- `repo:read` / `repo:write` cover repository actions; `repo:write` implies
-  read. `package:read` / `package:write` cover the M7 registry and never permit
-  a repository action.
+- `repo:read` and `repo:write` cover repository actions. `repo:write` implies
+  read. The token contract reserves `package:read` and `package:write` for
+  the planned M7 registry.
 - `api`, `git` and `registry` are the audiences. A token presented on another
   transport is refused before authorization.
 - A scoped token expires in 60 seconds to 24 hours (default one hour).
 - Delete it with `DELETE /api/v1/user/tokens/{id}`; revocation is checked on
   every admission, so it takes effect immediately on the API and Git HTTP.
 
-## Delivery to a job
+## Planned delivery to a CI job
 
-A job receives the plaintext in a mode-`0600` file whose path is exported as
+The M6 runner contract calls for a mode-`0600` file whose path is exported as
 `GITHEARTH_TOKEN_FILE`, plus `GITHEARTH_TOKEN` for tools that need it inline.
-The runner masks the inline value in its logs and deletes the file when the run
-ends. M6 owns the runner; the contract is recorded here and in ADR 0014.
+The runner will mask the inline value in its logs and delete the file when the
+run ends. [Platform slice decision](../decisions/0014-platform-slice.md)
 
 ## The legacy window
 

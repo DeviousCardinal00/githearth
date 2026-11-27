@@ -2,16 +2,18 @@
 
 A home for your code.
 
-GitHearth is a planned source-available development platform for repositories, code review, project planning, CI/CD, packages, security, and collaboration. The long-term goal is broad GitHub/GitLab-style capability with customer control over hosting and data.
+GitHearth is a source-available, self-hosted Git forge for repositories, code review, issue tracking, and collaboration. The roadmap extends it to project planning, CI/CD, packages, and security.
 
 **Current status: verified experimental single-node application.** The repository contains a Rust server with PostgreSQL migrations, administrator bootstrap, administrator-created accounts with disable/re-enable and password reset, failed sign-in throttling, bearer sessions and membership-scoped organizations with API and browser membership administration, Git hosting over Smart HTTP and SSH, repository browsing, issues and pull requests (threaded inline reviews, suggestions, drafts, reviewers and code owners, commit checks, branch and tag protection, signed-commit policy, merge methods, conflict handling, merge queue and auto-merge), forks, notifications, a server-rendered UI, and installation, backup/restore, upgrade and uninstall runbooks with executable drills. Replication, CI integration, packages, security scanning and production hardening remain planned. The repository is public; the code is source-available under BSL 1.1 (see [Licensing](#licensing)).
+
+**M4.2 follow-up, November 27, 2026.** Candidate `e34105d` passed 1,711 tests, reached 95.20% workspace line coverage, and passed the private ARM staging checks. The merge is on hold pending published Cedar and SSH dependencies that replace `chrono`, followed by a passing strict dependency audit and qualification of the new candidate. [M4.2 verification](docs/verification/m4-2-followup.md#candidate-e34105d) · [Phase 8 backlog](docs/plan/08-delivery-backlog.md#delivery-8)
 
 **Installation roadmap.** The planned setup choices are **Hybrid** (default), for ordinary Git clients and the shared source API, and **Scion only**, for changesets through the GitHearth CLI and API. The choice applies to the whole installation. The current experimental build is the Git baseline. [Phase-by-phase backlog](docs/plan/08-delivery-backlog.md#delivery-phases)
 
 ## Product commitments
 
-- One product supports both a single-machine installation and a distributed deployment.
-- Single-node and distributed deployments of a given source mode share its APIs and durable formats. Stable product IDs and permissions carry across Hybrid and Scion only. Git object IDs and Scion changeset IDs retain their format and algorithm.
+- The deployment contract covers single-machine installations and plans for distributed operation.
+- The planned installation modes preserve stable product IDs and permissions across Hybrid and Scion only. Git object IDs and Scion changeset IDs retain their format and algorithm. A given source mode will share its APIs and durable formats across single-node and distributed deployments.
 - Rust is the primary implementation language; performance claims require measurements.
 - Users can self-host and export their data. Standard Git clients are supported on the existing Git build and planned Hybrid path.
 - GitHearth is licensed under the Business Source License 1.1; see [Licensing](#licensing).
@@ -104,7 +106,7 @@ Start with the [master plan](docs/plan/00-master-plan.md).
 | [Database decision](docs/decisions/0001-metadata-database.md) | Provisional PostgreSQL selection, measured evidence, and remaining qualification gates |
 | [Authorization decision](docs/decisions/0002-authorization.md) | Cedar policy-based authorization: roles, built-in forbids, failing closed |
 | [Push and lifecycle decision](docs/decisions/0003-git-push-and-repository-lifecycle.md) | Push acknowledgement boundary, journal, lifecycle and 410 after rename, transfer or delete |
-| [Merge execution decision](docs/decisions/0004-merge-execution.md) | A/B merge contract: intents, methods, expected-ref execution, recovery |
+| [Merge execution decision](docs/decisions/0004-merge-execution.md) | Merge intents, methods, expected-ref updates, and journal recovery |
 | [SSH transport decision](docs/decisions/0005-ssh-transport.md) | SSH admission, key handling and the shared push pipeline |
 | [Durable jobs decision](docs/decisions/0006-durable-jobs.md) | Jobs, leases, retry budgets and the M4.1 outbox relay |
 | [Signed commits decision](docs/decisions/0007-signed-commits-and-stale-approvals.md) | Signed-commit policy and stale-approval dismissal |
@@ -116,13 +118,15 @@ Start with the [master plan](docs/plan/00-master-plan.md).
 | [Platform slice decision](docs/decisions/0014-platform-slice.md) | M4.2 object storage, tokens, secrets, encrypted backups and fairness |
 | [Identity slice decision](docs/decisions/0015-identity-slice.md) | M11a OIDC, second factors, sign-up, recovery and deletion |
 | [Local results](experiments/metadata/results/local-screening-2026-10-27/REPORT.md) | 84 measured runs, errors, resource observations, and process recovery |
-| [Git prototype](docs/git-prototype.md) | Working local commands, tests, and current limitations |
+| [Local Git storage CLI](docs/git-prototype.md) | Operator commands, tests, and limits for direct storage access |
 
 The full product scope now has a milestone roadmap and capability inventory; detailed subsystem ADRs are resolved before their implementation gates. These documents do not claim feature parity, production capacity, or distributed correctness.
 
-## Verify the Rust prototype
+## Verify the Rust workspace
 
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+For the full pre-merge checks, including the real PostgreSQL tests, see [Contributing](CONTRIBUTING.md).

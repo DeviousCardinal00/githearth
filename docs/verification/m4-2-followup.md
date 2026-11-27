@@ -75,6 +75,25 @@ from `9b4a372`, exercised 18 authorization cases and submitted 24 simultaneous
 Git clones. Thirteen completed, eleven received the busy response, and the
 peak was four Git children against an eight-process limit. [M4 workflow harness](../../scripts/verify-m4.py)
 
+## M4.1 setup and browser acceptance corrections
+
+**U09 is open for its database-outage clause.** The original case requires
+a clean installation to fail before writing configuration when PostgreSQL is
+absent. On candidate `e34105d`, we supplied a database URL to a clean
+container with loopback networking and no PostgreSQL service. Setup exited
+with status 1 at the schema step. It had already created the configuration
+and SSH host key, both with mode `0600`. The existing integration test also
+checks that a missing database leaves those files available for a retry.
+The operator runbook describes the shipped retry procedure. The historical
+sign-off marked U09 as met. The outage check above contradicts that part
+of the sign-off and remains separate from the U19 retention drill.
+[Original cases](../plan/08-delivery-backlog.md#m41-acceptance-cases) · [Setup tests](../../crates/githearth-server/tests/setup.rs) · [Operator runbook](../operations/install.md)
+
+**U22 has additional browser coverage.** The original description mentions
+site administration. The repository restore form also prompts a user whose
+session has aged out to reauthenticate. Its integration test verifies the
+browser flow. [Repository restore tests](../../crates/githearth-server/tests/repository_restore.rs)
+
 ## Milestone checks
 
 | Milestone | November 27 verification |

@@ -43,12 +43,12 @@ Those later writes belong to subsequent backups, including writes acknowledged
 before this archive finishes. The archive completion timestamp is therefore
 later than the recovery point. See the [online backup decision](../decisions/0014-platform-slice.md#single-node-online-backup-snapshot-mechanism-and-verification-depth-open-item-5).
 
-`backup` releases the gate on every failure path — a staging directory that
-cannot be created is made before the gate starts; a drain timeout, a control
-request failure, a panic and an interrupt all stop the gate before the command
-exits. A failed `backup` never leaves the server refusing writes. If an
-interrupted or killed run did leave it fenced, `githearth-server maintenance
-stop` releases it.
+`backup` creates its staging directory before requesting the gate. If the
+command fails or is interrupted, it attempts to release any gate it started.
+If a killed process or an unavailable control endpoint leaves writes fenced,
+check `githearth-server maintenance status` and run
+`githearth-server maintenance stop` when it is safe to resume writes.
+Maintenance that the operator started stays in effect until the operator ends it.
 
 Immediately before `pg_dump`, `backup` re-runs the same start-up secret check
 the command ran first (every wrapped data key opens, no plaintext audit IP key
@@ -192,12 +192,13 @@ githearth-server --config /etc/githearth/config.toml restore \
   --ssh-host-key-path /etc/githearth/ssh_host_key
 ```
 
-The destination database must **not exist**; `restore` creates it and drops it
-again if any later step fails. It also refuses an existing configuration file,
-an existing host key and a non-empty storage root, so it cannot overwrite a
-live installation. `--storage-root` and `--ssh-host-key-path` override the
-paths recorded in the archive; the published configuration is rewritten to
-name the destination database, storage root and host key.
+The destination database must be a new name. The PostgreSQL role in the URL
+must be able to connect to the `postgres` database and create the destination
+database. `restore` also refuses an existing configuration file, an existing
+host key and a non-empty storage root. `--storage-root` and
+`--ssh-host-key-path` override the paths recorded in the archive. The
+published configuration names the destination database, storage root and
+host key.
 
 Before publishing anything, `restore`:
 
@@ -259,9 +260,9 @@ metadata position; repositories created after the backup appear under
 
 ## Off-host copy
 
-A backup on the same host does not help when the host fails. Because the
-archive is one authenticated, encrypted file, the off-host unit is that file
-plus, **separately**, its key:
+An off-host recovery set consists of the encrypted archive and separately
+protected copies of the archive key, installation key and current owner data
+keys.
 
 1. Copy the archive to the backup host and compare its SHA-256 on both ends:
 
@@ -274,12 +275,12 @@ plus, **separately**, its key:
      sha256sum /srv/backups/githearth/githearth-20261115.ghbackup
    ```
 
-2. Keep the key on a different medium and a different access path. A stolen
-   archive must not also yield its key. Do not store the key beside the
-   archive or in the same backup account. Do the same for
-   `data_key_directory`: it holds the per-account and per-organization keys
-   that an archive deliberately omits. Without it, an archive's secrets cannot
-   be read. A shred is only as strong as the custody copies you discard: keep
+2. Keep the archive decryption key, installation key and
+   `data_key_directory` off the backup host and out of the backup account's
+   reach. The `scp -i` and `ssh -i` examples use the backup host's SSH
+   credential. The owner key directory holds the per-account and
+   per-organization keys required to recover stored secrets. A shred is only
+   as strong as the custody copies you discard: keep
    only the current directory, or a copy that has had every shredded key
    removed; never restore a custody copy that predates a deletion, because an
    old copy has neither the tombstone nor the removal and would make the older
@@ -302,18 +303,17 @@ retention also bounds IP retention: raw IPs pruned from the live database and
 old audit keys still exist inside older encrypted archives — see
 [audit-retention.md](audit-retention.md).
 
-## What this does not cover
+## Scope and verification
 
-- **Online backup.** M4.1 still needs a maintenance window (or a stopped
-  server). M4.2 adds the single-node online mode with a filesystem snapshot.
-- **Secrets held outside the archive.** From M4.2 stored secret columns are
-  encrypted under an installation key that is not in the archive. In M4.1 the
-  configuration and host key are in the archive; any out-of-band key material
-  you keep must still be backed up separately.
+- **Single-node snapshots.** Online mode requires copy-on-write support and a
+  reachable loopback maintenance control endpoint while the server is running.
+  Other filesystems use the stopped-server or maintenance fence.
+- **Key custody.** Restore encrypted installation data using the key files
+  held outside the archive. Follow the [key custody rules](secrets-at-rest.md).
 - **Rotated/archived journals** (`journal.<first>`): the storage check reads the
   live `journal` file. Search indexes are rebuilt after restore.
 - **The advisory PostgreSQL LSN.** It is recorded, not compared.
-- **The drill harnesses — demonstrated on macOS.** On 2026-11-16, with Docker
+- **Original macOS drill.** On 2026-11-16, with Docker
   Desktop 4.97.0 (Engine 29.9.2) on macOS 26.6 arm64, both harnesses ran to
   completion against the release builds:
   - `scripts/verify-offhost-backup.py` — **5/5 scenarios**. It exercised the
@@ -339,6 +339,10 @@ old audit keys still exist inside older encrypted archives — see
     is an environment hazard, not a product defect.
 
   U20's clause — both harnesses use `backup`/`restore` and pass — is met.
+
+The [November 27 follow-up](../verification/m4-2-followup.md#candidate-e34105d)
+records a maintenance-fenced ARM recovery on ext4 and the online backup suite
+on Btrfs.
 
 The manual `pg_dump` / `tar` / `SHA256SUMS` / `rsync` procedure in older
 releases did not fence writers. Do not combine it with these commands; use

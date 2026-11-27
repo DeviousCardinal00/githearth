@@ -17,7 +17,7 @@ Run the standard local gates on the integrated candidate. The reviewer also runs
 
 The M4.1 one-day retention drill applies to changes affecting retention and release qualification. Ordinary merge requests run their focused live checks without adding a one-day wait. [Installation modes and phase gates](09-milestone-decisions.md#installation-modes-and-delivery-order)
 
-On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace line coverage from 89.64% to 95.20%. The project owner chose to wait for published upstream replacements for both active `chrono` paths. Merge is on hold until those releases pass the strict audit, workspace checks and private deployment tests. The M4.1 one-day retention observation has its own Phase 6 evidence. [Candidate measurements](../verification/m4-2-followup.md#candidate-e34105d)
+On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace line coverage from 89.64% to 95.20%. The project owner chose to wait for published upstream replacements for both active `chrono` paths. Merge is on hold until those releases pass the strict audit, workspace checks and private deployment tests. Phase 6 requires its own M4.1 one-day retention observation. [Candidate measurements](../verification/m4-2-followup.md#candidate-e34105d) · [Live pin retention](../verification/m4-2-followup.md#live-pin-retention)
 
 ## Delivery phases
 
@@ -53,7 +53,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 **Entry.** Start with the product and metadata contracts.
 
-**Phase is finished when** the local metadata comparison has a recorded decision and all 12 foundation criteria have evidence.
+**Phase is finished when** the local metadata comparison has a recorded decision and all 12 foundation criteria have evidence. [M1 acceptance C01–C12](05-first-milestone.md#deliverables-and-acceptance) · [Foundation verification](../verification/m1-foundation.md)
 
 <a id="task-0-1"></a>
 ### 0.1 Compare metadata engines
@@ -82,7 +82,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 **Entry.** Phase 0.
 
-**Phase is finished when** a repository survives interruption through create, rename, archive and restore with the original ID and correct access.
+**Phase is finished when** repository creation, rename, archive and deletion preserve the recorded identity and access boundaries through interruption and reconciliation. Operator restore of a deleted repository from trash is U23c in Phase 6.
 
 <a id="task-1-1"></a>
 ### 1.1 Create repositories and grants
@@ -140,7 +140,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 **Entry.** Phase 2.
 
-**Phase is finished when** the eight M2 scenarios pass, including fresh restore and isolation.
+**Phase is finished when** the eight M2 workflow scenarios pass, including fresh restore and isolation, and the resource and scope evidence in the acceptance checklist is recorded. [M2 acceptance checklist](#m2-acceptance-checklist) · [Workflow evidence](../verification/m2-workflow.md)
 
 <a id="task-3-1"></a>
 ### 3.1 Browse and discuss a change
@@ -198,7 +198,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 **Entry.** Phase 4.
 
-**Phase is finished when** the M3 exit and queue suites and all 13 M4 scenarios pass. The exact-candidate gap is carried to Phase 10 and U39.
+**Phase is finished when** the M3 exit and queue suites and all 13 M4 scenarios pass. Phase 10 exercises the exact-candidate gap, and Phase 13 runs U39 from a real workflow. [M3 sign-off](../verification/m3-signoff.md) · [M4 sign-off](../verification/m4-signoff.md)
 
 <a id="task-5-1"></a>
 ### 5.1 Finish queue and transport workflows
@@ -245,7 +245,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
 | 6.2.a | Exercise quota, trash and pins | Reachable content and pinned review history survive maintenance. |
-| 6.2.b | Observe U19 on both sides of its deadline | Record the original timestamps, head and control outcomes without moving the clock. |
+| 6.2.b | Observe U19 on both sides of its deadline | Before the recorded deadline, housekeeping retains the closed PR head and prunes the unrelated unreachable control. After natural expiry it prunes the head and retains a reachable baseline commit. The evidence records both observations against the original timestamps. |
 | 6.2.c | Rehearse restore from trash and transfer | The original repository ID and issues return and revoked access remains denied. |
 
 **Task is finished when** housekeeping retains every required object and reclaims the expired unreachable head on a real clock.
@@ -257,6 +257,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 | --- | --- | --- |
 | 6.3.a | Exercise outbox and administration | Retries do not duplicate accepted events and diagnostics identify the injected condition. |
 | 6.3.b | Restore the encrypted off-host copy | Verify data/metadata consistency and clone the expected revision. |
+| 6.3.c | Resolve the U09 setup failure boundary | Setup with a supplied URL for an unreachable PostgreSQL service satisfies the historical no-configuration-write criterion, or an approved acceptance change records and tests the resumable behavior. |
 
 **Task is finished when** the operator runbooks reproduce the backup, restore, diagnostics and recovery outcomes on separate targets.
 
@@ -264,7 +265,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 <a id="delivery-7"></a>
 ## Phase 7 — Platform services
 
-**Entry.** Phase 6 supplies the team-alpha foundation. The two qualification records track their own conditions.
+**Entry.** Phase 6 supplies the team-alpha foundation. The [M4.1 sign-off](../verification/m4-1-signoff.md) and [M4.2 follow-up](../verification/m4-2-followup.md) record the conditions and evidence for each qualification.
 
 **Phase is finished when** all U24–U30c outcomes have evidence for the specified recovery point and workloads.
 
@@ -305,7 +306,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 **Entry.** M4.2 evidence is available. Track baseline CI failures and U19 separately.
 
-**Phase is finished when** a reviewed M4.2 upgrade fixture passes the local gates and the exact candidate works on the isolated two-VM staging service.
+**Phase is finished when** the reviewed M4.2 upgrade passes the local gates and the exact candidate preserves existing repository IDs, commit IDs, URLs and permissions on the isolated two-VM staging service. The exercise pushes and clones a new repository over both transports, reviews and merges a change, then restores onto a clean target.
 
 <a id="task-8-1"></a>
 ### 8.1 Restore merge readiness
@@ -323,7 +324,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
 | 8.2.a | Persist Hybrid by default | An old config and an old backup open with their existing Git IDs, URLs and permissions. |
-| 8.2.b | Define Scion only and format-tagged revisions | A setup rerun reads the stored mode and rejects an incompatible data directory before writing. |
+| 8.2.b | Define Scion only and format-tagged revisions | Inventory existing Git-ID, bare-repository and subprocess dependencies. A setup rerun reads the stored mode and rejects an incompatible data directory before writing. |
 | 8.2.c | Publish compatibility capabilities | Clients can discover the chosen mode, revision algorithms and available transports before their first repository operation. |
 
 **Task is finished when** the schema, setup, capability discovery and compatibility tests agree on two installation-wide values.
@@ -365,7 +366,7 @@ On the private two-VM staging installation, a signed-in account read a file by f
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
 | 9.2.a | Exercise scoped principals and revocation | An expired, wrong-repository or revoked credential receives no file data, including from a cache. |
-| 9.2.b | Benchmark on the private topology | Report bytes, p95, CPU and memory versus the existing Git workflow on the same fixture. |
+| 9.2.b | Benchmark on the private topology | Report bytes transferred, time to the first file, p95 latency, CPU and memory versus the existing Git workflow on the same fixture. |
 
 **Task is finished when** access tests pass and reproducible cold/warm measurements establish a baseline.
 
@@ -394,7 +395,7 @@ On the private two-VM staging installation, a signed-in account read a file by f
 | --- | --- | --- |
 | 10.2.a | Bring forward U39 | A changed target or a failure visible only on the merged tree blocks the earlier candidate. |
 | 10.2.b | Cross the client boundary | A Git client fetches the API change, an API user reviews a Git push, and restore reproduces both. |
-| 10.2.c | Recover after a server interruption | A restored or reconciled review still points to the commit that passed the protected checks. |
+| 10.2.c | Recover after a server interruption | A restored or reconciled review still points to the commit that passed the protected checks. If the implementation uses a derived source API index, rebuilding it returns the same results at that revision. |
 
 **Task is finished when** the exact tested commit is the one published on the protected target.
 
@@ -490,7 +491,7 @@ On the private two-VM staging installation, a signed-in account read a file by f
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
 | I.2.a | Audit grants and credentials | A revoked service identity cannot access protected resources. |
-| I.2.b | Erase the account or organization fixture | Quota, audit, key custody and retained-history results satisfy U31–U38c. |
+| I.2.b | Erase the account or organization fixture | Admission, quota, audit, key custody and retained-history results satisfy U35, U36, U38a and U38b. |
 | I.2.c | Qualify the outage path | An unavailable external identity provider does not strand the local break-glass administrator, and the recovery is audited. |
 
 **Task is finished when** service access and tombstone outcomes survive restart and restore.
@@ -510,7 +511,7 @@ On the private two-VM staging installation, a signed-in account read a file by f
 | --- | --- | --- |
 | 13.1.a | Parse versioned workflows | Positive and unsupported compatibility fixtures return the documented results. |
 | 13.1.b | Exercise leases and enrollment | A revoked or expired runner cannot claim or publish a winning result. |
-| 13.1.c | Define event and workflow compatibility | The fixture matrix covers reusable actions, supported events, fork approvals, cancellation and rejected constructs. |
+| 13.1.c | Define event and workflow compatibility | The fixture matrix covers reusable actions, supported events, fork approvals and cancellation. `pull_request_target` and `workflow_run` return a named unsupported-event refusal. |
 
 **Task is finished when** supported workflows run in their documented isolation boundary and stale workers cannot win.
 
@@ -787,7 +788,7 @@ On the private two-VM staging installation, a signed-in account read a file by f
 
 ## Existing milestone acceptance cases
 
-These case IDs remain valid for earlier sign-offs, implementation tests and the new phase gates. The original detailed requirements are retained below.
+These case IDs remain valid for earlier sign-offs, implementation tests and the new phase gates. The tables retain the original requirements. The notes below each table clarify how to verify those cases against the current product.
 
 ### M2 acceptance checklist
 
@@ -799,7 +800,7 @@ These case IDs remain valid for earlier sign-offs, implementation tests and the 
 - Restart and fresh restore preserve Git/metadata relationships.
 - Retries do not duplicate comments or events.
 - Record whole-workflow resource measurements and required comparison evidence, including unavailable comparison systems and limitations.
-- Record remaining scope against the [M2 specification](05-first-milestone.md) before declaring the milestone complete.
+- Record remaining scope against the [M2 task breakdown](05-first-milestone.md#m2-first-task-breakdown) and [milestone scope](04-forge-roadmap.md#m2--first-usable-workflow) before declaring the milestone complete.
 
 ### M4.1 acceptance cases
 
@@ -832,6 +833,12 @@ These case IDs remain valid for earlier sign-offs, implementation tests and the 
 | U23b | [6.1](#task-6-1) | With the only site administrator unable to sign in (lost password, or a lost second factor once M11a ships) and no other administrator able to act, `reset-admin` run from the host restores administration, issues a single-use credential, revokes the old administrator sessions and is audited |
 | U23c | [6.2](#task-6-2) | A deleted repository is restored from trash within the retention window with the same ID, history, issues and pull requests; revoked grants stay revoked; a restore after the purge, onto a taken name, or by a non-owner is refused; the old path returns `410` until the restore completes |
 
+**Current acceptance notes.**
+
+- **U09.** The historical no-configuration-write clause remains open for an unreachable PostgreSQL service with a supplied URL. The current test verifies a credential-free schema-step failure after setup writes the private configuration and host key. Setup stops before migrations or administrator bootstrap and resumes once the database is reachable. On a fresh host with no URL available from the environment or stdin, setup stops before writing configuration. Setup connects to PostgreSQL through SQLx, so the presence of the local `psql` tool is a separate condition. [Setup tests](../../crates/githearth-server/tests/setup.rs)
+- **U13.** The stated refusal applies to the maintenance-fenced M4.1 backup. U29 covers the M4.2 online mode, where the command closes and drains the gate for the recorded snapshot and reopens it during archiving. [Backup and restore](../operations/backup-restore.md)
+- **U22.** Browser re-authentication also covers repository restore. API-only actions still return the machine-readable refusal. The Git freshness policy applies to both transports. [Repository restore integration test](../../crates/githearth-server/tests/repository_restore.rs) · [Fresh authentication integration tests](../../crates/githearth-server/tests/fresh_auth.rs)
+
 ### M4.2 acceptance cases
 
 | Case | Task | Required outcome |
@@ -847,6 +854,11 @@ These case IDs remain valid for earlier sign-offs, implementation tests and the 
 | U30b | [7.3](#task-7-3) | The abuse contact and takedown runbook are published; `doctor` reports a missing SPF/DKIM/DMARC record or bounce configuration; the configured email rate limit is enforced; the sign-up velocity limiter refuses a request above the configured per-address velocity (tested at its interface; the endpoint is M11a's) |
 | U30c | [7.3](#task-7-3) | Every server-initiated request uses the one outbound client: a request to a link-local, loopback, private-range or metadata address, a redirect to a different host, and a DNS answer that changes after the check are all refused and recorded; an allowlisted destination succeeds |
 
+**Current acceptance notes.**
+
+- **U28.** The SMTP credential stays in the operator-owned file named by `smtp_password_file`. The archive can contain configuration values and paths, with the credential file outside the payload. [M4.2 sign-off](../verification/m4-2-signoff.md#the-five-recorded-limitations)
+- **U30c.** The shared outbound client covers HTTP. The ADR records the SMTP and on-host maintenance transport exceptions. [Outbound request client](../decisions/0014-platform-slice.md#7-outbound-request-client)
+
 ### Identity-slice acceptance cases
 
 | Case | Task | Required outcome |
@@ -857,7 +869,7 @@ These case IDs remain valid for earlier sign-offs, implementation tests and the 
 | U34 | [I.1](#task-i-1) | TOTP and passkey enrolment work, a lost factor is recovered through the one-time-token path, and recovery codes are single-use |
 | U35 | [I.2](#task-i-2) | Disabling a user or deleting an organization denies the API, Git HTTP, Git SSH, the browser and CI tokens at the next admission |
 | U36 | [I.2](#task-i-2) | A deleted account's secrets and encrypted columns are unreadable in an older backup once its data key is destroyed; the pseudonymous account row it leaves remains in a backup taken before deletion until that backup's retention expires, and a backup predating the per-account keys cannot be shredded at all; the live audit trail still resolves the actor |
-| U37 | [I.1](#task-i-1) | An IdP outage leaves local administrators able to sign in through break-glass; a federation-required organization is unavailable, and says so |
+| U37 | [I.1](#task-i-1), [I.2](#task-i-2) | An IdP outage leaves local administrators able to sign in through break-glass; a federation-required organization is unavailable, and says so |
 | U38 | [I.1](#task-i-1) | The sign-up endpoint refuses above the M4.2 per-address velocity and does not rebuild the limiter |
 | U38a | [I.2](#task-i-2) | Deleting an account tombstones the row in place, keeping its UUID and clearing username, email, display name, password hash, second factors, sessions, tokens and SSH keys; the audit chain still verifies afterwards and resolves the actor to the tombstone; deleting the last owner of an organization or the last site administrator is refused until ownership is transferred |
 | U38b | [I.2](#task-i-2) | Deleting an organization removes its repositories, forks, trash and stored objects and releases its quota; no object or path remains readable in the live installation |
@@ -867,7 +879,7 @@ These case IDs remain valid for earlier sign-offs, implementation tests and the 
 
 | Case | Task | Required outcome |
 | --- | --- | --- |
-| U39 | [13.2](#task-13-2) | The merge queue runs required checks on the candidate it merges; a target moving after approval, and a check that fails only on the merged tree, both block the merge |
+| U39 | [10.2](#task-10-2), [13.2](#task-13-2) | The merge queue runs required checks on the candidate it merges; a target moving after approval, and a check that fails only on the merged tree, both block the merge |
 | U40 | [13.1](#task-13-1) | Approval binds to the reviewed commit SHA; a push after approval revokes it; `pull_request_target` and `workflow_run` are refused or carry no secrets |
 | U41 | [13.1](#task-13-1) | A job cannot read another organization's workspace, cache, artifacts or secrets; an untrusted job cannot poison a trusted cache; the default token is read-only |
 | U42 | [13.1](#task-13-1) | A runner belongs to one organization and cannot claim another's job; an enrollment is revocable and revocation takes effect on the next claim |

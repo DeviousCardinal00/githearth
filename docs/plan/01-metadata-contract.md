@@ -1,6 +1,6 @@
 # Metadata workload and consistency contract
 
-Status: proposed product model; the experiment implements the explicitly identified subset. Updated 2026-10-27.
+The screening experiment below dates from October 27, 2026. The domain map includes the planned Hybrid and Scion only histories. PostgreSQL serves the current Git application. Production-scale metadata qualification remains open. [Metadata decision](../decisions/0001-metadata-database.md)
 
 ## Confirmed scope
 
@@ -83,4 +83,4 @@ The current permission fixture has one membership per account and two resource l
 - Online index/schema changes, tenant export/import, backup/restore, and large-tenant migration.
 - Three-node durability with equal guarantees, failover, partition behavior, and loss of quorum on independent machines.
 
-PostgreSQL is provisionally selected for the next implementation milestone in [ADR 0001](../decisions/0001-metadata-database.md). Production qualification remains pending until enough of this contract is validated to justify the first production topology.
+ADR 0001 provisionally selected PostgreSQL for M1. The workloads above still gate a production-scale metadata claim. [Metadata decision](../decisions/0001-metadata-database.md) · [Qualification register](07-qualification-and-decisions.md#decision-register)

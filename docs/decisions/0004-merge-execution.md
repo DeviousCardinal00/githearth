@@ -2,7 +2,7 @@
 
 Date: 2026-10-29.
 
-Status: **accepted and implemented for M3.** The pull-request API records merge intents. The merge worker validates them, builds Git candidates and journals ref updates. One part is corrected below: checks bind to the source head, and candidate binding is M6 work.
+Status: **accepted and implemented for M3.** The pull-request API records merge intents. The merge worker validates them, builds Git candidates and journals ref updates. The shipped queue still binds checks to the source head. M4.3 requires candidate binding for Hybrid edits. M6 qualifies the complete CI workflow. [Delivery tasks](../plan/08-delivery-backlog.md#task-10-2)
 
 ## Constraints
 
@@ -88,7 +88,7 @@ No `pre-receive` runs for merges: policy was decided at revalidation. This is eq
 
 ## Stale authorization and checks
 
-In M3, checks and approvals bind to code by the source head OID only. A rule with a non-empty `required_status_checks` list requires every listed context to be `success` on the head; a context with no recorded status is not success, so the merge is refused rather than passing silently. A rule that carried the pre-M3 `require_checks` toggle is migrated to the reserved, un-satisfiable `githearth/legacy-require-checks` context, which the status API refuses to post, so such rules keep refusing every merge until an owner reconfigures. **Correction 2026-11-15:** this does not meet the master plan's tested-candidate promise. The merge queue must build the candidate it will merge and run required checks on it, with the intent binding the checks to that candidate OID. That is M6's "tested merge candidates" build item; see the [roadmap](../plan/04-forge-roadmap.md#m6--isolated-ci). Until it ships, a check that passes on the source head and fails only on the merged tree can authorize the merge.
+In M3, checks and approvals bind to code by the source head OID only. A rule with a non-empty `required_status_checks` list requires every listed context to be `success` on the head; a context with no recorded status is not success, so the merge is refused rather than passing silently. A rule that carried the pre-M3 `require_checks` toggle is migrated to the reserved, un-satisfiable `githearth/legacy-require-checks` context, which the status API refuses to post, so such rules keep refusing every merge until an owner reconfigures. **Correction 2026-11-15:** this does not meet the master plan's tested-candidate promise. The merge queue must build the candidate it will merge and run required checks on it, with the intent binding the checks to that candidate OID. The November 27 roadmap brings candidate binding forward for Hybrid edits in M4.3. M6 still owns the full U39 CI scenario. [Hybrid candidate tests](../plan/08-delivery-backlog.md#task-10-2) · [CI integration](../plan/08-delivery-backlog.md#task-13-2) Until it ships, a check that passes on the source head and fails only on the merged tree can authorize the merge.
 
 - Target moved (`expected_target_oid` mismatch), source unchanged: approvals/checks still bind to the same source code, so no new approval is required; only a recomputed candidate against the new target tip is needed. The intent goes `stale` and the queue re-drives it with the new `expected_target_oid`, unless branch protection requires the source to be up to date with the target (a future `require_up_to_date` rule flag, tracked with merge intents after #30), in which case the author must update the branch.
 - Source moved (`source_oid` mismatch): existing approvals/checks do not bind to the new head; new approvals/checks are required, and the intent goes `stale`.
@@ -127,7 +127,9 @@ The merge's prepared record gains an optional `origin` field, `"merge"`, copied 
 - The intent row is metadata; the journal record is the durable merge result. One idempotent function turns a merge record into a merged intent, on the normal path and on replay, so lost metadata self-heals.
 - Candidate objects are unreferenced until the ref moves; `execute_intent` persists `candidate_oid` under the lock before moving the ref, and scheduled maintenance pins it while the intent is not finished ([ADR 0013](0013-repository-housekeeping.md)).
 
-## Open items
+## Open items at the time of the M3 design
+
+Phases 4–5 subsequently delivered signed-commit policy, fork contributions, the merge queue and code-owner reviews. The candidate-test gap above remains tracked separately. [M3 sign-off](../verification/m3-signoff.md)
 
 - Signed merge commits and a signed-commit policy (phase 4/5).
 - Fork contributions: cross-repository source refs; M3 merges same-repository refs only (phase 4/5).

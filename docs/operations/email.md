@@ -189,11 +189,11 @@ against the server, the certificate chain, SPF/DKIM/DMARC, or that the relay
 will accept a message; only a real send proves those. See the check list in
 [install.md](install.md).
 
-## Things this slice deliberately does not do
+## Relay responsibilities and future sign-up
 
-- **No SPF/DKIM/DMARC or bounce handling.** M4.2's abuse baseline owns those and
-  M11a requires them before sign-up. This slice sends through the operator's
-  relay with the configured envelope sender.
-- **No sign-up mail.** Public sign-up is M11a. An unverified address receives
-  no notification, no reset link (administrator resets return a one-time code
-  to the administrator) and no sign-up mail.
+- The operator publishes SPF, DKIM and DMARC records, configures the SMTP
+  relay to sign outgoing mail, and monitors the bounce mailbox. GitHearth
+  checks the DNS prerequisites and uses the configured envelope sender.
+- Public sign-up and sign-up mail remain planned for M11a. Verified addresses
+  can receive notifications and self-service recovery links. Administrator
+  resets return a one-time code to the administrator. [Account operations](accounts.md#password-change-and-reset)
