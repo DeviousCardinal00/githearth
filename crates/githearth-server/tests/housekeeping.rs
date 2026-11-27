@@ -2490,6 +2490,133 @@ async fn repeated_and_concurrent_runs_are_harmless() {
     teardown(fx).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_defers_for_a_corrupt_push_journal_and_resumes_after_repair() {
+    use githearth_git::maintenance::Deferred;
+
+    let fx = setup("journal-repair", |config| {
+        config.housekeeping_grace_seconds = 0;
+    })
+    .await;
+    let clone = fx.clone().await;
+    let output = commit_and_push(&clone, "preserved.txt", "normal tracked push\n").await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let live = branch_tip_of(&fx, "main");
+    let dangling = commit_without_ref(&fx, "gc-control", "unreachable but recoverable");
+    let journal = fx.repo_path.join("githearth/journal");
+    let original = std::fs::read(&journal).unwrap();
+    let mut damaged = original.clone();
+    let first_frame_bytes = u32::from_le_bytes(original[..4].try_into().unwrap()) as usize + 8;
+    assert!(
+        first_frame_bytes < original.len(),
+        "the real push has a following frame"
+    );
+    // An incomplete final frame is recoverable during replay. Damage an
+    // earlier frame's checksum so replay cannot trust later records.
+    damaged[4] ^= 1;
+    std::fs::write(&journal, damaged).unwrap();
+
+    let deferred = fx.run().await;
+    assert!(
+        matches!(deferred, Outcome::Deferred(Deferred::JournalNotReplayed { ref reason }) if reason.contains("journal corrupt")),
+        "{deferred:?}"
+    );
+    assert_eq!(fx.housekeeping_row().await.3, "deferred");
+    assert!(fx.has_object(&live));
+    assert!(fx.has_object(&dangling));
+
+    std::fs::write(journal, original).unwrap();
+    assert!(matches!(fx.run().await, Outcome::Completed(_)));
+    assert_eq!(fx.housekeeping_row().await.3, "completed");
+    assert_eq!(branch_tip_of(&fx, "main"), live);
+    assert!(fx.has_object(&live));
+    assert!(!fx.has_object(&dangling));
+    fx.fsck();
+    let _ = std::fs::remove_dir_all(clone);
+    teardown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_gc_skips_removed_repositories_and_records_invalid_jobs() {
+    let fx = setup("stale-gc-job", |_| {}).await;
+    let removed = Uuid::new_v4();
+    let mut conn = fx.pool.acquire().await.unwrap();
+    let mut queued = Vec::new();
+    for (key, payload, expected) in [
+        (
+            "removed-repository",
+            serde_json::json!({ "repository_id": removed }),
+            "done",
+        ),
+        (
+            "malformed-job",
+            serde_json::json!({ "repository_id": "unrecognized" }),
+            "dead",
+        ),
+        (
+            "existing-repository",
+            serde_json::json!({ "repository_id": fx.repo_id }),
+            "done",
+        ),
+    ] {
+        githearth_server::jobs::enqueue(
+            &mut conn,
+            Some(fx.org_id),
+            housekeeping::JOB_KIND,
+            payload,
+            key,
+            None,
+        )
+        .await
+        .unwrap();
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE dedupe_key = $1")
+            .bind(key)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        queued.push((id, expected));
+    }
+    drop(conn);
+
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let mut registry = githearth_server::jobs::Registry::new();
+    housekeeping::register(&mut registry, &fx.config);
+    let runner = githearth_server::jobs::spawn(fx.state.clone(), registry, shutdown.clone());
+    for &(job, expected) in &queued {
+        wait_for_job_state(&fx.pool, job, expected).await;
+    }
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), runner)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let outcome: (i32, Option<String>) =
+        sqlx::query_as("SELECT attempt, last_error FROM jobs WHERE id = $1")
+            .bind(queued[1].0)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(outcome.0, 1);
+    assert_eq!(
+        outcome.1.as_deref(),
+        Some("missing or invalid `repository_id` in payload")
+    );
+    let affected: Vec<Uuid> =
+        sqlx::query_scalar("SELECT repository_id FROM repository_housekeeping")
+            .fetch_all(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(affected, vec![fx.repo_id]);
+    assert_eq!(fx.housekeeping_row().await.3, "completed");
+    fx.fsck();
+    teardown(fx).await;
+}
+
 // ---------------------------------------------------------------------------
 // Tests: eligibility, the durable job and configuration
 // ---------------------------------------------------------------------------
