@@ -1029,6 +1029,122 @@ mod tests {
     }
 
     #[test]
+    fn health_reports_retired_unknown_damaged_and_shredded_keys_separately() {
+        let current_files = tempfile::tempdir().unwrap();
+        let previous_files = tempfile::tempdir().unwrap();
+        let unknown_files = tempfile::tempdir().unwrap();
+        let (current, directory) = installation(current_files.path());
+        let (previous, _) = installation(previous_files.path());
+        let (unknown, _) = installation(unknown_files.path());
+        assert!(health(&current, &directory).unwrap().records.is_empty());
+        assert!(records(&directory).unwrap().is_empty());
+
+        let retired = ensure_account_data_key(&previous, &directory, Uuid::new_v4()).unwrap();
+        let unknown_id = ensure_account_data_key(&unknown, &directory, Uuid::new_v4()).unwrap();
+        let damaged = ensure_organization_data_key(&current, &directory, Uuid::new_v4()).unwrap();
+        let shredded_owner = Uuid::new_v4();
+        let shredded = ensure_organization_data_key(&current, &directory, shredded_owner).unwrap();
+        shred_organization_data_key(&directory, shredded_owner).unwrap();
+
+        let damaged_path = key_path(&directory, damaged);
+        let mut damaged_file = read_key_file(&damaged_path).unwrap();
+        damaged_file.algorithm = "unknown algorithm".into();
+        fs::write(&damaged_path, toml::to_string(&damaged_file).unwrap()).unwrap();
+        // Related files and noncanonical key filenames cannot enter custody reports.
+        fs::write(directory.join("log.txt"), b"ignored").unwrap();
+        fs::write(directory.join("unknown.key"), b"ignored").unwrap();
+        let rotating = InstallationKeySet::from_paths(
+            &current_files.path().join("installation.key"),
+            Some(&previous_files.path().join("installation.key")),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let summary = health(&rotating, &directory).unwrap();
+        assert_eq!(summary.retired_kek_ids, [previous.current().id()]);
+        assert_eq!(summary.unconfigured_kek_ids, [unknown.current().id()]);
+        assert_eq!(summary.damaged_key_ids, [damaged]);
+        assert_eq!(summary.shredded_keys, 1);
+        let ids = summary
+            .records
+            .iter()
+            .map(|key| key.key_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids, [retired, unknown_id, damaged].into_iter().collect());
+
+        let manifest = records(&directory).unwrap();
+        assert_eq!(manifest.len(), 4);
+        assert!(
+            manifest
+                .iter()
+                .any(|record| record.key_id == shredded && record.shredded)
+        );
+    }
+
+    #[test]
+    fn custody_refuses_invalid_descriptors_and_a_reference_for_the_wrong_owner_kind() {
+        let temp = tempfile::tempdir().unwrap();
+        let (keys, directory) = installation(temp.path());
+        let owner = Uuid::new_v4();
+        let id = ensure_account_data_key(&keys, &directory, owner).unwrap();
+        let path = key_path(&directory, id);
+        let mut file = read_key_file(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        let refused = || match state(&keys, &directory, id) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("invalid custody data was accepted"),
+        };
+        assert!(
+            shred_by_reference(&directory, OwnerKind::Organization, id)
+                .unwrap_err()
+                .to_string()
+                .contains("does not name organization key")
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        for (bytes, reason) in [
+            (vec![0xff], "not UTF-8"),
+            (
+                vec![b'x'; FILE_LIMIT as usize + 1],
+                "larger than a key file",
+            ),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert!(refused().contains(reason));
+        }
+        file.version += 1;
+        fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+        assert!(refused().contains("unsupported version"));
+        file.version = KEY_FILE_VERSION;
+        file.wrapped_key = "not base64".into();
+        fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+        assert!(refused().contains("invalid wrapped key"));
+        assert!(
+            rewrap(&keys, &directory)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid wrapper")
+        );
+
+        fs::write(&path, original).unwrap();
+        let report = shred_by_reference(&directory, OwnerKind::Account, id).unwrap();
+        assert!(report.had_key);
+        let tombstone = tombstone_path(&directory, id);
+        let before = fs::read(&tombstone).unwrap();
+        assert!(
+            shred_by_reference(&directory, OwnerKind::Organization, id)
+                .unwrap_err()
+                .to_string()
+                .contains("does not name organization key")
+        );
+        assert_eq!(fs::read(&tombstone).unwrap(), before);
+        fs::write(&tombstone, [0xff]).unwrap();
+        assert!(refused().contains("tombstone"));
+        assert!(ensure_account_data_key(&keys, &directory, owner).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn shred_removes_the_key_and_a_later_ensure_refuses_to_resurrect_it() {
         let temp = tempfile::tempdir().unwrap();
         let (keys, directory) = installation(temp.path());
