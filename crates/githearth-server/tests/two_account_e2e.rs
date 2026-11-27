@@ -37,6 +37,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "support/shutdown.rs"]
+mod shutdown;
+
 const ADMIN_USERNAME: &str = "admin";
 const ADMIN_PASSWORD: &str = "administrator password for e2e";
 const ACCOUNT_PASSWORD: &str = "e2e account password";
@@ -775,7 +778,7 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
     // ---------------------------------------------------------------------
     // 1. Administrator, accounts and verified addresses
     // ---------------------------------------------------------------------
-    let server = start_server(&installation, sink.port);
+    let mut server = start_server(&installation, sink.port);
     let admin = login(&server, ADMIN_USERNAME, ADMIN_PASSWORD);
 
     let alice_id = create_account(&server, &admin, USER_TWO);
@@ -1305,4 +1308,6 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
         None,
         Some((&alice_key, server.ssh_port)),
     ));
+    let stopped = shutdown::terminate(&mut server.child).unwrap();
+    assert!(stopped.success(), "serve shut down with {stopped}");
 }

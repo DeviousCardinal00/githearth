@@ -1366,6 +1366,137 @@ mod tests {
     }
 
     #[test]
+    fn private_files_resolving_inside_storage_are_rejected_even_before_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let alias = dir.path().join("storage-alias");
+        std::fs::create_dir(&storage).unwrap();
+        std::os::unix::fs::symlink(&storage, &alias).unwrap();
+        let mut config = Config {
+            database_url: "postgres://localhost/test".into(),
+            storage_root: storage.clone(),
+            installation_key_file: dir.path().join("installation-key.toml"),
+            ..Config::default()
+        };
+        let private = alias.join("not-created-yet");
+        let cases: [(&str, Config); 6] = [
+            (
+                "installation key",
+                Config {
+                    installation_key_file: private.clone(),
+                    ..config.clone()
+                },
+            ),
+            (
+                "previous installation key",
+                Config {
+                    installation_key_previous_file: private.clone(),
+                    ..config.clone()
+                },
+            ),
+            (
+                "installation key passphrase",
+                Config {
+                    installation_key_passphrase_file: Some(private.clone()),
+                    ..config.clone()
+                },
+            ),
+            (
+                "data key directory",
+                Config {
+                    data_key_directory: private.clone(),
+                    ..config.clone()
+                },
+            ),
+            (
+                "SMTP credential",
+                Config {
+                    smtp_password_file: Some(private.clone()),
+                    ..config.clone()
+                },
+            ),
+            (
+                "backup key",
+                Config {
+                    backup_key_file: private.clone(),
+                    ..config.clone()
+                },
+            ),
+        ];
+        let resolved = storage.canonicalize().unwrap().join("not-created-yet");
+        for (name, case) in cases {
+            let message = case.validate().unwrap_err().to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "the {name} {} is inside storage_root",
+                    resolved.display()
+                )),
+                "{message}"
+            );
+        }
+
+        // A neighboring path with the same prefix is a different directory.
+        config.backup_key_file = dir.path().join("storage-outside/key");
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn malformed_operator_settings_name_the_field_that_needs_correction() {
+        let base = "database_url = \"postgres://localhost/test\"\n";
+        for (setting, field) in [
+            ("storage_root = \"\"", "storage_root"),
+            (
+                "installation_key_method = \"unknown\"",
+                "installation_key_method",
+            ),
+            ("backup_snapshot_mode = \"always\"", "backup_snapshot_mode"),
+            (
+                "installation_key_previous_file = \"previous.toml\"",
+                "installation_key_previous_file",
+            ),
+            (
+                "installation_key_file = \"key.toml\"\ninstallation_key_previous_file = \"key.toml\"",
+                "installation_key_previous_file",
+            ),
+            ("trusted_proxies = [\"proxy.invalid\"]", "trusted_proxies"),
+            (
+                "public_url = \"http://operator.invalid/with spaces\"",
+                "public_url",
+            ),
+        ] {
+            let config: Config = toml::from_str(&format!("{base}{setting}\n")).unwrap();
+            let message = config.validate().unwrap_err().to_string();
+            assert!(message.starts_with(field), "{setting}: {message}");
+        }
+
+        let smtp = format!("{base}smtp_host = \"relay.invalid\"\n");
+        for (setting, field) in [
+            ("smtp_port = 0", "smtp_port"),
+            ("smtp_from = \"not-an-address\"", "smtp_from"),
+            (
+                "smtp_from = \"sender@example.test\"\nsmtp_bounce_address = \"invalid\"",
+                "smtp_bounce_address",
+            ),
+            (
+                "smtp_from = \"sender@example.test\"\nabuse_contact = \"invalid\"",
+                "abuse_contact",
+            ),
+            (
+                "smtp_from = \"sender@example.test\"\nsmtp_username = \"\"",
+                "smtp_username",
+            ),
+            (
+                "smtp_from = \"sender@example.test\"\nsmtp_username = \"relay-user\"",
+                "smtp_username",
+            ),
+        ] {
+            let config: Config = toml::from_str(&format!("{smtp}{setting}\n")).unwrap();
+            let message = config.validate().unwrap_err().to_string();
+            assert!(message.starts_with(field), "{setting}: {message}");
+        }
+    }
+
+    #[test]
     fn housekeeping_job_budget_covers_every_phase() {
         let mut c = Config {
             database_url: "postgres://localhost/test".into(),

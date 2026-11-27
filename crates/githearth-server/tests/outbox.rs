@@ -36,6 +36,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::{ConnectOptions, Connection, PgPool, postgres::PgConnectOptions};
 use std::{
+    process::Stdio,
     str::FromStr,
     sync::{
         Arc,
@@ -130,6 +131,29 @@ async fn state_for(config: &Config) -> (AppState, PgPool) {
     let pool = githearth_server::connect(config).await.unwrap();
     let state = AppState::new(pool.clone(), config.clone()).await.unwrap();
     (state, pool)
+}
+
+async fn jobs_command(db: &Db, args: &[&str]) -> String {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GITHEARTH_") {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .env("GITHEARTH_DATABASE_URL", &db.url)
+        .arg("jobs")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "jobs {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
 }
 
 /// A registered account and a session token for it. The token paths are other
@@ -1399,6 +1423,7 @@ async fn an_exhausted_delivery_is_dead_and_requeue_recovers_it() {
     let db = Db::new(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
+    assert_eq!(jobs_command(&db, &["list"]).await, "no dead deliveries\n");
     let (actor, _) = account(&pool, "dead_actor").await;
     let org = organization(&pool, actor, "dead").await;
     // A two-attempt consumer, so the budget is exhausted quickly.
@@ -1453,19 +1478,43 @@ async fn an_exhausted_delivery_is_dead_and_requeue_recovers_it() {
     assert!(check.detail.contains("jobs requeue"), "{}", check.detail);
 
     // `jobs requeue`: a new job key, the row's own budget, the row pending.
-    let before_key: String = sqlx::query_scalar(
-        "SELECT d.job_key FROM outbox_deliveries d JOIN outbox_consumers c ON c.id = d.consumer_id \
+    let (delivery_id, before_key): (Uuid, String) = sqlx::query_as(
+        "SELECT d.id, d.job_key FROM outbox_deliveries d JOIN outbox_consumers c ON c.id = d.consumer_id \
          WHERE c.name = $1",
     )
     .bind(CONSUMER_A)
     .fetch_one(&pool)
     .await
     .unwrap();
-    let results = outbox::requeue(&pool, Some(CONSUMER_A), None, false)
-        .await
-        .unwrap();
-    assert_eq!(results.len(), 1);
-    assert!(matches!(&results[0].2, RequeueOutcome::Requeued { .. }));
+    let listed = jobs_command(&db, &["list"]).await;
+    assert_eq!(
+        listed,
+        format!(
+            "{delivery_id}  {CONSUMER_A}  key={before_key}  attempts=2/2  error={}\n",
+            last_error.as_deref().unwrap()
+        )
+    );
+    let args = [
+        "requeue",
+        "--consumer",
+        CONSUMER_A,
+        "--job-key",
+        &before_key,
+    ];
+    let preview = jobs_command(&db, &[&args[..], &["--dry-run"]].concat()).await;
+    let recovery_key = format!("{before_key}:r1");
+    assert!(preview.contains(&format!(
+        "DRY RUN: would requeue delivery {delivery_id} (event {event}) as job key {recovery_key}"
+    )));
+    assert!(preview.ends_with("would requeue 1 dead delivery(ies)\n"));
+    assert_eq!(jobs_command(&db, &["list"]).await, listed);
+
+    let requeued = jobs_command(&db, &args).await;
+    assert!(requeued.contains(&format!(
+        "requeued delivery {delivery_id} (event {event}) as job key {recovery_key}"
+    )));
+    assert!(requeued.ends_with("requeued 1 dead delivery(ies)\n"));
+    assert_eq!(jobs_command(&db, &["list"]).await, "no dead deliveries\n");
     let (after_key, requeued_job, requeued_max, requeued_state, requeued_attempts): (
         String,
         Uuid,
