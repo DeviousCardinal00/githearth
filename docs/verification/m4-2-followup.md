@@ -27,6 +27,12 @@ four library documentation test targets completed with zero examples.
 Rust 1.89 formatting and Clippy with warnings denied passed. The test
 executables in this run were built with Rust 1.99.1.
 
+In a separate Rust 1.89 coverage run, all 1,564 tests passed against
+PostgreSQL 17.12. LLVM 20.1.7 and cargo-llvm-cov 0.9.1 measured 51,490
+covered lines out of 57,441 (89.64%). The repository’s 95% CI line-coverage
+gate exited with status 1. At that line count, reaching 95% requires 3,079
+additional covered lines. [Local CI script](../../scripts/ci.sh)
+
 The dependency audit passed bans, licenses and sources. Its advisory gate
 reported `chrono` 0.4.45 as unmaintained through `cedar-policy-core` and
 `russh-util`. The advisory lists no fixed release. [RustSec advisory RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543)
