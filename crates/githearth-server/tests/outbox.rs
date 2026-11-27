@@ -1516,8 +1516,38 @@ async fn an_exhausted_delivery_is_dead_and_requeue_recovers_it() {
     assert_eq!(jobs_command(&db, &["list"]).await, listed);
     outbox::register(&pool, &consumer).await.unwrap();
 
-    let preview = jobs_command(&db, &[&args[..], &["--dry-run"]].concat()).await;
+    // An older queue can have a live retry while still recording the old
+    // delivery as dead. Requeue must avoid creating a second live job.
     let recovery_key = format!("{before_key}:r1");
+    let mut conn = pool.acquire().await.unwrap();
+    jobs::enqueue(
+        &mut conn,
+        Some(org),
+        JOB_A,
+        json!({}),
+        &recovery_key,
+        Some(Duration::from_secs(60)),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let skipped = jobs_command(&db, &args).await;
+    assert!(
+        skipped.contains("a requeued job is still active"),
+        "{skipped}"
+    );
+    assert_eq!(jobs_command(&db, &["list"]).await, listed);
+    assert_eq!(
+        sqlx::query("DELETE FROM jobs WHERE dedupe_key = $1 AND state = 'pending'")
+            .bind(&recovery_key)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+
+    let preview = jobs_command(&db, &[&args[..], &["--dry-run"]].concat()).await;
     assert!(preview.contains(&format!(
         "DRY RUN: would requeue delivery {delivery_id} (event {event}) as job key {recovery_key}"
     )));

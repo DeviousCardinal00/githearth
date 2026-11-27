@@ -459,6 +459,59 @@ fn backup_restore_and_export_import_require_an_explicit_destination_database() {
 }
 
 #[test]
+fn maintenance_reports_unavailable_control_state_without_changing_it() {
+    let storage = StorageGuard::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = listener.local_addr().unwrap();
+    let token_path = storage
+        .path
+        .join("run")
+        .join(maintenance::CONTROL_TOKEN_FILE);
+    let command = |action| {
+        let mut command = server();
+        command
+            .env(
+                "GITHEARTH_DATABASE_URL",
+                "postgres://fixture@127.0.0.1:1/unused",
+            )
+            .env("GITHEARTH_BIND", bind.to_string())
+            .env(storage.env().0, storage.env().1)
+            .args(["maintenance", action]);
+        run(command)
+    };
+    let absent = command("status");
+    assert_eq!(absent.status.code(), Some(1));
+    let error = stderr(&absent);
+    assert!(
+        error.contains("cannot read the maintenance control token"),
+        "{error}"
+    );
+    assert!(
+        error.contains("the server may not have started on this storage root"),
+        "{error}"
+    );
+    assert!(!token_path.exists());
+    assert!(stdout(&absent).is_empty());
+
+    fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+    let token = maintenance::write_control_token(&token_path).unwrap();
+    drop(listener);
+    let stopped = command("stop");
+    assert_eq!(stopped.status.code(), Some(1));
+    let error = stderr(&stopped);
+    assert!(
+        error.contains(&format!("cannot connect to {bind}")),
+        "{error}"
+    );
+    assert!(!error.contains(&token));
+    assert!(stdout(&stopped).is_empty());
+    assert!(
+        fs::read_to_string(token_path).unwrap() == token,
+        "maintenance kept the existing token"
+    );
+}
+
+#[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
     let schema = Schema::new();
@@ -1066,6 +1119,49 @@ fn serve_needs_a_key_to_encrypt_legacy_audit_material_before_becoming_ready() {
         log.contains("encrypted existing plaintext audit IP keys"),
         "{log}"
     );
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn repository_operator_commands_refuse_a_storage_root_that_is_a_file() {
+    let schema = Schema::new();
+    let root = tempfile::tempdir().unwrap();
+    let occupied = root.path().join("storage");
+    fs::write(&occupied, b"keep this unrelated file").unwrap();
+    let migrated = migrate(&schema);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+    for args in [
+        &[
+            "housekeeping",
+            "--repository",
+            "11111111-1111-4111-8111-111111111111",
+        ][..],
+        &[
+            "repository",
+            "restore",
+            "--organization",
+            "team",
+            "--name",
+            "repo",
+            "--actor",
+            "operator",
+        ][..],
+    ] {
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_STORAGE_ROOT", &occupied)
+            .args(args);
+        let output = run(command);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr(&output).contains("cannot initialize repository storage"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty());
+        assert_eq!(fs::read(&occupied).unwrap(), b"keep this unrelated file");
+    }
 }
 
 #[test]
