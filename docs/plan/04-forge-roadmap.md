@@ -30,7 +30,7 @@ Architectural rules:
 | M3 | Reviews and safe merge coordination | M2 | Verified experimental; signed off 2026-11-13 ([sign-off](../verification/m3-signoff.md)), with the candidate-binding correction of 2026-11-15 |
 | M4 | Recoverable single-node alpha | M2, M3 | Exit criteria verified; signed off 2026-11-14 ([sign-off](../verification/m4-signoff.md)). Build-list remainder moved to M4.1 |
 | M4.1 | Usable team alpha: accounts, membership, housekeeping and operator tooling | M4 | Signed with a retention qualification on 2026-11-16. [Sign-off](../verification/m4-1-signoff.md), [follow-up](../verification/m4-2-followup.md) |
-| M4.2 | Platform slice: object storage, scoped short-lived tokens, secrets at rest, per-organization limits, single-node online backup | M4.1 | Signed with conditions on 2026-11-16. [Sign-off](../verification/m4-2-signoff.md), [follow-up measurements](../verification/m4-2-followup.md) |
+| M4.2 | Platform slice: object storage, scoped short-lived tokens, secrets at rest, per-organization limits, single-node online backup | M4.1 | The four M4.2 conditions were closed on 2026-11-27 for the recorded backup point and tested workloads. [Original sign-off](../verification/m4-2-signoff.md), [follow-up measurements](../verification/m4-2-followup.md) |
 | M11a | Identity slice: sign-up, verified email and recovery, MFA, OIDC, service accounts, deletion | M4.1, M4.2 | Planned |
 | M6 | Isolated CI and workflow compatibility | M4.2, M11a. Exits on a single node; its cluster cases are part of M5's exit | Planned |
 | M5 | Single-region distributed foundation | M4.2, M6 | Planned |

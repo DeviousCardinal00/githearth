@@ -171,3 +171,24 @@ At the shipped 300/organization and 60/account API budgets, the six-account
 x86-64 test also met the twofold bound in all three rounds. The measured
 p95s in milliseconds were 6.63 → 4.98 (0.75×), 6.23 → 5.70 (0.92×) and
 7.17 → 7.66 (1.07×).
+
+The ARM app VM ran the same six-account API workload from 04:08:45 to
+04:14:57 UTC on November 27. In each round the protected tenant received
+HTTP 200 for all 300 requests both alone and under contention. The peer's
+1,200 requests yielded 300 HTTP 200 responses and 900 HTTP 429 responses.
+The system journal records a successful exit (status 0) for
+`githearth-latency-api.service`.
+
+| Run | API p95, single tenant → shared |
+| --- | ---: |
+| 1 | 130.27 → 152.85 ms (1.17×) |
+| 2 | 118.93 → 152.41 ms (1.28×) |
+| 3 | 119.36 → 152.16 ms (1.27×) |
+
+The paced API run at the shipped budgets and the live Git and job measurements
+above satisfy U30's twofold p95 criterion for the tested workloads on both
+platforms. Together with the anonymous and creation-limit checks recorded in
+the original sign-off, this closes U30 for the follow-up build. The latency
+results cover separate workloads on disposable server processes with two
+tenants. The preliminary six-second burst remains a workload that exceeded
+the bound on the shared development host. [M4.2 sign-off](m4-2-signoff.md)
