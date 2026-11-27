@@ -1324,6 +1324,19 @@ fn limited_postgres_login_exports_read_only_and_recovers_after_createdb_is_grant
         )
     };
 
+    login.set_login_available(false);
+    let unreachable = run(import());
+    assert!(!unreachable.status.success());
+    let diagnostic = both(&unreachable);
+    login.assert_redacts_password(&diagnostic);
+    assert!(
+        diagnostic.contains("cannot connect to PostgreSQL; check database availability"),
+        "{diagnostic}"
+    );
+    assert!(!imported.database.exists());
+    assert!(!import_path.exists());
+    login.set_login_available(true);
+
     for (label, output) in [("import", run(import())), ("restore", run(restore()))] {
         assert!(
             !output.status.success(),

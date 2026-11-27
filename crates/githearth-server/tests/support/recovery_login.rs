@@ -1,4 +1,5 @@
-use sqlx::PgPool;
+use sqlx::{ConnectOptions, postgres::PgConnectOptions, postgres::PgPoolOptions};
+use std::str::FromStr;
 use uuid::Uuid;
 
 /// A login on the disposable test cluster, with no cluster-wide privileges
@@ -43,6 +44,22 @@ impl RecoveryLogin {
         .expect("allow the recovery login to create its own databases");
     }
 
+    pub fn set_login_available(&self, available: bool) {
+        let permission = if available { "LOGIN" } else { "NOLOGIN" };
+        execute(
+            &self.admin_url,
+            &format!("ALTER ROLE {} {permission}", self.role),
+        )
+        .expect("change availability of the disposable recovery login");
+    }
+
+    pub fn assert_redacts_password(&self, diagnostic: &str) {
+        assert!(
+            !diagnostic.contains(&self.password),
+            "diagnostic exposes the recovery login password"
+        );
+    }
+
     pub fn allow_export_reads(&self, source: &str) {
         execute(
             source,
@@ -75,7 +92,11 @@ fn execute(url: &str, statement: &str) -> Result<(), sqlx::Error> {
         .build()
         .unwrap()
         .block_on(async {
-            let pool = PgPool::connect(url).await?;
+            let options = PgConnectOptions::from_str(url)?.disable_statement_logging();
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await?;
             let result = sqlx::query(statement).execute(&pool).await;
             pool.close().await;
             result.map(|_| ())
