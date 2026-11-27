@@ -367,22 +367,6 @@ impl russh::server::Handler for SshHandler {
             }
         };
 
-        let hook_token = if want == Want::Push {
-            let token = crate::git_http::new_hook_token();
-            state
-                .hook_tokens
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(token.clone(), admitted.clone());
-            Some(token)
-        } else {
-            None
-        };
-        let operation = if want == Want::Push {
-            Some(Uuid::new_v4())
-        } else {
-            None
-        };
         // A push is measured against the tenant total here; the hook cannot
         // read PostgreSQL. A failed measurement refuses the push instead of
         // treating the missing bytes as free (fail closed).
@@ -403,6 +387,22 @@ impl russh::server::Handler for SshHandler {
             None
         };
 
+        let hook_token = if want == Want::Push {
+            let token = crate::git_http::new_hook_token();
+            state
+                .hook_tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(token.clone(), admitted.clone());
+            Some(token)
+        } else {
+            None
+        };
+        let operation = if want == Want::Push {
+            Some(Uuid::new_v4())
+        } else {
+            None
+        };
         let token_guard = hook_token
             .clone()
             .map(|token| crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token));

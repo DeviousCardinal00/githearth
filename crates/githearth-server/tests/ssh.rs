@@ -468,15 +468,34 @@ async fn ssh_push_works() {
     ]))
     .await;
 
-    let mut push_cmd = git_cmd(&[
-        "-C",
-        &clone_dir.to_string_lossy(),
-        "push",
-        "origin",
-        "HEAD:refs/heads/main",
-    ]);
-    push_cmd.env("GIT_SSH_COMMAND", &ssh_cmd_env);
-    git_ok(push_cmd).await;
+    let push = || {
+        let mut command = git_cmd(&[
+            "-C",
+            &clone_dir.to_string_lossy(),
+            "push",
+            "origin",
+            "HEAD:refs/heads/main",
+        ]);
+        command.env("GIT_SSH_COMMAND", &ssh_cmd_env);
+        command
+    };
+    // A temporary storage fault in another repository prevents measuring the
+    // organization's total. Repair the fixture's storage and retry the push.
+    let sibling = create_active_repo(&pool, org_id, "sibling", account_id).await;
+    let sibling_path = state.storage.repository_path(sibling);
+    std::fs::create_dir_all(sibling_path.parent().unwrap()).unwrap();
+    std::fs::write(&sibling_path, b"storage unavailable").unwrap();
+    git_fail_with(push(), "cannot measure storage quota").await;
+    std::fs::remove_file(&sibling_path).unwrap();
+    state
+        .storage
+        .create(
+            sibling,
+            Uuid::new_v4(),
+            githearth_git::layout::ObjectFormat::Sha1,
+        )
+        .unwrap();
+    git_ok(push()).await;
 
     // The push went through the same pipeline as HTTP: ref moved, journaled, replayed.
     let local = git_output(git_cmd(&[
