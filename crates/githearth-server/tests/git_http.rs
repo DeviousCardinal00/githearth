@@ -1814,3 +1814,56 @@ async fn authenticated_advertisement_and_receive_pack_share_the_git_budget() {
     cleanup(&storage_root);
     pool.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn http_push_resumes_after_sibling_object_storage_is_repaired() {
+    let (app, pool, root, owner, username, org, repo, repo_id, head) =
+        setup_with_repo_on_disk().await;
+    let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug=$1")
+        .bind(&org)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let sibling = create_active_repo(&pool, org_id, "sibling", owner).await;
+    let storage = githearth_git::layout::Storage::open(&root).unwrap();
+    let bare = storage
+        .create(
+            sibling,
+            Uuid::new_v4(),
+            githearth_git::layout::ObjectFormat::Sha1,
+        )
+        .unwrap();
+    let objects = bare.join("objects");
+    let saved = bare.join("objects.offline");
+    std::fs::rename(&objects, &saved).unwrap();
+    std::fs::write(&objects, b"storage offline").unwrap();
+    let path = format!("/{org}/{repo}.git/git-receive-pack");
+    let auth = basic_auth(&username, "testpass");
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("content-type", "application/x-git-receive-pack-request"),
+    ];
+    let (status, _, _) = raw_request(&app, "POST", &path, &headers, b"0000".to_vec()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    std::fs::remove_file(&objects).unwrap();
+    std::fs::rename(saved, &objects).unwrap();
+    let (status, headers, _) = raw_request(&app, "POST", &path, &headers, b"0000".to_vec()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["content-type"],
+        "application/x-git-receive-pack-result"
+    );
+    assert_eq!(
+        git_output(git_cmd(&[
+            "--git-dir",
+            state_repo_path(&root, repo_id).to_str().unwrap(),
+            "rev-parse",
+            "refs/heads/main"
+        ]))
+        .await,
+        head
+    );
+    cleanup(&root);
+    pool.close().await;
+}

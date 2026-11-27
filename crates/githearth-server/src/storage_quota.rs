@@ -109,10 +109,10 @@ async fn measure_inner(
 /// the write instead of treating unmeasurable bytes as free.
 fn objects_bytes(repository: &std::path::Path) -> Result<u64, String> {
     let objects = repository.join("objects");
-    match std::fs::metadata(&objects) {
+    match std::fs::symlink_metadata(&objects) {
         Ok(meta) if meta.is_dir() => githearth_git::layout::dir_size(&objects, None)
             .map_err(|e| format!("cannot measure repository storage: {e}")),
-        Ok(_) => Ok(0),
+        Ok(_) => Err("cannot measure repository storage: objects is not a directory".to_owned()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(format!("cannot measure repository storage: {e}")),
     }
