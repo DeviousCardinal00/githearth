@@ -1044,3 +1044,105 @@ fn a_legacy_range_read_checks_the_entire_object_without_a_chunk_table() {
         Err(ObjectStoreError::ChecksumMismatch { .. })
     ));
 }
+
+#[test]
+fn copying_a_sidecar_to_the_wrong_key_cannot_bless_its_payload() {
+    let fixture = Fixture::new("swapped-sidecar");
+    let store = fixture.store();
+    let tenant = Fixture::tenant();
+    let first = Fixture::key("first");
+    let second = Fixture::key("second");
+    store.put(tenant, &first, b"same").unwrap();
+    store.put(tenant, &second, b"same").unwrap();
+    fs::copy(
+        fixture.meta_path(tenant, first.as_str()),
+        fixture.meta_path(tenant, second.as_str()),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        store.get(tenant, &second, None),
+        Err(ObjectStoreError::Corrupt { .. })
+    ));
+    assert_eq!(store.list(tenant, "").unwrap().len(), 1);
+    assert_eq!(store.inventory().unwrap().len(), 1);
+    assert_eq!(store.usage(tenant).unwrap().objects, 1);
+    let problems = store.verify_all().unwrap();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].kind, ObjectProblemKind::Corrupt);
+    assert_eq!(problems[0].key, "second");
+    assert!(
+        problems[0]
+            .message
+            .contains("does not describe this tenant, key and format")
+    );
+
+    store.put(tenant, &second, b"repaired").unwrap();
+    assert_eq!(store.get(tenant, &first, None).unwrap(), b"same");
+    assert_eq!(store.get(tenant, &second, None).unwrap(), b"repaired");
+    assert_eq!(store.inventory().unwrap().len(), 2);
+    assert!(store.verify_all().unwrap().is_empty());
+}
+
+#[test]
+fn immutable_objects_refuse_payloads_outside_the_committed_length() {
+    let fixture = Fixture::new("payload-length");
+    let store = fixture.store();
+    let tenant = Fixture::tenant();
+    let key = Fixture::key("artifact");
+    store.put(tenant, &key, b"four").unwrap();
+    let payload = store.data_path(tenant, &key);
+    for damaged in [&b"for"[..], &b"four?"[..]] {
+        fs::write(&payload, damaged).unwrap();
+        assert!(matches!(
+            store.get(tenant, &key, None),
+            Err(ObjectStoreError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            store.verify(tenant, &key),
+            Err(ObjectStoreError::Corrupt { .. })
+        ));
+    }
+    fs::remove_file(&payload).unwrap();
+    assert!(matches!(
+        store.get(tenant, &key, None),
+        Err(ObjectStoreError::Corrupt { .. })
+    ));
+    assert_eq!(store.usage(tenant).unwrap().objects, 0);
+    store.delete(tenant, &key).unwrap();
+    store.delete(tenant, &key).unwrap();
+    assert!(store.verify_all().unwrap().is_empty());
+}
+
+#[test]
+fn a_part_sidecar_must_name_its_part_and_can_be_reuploaded() {
+    let fixture = Fixture::new("part-metadata");
+    let store = fixture.store();
+    let tenant = Fixture::tenant();
+    let key = Fixture::key("artifact");
+    let upload = store.create_multipart(tenant, &key).unwrap();
+    store.upload_part(tenant, &key, &upload, 1, b"one").unwrap();
+    store.upload_part(tenant, &key, &upload, 2, b"two").unwrap();
+    let directory = fixture.upload_path(tenant, &key, &upload);
+    let first = directory.join("part-00001.json");
+    let second = directory.join("part-00002.json");
+    fs::copy(first, &second).unwrap();
+    let error = store
+        .list_parts(tenant, &key, &upload)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("part 2 metadata names part 1"), "{error}");
+
+    fs::write(second, b"{").unwrap();
+    let error = store
+        .complete_multipart(tenant, &key, &upload, None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("part 2 metadata is invalid"), "{error}");
+    assert!(store.stat(tenant, &key).is_err());
+    store.upload_part(tenant, &key, &upload, 2, b"two").unwrap();
+    store
+        .complete_multipart(tenant, &key, &upload, None)
+        .unwrap();
+    assert_eq!(store.get(tenant, &key, None).unwrap(), b"onetwo");
+}
