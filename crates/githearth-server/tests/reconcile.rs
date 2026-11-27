@@ -843,6 +843,27 @@ async fn expired_trash_is_preserved_for_a_restore_already_in_progress() {
     assert!(expired_trash.is_dir());
 
     backdate(&env.pool, row.id).await;
+    let destination = repo_path(&env.storage_root, row.id);
+    std::fs::write(&destination, b"occupied restore target").unwrap();
+    let blocked = reconcile::reconcile_once(&env.state, &mut attempts)
+        .await
+        .unwrap();
+    assert_eq!(blocked.errors, 1);
+    assert_eq!(blocked.restored, 0);
+    assert_eq!(blocked.trash_purged, 0);
+    assert!(expired_trash.is_dir());
+    assert_eq!(
+        std::fs::read(&destination).unwrap(),
+        b"occupied restore target"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM repositories WHERE id = $1")
+        .bind(row.id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "restoring");
+
+    std::fs::remove_file(&destination).unwrap();
     let pass = reconcile::reconcile_once(&env.state, &mut attempts)
         .await
         .unwrap();
@@ -1444,7 +1465,7 @@ async fn single_connection_pool_no_lock_order_deadlock() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn spawn_runs_initial_pass_and_logs_changes() {
+async fn periodic_reconciliation_waits_for_the_maintenance_fence_to_lift() {
     let env = setup(30).await;
     let mut conn = env.pool.acquire().await.unwrap();
     let row = repositories::insert_creating(
@@ -1461,27 +1482,42 @@ async fn spawn_runs_initial_pass_and_logs_changes() {
     backdate(&env.pool, row.id).await;
     drop(conn);
 
-    let handle = reconcile::spawn(env.state.clone());
-    // The initial pass activates the row; the interval tick then parks the loop.
-    let activated = tokio::time::timeout(Duration::from_secs(10), async {
+    let config = Config {
+        reconcile_interval_seconds: 5,
+        ..test_config_with_pool(&env.db.url, &env.storage_root, 30, 4)
+    };
+    let state = AppState::new(env.pool.clone(), config).await.unwrap();
+    assert!(state.maintenance.start().fenced);
+    let handle = reconcile::spawn(state.clone());
+    let wait_for_activation = || async {
         loop {
-            let mut conn = env.pool.acquire().await.unwrap();
             let status: String = sqlx::query_scalar("SELECT status FROM repositories WHERE id=$1")
                 .bind(row.id)
-                .fetch_one(&mut *conn)
+                .fetch_one(&env.pool)
                 .await
                 .unwrap();
-            drop(conn);
             if status == "active" {
                 return;
             }
+            assert_eq!(status, "creating");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    })
-    .await;
+    };
+    let activated_while_fenced =
+        tokio::time::timeout(Duration::from_millis(1250), wait_for_activation()).await;
+    assert!(activated_while_fenced.is_err());
+    assert!(!repo_path(&env.storage_root, row.id).exists());
+
+    assert!(!state.maintenance.stop().fenced);
+    let activated = tokio::time::timeout(Duration::from_secs(10), wait_for_activation()).await;
     handle.abort();
     let _ = handle.await;
-    assert!(activated.is_ok(), "reconciler did not activate the row");
+    assert!(
+        activated.is_ok(),
+        "reconciler did not resume after maintenance"
+    );
+    assert!(repo_path(&env.storage_root, row.id).is_dir());
+    drop(state);
     teardown(env).await;
 }
 
