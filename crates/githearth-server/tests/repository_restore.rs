@@ -769,6 +769,62 @@ async fn restore_keeps_id_history_issues_and_pull_requests() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_reclaimed_restore_returns_the_repository_already_restored_by_a_peer() {
+    let env = setup_with(false).await;
+    let name = tag("retry");
+    let id = create_repo(&env, &name).await;
+    let (expected, _) = seed_history(&env, id).await;
+    delete_repo(&env, &name).await;
+
+    let key = tag("restore");
+    let lock = env.state.storage.lock_repository(id).await.unwrap();
+    let interrupted = tokio::spawn({
+        let app = env.app.clone();
+        let path = env.api_path(&format!("/{name}/restore"));
+        let token = env.owner_token.clone();
+        let key = key.clone();
+        async move { api(&app, "POST", &path, Some(&token), Some(&key), None).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while row_status(&env, id).await != "restoring" {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    interrupted.abort();
+    assert!(interrupted.await.unwrap_err().is_cancelled());
+    drop(lock);
+
+    let (status, completed) = restore_repo(&env, &name, &env.owner_token, None).await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["id"], json!(id));
+    let released = sqlx::query(
+        "UPDATE operations SET created_at = now() - interval '2 minutes'
+         WHERE actor_id = $1 AND key = $2 AND status = 'running' AND operation_id IS NOT NULL",
+    )
+    .bind(env.owner)
+    .bind(&key)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(released.rows_affected(), 1);
+    let (status, replay) = restore_repo(&env, &name, &env.owner_token, Some(&key)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, completed);
+    assert_eq!(clone_head(&env, &name).await, expected);
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE organization_id=$1 AND kind='repository.restored'",
+    )
+    .bind(env.org_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn revoked_grant_stays_revoked_and_active_grant_still_works() {
     let env = setup_with(false).await;
     let name = tag("grants");
