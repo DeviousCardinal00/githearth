@@ -1731,6 +1731,116 @@ async fn notification_mail_waits_for_its_organization_budget_without_blocking_an
     db.drop_db().await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_queued_notice_survives_disabled_mail_and_a_relay_disconnect() {
+    use githearth_server::{config::SmtpTls, mail::transport_from_config};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let db = TestDb::new().await;
+    let disabled = transport_from_config(&Config::default()).unwrap();
+    let state = sql_state_with_mailer(&db.pool, disabled).await;
+    let (author, actor, pull, review) = insert_reviewed_rows(&db.pool).await;
+    let address = set_email(&db.pool, author, true).await;
+    let org: Uuid = sqlx::query_scalar("SELECT organization_id FROM repositories")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let event = write_event(
+        &db.pool,
+        Some(org),
+        actor,
+        "pull_request.approved",
+        json!({ "review_id": review, "pull_request_id": pull }),
+    )
+    .await;
+
+    githearth_server::outbox::fan_out_batch(&state, 10_000)
+        .await
+        .unwrap();
+    let mut registry = jobs::Registry::new();
+    githearth_server::notifications::register(&mut registry);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let runner = jobs::spawn(state.clone(), registry, shutdown.clone());
+    let pending = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'notification.outbox' \
+                 AND state = 'pending' AND last_error = 'mail transport failed')",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    runner.await.unwrap();
+    pending.expect("disabled mail did not leave a durable retry");
+    let (intent, unsent): (Uuid, bool) = sqlx::query_as(
+        "SELECT i.id, i.sent_at IS NULL AND i.claim_expires_at IS NULL \
+         FROM email_intents i JOIN notifications n ON n.id = i.notification_id \
+         WHERE n.account_id = $1 AND n.event_id = $2",
+    )
+    .bind(author)
+    .bind(review)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(unsent);
+
+    let relay = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let config = Config {
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: relay.local_addr().unwrap().port(),
+        smtp_tls: SmtpTls::None,
+        smtp_from: "forge@example.test".into(),
+        outbound_allow_private: true,
+        ..Config::default()
+    };
+    let state = state.with_mailer(transport_from_config(&config).unwrap());
+    let serve =
+        async {
+            let (mut interrupted, _) = relay.accept().await.unwrap();
+            interrupted.shutdown().await.unwrap();
+            drop(interrupted);
+
+            let (mut active, _) = relay.accept().await.unwrap();
+            active.write_all(concat!(
+            "220 relay ready\r\n250 hello\r\n250 sender accepted\r\n",
+            "250 recipient accepted\r\n354 send message\r\n250 queued\r\n221 goodbye\r\n",
+        ).as_bytes()).await.unwrap();
+            let mut transcript = String::new();
+            active.read_to_string(&mut transcript).await.unwrap();
+            transcript
+        };
+    jobs::mark_due_outbox_jobs(&db.pool, &["notification.outbox".into()]).await;
+    let ((), transcript) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(run_jobs(&state, Some(org)), serve)
+    })
+    .await
+    .expect("the same notification must retry after the relay disconnects");
+    await_deliveries(&state, &[event]).await;
+    assert!(transcript.contains(&format!("RCPT TO:<{address}>\r\n")));
+    assert!(transcript.contains(&format!("Message-ID: <{intent}@example.test>\r\n")));
+    assert!(transcript.ends_with("\r\n.\r\nQUIT\r\n"));
+    let outcome: (i64, bool) = sqlx::query_as(
+        "SELECT count(*), bool_and(id = $1 AND sent_at IS NOT NULL) FROM email_intents",
+    )
+    .bind(intent)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(outcome, (1, true));
+    db.drop_db().await;
+}
+
 /// Signals when a send has started and waits until the test releases it.
 struct BlockingTransport {
     entered: tokio::sync::Notify,
