@@ -1376,3 +1376,62 @@ fn a_late_multipart_completion_cannot_replace_an_appendable_log() {
     store.append(tenant, &key, b" resumes").unwrap();
     assert_eq!(store.get(tenant, &key, None).unwrap(), b"live log resumes");
 }
+
+#[test]
+fn sweeping_old_upload_debris_preserves_the_current_tenants_uploads() {
+    let fixture = Fixture::new("legacy-upload-debris");
+    let store = fixture.store_with(ObjectStoreOptions {
+        quota_bytes: 0,
+        upload_deadline: Duration::from_secs(60),
+        ..ObjectStoreOptions::default()
+    });
+    let tenant = Fixture::tenant();
+    let current = Fixture::key("current/artifact");
+    let current_upload = store.create_multipart(tenant, &current).unwrap();
+    store
+        .upload_part(
+            tenant,
+            &current,
+            &current_upload,
+            1,
+            b"this upload can resume",
+        )
+        .unwrap();
+
+    let unidentified = store.root().join("uploads/copied-from-old-storage/partial");
+    fs::create_dir_all(&unidentified).unwrap();
+    fs::write(unidentified.join("upload.json"), b"incomplete manifest").unwrap();
+    let stale = SystemTime::now() - Duration::from_secs(120);
+    fs::File::open(&unidentified)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(stale))
+        .unwrap();
+
+    let damaged = Fixture::key("damaged/artifact");
+    let damaged_upload = store.create_multipart(tenant, &damaged).unwrap();
+    let damaged_dir = fixture.upload_path(tenant, &damaged, &damaged_upload);
+    let manifest = damaged_dir.join("upload.json");
+    let mut records: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    records["key"] = serde_json::json!("invalid stored key");
+    records["updated_unix_seconds"] = serde_json::json!(now() - 120);
+    fs::write(manifest, serde_json::to_vec(&records).unwrap()).unwrap();
+
+    assert!(store.cleanup_abandoned(now()).unwrap().is_empty());
+    assert!(!unidentified.exists());
+    assert!(!damaged_dir.exists());
+    assert_eq!(
+        store
+            .list_parts(tenant, &current, &current_upload)
+            .unwrap()
+            .len(),
+        1
+    );
+    store
+        .complete_multipart(tenant, &current, &current_upload, None)
+        .unwrap();
+    assert_eq!(
+        store.get(tenant, &current, None).unwrap(),
+        b"this upload can resume"
+    );
+}
