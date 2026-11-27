@@ -515,6 +515,24 @@ async fn settings_page_lists_creates_and_deletes_rules() {
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert!(location.as_deref().unwrap().ends_with("/settings/tags"));
 
+    // Editing a previously submitted form must leave the saved rule alone and preserve the new draft.
+    let (status, _, draft) = post_form(
+        &app,
+        &path,
+        &cookie,
+        &[
+            ("csrf_token", &csrf),
+            ("idempotency_key", &idem),
+            ("pattern", "rc*"),
+            ("allowed_to_create", "admin"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(draft.contains("This form was already submitted."));
+    assert!(draft.contains("value=\"rc*\""));
+    assert_ne!(hidden(&draft, "idempotency_key"), idem);
+
     // The rule now appears.
     let (_, html) = get_html(&app, &path, Some(&cookie)).await;
     assert!(html.contains("v*"), "{html}");
