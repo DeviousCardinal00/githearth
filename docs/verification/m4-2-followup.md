@@ -38,8 +38,31 @@ The local CI script stopped at the dependency advisory for `chrono`
 0.4.45. Bans, licenses and sources passed. Formatting, Clippy, locked
 dependency fetching, third-party notices and the container build passed
 individually. Production remained on `4252975` with email disabled and
-returned HTTP 200 after staging. Formal release approval remains pending.
+returned HTTP 200 after staging. The project owner chose to hold the merge
+until both dependency paths stop resolving `chrono` and the strict audit
+passes.
 [Dependency advisory](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
+
+**Dependency replacement checks.** The upstream SSH project merged its
+`web-time` replacement. Its published utility crate still pulls `chrono`
+on WebAssembly. A scratch build using the utility from the upstream
+`v0.65.4` tag passed seven SSH key tests and the two-account Git/SSH test.
+The utility compiled for browser WebAssembly and WASI. The published
+Cedar dependency still enabled its core datetime feature. A scoped role
+using a date and duration expression evaluated correctly on the locked
+version. Turning off datetime in the upstream manifests caused that
+version of Cedar core to fail to compile. A proposed upstream change
+preserves datetime using `jiff`. The dependency checks used the repository's
+strict audit policy. [SSH replacement](https://github.com/Eugeny/russh/pull/825) · [SSH release tracking](https://github.com/Eugeny/russh/issues/832) · [Cedar feature issue](https://github.com/cedar-policy/cedar/issues/2707) · [Cedar replacement proposal](https://github.com/cedar-policy/cedar/pull/2728)
+
+In a separate scratch checkout, the proposed Cedar change and the merged
+SSH change removed both active `chrono` paths across all features and
+targets. Using Git dependencies failed the source policy. Using local
+copies of the two affected upstream crates passed advisories, bans,
+licenses and sources. Cargo still lists the optional `serde_with`
+adapter in the lockfile. Its `chrono_0_4` feature was inactive.
+These results establish feasibility. The tested release candidate above
+still fails its audit. [Cedar tracking for the optional adapter](https://github.com/cedar-policy/cedar/issues/2720)
 
 ### Original baseline
 
