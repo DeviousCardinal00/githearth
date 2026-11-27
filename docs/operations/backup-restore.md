@@ -279,10 +279,10 @@ keys.
    `data_key_directory` off the backup host and out of the backup account's
    reach. The `scp -i` and `ssh -i` examples use the backup host's SSH
    credential. The owner key directory holds the per-account and
-   per-organization keys required to recover stored secrets. A shred is only
-   as strong as the custody copies you discard: keep
-   only the current directory, or a copy that has had every shredded key
-   removed; never restore a custody copy that predates a deletion, because an
+   per-organization keys required to recover stored secrets.
+   A shred is only as strong as the custody copies you discard. Keep only
+   the current directory or a copy with every shredded key removed. In particular,
+   never restore a custody copy that predates a deletion, because an
    old copy has neither the tombstone nor the removal and would make the older
    archive readable again. After a shred, remove the key from every retained
    copy, and verify a restored archive against the **current** directory.

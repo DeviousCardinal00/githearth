@@ -304,7 +304,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 <a id="delivery-8"></a>
 ## Phase 8 — Installation contract and pre-merge verification
 
-**Entry.** M4.2 evidence is available. Track baseline CI failures and U19 separately.
+**Entry.** M4.2 evidence is available. Track the dependency audit, the U09 setup discrepancy and the U19 retention observation separately.
 
 **Phase is finished when** the reviewed M4.2 upgrade passes the local gates and the exact candidate preserves existing repository IDs, commit IDs, URLs and permissions on the isolated two-VM staging service. The exercise pushes and clones a new repository over both transports, reviews and merges a change, then restores onto a clean target.
 
@@ -788,7 +788,7 @@ On the private two-VM staging installation, a signed-in account read a file by f
 
 ## Existing milestone acceptance cases
 
-These case IDs remain valid for earlier sign-offs, implementation tests and the new phase gates. The tables retain the original requirements. The notes below each table clarify how to verify those cases against the current product.
+These case IDs remain valid for earlier sign-offs, implementation tests and the new phase gates. The tables carry forward all 67 numbered cases, including the owner's November 27 clarification of the U29 recovery point. The notes below each table identify differences between earlier sign-offs and current behavior.
 
 ### M2 acceptance checklist
 
@@ -857,6 +857,7 @@ These case IDs remain valid for earlier sign-offs, implementation tests and the 
 **Current acceptance notes.**
 
 - **U28.** The SMTP credential stays in the operator-owned file named by `smtp_password_file`. The archive can contain configuration values and paths, with the credential file outside the payload. [M4.2 sign-off](../verification/m4-2-signoff.md#the-five-recorded-limitations)
+- **U29.** The original sign-off left the racing-write clause qualified. The owner chose the recorded snapshot as the recovery point and kept writes available during encryption. Writes admitted after the gate reopens go into a later backup. [Recovery-point decision and tests](../verification/m4-2-followup.md#online-backup-recovery-point)
 - **U30c.** The shared outbound client covers HTTP. The ADR records the SMTP and on-host maintenance transport exceptions. [Outbound request client](../decisions/0014-platform-slice.md#7-outbound-request-client)
 
 ### Identity-slice acceptance cases
