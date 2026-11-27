@@ -349,9 +349,11 @@ The November 27 baseline passed 1,564 tests and measured 89.64% line coverage ag
 <a id="task-9-1"></a>
 ### 9.1 Expose the shared read API
 
+On the private two-VM staging installation, a signed-in account read a file by full Git commit ID and the bytes matched fresh HTTP and SSH clones. A token restricted to that repository and the API audience read its metadata (HTTP 200). The same token received HTTP 401 from the file endpoint. This is the starting point for scoped file reads.
+
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 9.1.a | Extend existing tree and blob operations | Bounded batches return the correct text, binary and missing-path results. |
+| 9.1.a | Authorize scoped reads and extend the existing tree and blob operations | A token limited to one repository, the API audience and `repo:read` reads paths at a full commit ID. Bounded batches return the correct text, binary and missing-path results. |
 | 9.1.b | Implement the remote CLI | It reads two files plus their diff without downloading a complete repository. |
 | 9.1.c | Handle large files and path limits | The batch API documents truncation and rejects over-budget requests without returning bytes from another repository. |
 
