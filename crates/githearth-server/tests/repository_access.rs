@@ -1001,7 +1001,7 @@ async fn resumed_delete_still_works_and_does_not_re_revoke() {
         Value::Null,
     )
     .await;
-    assert_eq!(s2, StatusCode::NOT_FOUND);
+    assert_eq!(s2, StatusCode::GONE);
 
     let (revoked_at_after, revoked_by_after): (String, Uuid) =
         sqlx::query_as(

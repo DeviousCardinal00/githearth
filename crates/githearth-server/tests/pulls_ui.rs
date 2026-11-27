@@ -207,6 +207,8 @@ async fn fixture() -> Fixture {
     let storage_root = std::env::temp_dir().join(format!("githearth-pulls-ui-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&storage_root).unwrap();
     let config = Config {
+        // The pagination fixture creates 31 entries and 31 comments in one minute.
+        api_requests_per_account: 100,
         database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL")
             .expect("set GITHEARTH_TEST_DATABASE_URL"),
         database_max_connections: 4,

@@ -29,8 +29,8 @@ Contributions are covered by [CONTRIBUTING.md](CONTRIBUTING.md). To report a vul
 
 Requirements: Docker Engine with Compose, Python 3, and a terminal. Ports 8080,
 2222 and 54329 must be free. Run these from the repository root. The database and
-repository storage are persistent Docker volumes, and the generated `.env` is a
-secret (it is git-ignored).
+repository storage use persistent Docker volumes. A third volume keeps the
+installation key and owner data keys. The generated `.env` is a git-ignored secret.
 
 ```bash
 # 1. Generate a unique local database password
@@ -41,7 +41,7 @@ with pathlib.Path('.env').open('x') as f:
     f.write('POSTGRES_PASSWORD=' + secrets.token_hex(32) + '\n')
 PY
 
-# 2. Build and start PostgreSQL, migrate, generate the SSH host key, then the app
+# 2. Start PostgreSQL, generate the installation key, migrate, and start SSH and HTTP
 docker compose up --build --wait
 
 # 3. Confirm the server is ready
@@ -60,7 +60,7 @@ Git clients use
 `http://127.0.0.1:8080/<org>/<repo>.git` or `ssh://127.0.0.1:2222/<org>/<repo>.git`.
 
 Stop while keeping data with `docker compose down`. **`docker compose down --volumes`
-permanently deletes this installation's database.** Plain HTTP is for loopback
+permanently deletes this installation's database, repositories and keys.** Plain HTTP is for loopback
 development only; terminate TLS at a trusted proxy before any nonlocal use
 (see [tls.md](docs/operations/tls.md)).
 

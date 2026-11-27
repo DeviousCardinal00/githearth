@@ -6,6 +6,10 @@
 //! receives exactly the right number of notifications. The API tests exercise
 //! listing, filtering, mark-read, isolation and token rejection.
 
+#[path = "support/database.rs"]
+mod database;
+use database::TestDb;
+
 use axum::{
     Router,
     body::Body,
@@ -17,14 +21,9 @@ use githearth_server::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::ConnectOptions;
-use sqlx::{
-    Connection, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
@@ -428,7 +427,8 @@ async fn run_jobs(state: &AppState, org_id: Option<Uuid>) {
     loop {
         let pending: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM jobs WHERE state IN ('pending','running') \
-             AND kind = 'notification.outbox'",
+             AND kind IN ('notification.outbox', 'notification.pull_request_merged', \
+                         'notification.pull_request_reviewed')",
         )
         .fetch_one(&state.pool)
         .await
@@ -558,66 +558,6 @@ async fn await_deliveries(state: &AppState, events: &[Uuid]) {
             panic!("{unfinished} of the test's events never reached a finished delivery");
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-}
-
-fn replace_db_name(url: &str, new_db: &str) -> String {
-    if let Some(pos) = url.rfind('/') {
-        let (base, _) = url.split_at(pos);
-        format!("{base}/{new_db}")
-    } else {
-        format!("{url}/{new_db}")
-    }
-}
-
-struct TestDb {
-    db_name: String,
-    url: String,
-    pool: PgPool,
-    admin_opts: PgConnectOptions,
-}
-
-impl TestDb {
-    async fn new() -> Self {
-        let base_url =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let db_name = format!("githearth_notif_{}", Uuid::new_v4().simple());
-        let admin_opts = PgConnectOptions::from_str(&base_url)
-            .unwrap()
-            .disable_statement_logging();
-        let mut admin_conn = admin_opts.clone().connect().await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-            .execute(&mut admin_conn)
-            .await
-            .unwrap();
-        admin_conn.close().await.unwrap();
-
-        let url = replace_db_name(&base_url, &db_name);
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect_with(
-                PgConnectOptions::from_str(&url)
-                    .unwrap()
-                    .disable_statement_logging(),
-            )
-            .await
-            .unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-
-        Self {
-            db_name,
-            url,
-            pool,
-            admin_opts,
-        }
-    }
-
-    async fn drop_db(self) {
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.pool.close()).await;
-        let mut admin_conn = self.admin_opts.connect().await.unwrap();
-        let _ = sqlx::query(&format!("DROP DATABASE \"{}\" WITH (FORCE)", self.db_name))
-            .execute(&mut admin_conn)
-            .await;
     }
 }
 
@@ -1189,8 +1129,7 @@ async fn malformed_payload_fails_the_job() {
     let db = TestDb::new().await;
     let state = sql_state(&db.pool).await;
 
-    // Three jobs, each with a payload missing a required id, must fail (go
-    // `dead`) rather than retry or silently insert.
+    // Each malformed legacy payload must reach the terminal `dead` state.
     let cases: Vec<(&str, &str, Value)> = vec![
         (
             "notification.pull_request_merged",

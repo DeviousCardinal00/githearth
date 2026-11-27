@@ -908,6 +908,57 @@ async fn issuance_returns_the_token_once_and_revocation_is_immediate() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn scoped_api_reads_charge_the_subjects_account_and_organization() {
+    let (pool, issuer, mut config) = api_pool(None, None).await;
+    let username = tag("owner");
+    let owner = fixture_account(&pool, &username, "correct horse battery staple").await;
+    let session = login(&issuer, &username, "correct horse battery staple").await;
+    let (org, slug) = fixture_organization(&pool, owner).await;
+    let repo = fixture_repo(&pool, org, "example", owner).await;
+    let service = fixture_service_account(&pool, org, owner).await;
+    grant_repo(&pool, org, repo, "service_account", service, "read", owner).await;
+    let run = fixture_run(&pool, org, owner).await;
+    config.api_requests_per_organization = 1;
+    config.api_requests_per_account = 1;
+    let path = repo_path(&slug, "example");
+
+    for (subject, charges_owner) in [
+        (None, true),
+        (Some(json!({"kind":"service_account", "id":service})), false),
+        (Some(json!({"kind":"run", "id":run})), true),
+    ] {
+        let (_, token, _) = create_scoped(
+            &issuer,
+            &session,
+            subject,
+            repo,
+            &["repo:read"],
+            &["api"],
+            900,
+        )
+        .await;
+        let state = AppState::new(pool.clone(), config.clone()).await.unwrap();
+        let app = router(state.clone());
+        assert_eq!(
+            request(&app, "GET", &path, Some(&token), Value::Null)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert!(!state.limits.allow_api_organization(org));
+        assert_eq!(state.limits.allow_api_account(owner), !charges_owner);
+        assert_eq!(
+            request(&app, "GET", &path, Some(&token), Value::Null)
+                .await
+                .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn every_subject_is_confined_on_the_api() {
     let (pool, app, _config) = api_pool(None, None).await;
     let username = tag("owner");
@@ -1148,7 +1199,7 @@ async fn legacy_token_works_until_its_stated_end_then_is_refused() {
         "POST",
         "/api/v1/user/tokens",
         Some(&session),
-        json!({"name": tag("legacy"), "scopes": ["repo:read"], "expires_in_days": 30}),
+        json!({"name": tag("legacy"), "scopes": ["repo:read", "repo:write"], "expires_in_days": 30}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{value}");
@@ -1185,6 +1236,11 @@ async fn legacy_token_works_until_its_stated_end_then_is_refused() {
         .0,
         StatusCode::OK
     );
+
+    let issues = format!("{}/issues", repo_path(&org_slug, &repo));
+    let issue = json!({"title": "legacy write inside the migration window"});
+    let (status, body) = request(&app, "POST", &issues, Some(&token), issue.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 
     // `doctor` is where an operator reads the date and the remaining count. It
     // must read this fresh database, not the scratch base database.
@@ -1246,6 +1302,9 @@ async fn legacy_token_works_until_its_stated_end_then_is_refused() {
         .0,
         StatusCode::UNAUTHORIZED
     );
+
+    let (status, body) = request(&app, "POST", &issues, Some(&token), issue).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 
     // A legacy row cannot exist without a deadline; NULL used to mean "never
     // expires".

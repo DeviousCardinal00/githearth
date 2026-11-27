@@ -1,12 +1,16 @@
 //! Client IP recording on audit events, inside the tamper-evident chain.
 //! Opt in with --ignored, like the other database-backed tests.
+#[path = "support/database.rs"]
+mod database;
+use database::TestDb;
+
 use std::net::SocketAddr;
 
 use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
-use githearth_server::{AppState, MIGRATOR, config::Config, connect, hash_password, router};
+use githearth_server::{AppState, config::Config, hash_password, router, secrets};
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt;
 use serde_json::json;
@@ -25,38 +29,15 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-/// This file shares one database, so every fixture must also share one
-/// installation key: a row created by one test is read by the next test's
-/// `AppState`, and two different installation keys would make it unreadable.
-fn shared_key_file() -> std::path::PathBuf {
-    let path = std::env::temp_dir().join("githearth-audit-ip-test.key");
-    if !path.exists() {
-        let _ = githearth_server::secrets::generate_raw_key_file(&path);
-    }
-    path
-}
-
-async fn setup() -> (axum::Router, PgPool, std::path::PathBuf, String, Uuid) {
-    let storage_root = std::env::temp_dir().join(format!("githearth-audit-ip-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&storage_root).unwrap();
+async fn setup(db: &TestDb) -> (axum::Router, PgPool, tempfile::TempDir, String, Uuid) {
+    let installation = tempfile::tempdir().unwrap();
     let config = Config {
-        database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL")
-            .expect("set GITHEARTH_TEST_DATABASE_URL"),
-        database_max_connections: 32,
-        database_timeout_seconds: 5,
-        storage_root: storage_root.clone(),
-        installation_key_file: shared_key_file(),
+        database_url: db.url.clone(),
+        storage_root: installation.path().join("data"),
+        installation_key_file: secrets::test_key_file(installation.path(), "installation").unwrap(),
         ..Config::default()
     };
-    let pool = connect(&config).await.unwrap();
-    MIGRATOR.run(&pool).await.unwrap();
-    // This file shares one database. Reset the key set so a key from an earlier
-    // test (or an earlier run under a different installation key) cannot decide
-    // whether this test's app-created key is encrypted.
-    sqlx::query("TRUNCATE audit_ip_keys, stored_secrets, secret_data_keys")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = db.pool.clone();
 
     // A single account with a known password, so login can be exercised.
     let username = tag("user");
@@ -74,7 +55,7 @@ async fn setup() -> (axum::Router, PgPool, std::path::PathBuf, String, Uuid) {
 
     let state = AppState::new(pool.clone(), config).await.unwrap();
     let app = router(state);
-    (app, pool, storage_root, username, id)
+    (app, pool, installation, username, id)
 }
 
 async fn login_request(
@@ -129,7 +110,8 @@ async fn ip_row_for_actor(
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn http_action_records_client_ip_on_audit_row() {
-    let (app, pool, storage_root, username, account) = setup().await;
+    let db = TestDb::new().await;
+    let (app, pool, _installation, username, account) = setup(&db).await;
     let status = login_request(
         &app,
         &username,
@@ -158,14 +140,14 @@ async fn http_action_records_client_ip_on_audit_row() {
         "the audit IP key must be encrypted at rest"
     );
 
-    let _ = std::fs::remove_dir_all(&storage_root);
-    pool.close().await;
+    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn mapped_and_plain_ipv4_share_digest() {
-    let (app, pool, storage_root, username, account) = setup().await;
+    let db = TestDb::new().await;
+    let (app, pool, _installation, username, account) = setup(&db).await;
 
     let mapped = SocketAddr::from((
         std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xcb00, 0x7107),
@@ -193,14 +175,14 @@ async fn mapped_and_plain_ipv4_share_digest() {
     assert_eq!(rows[0].1, rows[1].1);
     assert!(rows[0].1.is_some());
 
-    let _ = std::fs::remove_dir_all(&storage_root);
-    pool.close().await;
+    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn http_action_without_connect_info_records_null() {
-    let (app, pool, storage_root, username, account) = setup().await;
+    let db = TestDb::new().await;
+    let (app, pool, _installation, username, account) = setup(&db).await;
     let status = login_request(&app, &username, None).await;
     assert_eq!(status, StatusCode::OK);
 
@@ -210,8 +192,7 @@ async fn http_action_without_connect_info_records_null() {
     let (ip, key_id, digest) = ip_row_for_actor(&pool, account).await;
     assert_eq!((ip, key_id, digest), (None, None, None));
 
-    let _ = std::fs::remove_dir_all(&storage_root);
-    pool.close().await;
+    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -220,7 +201,8 @@ async fn verify_accepts_mixed_null_and_set_client_ips() {
     // Build a chain for a fresh organization with a NULL-IP row followed by a
     // set-IP row, then confirm verify() still reports ok: the Rust hash must
     // equal the trigger's stored hash byte-for-byte for both encodings.
-    let (pool, storage_root) = plain_pool().await;
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
     let owner = Uuid::new_v4();
     let org_id = Uuid::new_v4();
     sqlx::query(
@@ -241,24 +223,19 @@ async fn verify_accepts_mixed_null_and_set_client_ips() {
     insert_event(&pool, Some(org_id), owner, "mixed.null", None).await;
     insert_event(&pool, Some(org_id), owner, "mixed.ip", Some("203.0.113.7")).await;
 
-    let mut conn = pool.acquire().await.unwrap();
-    let mut tx = conn.begin().await.unwrap();
-    let v = githearth_server::audit::verify(&mut tx, Some(org_id))
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    assert_eq!(v.rows, 2);
-    assert!(v.ok, "chain with mixed client_ip must verify");
-    assert_eq!(v.first_bad_seq, None);
+    let (rows, ok, first_bad_seq) = verify_chain(&pool, Some(org_id)).await;
+    assert_eq!(rows, 2);
+    assert!(ok, "chain with mixed client_ip must verify");
+    assert_eq!(first_bad_seq, None);
 
-    let _ = std::fs::remove_dir_all(&storage_root);
-    pool.close().await;
+    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn pruning_client_ip_keeps_chain_verifiable() {
-    let (pool, storage_root) = plain_pool().await;
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
     let owner = Uuid::new_v4();
     let org_id = Uuid::new_v4();
     sqlx::query(
@@ -309,14 +286,14 @@ async fn pruning_client_ip_keeps_chain_verifiable() {
     let (rows, ok, bad) = verify_chain(&pool, Some(org_id)).await;
     assert_eq!((rows, ok, bad), (1, true, None));
 
-    let _ = std::fs::remove_dir_all(&storage_root);
-    pool.close().await;
+    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn deleting_key_keeps_chain_verifiable() {
-    let (pool, storage_root) = plain_pool().await;
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
     let owner = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO accounts (id,username,password_hash,is_admin) VALUES ($1,$2,'unused',false)",
@@ -327,9 +304,6 @@ async fn deleting_key_keeps_chain_verifiable() {
     .await
     .unwrap();
 
-    // A key with a normal created_at, and its event inserted directly under it,
-    // so no other test's `current_or_new_ip_key` can rely on this key being the
-    // newest and then have it deleted out from under them.
     let key_id = Uuid::new_v4();
     let key = [0x33u8; 32];
     sqlx::query("INSERT INTO audit_ip_keys (id, key) VALUES ($1, $2)")
@@ -363,14 +337,14 @@ async fn deleting_key_keeps_chain_verifiable() {
     assert!(ok, "site chain must still verify after key deletion");
     assert_eq!(bad, None);
 
-    let _ = std::fs::remove_dir_all(&storage_root);
-    pool.close().await;
+    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn only_ip_pruning_updates_are_allowed() {
-    let (pool, storage_root) = plain_pool().await;
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
     let owner = Uuid::new_v4();
     let org_id = Uuid::new_v4();
     sqlx::query(
@@ -453,8 +427,7 @@ async fn only_ip_pruning_updates_are_allowed() {
             .unwrap_err(),
     );
 
-    let _ = std::fs::remove_dir_all(&storage_root);
-    pool.close().await;
+    db.drop_db().await;
 }
 
 fn assert_append_only(err: sqlx::Error) {
@@ -466,27 +439,6 @@ fn assert_append_only(err: sqlx::Error) {
         message.contains("audit log is append-only"),
         "unexpected error: {err:?}"
     );
-}
-
-async fn plain_pool() -> (PgPool, std::path::PathBuf) {
-    let storage_root = std::env::temp_dir().join(format!("githearth-audit-ip-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&storage_root).unwrap();
-    let config = Config {
-        database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL")
-            .expect("set GITHEARTH_TEST_DATABASE_URL"),
-        database_max_connections: 32,
-        database_timeout_seconds: 5,
-        storage_root: storage_root.clone(),
-        installation_key_file: shared_key_file(),
-        ..Config::default()
-    };
-    let pool = connect(&config).await.unwrap();
-    MIGRATOR.run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE audit_ip_keys, stored_secrets, secret_data_keys")
-        .execute(&pool)
-        .await
-        .unwrap();
-    (pool, storage_root)
 }
 
 async fn verify_chain(pool: &PgPool, chain: Option<Uuid>) -> (u64, bool, Option<i64>) {

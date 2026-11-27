@@ -78,8 +78,8 @@ async fn fixture_session(pool: &PgPool, account: Uuid) -> String {
 async fn fixture_read_only_token(pool: &PgPool, account: Uuid) -> String {
     let token = format!("gth_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     sqlx::query(
-        "INSERT INTO access_tokens (id, account_id, name, token_hash, scopes) \
-         VALUES ($1, $2, $3, sha256($4::bytea), $5)",
+        "INSERT INTO access_tokens (id, account_id, name, token_hash, scopes, legacy_deadline) \
+         VALUES ($1, $2, $3, sha256($4::bytea), $5, clock_timestamp() + interval '1 hour')",
     )
     .bind(Uuid::new_v4())
     .bind(account)
@@ -493,7 +493,7 @@ async fn read_only_token_cannot_post_status() {
 
     let token = fixture_read_only_token(&pool, owner).await;
 
-    // A read-only scoped token can still list statuses.
+    // An in-window legacy repo:read token can still list statuses.
     let (status, _) = request(&app, "GET", &base, Some(&token), None, Value::Null).await;
     assert_eq!(status, StatusCode::OK);
 

@@ -605,18 +605,36 @@ async fn enforce_read_only_boundary(
     // access token is a `gth_` bearer; everything else either authenticates
     // or falls through to the handler as before.
     let mut admitted = None;
+    let mut account_id = None;
+    let mut principal_organization = None;
     if is_api || (method != Method::GET && method != Method::HEAD) {
         match bearer_credential(request.headers()) {
             Ok(Credential::AccessToken { token_hash }) => {
-                match authenticate_credential(
+                match authenticate_access_token_actor(
                     &state.pool,
-                    Credential::AccessToken {
-                        token_hash: token_hash.clone(),
-                    },
+                    token_hash.clone(),
+                    Transport::Api,
                 )
                 .await
                 {
-                    Ok((account, age)) => admitted = Some((token_hash, account, age)),
+                    Ok((actor, _)) => {
+                        account_id = actor.account_id();
+                        match actor {
+                            // Only legacy tokens are accepted by the account-only handlers.
+                            // Keep scoped credentials on the actor-aware authorization path.
+                            Actor::Account {
+                                account,
+                                confinement: None,
+                            } => {
+                                admitted = Some((token_hash, account, u64::MAX));
+                            }
+                            Actor::Account { .. } => {}
+                            Actor::Run { organization, .. }
+                            | Actor::ServiceAccount { organization, .. } => {
+                                principal_organization = Some(organization);
+                            }
+                        }
+                    }
                     // An invalid or expired token: the handler refuses it the
                     // same way.
                     Err(e) if e.status_code() == StatusCode::UNAUTHORIZED => {}
@@ -629,6 +647,7 @@ async fn enforce_read_only_boundary(
             }
             Ok(credential @ Credential::Session { .. }) => {
                 if let Ok((account, age)) = authenticate_credential(&state.pool, credential).await {
+                    account_id = Some(account.id);
                     admitted = Some((Vec::new(), account, age));
                 }
             }
@@ -639,9 +658,11 @@ async fn enforce_read_only_boundary(
     if is_api {
         // The middleware is the single place that charges the published
         // organization and account budgets, so a new route cannot forget them.
-        let account = admitted.as_ref().map(|(_, account, _)| account.id);
-        let organization = organization_in_path(&state, request.uri().path(), account).await;
-        if !state.limits.allow_api(organization, account) {
+        let organization = match principal_organization {
+            Some(owner) => Some(owner),
+            None => organization_in_path(&state, request.uri().path(), account_id).await,
+        };
+        if !state.limits.allow_api(organization, account_id) {
             return rate_limited().into_response();
         }
     }

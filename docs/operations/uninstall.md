@@ -6,8 +6,9 @@
 
 1. **Final backup** — stop the server, then run
    `githearth-server --config <config> backup --output <archive> --key-file <key>`
-   as in [backup-restore.md](backup-restore.md). Keep the encrypted archive, its
-   key and this binary version together so you can restore later.
+   as in [backup-restore.md](backup-restore.md). Retain the archive, the matching
+   binary version and separate protected copies of its backup key, installation
+   key and current owner data keys. Follow the [key custody rules](secrets-at-rest.md).
 2. **Repository mirror export** (optional) — export every repository as a bare
    `git clone --mirror` if you want standalone clones outside GitHearth.
    Loop over repositories listed by the API or read them from the storage root.
@@ -55,8 +56,7 @@ You must have a working backup before this step.**
 # Native PostgreSQL
 dropdb githearth
 
-# Compose: removes both named volumes, <project>_postgres-data and
-# <project>_repositories (the storage root)
+# Compose: deletes the postgres-data, repositories and installation-keys volumes.
 docker compose down --volumes
 ```
 
@@ -68,7 +68,8 @@ docker compose down --volumes
    rm -f /usr/local/bin/githearth-server
    rm -f /etc/githearth/config.toml
    ```
-3. Do **not** delete the storage root or drop the database.
+3. Retain the storage root, database, SSH host key, installation key and
+   owner data key directory. In Compose, keep all three named volumes.
 
 Reinstall later by placing a new (or the same) binary, rewriting your
 configuration, then:

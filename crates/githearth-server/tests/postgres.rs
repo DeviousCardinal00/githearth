@@ -92,6 +92,8 @@ fn temp_storage_root() -> std::path::PathBuf {
 async fn postgres_foundation_contract() {
     let config = Config {
         database_url: fresh_database("githearth_t1a_foundation").await,
+        // The cursor and rollback cases create multiple organizations as the same account.
+        organization_creation_per_account: 16,
         database_timeout_seconds: 1,
         storage_root: temp_storage_root(),
         ..Config::default()
@@ -561,6 +563,7 @@ async fn postgres_foundation_contract() {
 // behind by earlier runs cannot collide.
 
 async fn postgres_facts_pool() -> (PgPool, Config) {
+    static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     let config = Config {
         database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL")
             .expect("set GITHEARTH_TEST_DATABASE_URL to a disposable database"),
@@ -570,7 +573,12 @@ async fn postgres_facts_pool() -> (PgPool, Config) {
         ..Config::default()
     };
     let pool = connect(&config).await.unwrap();
-    MIGRATOR.run(&pool).await.unwrap();
+    // Concurrent fixtures share this database. One migration keeps waiters out
+    // of PostgreSQL's short lock timeout during the first schema install.
+    MIGRATED
+        .get_or_try_init(|| MIGRATOR.run(&pool))
+        .await
+        .unwrap();
     (pool, config)
 }
 

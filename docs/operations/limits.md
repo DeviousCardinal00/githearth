@@ -25,10 +25,11 @@ absolute latency.
 | Email | 200/hour per organization, 5/hour per address for security mail | `email_per_organization`, `email_security_per_address` | the notification and verification consumers |
 | Sign-up velocity | 3 per address per hour (M11a endpoint) | `signup_velocity_per_address`, `signup_velocity_window_seconds` | the M11a sign-up endpoint |
 
-The API row is charged in one middleware layer on `/api/v1`, not in each
-handler: the organization comes from the path when there is one, the account
-from the bearer credential. A route added later is covered without remembering
-to call the limiter. The Git row is separate, as ADR 0014 §5 asks, and is
+One middleware layer charges the API budget on `/api/v1`. Sessions and
+account tokens spend their account budget and the budget of the organization
+named in the path when the account is a member. A service-account token spends
+its owning organization's budget. A run token spends its owning organization's
+budget and its triggering account's budget. The Git row is separate, as ADR 0014 §5 asks, and is
 charged only after admission so a request for a repository that does not exist
 cannot spend a tenant's budget. A clone is at least two requests (`info/refs`
 and `upload-pack`), which is why the Git budget is twice the API budget.

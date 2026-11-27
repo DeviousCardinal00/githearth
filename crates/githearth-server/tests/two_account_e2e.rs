@@ -282,6 +282,9 @@ fn start_server(installation: &Installation, smtp_port: u16) -> Running {
         .args(["--config", installation.config().to_str().unwrap(), "serve"])
         // Product configuration, set the way an operator would: a loopback
         // SMTP relay (the test's sink) and the public URL the mail links use.
+        .env("GITHEARTH_OUTBOUND_ALLOW_PRIVATE", "true")
+        // All four users share loopback and Git authenticates each HTTP request.
+        .env("GITHEARTH_ANONYMOUS_LOGIN_PER_ADDRESS", "120")
         .env("GITHEARTH_SMTP_HOST", "127.0.0.1")
         .env("GITHEARTH_SMTP_PORT", smtp_port.to_string())
         .env("GITHEARTH_SMTP_TLS", "none")

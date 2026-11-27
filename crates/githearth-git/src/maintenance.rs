@@ -612,9 +612,9 @@ fn freshen_packs(repo: &Path) -> Result<(), StorageError> {
         if path.extension().is_none_or(|extension| extension != "pack") {
             continue;
         }
-        // A pack that cannot be touched is not fatal: its objects keep their
-        // old time, which only means the next run may collect them earlier.
-        let _ = fs::File::open(&path).and_then(|file| file.set_times(now));
+        // Do not loosen objects with the pack's old timestamp. A later run
+        // can retry once the pack's grace clock can be refreshed.
+        fs::File::open(&path)?.set_times(now)?;
     }
     Ok(())
 }
@@ -628,7 +628,9 @@ fn repack(repo: &Path, plan: &Plan) -> Result<(), StorageError> {
     command
         .arg("--git-dir")
         .arg(repo)
-        .args(["repack", "-A", "-d", "-q", "--write-midx"]);
+        // GitHearth serves smart HTTP and SSH. The dumb HTTP pack listing can
+        // accumulate duplicate entries on repeated repacks with the same pack.
+        .args(["repack", "-A", "-d", "-n", "-q", "--write-midx"]);
     expect_success(command, plan.timeout, "repack")
 }
 

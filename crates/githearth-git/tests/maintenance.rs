@@ -147,6 +147,8 @@ fn git_in(repo: &Path, args: &[&str], input: Option<&str>) -> std::process::Outp
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
+        .args(["-c", "user.name=Maintenance Test"])
+        .args(["-c", "user.email=test@example.test"])
         .arg("--git-dir")
         .arg(repo)
         .args(args);
@@ -264,6 +266,28 @@ fn a_deleted_branch_frees_space_only_after_the_grace_period() {
         "clone after maintenance: {}",
         String::from_utf8_lossy(&clone.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pack_that_cannot_be_freshened_stops_pruning() {
+    let fx = Fixture::new();
+    fx.commit("refs/heads/main", None, "main");
+    let doomed = fx.dangling_commit("expired");
+    fx.age_objects(HOUR * 2);
+
+    let pack = fx.repo.join("objects/pack/missing.pack");
+    std::os::unix::fs::symlink("absent", &pack).unwrap();
+    assert!(matches!(
+        run(&fx.repo, &plan(HOUR)),
+        Err(StorageError::Io(_))
+    ));
+    assert!(fx.has_object(&doomed));
+
+    fs::remove_file(pack).unwrap();
+    let report = expect_ok(&fx.repo, &plan(HOUR));
+    assert!(report.pruned);
+    assert!(!fx.has_object(&doomed));
 }
 
 #[test]

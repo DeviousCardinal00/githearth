@@ -23,13 +23,17 @@ unset ADMIN_PASSWORD
 
 Repositories, their journals and the SSH host key live in the `repositories` volume, mounted at the storage root `/var/lib/githearth`. Back it up together with the database as one encrypted archive with `githearth-server backup`, described in [backup-restore.md](operations/backup-restore.md). The older advice to copy the storage root by hand is not a fenced backup: writing a tarball while the server runs can miss a push.
 
+Compose mounts the separate `installation-keys` volume at
+`/var/lib/githearth-keys`. Keep a protected off-host copy of this volume for
+restore. It contains the installation key and owner data keys.
+
 Bootstrap succeeds once. Repeating it fails with an explicit message and never updates an existing administrator or password. It takes a transaction-scoped database lock, creates the account and audit/outbox records atomically, and requires schema migration first. There is no password reset or account provisioning command in M1. Bootstrap is an operator command, never an HTTP route. Passwords are accepted only on stdin, never as CLI options.
 
-Compose starts PostgreSQL, runs a one-shot migration service, generates an SSH host key, then starts the app. A failed migration or host-key generation prevents app startup. Application serving itself does not apply migrations, keeping schema changes an explicit operator action. The image runs as an unprivileged user and handles SIGINT/SIGTERM. Shutdown drains admitted requests; HTTP and SQL work have separate deadlines.
+Compose starts PostgreSQL, runs a one-shot service that creates the installation key if absent and applies migrations, generates an SSH host key, then starts the app. A failed migration or key generation prevents app startup. Application serving itself does not apply migrations, keeping schema changes an explicit operator action. The image runs as an unprivileged user and handles SIGINT/SIGTERM. Shutdown drains admitted requests; HTTP and SQL work have separate deadlines.
 
 Plain HTTP is for loopback development only. Compose publishes both ports on `127.0.0.1`; the app binds all interfaces inside its container. Before remote use, install a trusted TLS reverse proxy, restrict the backend network to that proxy, and use TLS for any nonlocal database connection (`sslmode=verify-full` and an appropriate CA). M1 is experimental, without a production deployment or availability claim.
 
-Stop services while keeping data with `docker compose down`. **`docker compose down --volumes` permanently removes this installation's database.** Never reuse the generated development secret in another environment. Changing `.env` does not rotate credentials in an existing PostgreSQL volume; use PostgreSQL's supported password rotation and update application configuration together.
+Stop services while keeping data with `docker compose down`. **`docker compose down --volumes` permanently removes this installation's database, repositories and keys.** Never reuse the generated development secret in another environment. Changing `.env` does not rotate credentials in an existing PostgreSQL volume; use PostgreSQL's supported password rotation and update application configuration together.
 
 ## Run the Rust binary directly
 
@@ -37,18 +41,23 @@ The checked-in sample omits the secret connection URL. Config files are TOML wit
 
 ```bash
 docker compose up --wait postgres
+# Create a separate database for the direct installation once.
+docker compose exec -T postgres createdb -U githearth githearth_direct
 set -a
 source .env
 set +a
-export GITHEARTH_DATABASE_URL="postgres://githearth:${POSTGRES_PASSWORD}@127.0.0.1:54329/githearth"
-cargo run -p githearth-server -- --config githearth.example.toml migrate
+export GITHEARTH_DATABASE_URL="postgres://githearth:${POSTGRES_PASSWORD}@127.0.0.1:54329/githearth_direct"
+state_dir="$HOME/.local/share/githearth"
 read -r -s -p 'New administrator password (12+ bytes): ' ADMIN_PASSWORD; echo
-printf '%s' "$ADMIN_PASSWORD" | cargo run -p githearth-server -- bootstrap-admin --username admin
+printf '%s' "$ADMIN_PASSWORD" | cargo run -p githearth-server -- setup \
+    --config-path "$state_dir/config.toml" --storage-root "$state_dir/repositories"
 unset ADMIN_PASSWORD
-cargo run -p githearth-server -- --config githearth.example.toml serve
+GITHEARTH_SECURE_COOKIES=false cargo run -p githearth-server -- --config "$state_dir/config.toml" serve
 ```
 
-Skip bootstrap when the Compose installation already has its administrator. Use the same database and identities in either execution mode.
+Use the private keys and storage from the same installation when reconnecting a
+server to an existing database. See [install.md](operations/install.md) for
+repeating setup and configuring TLS.
 
 | TOML key | Environment override | Default / accepted bounds |
 | --- | --- | --- |

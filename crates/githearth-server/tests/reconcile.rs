@@ -1,4 +1,5 @@
 use githearth_core::RepositoryStatus;
+use githearth_git::object_store::{ObjectKey, ObjectStoreError, TenantId};
 use githearth_server::config::Config;
 use githearth_server::reconcile::{self, Summary};
 use githearth_server::{AppState, MIGRATOR, repositories};
@@ -228,6 +229,48 @@ fn repo_path(storage_root: &Path, id: Uuid) -> PathBuf {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn periodic_reconciliation_reclaims_an_abandoned_upload() {
+    let env = setup(30).await;
+    let config = Config {
+        object_upload_deadline_seconds: 60,
+        reconcile_interval_seconds: 5,
+        ..test_config_with_pool(&env.db.url, &env.storage_root, 30, 4)
+    };
+    let state = AppState::new(env.pool.clone(), config).await.unwrap();
+    let tenant = TenantId::new(env.org);
+    let key = ObjectKey::parse("ci/unfinished").unwrap();
+    let created_at = std::time::Instant::now();
+    let upload = state.objects.create_multipart(tenant, &key).unwrap();
+    state
+        .objects
+        .upload_part(tenant, &key, &upload, 1, b"unfinished")
+        .unwrap();
+    assert_eq!(state.objects.usage(tenant).unwrap().upload_bytes, 10);
+    let handle = reconcile::spawn(state.clone());
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while state.objects.usage(tenant).unwrap().upload_bytes != 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the running reconciler must release the abandoned part's quota");
+    assert!(
+        created_at.elapsed() >= Duration::from_secs(60),
+        "a live upload was reclaimed early"
+    );
+    assert!(matches!(
+        state.objects.list_parts(tenant, &key, &upload),
+        Err(ObjectStoreError::InvalidUpload(_))
+    ));
+    handle.abort();
+    let _ = handle.await;
+    drop(state);
+    teardown(env).await;
+}
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
