@@ -192,6 +192,59 @@ async fn doctor_reports_specific_checks_when_database_tables_are_unavailable() {
     db.drop_db().await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn doctor_checks_smtp_modes_without_consuming_its_stdin_credential() {
+    let db = database::TestDb::new().await;
+    let root = tempfile::tempdir().unwrap();
+    let run_doctor = |tls: &str, port: &str, credential: Option<&str>| {
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", &db.url)
+            .env("GITHEARTH_STORAGE_ROOT", root.path())
+            .env("GITHEARTH_SMTP_HOST", "relay.invalid")
+            .env("GITHEARTH_SMTP_FROM", "ops@example.test")
+            .env("GITHEARTH_SMTP_TLS", tls)
+            .env("GITHEARTH_SMTP_PORT", port)
+            .env("GITHEARTH_EMAIL_DNS_CHECK_ENABLED", "false")
+            .arg("doctor");
+        if let Some(path) = credential {
+            command.env("GITHEARTH_SMTP_PASSWORD_FILE", path);
+        }
+        run(command)
+    };
+
+    for (tls, port, expected) in [
+        ("none", "25", "ok   email: relay.invalid:25 none"),
+        ("implicit", "465", "ok   email: relay.invalid:465 implicit"),
+        (
+            "starttls",
+            "465",
+            "warn email: smtp_tls = \"starttls\" is configured on port 465",
+        ),
+    ] {
+        let output = run_doctor(tls, port, None);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(stdout(&output).contains(expected), "{}", stdout(&output));
+    }
+    let stdin = run_doctor("starttls", "587", Some("-"));
+    assert!(stdin.status.success(), "{}", stderr(&stdin));
+    let report = stdout(&stdin);
+    assert!(
+        report.contains("warn email: the credential is read from stdin at start-up"),
+        "{report}"
+    );
+    assert!(
+        report.contains("doctor cannot verify it without consuming it"),
+        "{report}"
+    );
+
+    let invalid = run_doctor("unknown", "587", None);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(stderr(&invalid), "invalid GITHEARTH_SMTP_TLS\n");
+    db.drop_db().await;
+}
+
 #[test]
 fn doctor_unreachable_database_sanitized() {
     let root = self_storage_root();

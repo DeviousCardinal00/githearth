@@ -1094,3 +1094,100 @@ fn audit_drop_ip_keys_deletes_old_non_newest_key() {
     .unwrap();
     assert_eq!(new_exists, 1, "newest key must still exist");
 }
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn audit_cli_prunes_aged_addresses_and_removes_unused_wrapped_keys() {
+    let schema = Schema::new();
+    let migrated = migrate(&schema);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+    let root = tempfile::tempdir().unwrap();
+    let key_path = root.path().join("installation.key");
+    githearth_server::secrets::generate_raw_key_file(&key_path).unwrap();
+    let actor = Uuid::new_v4();
+    let used = Uuid::new_v4();
+    let unused = Uuid::new_v4();
+    let current = Uuid::new_v4();
+    schema.execute(&format!(
+        "INSERT INTO accounts (id, username, password_hash) VALUES ('{actor}', 'audit-fixture', 'unused')"
+    ));
+    schema.execute(&format!(
+        "INSERT INTO audit_ip_keys (id, key, created_at) VALUES
+             ('{used}', decode(repeat('01',32), 'hex'), now() - interval '2 years'),
+             ('{unused}', decode(repeat('02',32), 'hex'), now() - interval '3 years'),
+             ('{current}', decode(repeat('03',32), 'hex'), now())"
+    ));
+    schema.execute(&format!(
+        "INSERT INTO audit_events (id, actor_id, kind, client_ip, client_ip_key_id, client_ip_digest, created_at)
+         VALUES (gen_random_uuid(), '{actor}', 'audit.fixture.digested', '192.0.2.8', '{used}',
+                 decode(repeat('a1',32), 'hex'), now() - interval '2 years'),
+                (gen_random_uuid(), '{actor}', 'audit.fixture.legacy', '192.0.2.9', NULL,
+                 NULL, now() - interval '2 years')"
+    ));
+    let operator = |args: &[&str]| {
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_INSTALLATION_KEY_FILE", &key_path)
+            .args(args);
+        let output = run(command);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        stdout(&output)
+    };
+    assert!(operator(&["migrate"]).contains("encrypted 3 existing plaintext audit IP key(s)"));
+    assert_eq!(
+        execute_scalar(schema.url(), "SELECT count(*) FROM secret_data_keys"),
+        "3"
+    );
+
+    let dropped = operator(&["audit", "drop-ip-keys", "--older-than", "365"]);
+    assert!(dropped.contains(&format!("  {unused}")), "{dropped}");
+    assert!(
+        dropped.contains(&format!("skipped key still in use (id: {used})")),
+        "{dropped}"
+    );
+    assert_eq!(
+        execute_scalar(schema.url(), "SELECT count(*) FROM secret_data_keys"),
+        "2"
+    );
+
+    let pruned = operator(&["audit", "prune-ips", "--older-than", "365"]);
+    assert!(
+        pruned.contains("cleared 1 row(s), 1 legacy row(s) still have raw IPs without digests"),
+        "{pruned}"
+    );
+    assert_eq!(
+        execute_scalar(
+            schema.url(),
+            "SELECT count(*) FROM audit_events WHERE
+                (kind = 'audit.fixture.digested' AND client_ip IS NULL AND client_ip_digest IS NOT NULL)
+                OR (kind = 'audit.fixture.legacy' AND host(client_ip) = '192.0.2.9')",
+        ),
+        "2"
+    );
+
+    let dropped = operator(&["audit", "drop-ip-keys", "--older-than", "365"]);
+    assert!(dropped.contains(&format!("  {used}")), "{dropped}");
+    assert!(!dropped.contains(&current.to_string()), "{dropped}");
+    assert_eq!(
+        execute_scalar(schema.url(), "SELECT count(*) FROM stored_secrets"),
+        "1"
+    );
+    assert_eq!(
+        execute_scalar(schema.url(), "SELECT count(*) FROM secret_data_keys"),
+        "1"
+    );
+
+    runtime().block_on(async {
+        let pool = sqlx::PgPool::connect(schema.url()).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            githearth_server::audit::verify(&mut tx, None)
+                .await
+                .unwrap()
+                .ok
+        );
+        tx.rollback().await.unwrap();
+        pool.close().await;
+    });
+}
