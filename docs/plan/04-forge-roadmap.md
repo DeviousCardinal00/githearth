@@ -45,7 +45,7 @@ Architectural rules:
 
 The chosen build order after M4.1 is M4.2, the identity slice of M11 (M11a), M6, M5, M7 in three parts, M9, M8, M12, M10, the rest of M11, then M13. The direction chosen for each milestone's main decisions is in [milestone direction decisions](09-milestone-decisions.md).
 
-The November 27 [repository-mode proposal](09-milestone-decisions.md#proposed-repository-modes-and-delivery-order) adds a proposed Git, Hybrid and native sequence after M4.2. It specifies when the existing identity, CI and distributed milestones proceed and what the ARM deployment must verify before each merge. The existing sign-offs cover the Git backend.
+The November 27 [installation-mode proposal](09-milestone-decisions.md#proposed-installation-modes-and-delivery-order) sets out two installation choices after M4.2, Hybrid (default) and Scion only. It specifies when the existing identity, CI and distributed milestones proceed and what the ARM deployment must verify before each merge. The existing sign-offs cover the Git backend.
 
 Dependencies are release gates. Independent work may proceed after its contracts stabilize. Reestimate the next two milestones after each gate using actual engineering time. Full-forge calendar dates are intentionally uncommitted.
 
