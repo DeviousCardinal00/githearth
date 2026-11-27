@@ -552,6 +552,156 @@ async fn competing_email_changes_keep_the_losers_address_and_retry_only_the_noti
     db.drop_db().await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn queued_security_mail_is_discarded_when_the_account_is_suspended_before_delivery() {
+    let db = Db::new().await;
+    let f = fixture(&db.url).await;
+    let owner = user(&f.pool, "suspended-mail").await;
+    let next = format!("{}@example.com", tag("new-address"));
+    assert_eq!(
+        request_change(&f, &owner.session, &next).await.0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        request_recovery(&f, &owner.email).await.0,
+        StatusCode::ACCEPTED
+    );
+    let suspend = async |suspended: bool| {
+        sqlx::query("UPDATE accounts SET suspended = $2 WHERE id = $1")
+            .bind(owner.id)
+            .bind(suspended)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    };
+    suspend(true).await;
+    drain(&f.state).await;
+    let jobs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'notification.outbox' AND state = 'done'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(jobs, 2);
+    assert_eq!(f.mail.attempts(), 0);
+    for statement in [
+        "SELECT token_hash IS NULL AND sent_at IS NULL FROM email_changes WHERE account_id = $1",
+        "SELECT token_hash IS NULL AND sent_at IS NULL FROM password_reset_tokens WHERE account_id = $1",
+    ] {
+        let untouched: bool = sqlx::query_scalar(statement)
+            .bind(owner.id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert!(untouched);
+    }
+
+    suspend(false).await;
+    request_recovery_token(&f, &owner.email).await;
+    assert_eq!(f.mail.attempts(), 1, "only the fresh request sends mail");
+    assert!(mails_to(&f.mail, &next).is_empty());
+    assert_eq!(mails_to(&f.mail, &owner.email).len(), 1);
+    finish(f).await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn email_change_keeps_confirmation_and_old_address_notice_retriable_across_rate_limits() {
+    let db = Db::new().await;
+    let budget = |config: &mut Config| config.email_security_per_address = 1;
+    let mut f = fixture_with(&db.url, budget).await;
+    let owner = user(&f.pool, "address-budget").await;
+    let next = format!("{}@example.com", tag("new-address"));
+
+    // Anonymous recovery charges the address budget even before the
+    // destination address belongs to an account.
+    assert_eq!(request_recovery(&f, &next).await.0, StatusCode::ACCEPTED);
+    assert_eq!(
+        request_change(&f, &owner.session, &next).await.0,
+        StatusCode::ACCEPTED
+    );
+    wait_for_security_mail_deferral(&f.state, "account.email_change_requested").await;
+    assert_eq!(f.mail.attempts(), 0);
+
+    let mut config = Config::default();
+    budget(&mut config);
+    f.state.limits = Arc::new(githearth_server::limits::Limits::from_config(&config));
+    f.app = router(f.state.clone());
+    githearth_server::jobs::mark_due_outbox_jobs(&f.pool, &["notification.outbox".into()]).await;
+    drain(&f.state).await;
+    let sent = mails_to(&f.mail, &next);
+    assert_eq!(sent.len(), 1);
+    let token = token_from(&sent[0], "/change-email/");
+
+    // Recovery now fills the old address's budget while the address remains
+    // verified. Completing the change is independent of sending its notice.
+    request_recovery_token(&f, &owner.email).await;
+    assert_eq!(
+        confirm_change(&f, &owner.session, &token).await.status,
+        StatusCode::NO_CONTENT
+    );
+    wait_for_security_mail_deferral(&f.state, "account.email_changed").await;
+    assert_eq!(f.mail.attempts(), 2);
+    let (notice_id, verified_address): (Uuid, String) = sqlx::query_as(
+        "SELECT c.notice_id, a.email FROM email_changes c JOIN accounts a ON a.id = c.account_id \
+         WHERE c.account_id = $1 AND c.used_at IS NOT NULL AND a.email_verified_at IS NOT NULL",
+    )
+    .bind(owner.id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(verified_address, next);
+
+    f.state.limits = Arc::new(githearth_server::limits::Limits::from_config(&config));
+    githearth_server::jobs::mark_due_outbox_jobs(&f.pool, &["notification.outbox".into()]).await;
+    drain(&f.state).await;
+    assert_eq!(f.mail.attempts(), 3);
+    let old_mail = mails_to(&f.mail, &owner.email);
+    assert_eq!(old_mail.len(), 2);
+    assert_eq!(old_mail[1].id, notice_id);
+    assert!(old_mail[1].body.contains(&next));
+    assert!(!old_mail[1].body.contains(&token));
+    finish(f).await;
+    db.drop_db().await;
+}
+
+async fn wait_for_security_mail_deferral(state: &AppState, event_kind: &str) {
+    githearth_server::outbox::register_builtin(state)
+        .await
+        .unwrap();
+    githearth_server::outbox::fan_out_batch(state, 10_000)
+        .await
+        .unwrap();
+    let mut registry = githearth_server::jobs::Registry::new();
+    githearth_server::notifications::register(&mut registry);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let runner = githearth_server::jobs::spawn(state.clone(), registry, shutdown.clone());
+    let deferred = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM jobs j JOIN outbox_deliveries d ON d.job_id = j.id \
+                 JOIN outbox_events e ON e.id = d.event_id WHERE e.kind = $1 \
+                 AND j.state = 'pending' AND j.last_error = 'security email rate limit' \
+                 AND j.not_before > clock_timestamp())",
+            )
+            .bind(event_kind)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+            if pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    runner.await.unwrap();
+    deferred.expect("the security mail did not record a pending rate-limit retry");
+}
+
 /// Runs the outbox fan-out and the job runner until no notification job is
 /// pending. Mail goes to the in-memory transport, never a socket.
 async fn drain(state: &AppState) {
