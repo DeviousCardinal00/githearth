@@ -428,7 +428,7 @@ async fn run_jobs(state: &AppState, org_id: Option<Uuid>) {
         let pending: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM jobs WHERE state IN ('pending','running') \
              AND kind IN ('notification.outbox', 'notification.pull_request_merged', \
-                         'notification.pull_request_reviewed')",
+                         'notification.pull_request_reviewed', 'notification.pull_request_review_requested')",
         )
         .fetch_one(&state.pool)
         .await
@@ -1156,6 +1156,11 @@ async fn malformed_payload_fails_the_job() {
             "reviewed-invalid-review",
             json!({"review_id": "not-a-uuid"}),
         ),
+        (
+            "notification.pull_request_review_requested",
+            "legacy-review-request-missing-identifier",
+            json!({}),
+        ),
     ];
 
     let mut tx = db.pool.begin().await.unwrap();
@@ -1180,6 +1185,79 @@ async fn malformed_payload_fails_the_job() {
         );
     }
 
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn an_upgrade_drains_existing_review_request_jobs_without_reviving_removed_requests() {
+    let db = TestDb::new().await;
+    let mail = Arc::new(MemoryTransport::new());
+    let state = sql_state_with_mailer(&db.pool, mail.clone()).await;
+    let (requester, reviewer, pull, _) = insert_reviewed_rows(&db.pool).await;
+    let address = set_email(&db.pool, reviewer, true).await;
+    let org: Uuid = sqlx::query_scalar("SELECT organization_id FROM repositories")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let insert_request = "INSERT INTO pull_request_review_requests \
+                          (pull_request_id, reviewer_id, requested_by) VALUES ($1, $2, $3) RETURNING id";
+    let withdrawn: Uuid = sqlx::query_scalar(insert_request)
+        .bind(pull)
+        .bind(reviewer)
+        .bind(requester)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM pull_request_review_requests WHERE id = $1")
+        .bind(withdrawn)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let current: Uuid = sqlx::query_scalar(insert_request)
+        .bind(pull)
+        .bind(reviewer)
+        .bind(requester)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    for (id, job_key) in [
+        (withdrawn, "withdrawn-before-upgrade"),
+        (current, "pending-at-upgrade"),
+    ] {
+        jobs::enqueue(
+            &mut tx,
+            Some(org),
+            "notification.pull_request_review_requested",
+            json!({ "request_id": id }),
+            job_key,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    run_jobs(&state, Some(org)).await;
+    let job_states: Vec<String> = sqlx::query_scalar("SELECT state FROM jobs ORDER BY dedupe_key")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(job_states, ["done", "done"]);
+    let notifications: Vec<(Uuid, Uuid, String)> =
+        sqlx::query_as("SELECT event_id, account_id, kind FROM notifications")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        notifications,
+        [(current, reviewer, "pull_request.review_requested".into())]
+    );
+    let delivered = mail.delivered();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].to, address);
+    assert!(delivered[0].body.contains("review"));
     db.drop_db().await;
 }
 

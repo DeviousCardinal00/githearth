@@ -1208,6 +1208,25 @@ async fn a_team_owner_grant_counts_for_the_last_owner_rule() {
         .as_str()
         .unwrap()
         .to_owned();
+    let detail = format!("/organizations/{}/teams/{team}", f.org_slug);
+    let revoke = format!("{detail}/grants/{grant}/revoke");
+    let member_cookie = f.member.cookie();
+    let (status, page) = get_page(&f.app, &detail, Some(&member_cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Whole organization"));
+    assert!(page.contains(&revoke));
+    let form = [
+        ("csrf_token", hidden(&page, "csrf_token")),
+        ("idempotency_key", Uuid::new_v4().simple().to_string()),
+    ];
+    let (status, page) = post_form(&f.app, &revoke, &member_cookie, &form).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(page.contains("owner") && page.contains("Back to teams"));
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.team_grant_revoked").await,
+        0
+    );
+
     let (status, body) = api(
         &f.app,
         "DELETE",
@@ -1255,16 +1274,23 @@ async fn a_team_owner_grant_counts_for_the_last_owner_rule() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = api(
-        &f.app,
-        "DELETE",
-        &format!("{}/grants/{grant}", team_path(&f, &team)),
-        Some(&token),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = post_form(&f.app, &revoke, &member_cookie, &form).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let owner_cookie = f.owner.cookie();
+    let (_, page) = get_page(&f.app, &detail, Some(&owner_cookie)).await;
+    assert!(!page.contains(&revoke));
+    let stale = [
+        ("csrf_token", hidden(&page, "csrf_token")),
+        ("idempotency_key", Uuid::new_v4().simple().to_string()),
+    ];
+    assert_eq!(
+        post_form(&f.app, &revoke, &owner_cookie, &stale).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.team_grant_revoked").await,
+        1
+    );
     finish(f).await;
 }
 
