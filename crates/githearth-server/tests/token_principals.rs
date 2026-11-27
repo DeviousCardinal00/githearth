@@ -245,6 +245,63 @@ async fn create_scoped(
     (id, token, value)
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn invalid_scoped_selectors_and_constraints_do_not_issue_tokens() {
+    let (pool, app, config) = api_pool(None, None).await;
+    let username = tag("selector-user");
+    let account = fixture_account(&pool, &username, "correct horse battery staple").await;
+    let session = login(&app, &username, "correct horse battery staple").await;
+    let (organization, slug) = fixture_organization(&pool, account).await;
+    let repo = fixture_repo(&pool, organization, &tag("selector-repo"), account).await;
+    let path = "/api/v1/user/tokens";
+    let input = json!({
+        "name": "integration token",
+        "scopes": ["repo:read"],
+        "resource_set": [{"type": "repository", "id": repo}],
+    });
+    for (field, value) in [
+        ("resource_set", json!([])),
+        (
+            "resource_set",
+            json!([{"type": "repository", "organization": slug, "name": "absent"}]),
+        ),
+        (
+            "resource_set",
+            json!([{"type": "organization", "slug": "absent"}]),
+        ),
+        ("resource_set", json!([{"type": "package", "name": "one"}])),
+        (
+            "resource_set",
+            json!([{"type": "package", "organization": slug, "name": ""}]),
+        ),
+        ("resource_set", json!([{"type": "unknown"}])),
+        ("scopes", json!(["unknown"])),
+        ("audience", json!(["unknown"])),
+        ("expires_in_seconds", json!(59)),
+        ("expires_in_days", json!(1)),
+    ] {
+        let mut invalid = input.clone();
+        invalid[field] = value;
+        let (status, _) = request(&app, "POST", path, Some(&session), invalid).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "invalid {field} must refuse issuance"
+        );
+    }
+    let (status, listed) = request(&app, "GET", path, Some(&session), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed, json!([]));
+
+    let (status, result) = request(&app, "POST", path, Some(&session), input).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(result["audience"], json!(["api", "git"]));
+    assert!(result["expires_at"].is_string());
+    pool.close().await;
+    std::fs::remove_dir_all(config.storage_root).unwrap();
+}
+
 fn repo_path(org: &str, repo: &str) -> String {
     format!("/api/v1/organizations/{org}/repositories/{repo}")
 }
