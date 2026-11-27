@@ -74,6 +74,17 @@ Each task records its owner, dependency, files touched, acceptance scenario, che
 
 Run `scripts/ci.sh` on the integrated revision before merging. It includes PostgreSQL tests and the existing 95% line-coverage gate. Plain `cargo test` skips required database tests. CI is currently manual; this plan does not change that policy.
 
+## Proposed live qualification before every merge
+
+Run the standard local gates on the integrated candidate. The reviewer also runs that candidate on the private application VM with PostgreSQL on the separate database VM. Record the exact prospective merge commit, current target tip, configuration and migration versions, ARM artifact checksum, test outcomes and disposition. A newer base, a new head or a different merge result requires new candidate evidence. Until the merge queue implements U39, the reviewer verifies the candidate manually and promotes the tested commit without recreating it. [Merge candidate correction](../verification/m3-signoff.md#the-candidate-binding-gap)
+
+1. Build the candidate in an isolated build environment. Use a separately configured staging service on the app VM, with its own OS user, port, key material, repository root and resource limits. It connects with dedicated credentials restricted to its staging database on the DB VM. Use synthetic data and disposable clones. Keep untrusted contributor workloads on the isolated build or runner side.
+2. For every candidate, exercise readiness, authenticated and denied access to a private repository and one real read/write or clone on the supported path. Run the scenarios affected by the change. For documentation-only changes with identical runtime inputs, compare the artifact identity, exercise the relevant live smoke and test the changed runbook steps in staging.
+3. A new storage format, schema, write path or backup change adds upgrade, interrupted-operation, retry and restore checks. Mode-specific tests cover Git and Hybrid parity, native operations or conversion as applicable. Use bounded scratch filesystems or disposable hosts for resource-exhaustion and host-failure scenarios. Schedule load tests one at a time on this topology and monitor the live service's health.
+4. The reviewer records a pass, failure or blocked run against the candidate. Keep the merge pending if a required test fails or the VPN is unavailable. Retain sanitized evidence without credentials. After merge, promote the tested binary during the normal deployment, check production readiness, authenticate, and read a known private revision. A release migration includes its verified backup and recovery procedure.
+
+The M4.1 one-day retention drill applies to changes affecting retention and release qualification. Ordinary merge requests run their focused live checks without adding a one-day wait. [Repository modes and phase gates](09-milestone-decisions.md#proposed-repository-modes-and-delivery-order)
+
 ## M2 acceptance checklist
 
 - Clean installation, login and private repository creation.
