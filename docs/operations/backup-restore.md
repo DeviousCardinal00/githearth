@@ -34,13 +34,14 @@ fence path proves the fence again after the database dump, immediately before
 the storage snapshot, so stopping maintenance mode during the dump cannot
 produce a racing snapshot.
 
-On the online path, a write that started before the brief gate is in the
-restore; a write that starts while the clone is taken is refused with `503`
-before acknowledgement. Writers continue during the long dump, tar and
-encryption steps, which are after the recorded position by construction: a
-write acknowledged after the gate is released is in neither the storage
-snapshot nor the database dump (the dump is pinned to the exported snapshot),
-so it is not in the restore and nothing claimed it would be.
+Use the exported PostgreSQL snapshot and the repository journal positions as
+the online restore point. The gate waits for admitted writers to finish, so
+their successfully acknowledged writes appear in the restore. A writer
+arriving while the gate is closed receives `503` and can retry after it opens.
+The server accepts writes again during the dump, tar and encryption steps.
+Those later writes belong to subsequent backups, including writes acknowledged
+before this archive finishes. The archive completion timestamp is therefore
+later than the recovery point. See the [online backup decision](../decisions/0014-platform-slice.md#single-node-online-backup-snapshot-mechanism-and-verification-depth-open-item-5).
 
 `backup` releases the gate on every failure path — a staging directory that
 cannot be created is made before the gate starts; a drain timeout, a control

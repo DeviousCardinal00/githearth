@@ -45,14 +45,14 @@ At each profile measure idle/peak CPU, resident/cache memory, disk bytes and IOP
 | Tokens | Expiry, revocation, resource-set escape, legacy token, run end | Denied at the next admission on every transport |
 | Jobs/CI | Lease expiry, runner loss, duplicate events, stale completion | Fencing; no stale winning result; secrets/cleanup/quotas preserved |
 | Search | Index lag, rebuild, revoked permission, missing shard | No hidden snippets/counts; documented incomplete results |
-| Backup | Interrupted copy, missing key, wrong key, inconsistent watermark, write racing the backup, metadata newer than Git and Git newer than metadata, repository mid-move | Detected unusable backup; fresh restore verifies cross-store relationships; an acknowledged write is in the restore or was refused |
+| Backup | Interrupted copy, missing key, wrong key, inconsistent watermark, write racing the backup, metadata newer than Git and Git newer than metadata, repository mid-move | Unusable backups are detected. A fresh restore verifies cross-store relationships. For a single node, acknowledged writes through the recorded snapshot survive restore. The distributed case follows [U48](08-two-person-roadmap.md). |
 | Upgrade | Old/new binary overlap, failed migration, format mismatch, mixed-version voter | Declared skew only; no unsafe downgrade assumption; old voter applies and does not stall quorum; tested recovery |
 
 Local process kill tests establish only local process recovery. HA tests require independent failure domains and controlled network faults. Disk/power/region-loss tests have separate claims; three containers on one laptop are not three independent nodes.
 
 ## Supported deployment profiles
 
-Single-node: one host is one failure domain, PostgreSQL is separate, objects local, CI isolated or remote. Durable local commit does not tolerate host/disk loss. Recovery uses external backup. Backup is a maintenance window until M4.2's snapshot path, and online after it.
+Single-node: one host is one failure domain, PostgreSQL is separate, objects local, CI isolated or remote. Durable local commit does not tolerate host/disk loss. Recovery uses external backup. The M4.2 online backup restores to its recorded snapshot. It drains admitted writers, captures the snapshot under a brief write gate and reopens the gate before encrypting the archive. A later backup covers writes admitted after the gate reopens. A filesystem without copy-on-write support requires a maintenance window. [Backup and restore](../operations/backup-restore.md)
 
 Single-region distributed: redundant gateways/workers; the Patroni topology and exact settings of [ADR 0011](../decisions/0011-postgresql-ha.md); replicated Git journal and durable objects per [ADR 0010](../decisions/0010-git-replication.md); the shared S3-compatible object store chosen in M5; independent failure domains; managed credentials/certificates and external backup.
 
