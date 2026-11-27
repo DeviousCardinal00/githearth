@@ -11,7 +11,7 @@ GitHearth is a planned source-available development platform for repositories, c
 ## Product commitments
 
 - One product supports both a single-machine installation and a distributed deployment.
-- The same APIs, permission rules, identifiers, and durable formats apply in both modes.
+- Single-node and distributed deployments of a given source mode share its APIs and durable formats. Stable product IDs and permissions carry across Hybrid and Scion only. Git object IDs and Scion changeset IDs retain their format and algorithm.
 - Rust is the primary implementation language; performance claims require measurements.
 - Users can self-host and export their data. Standard Git clients are supported on the existing Git build and planned Hybrid path.
 - GitHearth is licensed under the Business Source License 1.1; see [Licensing](#licensing).

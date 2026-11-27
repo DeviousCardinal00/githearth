@@ -71,18 +71,18 @@ An immutable changeset references durable contents and ordered parents. Once the
 The future installer/admin tool should support this controlled sequence:
 
 1. Inventory versions, storage health, available capacity, certificates, and backups.
-2. Establish independent database and Git replicas using their supported replication/bootstrap procedures.
+2. Establish independent PostgreSQL replicas and replicas of the selected source backend using its qualified bootstrap procedure.
 3. Verify catch-up, permissions, and durable recovery before counting replicas as healthy.
 4. Add application roles, initially routing limited work to them.
 5. Migrate large objects to the selected distributed backend with checksums and an explicit read/write cutover.
 6. Change repository placement through versioned routing, write fencing, and a resumable migration record.
-7. Run failure tests before advertising the distributed availability profile. Both new Git members are added as learners and promoted only after both hold every committed object.
+7. Run failure tests before advertising the distributed availability profile. For Hybrid, add both new Git members as learners and promote them only after both hold every committed object. For Scion only, verify changeset, ref and content completeness under its backend-specific promotion procedure.
 
 Preserve tenant/repository identities, client URLs, API contracts, and export semantics. Same product does not mean that copying a data directory while writers are active is a supported migration.
 
 ## Recovery and upgrade requirements
 
-Backups cover metadata, the selected history format and configuration. Hybrid captures Git refs and reachable objects. Scion only must capture changesets, refs and their content manifest. Both cover retained large objects, and they record the key id needed to decrypt the archive. The encryption key itself is kept separately, never inside the backup, so one stolen archive does not yield the secrets it protects. Search indexes may be rebuilt. A successful backup job is not enough: restore into a fresh installation and verify relationships, permissions, representative clones, and object integrity.
+Backups cover metadata, the selected history format and configuration. Hybrid captures Git refs and reachable objects. Scion only must capture changesets, refs and their content manifest. Both cover retained large objects, and they record the key id needed to decrypt the archive. The encryption key itself is kept separately, never inside the backup, so one stolen archive does not yield the secrets it protects. Search indexes may be rebuilt. A successful backup job is not enough: restore into a fresh installation and verify relationships, permissions, representative Git clones for Hybrid or sparse revision reads for Scion only, and object integrity.
 
 Upgrades need a supported version window, expand/contract metadata migrations, durable-format compatibility checks, and a tested roll-forward or restore route. Downgrading a binary is not automatically a valid rollback after a data migration.
 

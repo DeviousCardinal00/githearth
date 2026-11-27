@@ -208,7 +208,7 @@ The November 27 baseline passed 1,564 tests and measured 89.64% line coverage ag
 | 5.1.a | Exercise queue cancellation and retry | Duplicate jobs publish one merge result. |
 | 5.1.b | Clone and push through both transports | Returned refs and permission decisions agree. |
 
-**Task is finished when** hTTP and SSH agree on repository contents and permissions, and the queue recovers.
+**Task is finished when** HTTP and SSH agree on repository contents and permissions, and the queue recovers.
 
 <a id="task-5-2"></a>
 ### 5.2 Qualify a clean installation
@@ -499,7 +499,7 @@ The November 27 baseline passed 1,564 tests and measured 89.64% line coverage ag
 
 **Entry.** M11a and the Hybrid candidate contract. Scion only support also requires Phase 12. Parallel implementation can begin earlier.
 
-**Phase is finished when** all U39–U44d cases pass on one node for the advertised source modes.
+**Phase is finished when** the single-node portions of U39–U44d pass for the advertised source modes, including rejection of stale attempts and duplicate workers. Phase 14 exercises U44c’s cluster leader-change clause with U52.
 
 <a id="task-13-1"></a>
 ### 13.1 Schedule and isolate execution
@@ -528,7 +528,7 @@ The November 27 baseline passed 1,564 tests and measured 89.64% line coverage ag
 
 **Entry.** M6 and the relevant single-node source mode. Availability claims require independent machines.
 
-**Phase is finished when** u45–U54 and each backend's failover and restore checks pass on its named topology.
+**Phase is finished when** U45–U54 and each backend's failover and restore checks pass on its named topology.
 
 <a id="task-14-1"></a>
 ### 14.1 Replicate and fence source writes
@@ -665,7 +665,7 @@ The November 27 baseline passed 1,564 tests and measured 89.64% line coverage ag
 | 18.2.a | Validate API and SDK fixtures | Pagination, retries, scopes and deprecations match the published contract. |
 | 18.2.b | Interrupt an import, mirror or webhook | Resume produces one domain outcome, preserves secrets and enforces egress policy. |
 
-**Task is finished when** aPI clients, webhooks and mode-supported mirrors survive interruption and resumed delivery.
+**Task is finished when** API clients, webhooks and mode-supported mirrors survive interruption and resumed delivery.
 
 
 <a id="delivery-19"></a>
