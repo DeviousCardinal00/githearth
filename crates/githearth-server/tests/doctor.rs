@@ -238,6 +238,49 @@ async fn doctor_names_a_missing_installation_key_and_misplaced_storage_file() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn doctor_distinguishes_expired_legacy_tokens_from_a_database_without_them() {
+    let db = database::TestDb::new().await;
+    let root = tempfile::tempdir().unwrap();
+    sqlx::raw_sql(
+        "WITH operator AS (
+             INSERT INTO accounts (id, username, password_hash)
+             VALUES (gen_random_uuid(), 'legacy-owner', 'unused') RETURNING id
+         )
+         INSERT INTO access_tokens
+             (id, account_id, subject_kind, name, token_hash, scopes, expires_at, legacy, legacy_deadline)
+         SELECT gen_random_uuid(), id, 'account', 'legacy-token', decode(repeat('01',32),'hex'),
+             ARRAY['repo:read'], clock_timestamp() + interval '1 hour', true, '2020-01-01T00:00:00Z'
+         FROM operator;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let doctor = || {
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", &db.url)
+            .env("GITHEARTH_STORAGE_ROOT", root.path())
+            .arg("doctor");
+        let output = run(command);
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output)
+    };
+    let report = doctor();
+    assert!(report.contains("ok   tokens: no legacy tokens remain; the last enforced cutoff was 2020-01-01T00:00:00Z"), "{report}");
+    sqlx::query("UPDATE access_tokens SET revoked_at = clock_timestamp() WHERE legacy")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let report = doctor();
+    assert!(
+        report.contains("ok   tokens: no legacy tokens;"),
+        "{report}"
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn doctor_checks_smtp_modes_without_consuming_its_stdin_credential() {
     let db = database::TestDb::new().await;
     let root = tempfile::tempdir().unwrap();

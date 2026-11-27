@@ -1531,6 +1531,55 @@ fn malformed_or_oversized_stdin_url_is_rejected_before_setup_writes() {
     }
 }
 
+#[test]
+fn setup_leaves_an_installation_unchanged_until_its_key_path_is_safe() {
+    let installation = Installation::new();
+    let _one = exclusive();
+    let config = installation.config();
+    let key = installation.join("existing-key");
+    githearth_server::secrets::generate_raw_key_file(&key).unwrap();
+    let linked = installation.join("linked-key");
+    std::os::unix::fs::symlink(&key, &linked).unwrap();
+    let inaccessible = installation.join("loose-key");
+    fs::copy(&key, &inaccessible).unwrap();
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o644)).unwrap();
+    let database_url = "postgres://fixture@127.0.0.1:1/setup";
+    let key_before = fs::read(&key).unwrap();
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    for (path, expected) in [
+        ("", "the configuration does not name installation_key_file"),
+        (
+            linked.to_str().unwrap(),
+            "is a symbolic link; refusing to use it",
+        ),
+        (inaccessible.to_str().unwrap(), "group or others could read"),
+    ] {
+        let body = format!(
+            "database_url = {database_url:?}\nstorage_root = {:?}\ninstallation_key_file = {path:?}\nssh_enabled = false\n",
+            installation.storage().to_str().unwrap(),
+        );
+        fs::write(&config, &body).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let output = run(setup(&installation, database_url));
+        assert_eq!(output.status.code(), Some(1));
+        let report = stderr(&output);
+        assert!(
+            report.contains("setup stopped during the installation key step"),
+            "{report}"
+        );
+        assert!(report.contains(expected), "{report}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), body);
+        assert!(!installation.storage().exists());
+        assert!(!installation.host_key().exists());
+    }
+    assert!(
+        fs::read(&key).unwrap() == key_before,
+        "setup did not change the original key"
+    );
+    assert!(fs::symlink_metadata(linked).unwrap().is_symlink());
+    assert_eq!(mode(&inaccessible), 0o644);
+}
+
 fn terminal_stdin(input: &[u8]) -> (fs::File, Stdio) {
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
