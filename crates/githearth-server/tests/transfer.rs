@@ -2288,19 +2288,44 @@ async fn the_page_transfers_with_csrf_and_an_idempotency_key_and_masks_what_it_m
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(repo_row(&f.pool, f.repo_id).await.0, f.org_id);
 
-    // The real form moves it and lands on the repository page at the target.
+    // An incomplete form must tell the owner how to recover without moving the repository.
+    let submit = |key: &str, target: &str, policy: &str| {
+        [
+            ("csrf_token", csrf.clone()),
+            ("idempotency_key", key.to_owned()),
+            ("organization", target.to_owned()),
+            ("fork_pull_requests", policy.to_owned()),
+        ]
+    };
+    let cookie = f.owner.cookie();
+    let key = hidden(&html, "idempotency_key");
+    for fields in [
+        submit(&key, &f.other_slug, ""),
+        submit("", &f.other_slug, "close"),
+    ] {
+        let (status, body) = post_form(&f.app, &page_path, &cookie, &fields).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("Reload the page and submit the form again."));
+    }
     let (status, _) = post_form(
         &f.app,
         &page_path,
-        &f.owner.cookie(),
-        &[
-            ("csrf_token", csrf),
-            ("idempotency_key", Uuid::new_v4().simple().to_string()),
-            ("organization", f.other_slug.clone()),
-            ("fork_pull_requests", "close".to_owned()),
-        ],
+        &cookie,
+        &submit(&key, &f.foreign_slug, "close"),
     )
     .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(repo_row(&f.pool, f.repo_id).await.0, f.org_id);
+    assert!(
+        audit(&f.pool, f.org_id, "repository.transferred")
+            .await
+            .is_empty()
+    );
+
+    let (status, form) = get_page(&f.app, &page_path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let refreshed = submit(&hidden(&form, "idempotency_key"), &f.other_slug, "close");
+    let (status, _) = post_form(&f.app, &page_path, &cookie, &refreshed).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(repo_row(&f.pool, f.repo_id).await.0, f.other_id);
     let records = audit(&f.pool, f.org_id, "repository.transferred").await;
