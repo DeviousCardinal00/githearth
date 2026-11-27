@@ -40,7 +40,7 @@ dependency fetching, third-party notices and the container build passed
 individually. Production remained on `4252975` with email disabled and
 returned HTTP 200 after staging. The project owner chose to hold the merge
 until both dependency paths stop resolving `chrono` and the strict audit
-passes.
+passes using published upstream releases.
 [Dependency advisory](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
 
 **Dependency replacement checks.** The upstream SSH project merged its
@@ -61,8 +61,11 @@ targets. Using Git dependencies failed the source policy. Using local
 copies of the two affected upstream crates passed advisories, bans,
 licenses and sources. Cargo still lists the optional `serde_with`
 adapter in the lockfile. Its `chrono_0_4` feature was inactive.
-These results establish feasibility. The tested release candidate above
-still fails its audit. [Cedar tracking for the optional adapter](https://github.com/cedar-policy/cedar/issues/2720)
+Backporting the date change to Cedar 4.14.0 passed 22 authorization tests
+under Rust 1.89 with warnings denied, workspace Clippy, and an ARM64
+authorization compilation check. The owner chose to wait for published
+upstream releases. The tested release candidate above still fails its
+audit. [Cedar tracking for the optional adapter](https://github.com/cedar-policy/cedar/issues/2720)
 
 ### Original baseline
 

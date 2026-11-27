@@ -17,7 +17,7 @@ Run the standard local gates on the integrated candidate. The reviewer also runs
 
 The M4.1 one-day retention drill applies to changes affecting retention and release qualification. Ordinary merge requests run their focused live checks without adding a one-day wait. [Installation modes and phase gates](09-milestone-decisions.md#installation-modes-and-delivery-order)
 
-On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace line coverage from 89.64% to 95.20%. The project owner chose to keep the dependency audit strict. Merge is on hold until the authorization and SSH dependency paths both stop resolving `chrono` and the full gate passes. The M4.1 one-day retention observation has its own Phase 6 evidence. [Candidate measurements](../verification/m4-2-followup.md#candidate-e34105d)
+On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace line coverage from 89.64% to 95.20%. The project owner chose to wait for published upstream replacements for both active `chrono` paths. Merge is on hold until those releases pass the strict audit, workspace checks and private deployment tests. The M4.1 one-day retention observation has its own Phase 6 evidence. [Candidate measurements](../verification/m4-2-followup.md#candidate-e34105d)
 
 ## Delivery phases
 
@@ -313,7 +313,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
 | 8.1.a | Cover real failure and recovery paths | The unchanged workspace line gate measures at least 95% on the integrated candidate. |
-| 8.1.b | Replace the dependency flagged by the audit | The locked build graph for all features and targets has no active `chrono` dependency, existing authorization and SSH workflows pass, and the strict advisory, bans, licenses and sources checks pass. Record any unused optional adapter still listed in `Cargo.lock`. |
+| 8.1.b | Adopt published Cedar and SSH dependency replacements | The locked build graph for all features and targets has no active `chrono` dependency, existing authorization and SSH workflows pass, and the strict advisory, bans, licenses and sources checks pass. Record the registry versions and any unused optional adapter still listed in `Cargo.lock`. |
 
 **Task is finished when** the standard local gate reports its actual exit code on the candidate and every blocking dependency finding has a recorded resolution.
 
