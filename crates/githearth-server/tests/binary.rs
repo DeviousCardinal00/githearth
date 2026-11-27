@@ -973,6 +973,70 @@ fn serve_refuses_a_missing_or_invalid_host_key_before_listening() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn serve_needs_a_key_to_encrypt_legacy_audit_material_before_becoming_ready() {
+    let schema = Schema::new();
+    let storage = StorageGuard::new();
+    let key_dir = tempfile::tempdir().unwrap();
+    let key = key_dir.path().join("installation.key");
+    githearth_server::secrets::generate_raw_key_file(&key).unwrap();
+    let migrated = migrate(&schema);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+    schema.execute(
+        "INSERT INTO audit_ip_keys (id, key)
+         VALUES (gen_random_uuid(), decode(repeat('03',32), 'hex'))",
+    );
+    let port = free_port();
+    let command = |with_key| {
+        let mut command = server();
+        command
+            .arg("serve")
+            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_BIND", format!("127.0.0.1:{port}"))
+            .env(storage.env().0, storage.env().1);
+        if with_key {
+            command.env("GITHEARTH_INSTALLATION_KEY_FILE", &key);
+        }
+        ChildGuard::new(command)
+    };
+    let mut rejected = command(false);
+    let status = rejected
+        .wait_for_exit(Duration::from_secs(10))
+        .expect("serve did not refuse unreadable audit material");
+    assert_eq!(status.code(), Some(1));
+    assert!(
+        rejected.stderr().contains(
+            "an installation key is required to encrypt existing plaintext audit IP keys"
+        )
+    );
+    assert_eq!(
+        execute_scalar(
+            schema.url(),
+            "SELECT count(*) FROM audit_ip_keys WHERE key IS NOT NULL"
+        ),
+        "1"
+    );
+
+    let mut serving = command(true);
+    wait_for_health(&mut serving, port, "/health/ready");
+    assert_eq!(
+        execute_scalar(
+            schema.url(),
+            "SELECT count(*) FROM audit_ip_keys WHERE key IS NULL AND secret_id IS NOT NULL"
+        ),
+        "1"
+    );
+    send_signal(serving.pid(), "TERM");
+    let stopped = serving.wait_for_exit(Duration::from_secs(10)).unwrap();
+    assert!(stopped.success());
+    let log = serving.stdout();
+    assert!(
+        log.contains("encrypted existing plaintext audit IP keys"),
+        "{log}"
+    );
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn audit_prune_ips_rejects_invalid_days() {
     let schema = Schema::new();
     let migrated = migrate(&schema);
