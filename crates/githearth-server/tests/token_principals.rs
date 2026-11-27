@@ -908,6 +908,91 @@ async fn issuance_returns_the_token_once_and_revocation_is_immediate() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn issuing_a_token_by_name_preserves_its_repository_organization_and_package_ids() {
+    let (pool, app, _) = api_pool(None, None).await;
+    let username = tag("selector");
+    let owner = fixture_account(&pool, &username, "correct horse battery staple").await;
+    let session = login(&app, &username, "correct horse battery staple").await;
+    let (org, slug) = fixture_organization(&pool, owner).await;
+    let (second, _) = fixture_organization(&pool, owner).await;
+    let name = tag("project");
+    let repo = fixture_repo(&pool, org, &name, owner).await;
+    fixture_repo(&pool, second, &name, owner).await;
+    let selected = json!([
+        {"type":"repository","organization":slug,"name":name},
+        {"type":"organization","slug":slug},
+        {"type":"package","organization":slug,"name":"by-name"},
+        {"type":"package","organization":org,"name":"by-id"}
+    ]);
+    let canonical = json!([
+        {"type":"repository","id":repo},
+        {"type":"organization","id":org},
+        {"type":"package","organization":org,"name":"by-name"},
+        {"type":"package","organization":org,"name":"by-id"}
+    ]);
+    let (status, created) = request(
+        &app,
+        "POST",
+        "/api/v1/user/tokens",
+        Some(&session),
+        json!({"name":"named resources", "scopes":["repo:read"], "resource_set":selected}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["resource_set"], canonical);
+    let (status, listed) = request(
+        &app,
+        "GET",
+        "/api/v1/user/tokens",
+        Some(&session),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let item = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == created["id"])
+        .unwrap();
+    assert_eq!(item["resource_set"], canonical);
+    assert!(item.get("token").is_none());
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn issuing_a_package_token_accepts_a_36_character_organization_slug() {
+    let (pool, app, _) = api_pool(None, None).await;
+    let username = tag("publisher");
+    fixture_account(&pool, &username, "correct horse battery staple").await;
+    let session = login(&app, &username, "correct horse battery staple").await;
+    let slug = format!("org-{}", Uuid::new_v4().simple());
+    let (status, org) = request(
+        &app,
+        "POST",
+        "/api/v1/organizations",
+        Some(&session),
+        json!({"slug":slug,"name":"Publishing organization"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, created) = request(
+        &app,
+        "POST",
+        "/api/v1/user/tokens",
+        Some(&session),
+        json!({"name":"publisher","audience":["registry"],"scopes":["package:read"],
+               "resource_set":[{"type":"package","organization":slug,"name":"release"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["resource_set"][0]["organization"], org["id"]);
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn scoped_api_reads_charge_the_subjects_account_and_organization() {
     let (pool, issuer, mut config) = api_pool(None, None).await;
     let username = tag("owner");

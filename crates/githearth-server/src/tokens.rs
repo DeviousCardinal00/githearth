@@ -484,18 +484,20 @@ async fn resolve_resource_set(
                     .and_then(|v| v.as_str())
                     .filter(|n| (1..=200).contains(&n.chars().count()))
                     .ok_or_else(invalid)?;
-                let organization = match item.get("organization").and_then(|v| v.as_str()) {
-                    Some(value) if value.len() == 36 => {
-                        value.parse::<Uuid>().map_err(|_| invalid())?
-                    }
-                    Some(slug) => {
-                        sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
-                            .bind(slug)
-                            .fetch_optional(pool)
-                            .await?
-                            .ok_or_else(invalid)?
-                    }
-                    None => return Err(invalid()),
+                let organization = item
+                    .get("organization")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(invalid)?;
+                let organization = if organization.len() == 36
+                    && let Ok(id) = organization.parse::<Uuid>()
+                {
+                    id
+                } else {
+                    sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+                        .bind(organization)
+                        .fetch_optional(pool)
+                        .await?
+                        .ok_or_else(invalid)?
                 };
                 resolved.push(
                     serde_json::json!({"type": "package", "organization": organization, "name": name}),
