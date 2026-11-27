@@ -384,9 +384,13 @@ class M4Harness(_m2.Harness):
         self.wgit("config", "user.email", "m4@example.com")
         (w / "README.md").write_text("# M4\n")
         self.wgit("add", "-A"); self.wgit("commit", "-m", "initial")
-        self.seed_sha = self.wgit("rev-parse", "HEAD").stdout.strip()
-        self.git("push", self.repo_url, "main",
+        seed_sha = self.wgit("rev-parse", "HEAD").stdout.strip()
+        self.git("push", self.repo_url, "main", cwd=str(w),
                  user=self.admin_username, password=self.admin_password, label="seed push")
+        remote = self.git("ls-remote", "--exit-code", self.repo_url, "refs/heads/main",
+                          user=self.admin_username, password=self.admin_password)
+        if remote.stdout.split() != [seed_sha, "refs/heads/main"]:
+            raise HarnessError("the authorization fixture's remote main does not match its seed commit")
 
         # Reader user
         ruser = "m4-reader"
