@@ -1075,6 +1075,68 @@ async fn open_pull(f: &Fixture) {
     assert_eq!(status, StatusCode::CREATED);
 }
 
+fn form_with_field<'a>(page: &'a str, field: &str) -> &'a str {
+    let field_at = page.find(&format!("id=\"{field}\"")).unwrap();
+    let start = page[..field_at].rfind("<form ").unwrap();
+    page[start..].split_once("</form>").unwrap().0
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn reviewer_can_correct_an_empty_comment_or_review_in_its_original_form() {
+    let f = fixture().await;
+    open_pull(&f).await;
+    let reviewer = member_cookie(&f, "write").await;
+    let path = format!("{}/pulls/1", f.base);
+    for (field, endpoint, text, error) in [
+        (
+            "comment",
+            "comments",
+            "Corrected general comment",
+            "A comment must be",
+        ),
+        (
+            "review",
+            "reviews",
+            "Corrected review feedback",
+            "A reviewer verdict is required",
+        ),
+    ] {
+        let action = format!("{path}/{endpoint}");
+        let (status, page) = get(&f.app, &path, Some(&reviewer)).await;
+        assert_eq!(status, StatusCode::OK);
+        let form = form_with_field(&page, field);
+        let original_key = key(form);
+        let token = csrf(form);
+        let head = f.feature_head.as_str();
+        let mut fields = vec![
+            ("csrf_token", token.as_str()),
+            ("idempotency_key", original_key.as_str()),
+        ];
+        if endpoint == "reviews" {
+            assert_eq!(hidden(form, "commit_id"), head);
+            fields.extend([("verdict", "commented"), ("commit_id", head)]);
+        }
+        fields.push(("body", "   "));
+        let (status, _, refused) = post_form(&f.app, &action, &reviewer, &fields).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(refused.contains(error));
+        let corrected = form_with_field(&refused, field);
+        assert_eq!(key(corrected), original_key);
+        if endpoint == "reviews" {
+            assert!(corrected.contains("value=\"commented\" selected"));
+        }
+        fields.pop();
+        fields.push(("body", text));
+        let (status, location, _) = post_form(&f.app, &action, &reviewer, &fields).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location.as_deref(), Some(path.as_str()));
+        let (_, page) = get(&f.app, &path, Some(&reviewer)).await;
+        assert_eq!(page.matches(text).count(), 1);
+    }
+    finish(f).await;
+}
+
 /// Adds a commit to the feature branch (bypassing the hooks), moving the pull
 /// request's head.
 async fn advance_feature(f: &Fixture) {
