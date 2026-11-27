@@ -1313,6 +1313,27 @@ fn record_part(root: &Path, manifest: &mut githearth_server::backup::Manifest, n
     part.sha256 = sha256_file(&path);
 }
 
+fn dump_fixture_database(database: &Database, path: &Path) {
+    let output = Command::new("pg_dump")
+        .args([
+            "--format=custom",
+            "--no-owner",
+            "--no-acl",
+            "--no-password",
+            "--file",
+        ])
+        .arg(path)
+        .arg("--dbname")
+        .arg(&database.url)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "fixture pg_dump: {}",
+        both(&output)
+    );
+}
+
 /// An archive the current `backup` refuses to write: it wraps one data key
 /// wrongly, which can only happen to an archive written by an older binary or
 /// edited by hand. `restore` must refuse it end to end — after `pg_restore`,
@@ -1369,14 +1390,7 @@ fn a_damaged_wrapper_archive_is_refused_end_to_end_and_published_nowhere() {
         .unwrap();
         pool.close().await;
     });
-    let dump = opened.root.join("database.dump");
-    let status = Command::new("pg_dump")
-        .args(["--format=custom", "--no-owner", "--no-acl", "--file"])
-        .arg(&dump)
-        .arg(&installation.database.url)
-        .status()
-        .unwrap();
-    assert!(status.success(), "pg_dump of the damaged database failed");
+    dump_fixture_database(&installation.database, &opened.root.join("database.dump"));
     record_part(&opened.root, &mut manifest, "database.dump");
     let damaged = installation.path.join("damaged-wrapper.ghbackup");
     // Same passphrase and KDF salt, so the archive key id (and therefore
@@ -1978,4 +1992,126 @@ fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
     assert!(output.status.success(), "restore retry: {}", both(&output));
     let restored = repo_path(&destination.path.join("restored-storage"), id);
     assert!(cat_file(&restored, &commit_id));
+}
+
+#[test]
+fn restore_rejects_a_newer_postgres_dump_than_the_storage_snapshot() {
+    let mut source = Installation::new("ahead-of-snap");
+    source.setup();
+    source.start();
+    let repository = source.create_org_and_repo();
+    let repo_id: Uuid = repository["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    let recorded = commit(&work, "commit present in the snapshot");
+    assert!(push(&work, &source.url()).status.success());
+    wait_for_metadata_push(&source.database, repo_id, 0);
+    source.stop();
+
+    let secret = "disposable snapshot recovery key";
+    let key = key_file(&source.path, "copy.key", secret);
+    let original = source.path.join("at-snapshot.ghbackup");
+    let output = source.backup(&original, &key);
+    assert!(output.status.success(), "{}", both(&output));
+    let opened = open_archive(&original, secret);
+    let manifest = opened.manifest();
+    let position = &manifest.repositories[0];
+    assert_eq!(position.id, repo_id);
+
+    source.start();
+    let later = commit(&work, "commit after the snapshot");
+    assert!(push(&work, &source.url()).status.success());
+    let later_push = wait_for_metadata_push(&source.database, repo_id, position.journal_position);
+    source.stop();
+    let current_storage = repo_path(&source.storage(), repo_id);
+    let current_journal = githearth_git::journal::verify(&current_storage).unwrap();
+    assert!(current_journal > position.journal_position);
+
+    let destination = restore_destination("ahead-retry");
+    for (journal_applied, refusal) in [
+        (
+            current_journal,
+            format!("metadata is applied through {current_journal}"),
+        ),
+        (
+            position.journal_applied,
+            format!("metadata push at sequence {later_push}"),
+        ),
+    ] {
+        runtime().block_on(async {
+            let pool = sqlx::PgPool::connect(&source.database.url).await.unwrap();
+            let result = sqlx::query("UPDATE repositories SET journal_applied = $2 WHERE id = $1")
+                .bind(repo_id)
+                .bind(i64::try_from(journal_applied).unwrap())
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(result.rows_affected(), 1);
+            pool.close().await;
+        });
+        dump_fixture_database(&source.database, &opened.root.join("database.dump"));
+        let mut combined = manifest.clone();
+        record_part(&opened.root, &mut combined, "database.dump");
+        let incompatible = source.path.join("newer-dump.ghbackup");
+        opened.repack(&combined, &incompatible, secret);
+        let output = restore_into(
+            &destination,
+            &incompatible,
+            secret,
+            &source.installation_key(),
+        );
+        assert!(
+            !output.status.success(),
+            "restore accepted a later database dump"
+        );
+        let diagnostic = both(&output);
+        assert!(
+            diagnostic.contains(&refusal) && diagnostic.contains("past the manifest position"),
+            "{diagnostic}"
+        );
+        assert!(!destination.database.exists());
+        for path in [
+            "restored-config.toml",
+            "restored-storage",
+            "restored-ssh-host-key",
+        ] {
+            assert!(
+                !destination.path.join(path).exists(),
+                "partial restore published {path}"
+            );
+        }
+    }
+
+    let output = restore_into(&destination, &original, secret, &source.installation_key());
+    assert!(output.status.success(), "{}", both(&output));
+    let restored = repo_path(&destination.path.join("restored-storage"), repo_id);
+    assert!(cat_file(&restored, &recorded));
+    assert!(!cat_file(&restored, &later));
+    assert!(cat_file(&current_storage, &later));
+}
+
+fn wait_for_metadata_push(database: &Database, repository: Uuid, after: u64) -> i64 {
+    let after = i64::try_from(after).unwrap();
+    runtime().block_on(async {
+        let pool = sqlx::PgPool::connect(&database.url).await.unwrap();
+        let sequence = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let latest = sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT max(journal_sequence) FROM repository_pushes WHERE repository_id = $1",
+                )
+                .bind(repository)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if let Some(sequence) = latest.filter(|sequence| *sequence > after) {
+                    return sequence;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("push never reached PostgreSQL");
+        pool.close().await;
+        sequence
+    })
 }
