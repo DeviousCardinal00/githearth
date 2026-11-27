@@ -1758,3 +1758,59 @@ async fn anonymous_fetch_is_limited_per_address_with_retry_after() {
     cleanup(&storage_root);
     pool.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn authenticated_advertisement_and_receive_pack_share_the_git_budget() {
+    let (_app, pool, storage_root, _owner, username, org, repo, repo_id, head) =
+        setup_with_repo_on_disk().await;
+    let config = Config {
+        database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap(),
+        storage_root: storage_root.clone(),
+        git_requests_per_account: 1,
+        git_requests_per_organization: 10,
+        ..Config::default()
+    };
+    let app = router(AppState::new(pool.clone(), config).await.unwrap());
+    let auth = basic_auth(&username, "testpass");
+    let prefix = format!("/{org}/{repo}.git");
+    let (status, headers, _) = raw_request(
+        &app,
+        "GET",
+        &format!("{prefix}/info/refs?service=git-receive-pack"),
+        &[("authorization", &auth)],
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["content-type"],
+        "application/x-git-receive-pack-advertisement"
+    );
+    let (status, headers, _) = raw_request(
+        &app,
+        "POST",
+        &format!("{prefix}/git-receive-pack"),
+        &[
+            ("authorization", &auth),
+            ("content-type", "application/x-git-receive-pack-request"),
+        ],
+        b"0000".to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(headers["retry-after"], "60");
+    let path = state_repo_path(&storage_root, repo_id);
+    assert_eq!(
+        git_output(git_cmd(&[
+            "--git-dir",
+            path.to_str().unwrap(),
+            "rev-parse",
+            "refs/heads/main"
+        ]))
+        .await,
+        head
+    );
+    cleanup(&storage_root);
+    pool.close().await;
+}
