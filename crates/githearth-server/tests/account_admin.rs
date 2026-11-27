@@ -2850,6 +2850,47 @@ async fn the_administration_page_lists_creates_disables_and_enables_accounts() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browser_role_changes_update_which_accounts_can_open_the_admin_page() {
+    let f = Fixture::new().await;
+    let m = members(&f).await;
+    let admin = format!("githearth_session={}", m.admin_token);
+    let member = format!("githearth_session={}", m.member_token);
+    let accounts = |cookie: &str| {
+        Request::get("/admin/accounts")
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        send(&f.app, accounts(&member)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, _, page) = send(&f.app, accounts(&admin)).await;
+    let csrf = csrf_from(&page);
+    let base = format!("/admin/accounts/{}", m.member_id);
+    assert!(page.contains(&format!("{base}/promote")));
+    let form = [("csrf_token", csrf.as_str())];
+    let (status, headers, _) =
+        post_form(&f.app, &format!("{base}/promote"), Some(&admin), &form).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers[header::LOCATION], "/admin/accounts?notice=promoted");
+    assert_eq!(send(&f.app, accounts(&member)).await.0, StatusCode::OK);
+    let (_, _, page) = send(&f.app, accounts(&admin)).await;
+    assert!(page.contains(&format!("{base}/demote")));
+    let (status, headers, _) =
+        post_form(&f.app, &format!("{base}/demote"), Some(&admin), &form).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers[header::LOCATION], "/admin/accounts?notice=demoted");
+    assert_eq!(
+        send(&f.app, accounts(&member)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(send(&f.app, accounts(&admin)).await.0, StatusCode::OK);
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn the_administration_page_reports_each_action_and_repeats_nothing() {
     let f = Fixture::new().await;
     let m = members(&f).await;

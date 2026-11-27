@@ -1314,6 +1314,101 @@ async fn the_accept_page_refuses_a_wrong_account_with_the_same_words() {
     finish(f).await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browser_invitee_can_accept_once_after_reviewing_the_offer() {
+    let f = fixture().await;
+    let invitee = user(&f.pool, "invitee").await;
+    let (_, token) = invite(&f, &invitee.email, true).await;
+    let path = format!("/invitations/{token}");
+    let cookie = invitee.cookie();
+    let (status, page) = get_page(&f.app, &path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Accept an invitation"));
+    assert!(page.contains(&f.org_slug));
+    let form = [
+        ("csrf_token", hidden(&page, "csrf_token")),
+        ("idempotency_key", hidden(&page, "idempotency_key")),
+    ];
+    assert_eq!(
+        post_form(&f.app, &path, &cookie, &[]).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_form(&f.app, &path, &cookie, &form).await.0,
+        StatusCode::SEE_OTHER
+    );
+    let (status, refused) = post_form(&f.app, &path, &cookie, &form).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(refused.contains("Invitation not available"));
+    assert!(!refused.contains(&f.org_slug));
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.invitation_accepted").await,
+        1
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browser_owner_can_correct_an_invalid_invitation_and_revoke_the_right_offer() {
+    let f = fixture().await;
+    let cookie = f.owner.cookie();
+    let list = format!("/organizations/{}/invitations", f.org_slug);
+    let (_, page) = get_page(&f.app, &list, Some(&cookie)).await;
+    let csrf = hidden(&page, "csrf_token");
+    let invitee = user(&f.pool, "invitee").await;
+    let create = |days: &str| {
+        [
+            ("csrf_token", csrf.clone()),
+            ("idempotency_key", uuid_hex()),
+            ("email", invitee.email.clone()),
+            ("role", "member".to_owned()),
+            ("days", days.to_owned()),
+        ]
+    };
+    let (status, page) = post_form(&f.app, &list, &cookie, &create("31")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("role=\"alert\""));
+    assert!(!page.contains("Invitation created"));
+    let (status, page) = post_form(&f.app, &list, &cookie, &create("3")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Invitation created"));
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM invitations WHERE organization_id=$1")
+        .bind(f.org_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let revoke = format!("{list}/{id}/revoke");
+    let form = [
+        ("csrf_token", csrf.clone()),
+        ("idempotency_key", uuid_hex()),
+    ];
+    assert_eq!(
+        post_form(&f.app, &revoke, &cookie, &[("csrf_token", csrf)])
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    for (id, expected) in [
+        ("invalid".to_owned(), StatusCode::BAD_REQUEST),
+        (Uuid::new_v4().to_string(), StatusCode::NOT_FOUND),
+    ] {
+        let path = format!("{list}/{id}/revoke");
+        assert_eq!(post_form(&f.app, &path, &cookie, &form).await.0, expected);
+    }
+    let (_, pending) = get_page(&f.app, &list, Some(&cookie)).await;
+    assert!(pending.contains(&revoke));
+    assert_eq!(
+        post_form(&f.app, &revoke, &cookie, &form).await.0,
+        StatusCode::SEE_OTHER
+    );
+    let (_, revoked) = get_page(&f.app, &list, Some(&cookie)).await;
+    assert!(revoked.contains("revoked"));
+    assert!(!revoked.contains(&revoke));
+    finish(f).await;
+}
+
 /// Every public-schema text or JSON column that contains `needle`, as
 /// `table.column`. Used to prove the token is not persisted anywhere, including
 /// the idempotency store's `operations.response_body`.
