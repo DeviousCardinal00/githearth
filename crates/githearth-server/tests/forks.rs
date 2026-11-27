@@ -1857,6 +1857,63 @@ async fn insert_abandoned_fork_claim(
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_fork_recovers_with_the_same_id_after_parent_storage_returns() {
+    let f = build_fixture().await;
+    let name = tag("retry-fork");
+    let key = tag("fork-request");
+    let path = fork_href(&f.parent_org_slug, &f.parent_repo_name);
+    let body = json!({"organization": f.contrib_org_slug, "name": name});
+    let submit = || {
+        request_with_idempotency(
+            &f.app,
+            "POST",
+            &path,
+            Some(&f.contributor_token),
+            Some(&key),
+            body.clone(),
+        )
+    };
+    let parent_tip = main_tip(&f).await;
+    let offline = f.parent_repo_path.with_extension("offline");
+    std::fs::rename(&f.parent_repo_path, &offline).unwrap();
+    let (status, failed) = submit().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    assert_eq!(failed["error"], "repository storage unavailable");
+    let (id, state, operation): (Uuid, String, Uuid) = sqlx::query_as(
+        "SELECT id,status,operation_id FROM repositories WHERE name=$1 AND parent_repository_id=$2",
+    )
+    .bind(&name)
+    .bind(f.parent_repo_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "creating");
+    assert!(!state_repo_path(&f.storage_root, id).exists());
+
+    std::fs::rename(offline, &f.parent_repo_path).unwrap();
+    let expired = sqlx::query("UPDATE operations SET created_at=now()-interval '2 minutes' WHERE operation_id=$1 AND status='running'")
+        .bind(operation).execute(&f.pool).await.unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+    let (status, completed) = submit().await;
+    assert_eq!(status, StatusCode::CREATED, "{completed}");
+    assert_eq!(completed["id"], json!(id));
+    let copy = state_repo_path(&f.storage_root, id);
+    let actual = git_output(git_cmd(&[
+        "--git-dir",
+        copy.to_str().unwrap(),
+        "rev-parse",
+        "refs/heads/main",
+    ]))
+    .await;
+    assert_eq!(actual, parent_tip);
+    let (status, replay) = submit().await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(replay, completed);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn resumed_fork_create_refuses_to_resurrect_a_deleted_fork() {
     let f = build_fixture().await;
 
