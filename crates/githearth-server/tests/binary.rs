@@ -459,6 +459,58 @@ fn backup_restore_and_export_import_require_an_explicit_destination_database() {
 }
 
 #[test]
+fn backup_applies_environment_overrides_without_exposing_its_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = directory.path().join("storage");
+    let default_output = directory.path().join("configuration-default-output");
+    let blocked = directory.path().join("occupied");
+    let override_output = blocked.join("backup-output");
+    let config = directory.path().join("config.toml");
+    let private_key = directory.path().join("operator-key");
+    let secret = b"fixture passphrase not for command output\n";
+    fs::create_dir(&storage).unwrap();
+    fs::write(&private_key, secret).unwrap();
+    fs::set_permissions(&private_key, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&blocked, b"existing unrelated file").unwrap();
+    fs::write(
+        &config,
+        format!(
+            "database_url = \"postgres://unused@127.0.0.1:1/unused\"\nstorage_root = {storage:?}\nbackup_directory = {default_output:?}\nbackup_snapshot_mode = \"auto\"\n"
+        ),
+    )
+    .unwrap();
+
+    let public_key_path = storage.join("unsafe-key-location");
+    for (snapshot_mode, key_path, expected) in [
+        (
+            "invalid",
+            &private_key,
+            "backup_snapshot_mode must be \"auto\" or \"fence\"",
+        ),
+        ("fence", &public_key_path, "the backup key"),
+        ("fence", &private_key, "cannot create the backup directory"),
+    ] {
+        let mut command = server();
+        command
+            .arg("--config")
+            .arg(&config)
+            .env("GITHEARTH_BACKUP_DIRECTORY", &override_output)
+            .env("GITHEARTH_BACKUP_KEY_FILE", key_path)
+            .env("GITHEARTH_BACKUP_SNAPSHOT_MODE", snapshot_mode)
+            .arg("backup");
+        let output = run(command);
+        assert_eq!(output.status.code(), Some(1));
+        let error = stderr(&output);
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains(std::str::from_utf8(secret).unwrap().trim()));
+        assert!(stdout(&output).is_empty());
+        assert!(!default_output.exists());
+        assert!(!override_output.exists());
+        assert_eq!(fs::read(&blocked).unwrap(), b"existing unrelated file");
+    }
+}
+
+#[test]
 fn maintenance_reports_unavailable_control_state_without_changing_it() {
     let storage = StorageGuard::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1118,6 +1170,64 @@ fn serve_needs_a_key_to_encrypt_legacy_audit_material_before_becoming_ready() {
     assert!(
         log.contains("encrypted existing plaintext audit IP keys"),
         "{log}"
+    );
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn startup_reports_failed_background_registration_and_retries_after_repair() {
+    let schema = Schema::new();
+    let storage = StorageGuard::new();
+    let migrated = migrate(&schema);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+    schema.execute("ALTER TABLE pinned_commits RENAME TO unavailable_pinned_commits");
+    schema.execute("ALTER TABLE outbox_consumers RENAME TO unavailable_outbox_consumers");
+
+    let serve_once = || {
+        let port = free_port();
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_BIND", format!("127.0.0.1:{port}"))
+            .env(storage.env().0, storage.env().1)
+            .arg("serve");
+        let mut running = ChildGuard::new(command);
+        wait_for_health(&mut running, port, "/health/ready");
+        send_signal(running.pid(), "TERM");
+        assert!(
+            running
+                .wait_for_exit(Duration::from_secs(10))
+                .unwrap()
+                .success()
+        );
+        running.stdout()
+    };
+
+    let degraded = serve_once();
+    for (message, table) in [
+        (
+            "pull-request base pin backfill failed; will retry",
+            "pinned_commits",
+        ),
+        (
+            "outbox consumer registration failed; will retry",
+            "outbox_consumers",
+        ),
+    ] {
+        assert!(degraded.contains(message), "{degraded}");
+        assert!(degraded.contains(table), "{degraded}");
+    }
+
+    schema.execute("ALTER TABLE unavailable_pinned_commits RENAME TO pinned_commits");
+    schema.execute("ALTER TABLE unavailable_outbox_consumers RENAME TO outbox_consumers");
+    let repaired = serve_once();
+    assert!(
+        !repaired.contains("pull-request base pin backfill failed"),
+        "{repaired}"
+    );
+    assert!(
+        !repaired.contains("outbox consumer registration failed"),
+        "{repaired}"
     );
 }
 

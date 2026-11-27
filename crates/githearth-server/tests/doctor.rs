@@ -146,6 +146,41 @@ async fn doctor_with_fresh_database_reports_all_ok() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn doctor_reports_an_untraversable_storage_path_without_writing() {
+    let db = database::TestDb::new().await;
+    let directory = tempfile::tempdir().unwrap();
+    let blocker = directory.path().join("existing-file");
+    let storage = blocker.join("storage");
+    fs::write(&blocker, b"keep this file").unwrap();
+    let mut command = server();
+    command
+        .env("GITHEARTH_DATABASE_URL", &db.url)
+        .env("GITHEARTH_STORAGE_ROOT", &storage)
+        .arg("doctor");
+    let output = run(command);
+    assert_eq!(output.status.code(), Some(1));
+    let report = stdout(&output);
+    for component in ["", "repositories", "tmp", "trash", "orphans"] {
+        let path = if component.is_empty() {
+            storage.clone()
+        } else {
+            storage.join(component)
+        };
+        assert!(
+            report.contains(&format!(
+                "fail storage: {}: Not a directory",
+                path.display()
+            )),
+            "{report}"
+        );
+    }
+    assert!(report.contains("ok   database: connected"), "{report}");
+    assert_eq!(fs::read(&blocker).unwrap(), b"keep this file");
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn doctor_reports_specific_checks_when_database_tables_are_unavailable() {
     let db = database::TestDb::new().await;
     let root = tempfile::tempdir().unwrap();
@@ -336,6 +371,49 @@ async fn doctor_checks_smtp_modes_without_consuming_its_stdin_credential() {
         )),
         "{report}"
     );
+    let credentials = tempfile::tempdir().unwrap();
+    let unreadable = run_doctor(
+        "starttls",
+        "587",
+        Some(credentials.path().to_str().unwrap()),
+    );
+    assert_eq!(unreadable.status.code(), Some(1));
+    let report = stdout(&unreadable);
+    assert!(
+        report.contains(&format!(
+            "fail email: credential file {} is not readable",
+            credentials.path().display()
+        )),
+        "{report}"
+    );
+
+    let file_config = root.path().join("relay.toml");
+    fs::write(
+        &file_config,
+        "smtp_host = \"relay.invalid\"\nsmtp_from = \"ops@example.test\"\nsmtp_username = \"relay-operator\"\nsmtp_password_file = \"/unused\"\nemail_dns_check_enabled = false\n",
+    )
+    .unwrap();
+    let mut command = server();
+    command
+        .arg("--config")
+        .arg(file_config)
+        .env("GITHEARTH_DATABASE_URL", &db.url)
+        .env("GITHEARTH_STORAGE_ROOT", root.path())
+        .env("GITHEARTH_SMTP_USERNAME", "")
+        .env("GITHEARTH_SMTP_PASSWORD_FILE", "")
+        .arg("doctor");
+    let unconfigured_auth = run(command);
+    assert!(
+        unconfigured_auth.status.success(),
+        "{}",
+        stderr(&unconfigured_auth)
+    );
+    let report = stdout(&unconfigured_auth);
+    assert!(
+        report.contains("no credential configured (unauthenticated relay)"),
+        "{report}"
+    );
+    assert!(!report.contains("relay-operator"), "{report}");
 
     let invalid = run_doctor("unknown", "587", None);
     assert_eq!(invalid.status.code(), Some(1));
