@@ -811,8 +811,8 @@ fn the_doctor_count_is_fourteen_clean_and_fifteen_with_a_base_backfill_warning()
     );
 
     // The state an upgrade leaves behind: a closed request whose target branch
-    // was deleted before its base was pinned. The repository has a completed
-    // housekeeping run, so the base backfill is the only warning.
+    // was deleted before its base was pinned. The completed housekeeping run
+    // keeps unrelated repository maintenance out of the report.
     let url = database.url.clone();
     runtime().block_on(async move {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
@@ -880,8 +880,13 @@ fn the_doctor_count_is_fourteen_clean_and_fifteen_with_a_base_backfill_warning()
     ]);
     let doctor = run(command);
     let text = both(&doctor);
+    assert!(doctor.status.success(), "{text}");
+    let disk_warnings = usize::from(text.lines().any(|line| line.starts_with("warn disk:")));
     assert!(
-        text.contains("15 checks, 0 failed, 1 warnings"),
+        text.contains(&format!(
+            "15 checks, 0 failed, {} warnings",
+            1 + disk_warnings
+        )),
         "the base-backfill warning is the fifteenth check: {text}"
     );
     assert!(text.contains("warn base backfill:"), "{text}");

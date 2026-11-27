@@ -2214,32 +2214,24 @@ async fn the_plan_throttle_defaults_are_the_running_configuration() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn the_fifth_failure_starts_the_exponential_delay() {
+    let delay_ms = 1_500;
+    let delay = Duration::from_millis(delay_ms);
     let f = Fixture::with_config(|c| {
         c.login_throttle_max_per_username = 10;
         c.login_throttle_max_per_client = 1000;
-        c.login_throttle_delay_base_ms = 500;
-        c.login_throttle_delay_max_ms = 2_000;
+        c.login_throttle_delay_base_ms = delay_ms;
+        c.login_throttle_delay_max_ms = delay_ms * 4;
     })
     .await;
     let m = members(&f).await;
 
-    // The first four failures are not delayed; their fastest time is the
-    // baseline. (Asserting against the fastest, not one sample, keeps a busy
-    // test machine from masquerading as a delay.)
-    let mut baseline = Duration::MAX;
-    for _ in 0..4 {
-        let started = Instant::now();
+    // The next attempt reads all five previous failures and charges the delay.
+    for _ in 0..5 {
         assert_eq!(
             login(&f.app, &m.member_username, "wrong password").await.0,
             StatusCode::UNAUTHORIZED
         );
-        baseline = baseline.min(started.elapsed());
     }
-    // The fifth failure is recorded without a wait.
-    assert_eq!(
-        login(&f.app, &m.member_username, "wrong password").await.0,
-        StatusCode::UNAUTHORIZED
-    );
 
     let started = Instant::now();
     assert_eq!(
@@ -2255,14 +2247,15 @@ async fn the_fifth_failure_starts_the_exponential_delay() {
     );
     let seventh = started.elapsed();
 
+    // Password verification is also part of each request. Scheduling can
+    // lengthen either request, so compare each one to its throttle budget.
     assert!(
-        sixth >= Duration::from_millis(450) && sixth > baseline,
-        "the sixth attempt waits after the fifth failure: fastest baseline \
-         {baseline:?}, sixth {sixth:?}"
+        sixth >= delay,
+        "the sixth attempt must wait {delay:?}: {sixth:?}"
     );
     assert!(
-        seventh >= sixth + Duration::from_millis(350),
-        "the delay doubles per failure: sixth {sixth:?}, seventh {seventh:?}"
+        seventh >= delay * 2,
+        "the seventh attempt must wait twice {delay:?}: {seventh:?}"
     );
     f.finish().await;
 }
