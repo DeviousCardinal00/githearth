@@ -1163,6 +1163,64 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
 }
 
 #[test]
+fn restore_can_recreate_the_filesystem_paths_recorded_in_the_archive() {
+    let mut source = Installation::new("recorded-paths");
+    source.setup();
+    source.start();
+    let repository = source.create_org_and_repo();
+    let repo_id: Uuid = repository["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    let commit = commit_push(&work, "recreate archived filesystem paths", &source.url());
+    wait_push_count(&source, 1);
+    source.stop();
+
+    let archive = source.path.join("recorded-paths.ghbackup");
+    let key = key_file(
+        &source.path,
+        "recorded-paths.key",
+        "recorded paths test key",
+    );
+    let output = source.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+    let former_storage = source.path.join("former-storage");
+    let former_key = source.path.join("former-host-key");
+    fs::rename(source.storage(), &former_storage).unwrap();
+    fs::rename(source.host_key(), &former_key).unwrap();
+
+    let mut destination = Installation::reserve("record-paths-dest");
+    destination.database.created = true;
+    let restored_config = destination.path.join("restored.toml");
+    let mut restore = server();
+    restore.env("GITHEARTH_DATABASE_URL", &destination.database.url);
+    restore
+        .arg("--config")
+        .arg(&restored_config)
+        .args(["restore", "--archive"])
+        .arg(archive)
+        .arg("--key-file")
+        .arg(key);
+    let output = run(restore);
+    assert!(output.status.success(), "{}", both(&output));
+
+    let config: githearth_server::config::Config =
+        toml::from_str(&fs::read_to_string(restored_config).unwrap()).unwrap();
+    assert_eq!(config.storage_root, source.storage());
+    assert_eq!(config.ssh_host_key_path, source.host_key());
+    assert!(
+        config.database_url == destination.database.url,
+        "the restored configuration must name the new database"
+    );
+    assert!(destination.database.exists());
+    assert_eq!(
+        fs::read(source.host_key()).unwrap(),
+        fs::read(former_key).unwrap()
+    );
+    assert!(cat_file(&repo_path(&source.storage(), repo_id), &commit));
+    assert!(cat_file(&repo_path(&former_storage, repo_id), &commit));
+}
+
+#[test]
 fn restore_rolls_back_published_state_when_the_host_key_cannot_be_written() {
     let mut source = Installation::new("late-restore");
     source.setup();
@@ -1387,7 +1445,7 @@ fn backup_refuses_a_database_and_repository_tree_that_disagree() {
     fs::write(journal, original).unwrap();
 
     let unknown = Uuid::new_v4();
-    storage
+    let unknown_repository = storage
         .create(unknown, Uuid::new_v4(), ObjectFormat::Sha1)
         .unwrap();
     let output = source.backup(&archive, &key);
@@ -1400,6 +1458,27 @@ fn backup_refuses_a_database_and_repository_tree_that_disagree() {
         both(&output)
     );
     assert!(!archive.exists());
+
+    fs::remove_dir_all(unknown_repository).unwrap();
+    let unknown_layout = source.storage().join("repositories/legacy-layout");
+    fs::create_dir(&unknown_layout).unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(!output.status.success());
+    let diagnostic = both(&output);
+    assert!(
+        diagnostic.contains("storage snapshot fails verification"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("legacy-layout"), "{diagnostic}");
+    assert!(unknown_layout.is_dir());
+    assert!(!archive.exists());
+    assert!(fs::read_dir(&source.path).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".githearth-backup")
+    }));
 }
 
 #[test]
@@ -1522,6 +1601,13 @@ fn objects_survive_restart_and_backup_restore_and_corruption_is_refused() {
         .join("ci/artifacts/orphan.bin.json");
     fs::remove_file(&orphan_meta).unwrap();
 
+    let pending = ObjectKey::parse("ci/artifacts/pending.bin").unwrap();
+    let source_store = FsObjectStore::open(&object_root).unwrap();
+    let upload = source_store.create_multipart(tenant, &pending).unwrap();
+    source_store
+        .upload_part(tenant, &pending, &upload, 1, b"pending part")
+        .unwrap();
+
     let key = key_file(&installation.path, "objects.key", "objects-passphrase");
     let archive = installation.path.join("objects.ghbackup");
     let output = installation.backup(&archive, &key);
@@ -1576,6 +1662,18 @@ fn objects_survive_restart_and_backup_restore_and_corruption_is_refused() {
     // The orphan's bytes travelled in the archive but it is not part of the
     // manifest or the inventory; verification reports it without failing.
     assert_eq!(restored.inventory().unwrap().len(), 2);
+    assert_eq!(
+        source_store
+            .list_parts(tenant, &pending, &upload)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(restored.usage(tenant).unwrap().uploads, 0);
+    assert!(matches!(
+        restored.list_parts(tenant, &pending, &upload),
+        Err(ObjectStoreError::InvalidUpload(_))
+    ));
     let problems = restored.verify_all().unwrap();
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_eq!(
@@ -1842,6 +1940,33 @@ fn manifest_checksums_catch_a_flipped_byte_in_every_part_and_never_hold_the_key(
             "the restored part should verify again"
         );
     }
+
+    let storage = root.join("storage.tar");
+    let saved = root.join("storage.saved");
+    fs::rename(&storage, &saved).unwrap();
+    let error = githearth_server::backup::verify_parts(&root, &manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("manifest part storage.tar is missing"),
+        "{error}"
+    );
+
+    let bytes = fs::read(&saved).unwrap();
+    let truncated = bytes.len() - 1;
+    fs::write(&storage, &bytes[..truncated]).unwrap();
+    let error = githearth_server::backup::verify_parts(&root, &manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "storage.tar is {truncated} bytes, expected {}",
+            bytes.len()
+        )),
+        "{error}"
+    );
+    fs::rename(saved, storage).unwrap();
+    githearth_server::backup::verify_parts(&root, &manifest).unwrap();
 
     // Every configured part is covered: database, storage, configuration and
     // (because SSH is enabled) the host key.
