@@ -6,6 +6,9 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+#[path = "support/database.rs"]
+mod database;
+
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn nonce() -> usize {
@@ -97,46 +100,25 @@ fn doctor_with_missing_storage_root_warns_but_fails_from_unreachable_db() {
     let _ = fs::remove_file(&path);
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-fn doctor_with_fresh_database_reports_all_ok() {
-    let base =
-        std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-
+async fn doctor_with_fresh_database_reports_all_ok() {
+    let db = database::TestDb::new().await;
     let root = self_storage_root();
     fs::create_dir_all(&root).unwrap();
     let config_path = temp_file("doctor-fresh.toml");
     let config_content = format!(
-        "database_url = \"{base}\"\nstorage_root = \"{}\"\ndatabase_timeout_seconds = 5\n",
+        "database_url = \"{}\"\nstorage_root = \"{}\"\ndatabase_timeout_seconds = 5\n",
+        db.url,
         root.to_str().unwrap()
     );
     std::fs::write(&config_path, config_content).unwrap();
 
-    // The shared test database may still hold secrets from an earlier test run.
-    // Clear them before migrate: a migration with no installation key refuses
-    // to run while encrypted secrets exist (which is what `serve` should do),
-    // and this test is about a clean doctor, not about another suite's key.
-    let _ = Command::new("psql")
-        .arg(&base)
-        .args(["-v", "ON_ERROR_STOP=1", "-c"])
-        .arg(
-            "DO $$ BEGIN                IF to_regclass('secret_data_keys') IS NOT NULL THEN                  TRUNCATE audit_ip_keys, stored_secrets, secret_data_keys CASCADE;                END IF;              END $$",
-        )
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
-    // Migrate first: the shared test database's state depends on test order.
-    let mut command = server();
-    command.args(["--config", config_path.to_str().unwrap(), "migrate"]);
-    command.env_remove("GITHEARTH_DATABASE_URL");
-    command.env_remove("GITHEARTH_STORAGE_ROOT");
-    let output = run(command);
-    assert!(output.status.success(), "migrate: {}", stderr(&output));
     let mut command = server();
     command.args(["--config", config_path.to_str().unwrap(), "doctor"]);
     command.env_remove("GITHEARTH_DATABASE_URL");
     command.env_remove("GITHEARTH_STORAGE_ROOT");
+    command.env("GITHEARTH_TRUSTED_PROXIES", " 127.0.0.1/32, , ::1 ");
     let output = run(command);
     let out = stdout(&output);
     assert!(
@@ -148,14 +130,66 @@ fn doctor_with_fresh_database_reports_all_ok() {
     assert!(out.contains("ok   storage:"), "{out}");
     assert!(out.contains("ok   database:"), "{out}");
     assert!(out.contains("ok   schema:"), "{out}");
-    // Other tests may leave stuck repositories in the shared database: ok or warn.
     assert!(
-        out.contains(" lifecycle:") && !out.contains("fail lifecycle"),
+        out.contains("ok   limits: per-address budgets trust 2 proxy address(es)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("ok   lifecycle: no stuck repositories"),
         "{out}"
     );
     assert!(out.contains("0 failed"), "{out}");
     let _ = fs::remove_file(&config_path);
     let _ = fs::remove_dir_all(&root);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn doctor_reports_specific_checks_when_database_tables_are_unavailable() {
+    let db = database::TestDb::new().await;
+    let root = tempfile::tempdir().unwrap();
+    sqlx::raw_sql(
+        "ALTER TABLE jobs RENAME TO unavailable_jobs;
+         ALTER TABLE outbox_deliveries RENAME TO unavailable_deliveries;
+         ALTER TABLE repository_housekeeping RENAME TO unavailable_housekeeping;
+         ALTER TABLE repositories RENAME TO unavailable_repositories;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let mut command = server();
+    command
+        .env("GITHEARTH_DATABASE_URL", &db.url)
+        .env("GITHEARTH_STORAGE_ROOT", root.path())
+        .arg("doctor");
+    let output = run(command);
+    assert_eq!(output.status.code(), Some(1));
+    let report = stdout(&output);
+    assert!(report.contains("ok   database: connected"), "{report}");
+    for diagnostic in [
+        "fail lifecycle: cannot query repositories",
+        "fail jobs: cannot query jobs",
+        "fail outbox: cannot query outbox deliveries",
+        "fail housekeeping: cannot query housekeeping results",
+    ] {
+        assert!(report.contains(diagnostic), "{report}");
+    }
+    assert_eq!(
+        stderr(&output),
+        "doctor reported failures; see output above\n"
+    );
+
+    let tables_unavailable: (bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('jobs') IS NULL, to_regclass('outbox_deliveries') IS NULL,
+                to_regclass('repository_housekeeping') IS NULL, to_regclass('repositories') IS NULL",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(tables_unavailable, (true, true, true, true));
+    db.drop_db().await;
 }
 
 #[test]

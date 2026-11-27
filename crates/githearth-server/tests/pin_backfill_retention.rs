@@ -17,9 +17,6 @@ async fn fresh_database(name: &str) -> String {
     let maintenance = sqlx::PgPool::connect(&format!("{origin}/postgres"))
         .await
         .unwrap();
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maintenance)
-        .await;
     sqlx::query(&format!("CREATE DATABASE {name}"))
         .execute(&maintenance)
         .await
@@ -60,7 +57,8 @@ fn oid(n: u8) -> String {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn upgraded_installation_keeps_backfilled_pins_for_the_documented_retention() {
-    let database = fresh_database("githearth_pin_backfill").await;
+    let name = format!("githearth_pin_backfill_{}", Uuid::new_v4().simple());
+    let database = fresh_database(&name).await;
     let pool = PgPool::connect(&database).await.unwrap();
 
     // 1. The installation before the pin migrations.
@@ -233,8 +231,30 @@ async fn upgraded_installation_keeps_backfilled_pins_for_the_documented_retentio
 
     // 4. The configured-retention pass extends a larger window and never
     // shortens the repaired one.
-    let changed = pins::extend_backfilled_pins(&pool, 120).await.unwrap();
-    assert_eq!(changed, 3, "the three repaired pins move to 120 days");
+    let storage = tempfile::tempdir().unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GITHEARTH_") {
+            command.env_remove(key);
+        }
+    }
+    let output = command
+        .env("GITHEARTH_DATABASE_URL", &database)
+        .env("GITHEARTH_STORAGE_ROOT", storage.path())
+        .env("GITHEARTH_HOUSEKEEPING_PIN_RETENTION_DAYS", "120")
+        .arg("migrate")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("extended 3 backfilled pin(s) to the configured retention")
+    );
     let at_120: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pinned_commits \
          WHERE reason = 'backfill' AND pull_request_id IS NOT NULL \
@@ -257,4 +277,13 @@ async fn upgraded_installation_keeps_backfilled_pins_for_the_documented_retentio
     assert_eq!(changed, 0, "a shorter configured window shortens nothing");
 
     pool.close().await;
+    let (origin, _) = database.rsplit_once('/').unwrap();
+    let maintenance = PgPool::connect(&format!("{origin}/postgres"))
+        .await
+        .unwrap();
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&maintenance)
+        .await
+        .unwrap();
+    maintenance.close().await;
 }

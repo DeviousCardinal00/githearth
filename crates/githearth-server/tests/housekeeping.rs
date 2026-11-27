@@ -20,7 +20,7 @@ use githearth_server::{
 use http_body_util::BodyExt;
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -2451,6 +2451,85 @@ async fn archived_inactive_and_disabled_repositories_are_skipped() {
     teardown(fx).await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn the_operator_command_reports_skipped_deferred_and_completed_housekeeping() {
+    let fx = setup("operator", |config| {
+        config.housekeeping_enabled = false;
+    })
+    .await;
+    let control_token = githearth_server::maintenance::control_token(&fx.config).unwrap();
+    let config_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(config_file.path(), toml::to_string(&fx.config).unwrap()).unwrap();
+
+    let config_path = config_file.path();
+    let run = |id: Uuid| async move {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GITHEARTH_") {
+                command.env_remove(name);
+            }
+        }
+        let output = command
+            .arg("--config")
+            .arg(config_path)
+            .args(["housekeeping", "--repository", &id.to_string()])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let missing = Uuid::new_v4();
+    let skipped = run(missing).await;
+    assert_eq!(
+        skipped,
+        format!("housekeeping skipped for {missing}: repository not found\n")
+    );
+
+    // A live receive-pack quarantine blocks pruning even for an explicit run.
+    let quarantine = fx.repo_path.join("objects/tmp_objdir-incoming-test01");
+    std::fs::create_dir(&quarantine).unwrap();
+    let reported = run(fx.repo_id).await;
+    assert!(
+        reported.contains(&format!(
+            "housekeeping deferred for {}: a push quarantine is present",
+            fx.repo_id
+        )),
+        "{reported}"
+    );
+    assert!(quarantine.is_dir());
+    let recorded: String = sqlx::query_scalar(
+        "SELECT last_outcome FROM repository_housekeeping WHERE repository_id = $1",
+    )
+    .bind(fx.repo_id)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, "deferred");
+
+    std::fs::remove_dir(&quarantine).unwrap();
+    let completed = run(fx.repo_id).await;
+    assert!(
+        completed.contains(&format!("housekeeping completed for {}:", fx.repo_id)),
+        "{completed}"
+    );
+    assert!(completed.contains("scan/deletion complete"), "{completed}");
+    assert!(fx.has_object(&fx.base_commit));
+    assert!(
+        githearth_server::maintenance::control_token(&fx.config).unwrap() == control_token,
+        "a one-off command changed the running server's maintenance token"
+    );
+    fx.fsck();
+    teardown(fx).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn the_durable_job_runs_once_per_repository_and_records_its_result() {
@@ -2474,11 +2553,46 @@ async fn the_durable_job_runs_once_per_repository_and_records_its_result() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].1, housekeeping::JOB_KIND);
 
-    // The real runner claims it and the handler maintains the repository.
+    // A fenced runner relinquishes the claim without spending an attempt.
+    fx.state.maintenance.start();
     let shutdown = tokio_util::sync::CancellationToken::new();
     let mut registry = githearth_server::jobs::Registry::new();
     housekeeping::register(&mut registry, &fx.config);
     let runner = githearth_server::jobs::spawn(fx.state.clone(), registry, shutdown.clone());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let deferred: bool = sqlx::query_scalar(
+                "SELECT state = 'pending' AND attempt = 0
+                    AND last_error IS NOT DISTINCT FROM 'maintenance fence is up'
+                 FROM jobs WHERE id = $1",
+            )
+            .bind(jobs[0].0)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+            if deferred {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the fenced housekeeping claim was not deferred");
+    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM repository_housekeeping")
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        records, 0,
+        "a deferred job did not touch repository storage"
+    );
+
+    fx.state.maintenance.stop();
+    sqlx::query("UPDATE jobs SET not_before = now() WHERE id = $1")
+        .bind(jobs[0].0)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
     wait_for_job_state(&fx.pool, jobs[0].0, "done").await;
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), runner).await;

@@ -18,6 +18,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "support/shutdown.rs"]
+mod shutdown;
+
 /// The test database; never printed, because it carries the server's password.
 fn base_url() -> String {
     std::env::var("GITHEARTH_TEST_DATABASE_URL").expect(
@@ -674,9 +677,7 @@ fn clean_host_reaches_a_doctor_clean_running_installation() {
         .parse()
         .unwrap();
     let banner = ssh_banner(ssh_address);
-    let running = child.try_wait().unwrap().is_none();
-    let _ = child.kill();
-    let _ = child.wait();
+    let stopped = shutdown::terminate(&mut child).unwrap();
     assert!(ready, "GET /health/ready never returned 200 on {port}");
     assert!(
         banner
@@ -685,10 +686,7 @@ fn clean_host_reaches_a_doctor_clean_running_installation() {
         "the SSH listener never sent a banner on {}: {banner:?}",
         installation.ssh_port
     );
-    assert!(
-        running,
-        "the serve child exited after both listeners accepted"
-    );
+    assert!(stopped.success(), "serve shut down with {stopped}");
 }
 
 #[test]
@@ -779,9 +777,7 @@ fn relative_paths_are_recorded_absolute_and_work_from_another_directory() {
         .parse()
         .unwrap();
     let banner = ssh_banner(ssh_address);
-    let running = child.try_wait().unwrap().is_none();
-    let _ = child.kill();
-    let _ = child.wait();
+    let stopped = shutdown::terminate(&mut child).unwrap();
     assert!(
         ready,
         "GET /health/ready never returned 200 on {}",
@@ -794,10 +790,7 @@ fn relative_paths_are_recorded_absolute_and_work_from_another_directory() {
         "the SSH listener never sent a banner on {}: {banner:?}",
         installation.ssh_port
     );
-    assert!(
-        running,
-        "the serve child exited after both listeners accepted"
-    );
+    assert!(stopped.success(), "serve shut down with {stopped}");
     assert_eq!(admin_count(&database), 1);
 }
 
@@ -1514,6 +1507,82 @@ fn an_empty_stdin_without_the_environment_reports_what_is_missing() {
         stderr(&output)
     );
     assert!(!installation.config().exists());
+}
+
+#[test]
+fn malformed_or_oversized_stdin_url_is_rejected_before_setup_writes() {
+    let installation = Installation::new();
+    let _one = exclusive();
+    for (input, expected) in [
+        (
+            &[0xff, 0xfe, b'\n'][..],
+            "cannot read the database URL from stdin",
+        ),
+        (&[b'x'; 1024][..], "database URL input exceeds limit"),
+    ] {
+        let mut command = setup(&installation, "");
+        command.env_remove("GITHEARTH_DATABASE_URL");
+        let output = run_with_stdin(command, input);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains(expected), "{}", stderr(&output));
+        assert!(!installation.config().exists());
+        assert!(!installation.storage().exists());
+        assert!(!installation.host_key().exists());
+    }
+}
+
+fn terminal_stdin(input: &[u8]) -> (fs::File, Stdio) {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let device = ptsname(&master, Vec::new()).unwrap();
+    let mut master = fs::File::from(master);
+    let terminal = fs::File::open(OsStr::from_bytes(device.as_bytes())).unwrap();
+    master.write_all(input).unwrap();
+    (master, Stdio::from(terminal))
+}
+
+#[test]
+fn setup_refuses_to_read_a_database_url_from_a_terminal() {
+    // If the guard regresses, setup can reject the piped line immediately.
+    let (_master, terminal) = terminal_stdin(b"invalid-url\n");
+    let installation = Installation::new();
+    let mut command = setup(&installation, "");
+    command.env_remove("GITHEARTH_DATABASE_URL").stdin(terminal);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("stdin is a terminal"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!installation.config().exists());
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn setup_refuses_to_read_an_administrator_password_from_a_terminal() {
+    let installation = Installation::new();
+    let database = Database::new();
+    let _one = exclusive();
+    // A short password and EOF let a missing terminal guard fail promptly.
+    let (_master, terminal) = terminal_stdin(b"short\n\x04");
+    let mut command = setup(&installation, &database.url);
+    let output = command.stdin(terminal).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let message = stderr(&output);
+    assert!(
+        message.contains("stdin is a terminal, and an interactive password would be echoed"),
+        "{message}"
+    );
+    assert_eq!(admin_count(&database), 0);
+
+    let output = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
+    assert!(output.status.success(), "{}", both(&output));
+    assert_eq!(admin_count(&database), 1);
 }
 
 #[test]

@@ -1,8 +1,10 @@
 //! Real process contract tests for the server binary; database cases opt in with --ignored.
+use githearth_server::{AppState, config::Config, maintenance};
 use std::{
     fs,
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
@@ -281,12 +283,14 @@ fn graceful_signal(signal: &str) {
     let mut command = server();
     command.env("GITHEARTH_DATABASE_URL", schema.url());
     command.env("GITHEARTH_BIND", format!("127.0.0.1:{port}"));
+    command.env("GITHEARTH_METRICS_ENABLED", "true");
     command.env(storage.env().0, storage.env().1);
     command.arg("serve");
     let mut server = ChildGuard::new(command);
 
     wait_for_health(&mut server, port, "/health/live");
     wait_for_health(&mut server, port, "/health/ready");
+    wait_for_health(&mut server, port, "/metrics");
     send_signal(server.pid(), signal);
     let status = server
         .wait_for_exit(Duration::from_secs(10))
@@ -294,6 +298,7 @@ fn graceful_signal(signal: &str) {
     let logs = server.stdout();
     assert!(status.success(), "server exited with {status}: {logs}");
     assert!(logs.contains("HTTP server listening"), "{logs}");
+    assert!(logs.contains("metrics endpoint enabled"), "{logs}");
     drop(storage);
 }
 
@@ -378,6 +383,140 @@ fn invalid_environment_value_is_rejected() {
     let output = run(command);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(stderr(&output), "invalid GITHEARTH_BIND\n");
+}
+
+#[test]
+fn secrets_keygen_creates_private_files_without_a_database_and_never_overwrites() {
+    let root = tempfile::tempdir().unwrap();
+    for (method, expected) in [
+        ("raw", "installation key written:"),
+        ("passphrase", "passphrase key descriptor written:"),
+    ] {
+        let path = root.path().join(method);
+        let keygen = || {
+            let mut command = server();
+            command.args(["secrets", "keygen", "--output"]).arg(&path);
+            if method == "passphrase" {
+                command.arg("--passphrase");
+            }
+            run(command)
+        };
+        let output = keygen();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(stdout(&output).starts_with(expected));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let contents = fs::read_to_string(&path).unwrap();
+        let key: toml::Table = toml::from_str(&contents).unwrap();
+        assert_eq!(key["method"].as_str(), Some(method));
+        assert_eq!(key.contains_key("key"), method == "raw");
+        assert_eq!(key.contains_key("salt"), method == "passphrase");
+
+        let output = keygen();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("cannot create"));
+        assert!(stdout(&output).is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
+    let schema = Schema::new();
+    let root = tempfile::tempdir().unwrap();
+    let retired = root.path().join("retired.toml");
+    let current = root.path().join("current.toml");
+    let storage = root.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    for key in [&retired, &current] {
+        githearth_server::secrets::generate_raw_key_file(key).unwrap();
+    }
+    let migrate_out = migrate(&schema);
+    assert!(migrate_out.status.success(), "{}", stderr(&migrate_out));
+    schema.execute(
+        "INSERT INTO audit_ip_keys (id, key) VALUES
+            (gen_random_uuid(), decode(repeat('01',32), 'hex')),
+            (gen_random_uuid(), decode(repeat('02',32), 'hex'))",
+    );
+    let command = |args: &[&str], key: &std::path::Path, previous: bool| {
+        let mut command = server();
+        command
+            .args(args)
+            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_INSTALLATION_KEY_FILE", key)
+            .env("GITHEARTH_STORAGE_ROOT", &storage);
+        if previous {
+            command.env("GITHEARTH_INSTALLATION_KEY_PREVIOUS_FILE", &retired);
+        }
+        run(command)
+    };
+
+    let legacy = command(&["secrets", "status"], &retired, false);
+    assert_eq!(legacy.status.code(), Some(1));
+    assert!(stdout(&legacy).contains("2 plaintext audit IP key(s) still need `migrate`"));
+    let legacy_doctor = command(&["doctor"], &retired, false);
+    assert_eq!(legacy_doctor.status.code(), Some(1));
+    assert!(
+        stdout(&legacy_doctor)
+            .contains("fail installation key: 2 plaintext audit IP key(s) remain")
+    );
+    let migrated = command(&["migrate"], &retired, false);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+    assert!(stdout(&migrated).contains("encrypted 2 existing plaintext audit IP key(s)"));
+    assert_eq!(
+        execute_scalar(
+            schema.url(),
+            "SELECT count(*) FROM audit_ip_keys WHERE key IS NOT NULL"
+        ),
+        "0"
+    );
+
+    let unknown = command(&["secrets", "status"], &current, false);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(stdout(&unknown).contains("is not configured; no key can unwrap it"));
+    let wrong_key = command(&["doctor"], &current, false);
+    assert_eq!(wrong_key.status.code(), Some(1));
+    assert!(
+        stdout(&wrong_key)
+            .contains("fail installation key: data keys wrapped by unconfigured key id(s)")
+    );
+    let prepared = command(&["secrets", "status"], &current, true);
+    assert_eq!(prepared.status.code(), Some(1));
+    assert!(stderr(&prepared).contains("rotation is not complete"));
+    let prepared_doctor = command(&["doctor"], &current, true);
+    assert!(
+        prepared_doctor.status.success(),
+        "{}",
+        stdout(&prepared_doctor)
+    );
+    assert!(stdout(&prepared_doctor).contains("rotation incomplete; keep the previous key"));
+
+    runtime().block_on(async {
+        let pool = sqlx::PgPool::connect(schema.url()).await.unwrap();
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM secret_data_keys ORDER BY id LIMIT 1 FOR UPDATE")
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+
+        let partial = command(&["secrets", "rotate", "--batch", "1"], &current, true);
+        assert_eq!(partial.status.code(), Some(1), "{}", stderr(&partial));
+        assert!(stdout(&partial).contains("re-wrapped 1 data key(s) under key id"));
+        assert!(stderr(&partial).contains("1 data key(s) still use a retired key"));
+        transaction.rollback().await.unwrap();
+        pool.close().await;
+    });
+
+    let rotated = command(&["secrets", "rotate"], &current, true);
+    assert!(rotated.status.success(), "{}", stderr(&rotated));
+    assert!(stdout(&rotated).ends_with("rotation complete\n"));
+    let status = command(&["secrets", "status"], &current, false);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert!(stdout(&status).contains("2 data key(s), 2 secret(s)"));
+    assert!(stdout(&status).ends_with("rotation complete\n"));
 }
 
 #[test]
@@ -487,6 +626,23 @@ fn reset_admin_prints_a_single_use_credential_and_takes_no_password() {
     let boot = bootstrap(&schema, "breakglass", b"correct horse battery staple");
     assert!(boot.status.success(), "{}", stderr(&boot));
 
+    for (name, expected) in [
+        ("Bad", "username must"),
+        ("missing-admin", "no account named"),
+    ] {
+        let mut command = server();
+        command.env("GITHEARTH_DATABASE_URL", schema.url());
+        command.args(["reset-admin", "--username", name]);
+        let rejected = run(command);
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(stdout(&rejected).is_empty());
+        assert!(
+            stderr(&rejected).contains(expected),
+            "{}",
+            stderr(&rejected)
+        );
+    }
+
     let run_reset = || {
         let mut command = server();
         command.env("GITHEARTH_DATABASE_URL", schema.url());
@@ -565,6 +721,151 @@ fn bootstrap_admin_reports_missing_schema() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn reset_admin_reports_missing_schema_without_a_credential() {
+    let schema = Schema::new();
+    let mut command = server();
+    command.env("GITHEARTH_DATABASE_URL", schema.url());
+    command.args(["reset-admin", "--username", "operator"]);
+    let output = run(command);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty());
+    assert_eq!(
+        stderr(&output),
+        "administrator reset failed; check schema and database\n"
+    );
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn maintenance_cli_waits_for_admitted_writes_and_reports_timeout() {
+    use maintenance::Phase;
+
+    let schema = Schema::new();
+    let storage = StorageGuard::new();
+    let migrated = migrate(&schema);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+
+    runtime().block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            bind: listener.local_addr().unwrap(),
+            database_url: schema.url().to_owned(),
+            storage_root: storage.path.clone(),
+            ..Config::default()
+        };
+        let pool = githearth_server::connect(&config).await.unwrap();
+        let state = AppState::new(pool, config.clone()).await.unwrap();
+        let fence = state.maintenance.clone();
+        let app = githearth_server::router(state);
+        let token = maintenance::control_token(&config).unwrap();
+        for (method, path) in [
+            ("GET", maintenance::STATUS_PATH),
+            ("POST", maintenance::START_PATH),
+            ("POST", maintenance::STOP_PATH),
+        ] {
+            use axum::{body::Body, extract::ConnectInfo, http::Request};
+            use tower::ServiceExt;
+
+            for (source, authorization, expected) in [
+                ("192.0.2.1:43210", Some(token.as_str()), 404),
+                ("127.0.0.1:43210", None, 401),
+                ("127.0.0.1:43210", Some("incorrect-token"), 401),
+            ] {
+                let source: SocketAddr = source.parse().unwrap();
+                let mut request = Request::builder().method(method).uri(path);
+                if let Some(token) = authorization {
+                    request = request.header("authorization", format!("Bearer {token}"));
+                }
+                let response = app
+                    .clone()
+                    .oneshot(
+                        request
+                            .extension(ConnectInfo(source))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status().as_u16(),
+                    expected,
+                    "{method} {path} from {source}"
+                );
+                assert_eq!(fence.phase(), Phase::Active);
+            }
+        }
+        let serving = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let maintenance_command = |action, timeout: u64| {
+            let mut command = tokio::process::Command::from(server());
+            command
+                .env("GITHEARTH_DATABASE_URL", schema.url())
+                .env("GITHEARTH_BIND", config.bind.to_string())
+                .env(
+                    "GITHEARTH_MAINTENANCE_DRAIN_TIMEOUT_SECONDS",
+                    timeout.to_string(),
+                )
+                .env(storage.env().0, storage.env().1)
+                .args(["maintenance", action])
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+            command
+        };
+
+        let out = maintenance_command("status", 5).output().await.unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out), "maintenance: Active (in_flight 0)\n");
+
+        let permit = fence.admit_write().unwrap();
+        let mut start = maintenance_command("start", 5);
+        let start = tokio::spawn(async move { start.output().await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fence.phase() != Phase::Draining {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("maintenance start did not fence the running server");
+        assert!(fence.admit_write().is_none(), "new writes must be refused");
+        assert!(
+            !start.is_finished(),
+            "start must wait for the admitted write"
+        );
+        drop(permit);
+        let out = start.await.unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).contains("draining (1 write(s) in flight)"));
+        assert!(stdout(&out).ends_with("maintenance: Drained (in_flight 0); backup may proceed\n"));
+
+        let out = maintenance_command("stop", 5).output().await.unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            stdout(&out),
+            "maintenance: Active; writes are accepted again\n"
+        );
+        let permit = fence.admit_write().unwrap();
+        let out = maintenance_command("start", 1).output().await.unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            stderr(&out),
+            "maintenance did not drain within 1s: 1 write(s) still in flight\n"
+        );
+        assert_eq!(fence.phase(), Phase::Draining);
+        drop(permit);
+        assert_eq!(fence.phase(), Phase::Drained);
+
+        serving.abort();
+    });
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn serve_stops_gracefully_on_sigterm() {
     graceful_signal("TERM");
 }
@@ -596,6 +897,42 @@ fn serve_reports_bind_failure() {
     assert!(message.contains("cannot bind HTTP listener"), "{message}");
     drop(listener);
     drop(storage);
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn serve_refuses_a_missing_or_invalid_host_key_before_listening() {
+    let schema = Schema::new();
+    let storage = StorageGuard::new();
+    let keys = tempfile::tempdir().unwrap();
+    let missing = keys.path().join("missing.key");
+    let invalid = keys.path().join("invalid.key");
+    fs::write(&invalid, "not an OpenSSH private key").unwrap();
+    let migrated = migrate(&schema);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+
+    for (key, diagnosis) in [
+        (missing, "cannot read SSH host key"),
+        (invalid, "invalid SSH host key"),
+    ] {
+        let mut command = server();
+        command
+            .arg("serve")
+            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_BIND", format!("127.0.0.1:{}", free_port()))
+            .env("GITHEARTH_SSH_ENABLED", "true")
+            .env("GITHEARTH_SSH_BIND", "127.0.0.1:0")
+            .env("GITHEARTH_SSH_HOST_KEY_PATH", key)
+            .env(storage.env().0, storage.env().1);
+        let mut child = ChildGuard::new(command);
+        let status = child
+            .wait_for_exit(Duration::from_secs(10))
+            .expect("serve did not reject an unusable SSH host key");
+        assert_eq!(status.code(), Some(1));
+        let error = child.stderr();
+        assert!(error.contains(diagnosis), "{error}");
+        assert!(!child.stdout().contains("HTTP server listening"));
+    }
 }
 
 #[test]
