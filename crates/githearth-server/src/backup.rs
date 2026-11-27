@@ -2694,6 +2694,53 @@ pub fn shown(address: SocketAddr) -> SocketAddr {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_empty_key_or_invalid_encryption_parameters_never_publish_an_archive_or_plaintext() {
+        let directory = tempfile::tempdir().unwrap();
+        let payload = directory.path().join("payload");
+        let archive = directory.path().join("archive.ghbackup");
+        let plaintext = directory.path().join("plaintext");
+        fs::write(&payload, b"archive recovery data").unwrap();
+
+        for error in [
+            encrypt_file(&payload, &archive, b"").unwrap_err(),
+            encrypt_file_with_salt(&payload, &archive, b"", &[0; 16]).unwrap_err(),
+            decrypt_file(&archive, &plaintext, b"").unwrap_err(),
+        ] {
+            assert!(matches!(
+                error.downcast_ref::<ArchiveError>(),
+                Some(ArchiveError::MissingKey)
+            ));
+        }
+        assert!(!archive.exists());
+        assert!(!plaintext.exists());
+
+        let secret = b"test recovery key";
+        encrypt_file(&payload, &archive, secret).unwrap();
+        decrypt_file(&archive, &plaintext, secret).unwrap();
+        assert_eq!(fs::read(&plaintext).unwrap(), b"archive recovery data");
+
+        let bad = directory.path().join("bad.ghbackup");
+        let expect_bad = |expected: &str, edit: fn(&mut ArchiveHeader)| {
+            rewrite_header(&archive, &bad, edit);
+            let error = decrypt_file(&bad, &plaintext, secret)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(fs::read(&plaintext).unwrap(), b"archive recovery data");
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 4);
+        };
+        expect_bad("unrecognized archive magic", |header| {
+            header.magic = "other format".into()
+        });
+        expect_bad("invalid KDF salt", |header| header.salt = "?".into());
+        expect_bad("invalid nonce", |header| header.nonce = "?".into());
+        expect_bad("invalid nonce length", |header| {
+            header.nonce = BASE64.encode([0; 4])
+        });
+        expect_bad("invalid key check", |header| header.key_check = "?".into());
+    }
+
     /// Rewrites only the plaintext header of an archive, keeping its body.
     fn rewrite_header(archive: &Path, target: &Path, edit: impl FnOnce(&mut ArchiveHeader)) {
         let bytes = fs::read(archive).unwrap();
