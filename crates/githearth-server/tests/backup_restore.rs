@@ -1279,6 +1279,27 @@ fn an_http_only_installation_can_restore_without_an_ssh_host_key() {
         toml::from_str(&fs::read_to_string(&source_config).unwrap()).unwrap();
     config["ssh_enabled"] = toml::Value::Boolean(false);
     fs::write(&source_config, toml::to_string(&config).unwrap()).unwrap();
+
+    fs::create_dir(&archive).unwrap();
+    let existing = archive.join("existing-backup-data");
+    fs::write(&existing, b"keep the existing directory").unwrap();
+    let failure = source.backup(&archive, &key);
+    assert!(!failure.status.success());
+    assert!(
+        both(&failure).contains("cannot publish the verified backup"),
+        "{}",
+        both(&failure)
+    );
+    assert_eq!(fs::read(&existing).unwrap(), b"keep the existing directory");
+    assert!(fs::read_dir(&source.path).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".githearth-backup")
+    }));
+    fs::remove_file(existing).unwrap();
+    fs::remove_dir(&archive).unwrap();
     let output = source.backup(&archive, &key);
     assert!(output.status.success(), "{}", both(&output));
 
@@ -1313,6 +1334,10 @@ fn backup_refuses_a_database_and_repository_tree_that_disagree() {
     source.start();
     let created = source.create_org_and_repo();
     let repository = created["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    commit_push(&work, "journaled before the backup", &source.url());
+    wait_push_count(&source, 1);
     source.stop();
 
     let storage = Storage::open_existing(source.storage()).unwrap();
@@ -1334,7 +1359,32 @@ fn backup_refuses_a_database_and_repository_tree_that_disagree() {
         both(&output)
     );
     assert!(!archive.exists());
-    fs::rename(removed, repo).unwrap();
+    fs::rename(removed, &repo).unwrap();
+
+    let journal = repo.join("githearth/journal");
+    let original = fs::read(&journal).unwrap();
+    let mut corrupt = original.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&journal, corrupt).unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(!output.status.success());
+    assert!(
+        both(&output).contains("has an unreadable journal"),
+        "{}",
+        both(&output)
+    );
+    assert!(!archive.exists());
+
+    fs::write(&journal, []).unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(!output.status.success());
+    assert!(
+        both(&output).contains("past the storage journal position 0"),
+        "{}",
+        both(&output)
+    );
+    assert!(!archive.exists());
+    fs::write(journal, original).unwrap();
 
     let unknown = Uuid::new_v4();
     storage
