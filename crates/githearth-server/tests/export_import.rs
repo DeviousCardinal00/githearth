@@ -1663,6 +1663,26 @@ fn deliberate_failures_are_refused_before_writing() {
             manifest["git"][0]["head"] = Value::from("refs/heads/unexpected");
         },
     );
+    git_manifest_case(
+        "renamed-git",
+        "names \"git/renamed-repository.git\", expected",
+        |manifest| {
+            manifest["git"][0]["path"] = Value::from("git/renamed-repository.git");
+        },
+    );
+
+    let archive = source.path.join("lost-git-part");
+    copy_tree(&pristine, &archive);
+    let history_path = manifest(&archive)["git"][0]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::remove_dir_all(archive.join(&history_path)).unwrap();
+    refused(
+        &archive,
+        "lost-git-part",
+        &format!("{history_path} but it is missing"),
+    );
 
     let archive = source.path.join("extra-git");
     copy_tree(&pristine, &archive);
@@ -1684,6 +1704,22 @@ fn deliberate_failures_are_refused_before_writing() {
         "short-object",
         "bytes in the export, the manifest says",
     );
+
+    let archive = source.path.join("renamed-object");
+    copy_tree(&pristine, &archive);
+    let original_path = first["path"].as_str().unwrap();
+    let renamed_path = Path::new(original_path).with_file_name("renamed.bin");
+    fs::rename(archive.join(original_path), archive.join(&renamed_path)).unwrap();
+    let mut renamed = first.clone();
+    renamed["path"] = Value::from(renamed_path.to_str().unwrap());
+    let rewritten = format!("{}\n{}\n", text.lines().next().unwrap(), renamed);
+    fs::write(archive.join("objects.jsonl"), &rewritten).unwrap();
+    let mut changed = manifest(&archive);
+    changed["objects"]["sha256"] = Value::from(sha256_hex(rewritten.as_bytes()));
+    changed["objects"]["bytes"] = Value::from(rewritten.len() as u64);
+    write_manifest(&archive, &changed);
+    let error = refused(&archive, "renamed-object", "names path");
+    assert!(error.contains(original_path), "{error}");
 
     let archive = source.path.join("duplicate-object");
     copy_tree(&pristine, &archive);
