@@ -1587,6 +1587,57 @@ fn setup_refuses_to_read_an_administrator_password_from_a_terminal() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn setup_reports_post_installation_doctor_failure_and_resumes_after_a_repair() {
+    let installation = Installation::new();
+    let database = Database::new();
+    let config = installation.config();
+    let smtp_password = installation.join("smtp-password");
+    let key = installation.join("installation.key");
+    let body = format!(
+        "database_url = {:?}\nstorage_root = {:?}\ninstallation_key_file = {:?}\n\
+         ssh_enabled = false\nsmtp_host = \"localhost\"\nsmtp_from = \"ops@example.test\"\n\
+         smtp_port = 587\nsmtp_tls = \"starttls\"\nsmtp_username = \"operator\"\n\
+         smtp_password_file = {:?}\nemail_dns_check_enabled = false\n",
+        database.url,
+        installation.storage().to_str().unwrap(),
+        key.to_str().unwrap(),
+        smtp_password.to_str().unwrap(),
+    );
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, &body).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let failed = setup_with_password(&installation, &database.url);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(
+        stdout(&failed).contains("fail email: credential file"),
+        "{}",
+        both(&failed)
+    );
+    assert!(
+        stderr(&failed).contains("doctor reported failures; fix them and run the command again")
+    );
+    assert!(!stdout(&failed).contains("setup complete:"));
+    assert_eq!(admin_count(&database), 1);
+    let key_before = fs::read(&key).unwrap();
+
+    let secret = "fixture SMTP password";
+    fs::write(&smtp_password, secret).unwrap();
+    fs::set_permissions(&smtp_password, fs::Permissions::from_mode(0o600)).unwrap();
+    let repaired = setup_again(&installation, &database.url);
+    assert!(repaired.status.success(), "{}", both(&repaired));
+    assert!(stdout(&repaired).contains("setup complete:"));
+    assert!(!both(&repaired).contains(secret));
+    assert_eq!(admin_count(&database), 1);
+    assert_eq!(fs::read_to_string(config).unwrap(), body);
+    assert!(
+        fs::read(key).unwrap() == key_before,
+        "repair reused the installation key"
+    );
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn the_environment_url_is_used_before_stdin() {
     let installation = Installation::new();
     let database = Database::new();

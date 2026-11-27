@@ -1149,6 +1149,113 @@ async fn a_fork_and_its_parent_both_clone_after_maintenance() {
 // Tests: pull-request head pins
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn fork_housekeeping_pins_a_new_head_in_the_target_after_it_has_a_copy() {
+    let fx = setup("fork-pin", |_| {}).await;
+    let name = tag("source");
+    let fork = create_active_repo(&fx.pool, fx.org_id, &name, fx.owner).await;
+    sqlx::query("UPDATE repositories SET parent_repository_id = $1 WHERE id = $2")
+        .bind(fx.repo_id)
+        .bind(fork)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let storage = &fx.state.storage;
+    let fork_path = storage
+        .create(fork, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    storage.fetch_refs(fork, fx.repo_id).unwrap();
+
+    let fork_git = ["--git-dir", fork_path.to_str().unwrap()];
+    let tree = git_ok(
+        &fork_git,
+        &["rev-parse", &format!("{}^{{tree}}", fx.base_commit)],
+    );
+    let set_head = |parent: &str, message: &str| {
+        let head = git_ok(
+            &fork_git,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit-tree",
+                &tree,
+                "-p",
+                parent,
+                "-m",
+                message,
+            ],
+        );
+        git_ok(
+            &fork_git,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "update-ref",
+                "refs/heads/feature",
+                &head,
+            ],
+        );
+        head
+    };
+    let first = set_head(&fx.base_commit, "first contribution");
+    let (status, opened) = call(
+        &fx,
+        "POST",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{}/pulls",
+            fx.org_slug, fx.repo_name
+        ),
+        Some(serde_json::json!({
+            "title": "fork only",
+            "source_repository": format!("{}/{name}", fx.org_slug),
+            "source_branch": "feature",
+            "target_branch": "main",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    let pull: Uuid = opened["id"].as_str().unwrap().parse().unwrap();
+    let new_head = set_head(&first, "second contribution");
+    assert!(
+        !storage
+            .repository_has_object(fx.repo_id, &new_head)
+            .unwrap()
+    );
+
+    let pins = || async {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT repository_id FROM pinned_commits
+             WHERE pull_request_id = $1 AND commit_oid = $2 AND reason = 'pull_request_head'",
+        )
+        .bind(pull)
+        .bind(&new_head)
+        .fetch_all(&fx.pool)
+        .await
+        .unwrap()
+    };
+    let outcome = housekeeping::run_repository(&fx.state, fork).await.unwrap();
+    assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+    assert_eq!(pins().await, vec![fork]);
+
+    storage
+        .fetch_ref(fx.repo_id, fork, "refs/heads/feature")
+        .unwrap();
+    assert!(
+        storage
+            .repository_has_object(fx.repo_id, &new_head)
+            .unwrap()
+    );
+    let outcome = housekeeping::run_repository(&fx.state, fork).await.unwrap();
+    assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+    let copies = pins().await;
+    assert_eq!(copies.len(), 2);
+    assert!(copies.contains(&fx.repo_id) && copies.contains(&fork));
+    teardown(fx).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn a_closed_pull_request_still_renders_its_diff_after_its_branch_is_pruned() {
@@ -2526,6 +2633,50 @@ async fn the_operator_command_reports_skipped_deferred_and_completed_housekeepin
         githearth_server::maintenance::control_token(&fx.config).unwrap() == control_token,
         "a one-off command changed the running server's maintenance token"
     );
+    fx.fsck();
+    teardown(fx).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn a_corrupt_push_journal_defers_pruning_until_it_is_repaired() {
+    let fx = setup("journal", |config| config.housekeeping_grace_seconds = 0).await;
+    let unreachable = commit_without_ref(&fx, "orphan.txt", "unreachable contents");
+    age_tree(
+        &fx.repo_path.join("objects"),
+        std::time::SystemTime::now() - Duration::from_secs(86_400),
+    );
+    assert!(fx.has_object(&unreachable));
+    let journal = fx.repo_path.join("githearth/journal");
+    let invalid_frame = u32::MAX.to_le_bytes();
+    std::fs::write(&journal, invalid_frame).unwrap();
+
+    let deferred = housekeeping::run_repository(&fx.state, fx.repo_id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            deferred,
+            Outcome::Deferred(githearth_git::maintenance::Deferred::JournalNotReplayed { ref reason })
+                if reason.contains("journal corrupt at byte offset 0")
+        ),
+        "{deferred:?}"
+    );
+    assert!(fx.has_object(&unreachable));
+    assert_eq!(std::fs::read(&journal).unwrap(), invalid_frame);
+    let (_, _, _, outcome) = fx.housekeeping_row().await;
+    assert_eq!(outcome, "deferred");
+
+    std::fs::write(&journal, []).unwrap();
+    let retried = housekeeping::run_repository(&fx.state, fx.repo_id)
+        .await
+        .unwrap();
+    assert!(matches!(retried, Outcome::Completed(_)), "{retried:?}");
+    assert!(
+        !fx.has_object(&unreachable),
+        "pruning resumes after journal repair"
+    );
+    assert!(fx.has_object(&fx.base_commit));
     fx.fsck();
     teardown(fx).await;
 }
