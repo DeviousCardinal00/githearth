@@ -25,6 +25,7 @@ async fn fixture() -> (Router, PgPool, PathBuf, String) {
         database_max_connections: 4,
         database_timeout_seconds: 3,
         storage_root: storage_root.clone(),
+        public_url: "https://mail-origin.example.test".into(),
         ssh_enabled: true,
         ssh_host_key_path: storage_root.join("ssh_host_key"),
         ..Config::default()
@@ -261,6 +262,60 @@ async fn create_organization_and_repository_through_the_browser() {
     assert!(page.contains(&repo_name));
     assert!(page.contains("Clone:"), "{page}");
     assert!(page.contains("ssh://"), "{page}");
+
+    let clone_path = format!("/{org_slug}/{repo_name}.git");
+    let repo_page = format!("/organizations/{org_slug}/repositories/{repo_name}");
+    for (host, forwarded, http_authority, ssh_host) in [
+        (
+            "forge.example.test",
+            "https",
+            "https://forge.example.test",
+            "forge.example.test",
+        ),
+        (
+            "forge.example.test:8443",
+            "HTTPS",
+            "https://forge.example.test:8443",
+            "forge.example.test",
+        ),
+        (
+            "[2001:db8::1]:8443",
+            "http",
+            "http://[2001:db8::1]:8443",
+            "[2001:db8::1]",
+        ),
+        (
+            "[2001:db8::1]",
+            "unknown",
+            "https://[2001:db8::1]",
+            "[2001:db8::1]",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(repo_page.as_str())
+                    .header(header::HOST, host)
+                    .header("x-forwarded-proto", forwarded)
+                    .header(header::COOKIE, cookie.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let page = std::str::from_utf8(&body).unwrap();
+        assert!(!page.contains("mail-origin.example.test"));
+        assert!(
+            page.contains(&format!("git clone {http_authority}{clone_path}")),
+            "HTTP clone URL for {host}"
+        );
+        assert!(
+            page.contains(&format!("git clone ssh://git@{ssh_host}:2222{clone_path}")),
+            "SSH clone URL for {host}"
+        );
+    }
 
     // Missing CSRF is refused.
     let (status, _, _) = post_form(
