@@ -2,16 +2,13 @@
 
 Date: 2026-11-07.
 
-Status: **accepted** for phase 5, after Person A's review on 2026-11-07 (PR #57). It sets the boundary between the two owners:
-
-- **Person A:** SSH key storage, the key API and UI, revocation, audit.
-- **Person B:** the SSH listener, command parsing, admission, process limits and routing into the existing Git pipeline.
+**Accepted for phase 5** in PR #57 on 2026-11-07. The key service manages credentials. The SSH transport uses those credentials to admit Git requests.
 
 The phase 5 gate requires HTTP and SSH to make identical authorization decisions. So SSH changes only how the caller is identified; everything after that is the code HTTP already runs.
 
 ## Constraints
 
-From [ADR 0003](0003-git-push-and-repository-lifecycle.md) ("SSH transport reuses stages 2–7 with a different admission step"), [ADR 0002](0002-authorization.md), the [deployment contract](../plan/03-deployment-contract.md) and [roadmap](../plan/08-two-person-roadmap.md) phase 5:
+From [ADR 0003](0003-git-push-and-repository-lifecycle.md) ("SSH transport reuses stages 2–7 with a different admission step"), [ADR 0002](0002-authorization.md), the [deployment contract](../plan/03-deployment-contract.md) and [phase 5 delivery backlog](../plan/08-delivery-backlog.md#delivery-5):
 
 - **Shared authorization.** Every decision goes through `githearth_authz::Engine::authorize`. SSH calls the functions HTTP calls, not copies of them.
 - **Shared limits.** SSH honours the same process budget (`git_slots`), per-repository lock, `git_timeout_seconds`, `git_push_limit_bytes`, and hook admission token and operation ID flow. Push stages 2–7 (quarantine, `pre-receive` policy, journal, ref commit, acknowledgement, metadata) are unchanged.
@@ -26,13 +23,13 @@ Run an SSH server inside `githearth-server`, using the `russh` crate. Its licens
 3. **Restrictions are enforced in code.** No shell, PTY, forwarding or subsystems: the server simply implements none of them. There's no `sshd_config` to get wrong.
 
 **Consequences.**
-- B owns the listener, the handshake and the host key.
+- The embedded SSH server manages the listener, the handshake and the host key.
 - The deployment exposes one more port.
 - Rejected: OpenSSH was the less code option, but it doubles the hardening and upgrade surface and needs the helper above.
 
-## Ownership split
+## Component responsibilities
 
-| Person A — application | Person B — Git and infrastructure |
+| SSH key service | SSH transport |
 | --- | --- |
 | `ssh_keys` migration, key API/UI, fingerprint uniqueness, expiry | SSH listener, handshake, host key lifecycle |
 | Revocation and audit of keys | Command parsing, admission, process limits |
@@ -40,7 +37,7 @@ Run an SSH server inside `githearth-server`, using the `russh` crate. Its licens
 
 ## Narrow interface
 
-B calls one A function, which does authentication only:
+The listener authenticates the presented key through the following interface.
 
 ```rust
 ssh_keys::authenticate(conn: &mut PgConnection, fingerprint: &str)
@@ -50,11 +47,11 @@ struct SshIdentity { account: Uuid, key_id: Uuid, read_only: bool }
 ```
 
 **What `authenticate` does.**
-- `fingerprint` is the SHA-256 over the public key blob the client proved it holds during the handshake (see Settled with Person A).
+- `fingerprint` is the SHA-256 over the public key blob the client proved it holds during the handshake.
 - It returns `None` for an unknown, revoked or expired key, or a suspended account.
-- `read_only` is `false` until A adds read-only keys. The field exists now so that adding them later changes no B code.
+- `read_only` is `false` in the initial implementation. The key service can supply a read-only restriction through the same interface.
 
-**What B changes.** B splits `git_admission::admit` (B's module) into two parts:
+The Git admission module has two steps.
 - The credential step reads HTTP Basic credentials and checks a password or an access token. It is HTTP-only.
 - `admit_account(state, account, read_only, org_slug, repo_name, want)` loads facts with `load_scoped`, looks up the repository, refuses inactive repositories, and runs the `RepositoryRead`/`RepositoryClone` decisions and the protection rules.
 
@@ -113,7 +110,7 @@ One table-driven integration test starts one server with both transports. It run
 | Owner | archived | clone / push | allowed / not permitted |
 | Owner | deleting or deleted | clone | not found |
 | Any | nonexistent path | clone | not found |
-| Read-only token over HTTP vs `read_only` key over SSH | private | push | not permitted (row added when A adds read-only keys) |
+| Read-only token over HTTP vs `read_only` key over SSH | private | push | not permitted (row applies once read-only keys are available) |
 | Revoked token vs revoked key | private | clone | authentication fails |
 | Member removed from the organization between connect and push (holds a write grant at connect) | private | push | not permitted (refused by `reload` under the lock) |
 | Suspended account | private | clone | authentication fails |
@@ -137,9 +134,9 @@ The SSH side generates a key pair per actor and uses the system `ssh` client thr
 
 - SSH is one more listener in the same process, sharing the pool, semaphores, storage, hooks and authorization engine.
 - The split of `admit` is the only change to existing code. Its HTTP behaviour is pinned by the existing `git_http` tests.
-- Read-only keys, audit of the credential type per push, and per-key last-used timestamps are A's follow-ups. They need no change to this boundary.
+- Read-only keys, audit of the credential type per push, and per-key last-used timestamps are credential-management follow-ups.
 
-## Settled with Person A
+## Fingerprints and push audit
 
 - **Fingerprint:** SHA-256 over the public key blob, unique across all accounts via a unique index on the fingerprint. One key maps to exactly one account. Adding a key that another account already holds returns 409.
-- **Audit:** push audit events record `credential_kind` (`password`, `token` or `ssh_key`) plus the key ID or token ID. That's A's migration. B passes `key_id` through from `SshIdentity`.
+- **Audit:** push audit events record `credential_kind` (`password`, `token` or `ssh_key`) plus the key ID or token ID. The transport passes `key_id` through from `SshIdentity`.
