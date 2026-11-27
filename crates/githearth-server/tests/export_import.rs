@@ -1116,6 +1116,96 @@ fn inconsistent_export_relationships_are_rejected_before_import() {
         "bad-timestamp",
         "invalid input syntax for type timestamp",
     );
+
+    let verify_relationship = |label: &str, expected: &str, change: fn(&mut Vec<Value>)| {
+        let archive = source.path.join(label);
+        copy_tree(&pristine, &archive);
+        let mut counts = BTreeMap::new();
+        rewrite_metadata(&archive, |records| {
+            change(records);
+            for record in records {
+                *counts
+                    .entry(record["kind"].as_str().unwrap().to_owned())
+                    .or_insert(0u64) += 1;
+            }
+        });
+        let mut updated = manifest(&archive);
+        updated["counts"] = serde_json::to_value(counts).unwrap();
+        write_manifest(&archive, &updated);
+        refused(&archive, label, expected);
+    };
+    verify_relationship("no-member", "is not an organization member", |records| {
+        records.retain(|record| record["kind"] != "membership");
+    });
+    verify_relationship(
+        "cross-org-team",
+        "its parent belong to different organizations",
+        |records| {
+            let mut organization = records
+                .iter()
+                .find(|record| record["kind"] == "organization")
+                .unwrap()
+                .clone();
+            organization["id"] = Value::from(Uuid::new_v4().to_string());
+            organization["slug"] = Value::from("another-org");
+            let team = records
+                .iter_mut()
+                .find(|record| record["kind"] == "team")
+                .unwrap();
+            let mut parent = team.clone();
+            parent["id"] = Value::from(Uuid::new_v4().to_string());
+            parent["organization_id"] = organization["id"].clone();
+            team["parent_id"] = parent["id"].clone();
+            records.extend([organization, parent]);
+        },
+    );
+    verify_relationship("missing-subject", "names account", |records| {
+        let grant = records
+            .iter_mut()
+            .find(|record| record["kind"] == "grant")
+            .unwrap();
+        grant["subject_kind"] = Value::from("account");
+        grant["subject_id"] = Value::from(Uuid::new_v4().to_string());
+    });
+    verify_relationship(
+        "missing-scope",
+        "subject is not a member of the organization",
+        |records| {
+            let mut account = records
+                .iter()
+                .find(|record| record["kind"] == "account")
+                .unwrap()
+                .clone();
+            account["id"] = Value::from(Uuid::new_v4().to_string());
+            account["username"] = Value::from("other-account");
+            let grant = records
+                .iter_mut()
+                .find(|record| record["kind"] == "grant")
+                .unwrap();
+            grant["subject_kind"] = Value::from("account");
+            grant["subject_id"] = account["id"].clone();
+            records.push(account);
+        },
+    );
+    verify_relationship("unknown-subject", "has subject kind", |records| {
+        let grant = records
+            .iter_mut()
+            .find(|record| record["kind"] == "grant")
+            .unwrap();
+        grant["subject_kind"] = Value::from("obsolete-group");
+    });
+    verify_relationship(
+        "scope-no-repo",
+        "has an inconsistent scope and repository",
+        |records| {
+            let grant = records
+                .iter_mut()
+                .find(|record| record["kind"] == "grant")
+                .unwrap();
+            grant["scope_kind"] = Value::from("repository");
+            grant["repository_id"] = Value::Null;
+        },
+    );
 }
 
 #[test]
