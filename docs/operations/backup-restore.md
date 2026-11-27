@@ -200,6 +200,13 @@ host key and a non-empty storage root. `--storage-root` and
 published configuration names the destination database, storage root and
 host key.
 
+Give the restore account dedicated parent directories for the storage root,
+configuration file and SSH host key. On Unix, restore sets each parent to
+mode `0700` when publishing. For a container bind mount, make the parent
+directory inside the mount owned by the container's GitHearth user. A
+directory owned by another user can allow file writes but still reject
+the permission change.
+
 Before publishing anything, `restore`:
 
 1. verifies every manifest checksum and that the manifest key id matches the
@@ -210,8 +217,9 @@ Before publishing anything, `restore`:
    and that the metadata does not run past it, and that the database and
    storage agree.
 
-A failure removes whatever the command created (storage, configuration, host
-key and database) and leaves the destination as it found it.
+A failed restore cleans up the database and published files or storage
+that it created. A parent directory already set to `0700` can retain that
+mode after a failure.
 
 The four archive-key refusals are distinct:
 
