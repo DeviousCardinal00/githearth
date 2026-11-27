@@ -614,7 +614,7 @@ async fn invalid_required_status_checks_422_on_create_and_patch() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn duplicate_pattern_409() {
+async fn conflicting_protection_edits_preserve_rules_and_allow_correction() {
     let (app, pool, storage, owner, org_id, slug) = setup().await;
     let token = fixture_session(&pool, owner).await;
     fixture_repository(&pool, org_id, "d", owner).await;
@@ -640,6 +640,67 @@ async fn duplicate_pattern_409() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, rule) = request(
+        &app,
+        "POST",
+        &base,
+        Some(&token),
+        None,
+        json!({"pattern": "next"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("{base}/{}", rule["id"].as_str().unwrap());
+    let key = tag("edit");
+    let edit = Some(("idempotency-key", key.as_str()));
+    let (_, original) = request(&app, "GET", &base, Some(&token), None, Value::Null).await;
+
+    for (patch, expected) in [
+        (json!({}), StatusCode::BAD_REQUEST),
+        (json!({"pattern":"release/**"}), StatusCode::BAD_REQUEST),
+        (json!({"required_approvals":11}), StatusCode::BAD_REQUEST),
+        (
+            json!({"pattern":"main","required_approvals":1}),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let (status, _) = request(&app, "PATCH", &path, Some(&token), edit, patch).await;
+        assert_eq!(status, expected);
+    }
+    let (_, after) = request(&app, "GET", &base, Some(&token), None, Value::Null).await;
+    assert_eq!(
+        after, original,
+        "failed edits preserve both rules and the policy generation"
+    );
+
+    let correction = json!({"pattern":"release/*","required_approvals":1});
+    let (status, saved) =
+        request(&app, "PATCH", &path, Some(&token), edit, correction.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["id"], rule["id"]);
+    assert_eq!(saved["required_approvals"], 1);
+    let (status, replay) = request(&app, "PATCH", &path, Some(&token), edit, correction).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved, replay);
+    let (_, applied) = request(&app, "GET", &base, Some(&token), None, Value::Null).await;
+    assert_eq!(
+        applied["generation"].as_i64(),
+        original["generation"].as_i64().map(|g| g + 1)
+    );
+
+    let (status, _) = request(&app, "DELETE", &path, Some(&token), None, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = request(
+        &app,
+        "PATCH",
+        &path,
+        Some(&token),
+        None,
+        json!({"required_approvals":2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     cleanup(&storage);
     pool.close().await;
