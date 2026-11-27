@@ -852,3 +852,50 @@ async fn a_missing_idempotency_key_is_refused() {
 
     finish(f).await;
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn reauthentication_needs_the_password_and_returns_to_a_local_page() {
+    let f = fixture().await;
+    sqlx::query("UPDATE sessions SET authenticated_at = clock_timestamp() - interval '1 day' WHERE account_id = $1")
+        .bind(f.account_id).execute(&f.pool).await.unwrap();
+    let (_, html) = get(&f.app, "/settings", Some(&f.cookie)).await;
+    let csrf = csrf(&html);
+    let return_to = "https://other.example.test/landing";
+    let form = |password| {
+        [
+            ("csrf_token", csrf.as_str()),
+            ("password", password),
+            ("return_to", return_to),
+        ]
+    };
+    let session_is_fresh = || async {
+        sqlx::query_scalar::<_, bool>("SELECT authenticated_at > clock_timestamp() - interval '5 minutes' FROM sessions WHERE account_id = $1")
+            .bind(f.account_id).fetch_one(&f.pool).await.unwrap()
+    };
+
+    let (status, location, page) = post_form(
+        &f.app,
+        "/settings/reauthenticate",
+        &f.cookie,
+        &form("bad-password-fixture"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(location, None);
+    assert!(page.contains("Your current password is incorrect."));
+    assert!(!page.contains("bad-password-fixture"));
+    assert!(!session_is_fresh().await);
+
+    let (status, location, _) = post_form(
+        &f.app,
+        "/settings/reauthenticate",
+        &f.cookie,
+        &form("password123456"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/settings"));
+    assert!(session_is_fresh().await);
+    finish(f).await;
+}
