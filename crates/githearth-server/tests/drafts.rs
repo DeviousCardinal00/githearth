@@ -1246,5 +1246,35 @@ async fn ui_shows_draft_badge_and_ready_controls() {
         "page should offer convert-to-draft: {page}"
     );
 
+    let convert = format!("{location}/convert_to_draft");
+    let form = page.split_once(&format!("action=\"{convert}\"")).unwrap().1;
+    let (status, target, _) = post_form(
+        &f.app,
+        &convert,
+        &f.cookie,
+        &[
+            ("csrf_token", &hidden(form, "csrf_token")),
+            ("idempotency_key", &hidden(form, "idempotency_key")),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(target.as_deref(), Some(location.as_str()));
+    let (status, page) = get(&f.app, &location, Some(&f.cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(">Draft</span>"));
+    assert!(page.contains("Ready for review"));
+    let (status, pull) = api(
+        &f.app,
+        "GET",
+        &format!("{}/pulls/1", f.api_base),
+        &f.token,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pull["draft"], true);
+    assert_eq!(pull["title"], "draft pull");
+
     finish(f).await;
 }
