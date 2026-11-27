@@ -1137,6 +1137,25 @@ async fn old_path_is_410_on_api_web_and_git_http_then_resolves() {
     assert!(html.contains("Repository gone"), "{html}");
     assert!(html.contains("Restore repository"), "{html}");
 
+    let org_path = format!("/organizations/{}", env.org_slug);
+    let action = format!("action=\"{}/restore\"", env.web_path(&name));
+    let (status, listing) = page(&env.app, &org_path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(listing.contains("Deleted repositories"));
+    assert!(listing.contains(&action));
+
+    let reader = fixture_account(&env.pool, &tag("trash-reader"), false).await;
+    fixture_membership(&env.pool, env.org_id, reader).await;
+    fixture_org_grant(&env.pool, env.org_id, reader, "read").await;
+    let reader_cookie = format!(
+        "githearth_session={}",
+        fixture_session(&env.pool, reader).await
+    );
+    let (status, listing) = page(&env.app, &org_path, Some(&reader_cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!listing.contains("Deleted repositories"));
+    assert!(!listing.contains(&name));
+
     // Git over HTTP: the info/refs response is 410.
     let stderr = git_fail(git_cmd(&["ls-remote", &env.git_url(&name)])).await;
     assert!(stderr.contains("410"), "{stderr}");
@@ -1153,6 +1172,11 @@ async fn old_path_is_410_on_api_web_and_git_http_then_resolves() {
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{location:?}");
     assert_eq!(location.as_deref(), Some(env.web_path(&name).as_str()));
+
+    let (status, listing) = page(&env.app, &org_path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!listing.contains("Deleted repositories"));
+    assert!(!listing.contains(&action));
 
     let (status, body) = api(
         &env.app,

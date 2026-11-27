@@ -483,6 +483,75 @@ async fn browser_recovery_revokes_the_previous_session_and_consumes_the_link() {
     db.drop_db().await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn competing_email_changes_keep_the_losers_address_and_retry_only_the_notice() {
+    let db = Db::new().await;
+    let f = fixture(&db.url).await;
+    let first = user(&f.pool, "claim-first").await;
+    let second = user(&f.pool, "claim-second").await;
+    let destination = format!("{}@example.com", tag("racing-address"));
+    let mut pending = Vec::new();
+    for account in [&first, &second] {
+        let (status, _, _) = request_change(&f, &account.session, &destination).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM email_changes WHERE account_id = $1")
+            .bind(account.id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        pending.push(id);
+    }
+
+    f.mail.fail_next(1);
+    drain(&f.state).await;
+    let delivered = mails_to(&f.mail, &destination);
+    assert_eq!(delivered.len(), 2);
+    assert_eq!(f.mail.attempts(), 3);
+    let tokens = pending
+        .iter()
+        .map(|id| {
+            let message = delivered.iter().find(|message| message.id == *id).unwrap();
+            token_from(message, "/change-email/")
+        })
+        .collect::<Vec<_>>();
+    let (a, b) = tokio::join!(
+        confirm_change(&f, &first.session, &tokens[0]),
+        confirm_change(&f, &second.session, &tokens[1]),
+    );
+    let (winner, loser, refusal) = if a.status == StatusCode::NO_CONTENT {
+        (&first, &second, b)
+    } else {
+        assert_eq!(b.status, StatusCode::NO_CONTENT);
+        (&second, &first, a)
+    };
+    assert_eq!(refusal.status, StatusCode::CONFLICT);
+    let body: Value = serde_json::from_slice(&refusal.body).unwrap();
+    assert_eq!(body["error"], "email address is already in use");
+
+    let state = async |id| {
+        sqlx::query_as::<_, (String, bool, bool)>(
+            "SELECT a.email, a.email_verified_at IS NOT NULL, ec.used_at IS NOT NULL \
+             FROM accounts a JOIN email_changes ec ON a.id = ec.account_id WHERE a.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(state(winner.id).await, (destination.clone(), true, true));
+    assert_eq!(state(loser.id).await, (loser.email.clone(), true, false));
+
+    f.mail.fail_next(1);
+    drain(&f.state).await;
+    assert_eq!(f.mail.attempts(), 5);
+    assert_eq!(mails_to(&f.mail, &winner.email).len(), 1);
+    assert!(mails_to(&f.mail, &loser.email).is_empty());
+    assert_eq!(mails_to(&f.mail, &destination).len(), 2);
+    finish(f).await;
+    db.drop_db().await;
+}
+
 /// Runs the outbox fan-out and the job runner until no notification job is
 /// pending. Mail goes to the in-memory transport, never a socket.
 async fn drain(state: &AppState) {

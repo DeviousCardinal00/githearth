@@ -1519,6 +1519,44 @@ async fn fork_listing_returns_parent_and_children() {
     assert_eq!(listing["count"], 0);
     assert!(listing["children"].as_array().unwrap().is_empty());
 
+    let path = format!(
+        "/organizations/{}/repositories/{}",
+        f.contrib_org_slug, f.fork_name
+    );
+    let parent = format!(
+        "/organizations/{}/repositories/{}",
+        f.parent_org_slug, f.parent_repo_name
+    );
+    let contributor = format!("githearth_session={}", f.contributor_token);
+    let (status, page) = get_body(&f.app, &path, Some(&contributor)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(&format!("Forked from <a href=\"{parent}\">")));
+    assert_eq!(
+        get(&f.app, &parent, Some(&contributor)).await,
+        StatusCode::OK
+    );
+
+    let reader: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE username = $1")
+        .bind(&f.stranger_username)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let fork_org: Uuid = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+        .bind(&f.contrib_org_slug)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    grant_read(&f.pool, reader, fork_org).await;
+    let reader = format!("githearth_session={}", f.stranger_token);
+    let (status, page) = get_body(&f.app, &path, Some(&reader)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!page.contains("Forked from"));
+    assert!(!page.contains(&parent));
+    assert_eq!(
+        get(&f.app, &parent, Some(&reader)).await,
+        StatusCode::NOT_FOUND
+    );
+
     finish(f).await;
 }
 

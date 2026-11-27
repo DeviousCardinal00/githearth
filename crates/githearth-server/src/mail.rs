@@ -536,7 +536,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
 
@@ -638,6 +638,64 @@ mod tests {
         let (result, transcript) = relay(listener, &config, &fixture_message(), replies).await;
         assert_eq!(result, Err(MailError::Rejected));
         assert_eq!(transcript, "EHLO localhost\r\nSTARTTLS\r\n");
+    }
+
+    #[tokio::test]
+    async fn implicit_tls_and_starttls_never_send_smtp_data_when_negotiation_fails() {
+        let files = tempfile::tempdir().unwrap();
+        let password = files.path().join("smtp-password");
+        std::fs::write(&password, "fixture-password").unwrap();
+        for tls in [SmtpTls::Implicit, SmtpTls::Starttls] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let config = Config {
+                smtp_tls: tls,
+                smtp_username: Some("fixture-user".into()),
+                smtp_password_file: Some(password.clone()),
+                ..relay_config(&listener)
+            };
+            let transport = transport_from_config(&config).unwrap();
+            let serve = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut relay = tokio::io::BufReader::new(socket);
+                if matches!(tls, SmtpTls::Starttls) {
+                    relay.get_mut().write_all(b"220 ready\r\n").await.unwrap();
+                    let mut command = String::new();
+                    relay.read_line(&mut command).await.unwrap();
+                    assert_eq!(command, "EHLO localhost\r\n");
+                    relay
+                        .get_mut()
+                        .write_all(b"250 STARTTLS\r\n")
+                        .await
+                        .unwrap();
+                    command.clear();
+                    relay.read_line(&mut command).await.unwrap();
+                    assert_eq!(command, "STARTTLS\r\n");
+                    relay
+                        .get_mut()
+                        .write_all(b"220 start TLS\r\n")
+                        .await
+                        .unwrap();
+                }
+                let mut header = [0u8; 5];
+                relay.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[0], 22, "expected a TLS handshake record");
+                let length = u16::from_be_bytes([header[3], header[4]]);
+                let mut hello = vec![0; usize::from(length)];
+                relay.read_exact(&mut hello).await.unwrap();
+                assert_eq!(hello.first(), Some(&1), "expected a TLS ClientHello");
+                relay.get_mut().shutdown().await.unwrap();
+                let mut remainder = Vec::new();
+                relay.read_to_end(&mut remainder).await.unwrap();
+                assert!(remainder.is_empty(), "SMTP never falls back to plaintext");
+            };
+            let message = fixture_message();
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(transport.send(&message), serve)
+            })
+            .await
+            .expect("local SMTP relay did not finish");
+            assert_eq!(result, Err(MailError::Protocol));
+        }
     }
 
     #[tokio::test]
