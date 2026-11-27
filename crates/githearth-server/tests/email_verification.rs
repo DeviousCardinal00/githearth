@@ -352,6 +352,71 @@ async fn a_link_verifies_once_and_a_second_redemption_is_refused() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browser_confirmation_uses_only_the_superseding_address() {
+    let db = Db::new().await;
+    let mail = Arc::new(MemoryTransport::new());
+    let f = fixture(&db.url, mail.clone()).await;
+    let owner = user(&f.pool, "browser-verify").await;
+    let old_email = format!("{}@example.com", tag("older"));
+    let new_email = format!("{}@example.com", tag("newer"));
+    for address in [&old_email, &new_email] {
+        assert_eq!(
+            request_link(&f.app, &owner.token, address).await.0,
+            StatusCode::ACCEPTED
+        );
+    }
+    drain(&f.state).await;
+    let delivered = mail.delivered();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].to, new_email);
+    let token = token_from(&delivered[0]);
+    let stale: (bool, bool) = sqlx::query_as(
+        "SELECT used_at IS NOT NULL, token_hash IS NULL FROM email_verifications WHERE account_id = $1 AND email = $2",
+    )
+    .bind(owner.id)
+    .bind(&old_email)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(stale, (true, true));
+
+    let path = format!("/verify-email/{token}");
+    let (status, _, _) = api(&f.app, "GET", "/verify-email/invalid", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, page) = api(&f.app, "GET", &path, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Verify this address"));
+    assert!(!page.contains(&new_email));
+    let is_verified = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT email_verified_at IS NOT NULL FROM accounts WHERE id = $1",
+        )
+        .bind(owner.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    };
+    assert!(!is_verified().await);
+    let request = Request::builder()
+        .method("POST")
+        .uri(path.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let response = f.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[axum::http::header::LOCATION], "/login");
+    assert!(is_verified().await);
+    let (status, _, refusal) = api(&f.app, "POST", &path, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(refusal.contains("invalid, expired or already used"));
+    assert!(!refusal.contains(&new_email));
+
+    finish(f).await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn an_expired_token_is_refused() {
     let db = Db::new().await;
     let mail = Arc::new(MemoryTransport::new());

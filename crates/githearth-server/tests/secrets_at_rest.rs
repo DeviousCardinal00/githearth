@@ -12,8 +12,8 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use githearth_server::{
-    AppState, MIGRATOR, audit_retention, backup, config::Config, connect, doctor, hash_password,
-    router, secrets, ssh,
+    AppState, MIGRATOR, audit_retention, backup, config::Config, connect, data_keys, doctor,
+    hash_password, router, secrets, ssh,
 };
 use http_body_util::BodyExt;
 use sqlx::PgPool;
@@ -33,6 +33,209 @@ const PASSWORD: &str = "a sufficiently long password for secrets";
 const SMTP_PASSWORD: &str = "smtp-credential-must-not-appear";
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn owner_secret_custody_distinguishes_rotation_loss_and_deletion() {
+    let database = Database::new("owner_custody").await;
+    let pool = PgPool::connect(&database.url).await.unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let previous = secrets::test_key_file(files.path(), "previous").unwrap();
+    let current = secrets::test_key_file(files.path(), "current").unwrap();
+    let original = secrets::InstallationKeySet::from_paths(&previous, None, None)
+        .unwrap()
+        .unwrap();
+    let rotating = secrets::InstallationKeySet::from_paths(&current, Some(&previous), None)
+        .unwrap()
+        .unwrap();
+    let directory = files.path().join("custody");
+    let owner = Uuid::new_v4();
+    let secret = Uuid::new_v4();
+    let plaintext = b"owner secret fixture";
+
+    let error = secrets::startup(&pool, None, 16).await.unwrap_err();
+    assert!(error.to_string().contains("secrets schema is not applied"));
+    MIGRATOR.run(&pool).await.unwrap();
+    assert!(
+        secrets::status(&pool, None)
+            .await
+            .unwrap()
+            .rotation_complete
+    );
+
+    let sealed = secrets::seal_owned(
+        &original,
+        &directory,
+        secret,
+        plaintext,
+        data_keys::OwnerKind::Account,
+        owner,
+    )
+    .unwrap();
+    let owner_key = sealed.owner_key_id.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    secrets::insert_sealed(&mut tx, "owner-custody-test", &sealed)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let error = secrets::startup_with_data_keys(&pool, None, Some(&directory), 16)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("stored secrets need the installation key")
+    );
+    let error = secrets::startup(&pool, Some(&original), 16)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no data_key_directory"));
+    let error = secrets::load_secret(&pool, secret, &original)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no data-key directory"));
+
+    let report = secrets::startup_with_data_keys(&pool, Some(&rotating), Some(&directory), 16)
+        .await
+        .unwrap();
+    assert_eq!(report.retired_key_ids, [original.current().id()]);
+    assert_eq!(report.owner_data_keys, 1);
+    let status = secrets::status_with_data_keys(&pool, Some(&rotating), Some(&directory))
+        .await
+        .unwrap();
+    assert!(!status.rotation_complete);
+    assert_eq!(status.owner_keys.len(), 1);
+    assert_eq!(status.owner_keys[0].secrets, 1);
+    assert!(!status.owner_keys[0].shredded);
+    let report = secrets::rotate_with_data_keys(&pool, &rotating, Some(&directory), 16)
+        .await
+        .unwrap();
+    assert_eq!(report.owner_keys_rewrapped, 1);
+    assert_eq!(report.remaining, 0);
+    let keys = secrets::InstallationKeySet::from_paths(&current, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        secrets::load_secret_with_data_keys(&pool, secret, &keys, Some(&directory))
+            .await
+            .unwrap(),
+        plaintext
+    );
+    let status = secrets::status_with_data_keys(&pool, Some(&keys), Some(&directory))
+        .await
+        .unwrap();
+    assert!(status.rotation_complete);
+
+    let damaged = b"damaged envelope";
+    for (kek_id, wrapped, diagnostic) in [
+        (
+            Uuid::new_v4().to_string(),
+            sealed.wrapped_key.as_slice(),
+            "row names a different owner key",
+        ),
+        (
+            sealed.kek_id.clone(),
+            damaged.as_slice(),
+            "has an invalid length",
+        ),
+    ] {
+        sqlx::query("UPDATE secret_data_keys SET kek_id = $1, wrapped_key = $2 WHERE id = $3")
+            .bind(kek_id)
+            .bind(wrapped)
+            .bind(sealed.data_key_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = secrets::startup_with_data_keys(&pool, Some(&keys), Some(&directory), 16)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error:#}");
+        let status = secrets::status_with_data_keys(&pool, Some(&keys), Some(&directory))
+            .await
+            .unwrap();
+        assert!(!status.rotation_complete);
+        assert_eq!(status.unreadable_key_ids, [owner_key.to_string()]);
+    }
+    sqlx::query("UPDATE secret_data_keys SET wrapped_key = $1, owner_id = $2 WHERE id = $3")
+        .bind(&sealed.wrapped_key)
+        .bind(Uuid::new_v4())
+        .bind(sealed.data_key_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = secrets::startup_with_data_keys(&pool, Some(&keys), Some(&directory), 16)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("but stored secrets name"));
+    let error = secrets::load_secret_with_data_keys(&pool, secret, &keys, Some(&directory))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("but the secret row names"));
+    sqlx::query("UPDATE secret_data_keys SET owner_id = $1 WHERE id = $2")
+        .bind(owner)
+        .bind(sealed.data_key_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let path = directory.join(format!("{owner_key}.key"));
+    let moved = files.path().join("safe-copy");
+    fs::rename(&path, &moved).unwrap();
+    let error = secrets::startup_with_data_keys(&pool, Some(&keys), Some(&directory), 16)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("restore the operator-custody key")
+    );
+    let status = secrets::status_with_data_keys(&pool, Some(&keys), Some(&directory))
+        .await
+        .unwrap();
+    assert!(!status.rotation_complete);
+    assert_eq!(status.missing_owner_key_ids, [owner_key]);
+    let error = secrets::load_secret_with_data_keys(&pool, secret, &keys, Some(&directory))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot be read until the key is restored")
+    );
+
+    fs::rename(&moved, &path).unwrap();
+    data_keys::shred_account_data_key(&directory, owner).unwrap();
+    let report = secrets::startup_with_data_keys(&pool, Some(&keys), Some(&directory), 16)
+        .await
+        .unwrap();
+    assert_eq!(report.shredded_data_key_ids, [owner_key]);
+    assert_eq!(report.shredded_secrets, 1);
+    let status = secrets::status_with_data_keys(&pool, Some(&keys), Some(&directory))
+        .await
+        .unwrap();
+    assert!(status.rotation_complete);
+    assert_eq!(status.shredded_owner_keys, 1);
+    assert!(status.owner_keys[0].shredded);
+    let error = secrets::load_secret_with_data_keys(&pool, secret, &keys, Some(&directory))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("was shredded"));
+    assert!(
+        secrets::seal_owned(
+            &keys,
+            &directory,
+            Uuid::new_v4(),
+            plaintext,
+            data_keys::OwnerKind::Account,
+            owner
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("refusing to create a new key")
+    );
+    pool.close().await;
+}
 
 fn nonce() -> usize {
     COUNTER.fetch_add(1, Ordering::Relaxed)

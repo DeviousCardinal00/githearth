@@ -699,6 +699,125 @@ async fn owner_creates_and_deletes_a_team_and_sees_it_audited() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn team_browser_forms_create_memberships_and_grants_and_revoke_access() {
+    let f = fixture().await;
+    let cookie = f.owner.cookie();
+    let list = format!("/organizations/{}/teams", f.org_slug);
+    let slug = tag("browser");
+    let detail = format!("{list}/{slug}");
+    let repo = repo_api(&f).await;
+    let (status, page) = get_page(&f.app, &list, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("No teams yet."));
+    let csrf = hidden(&page, "csrf_token");
+    let fresh_key = || Uuid::new_v4().simple().to_string();
+    let common = || {
+        [
+            ("csrf_token", csrf.clone()),
+            ("idempotency_key", fresh_key()),
+        ]
+    };
+    let create = |key: String| {
+        [
+            ("csrf_token", csrf.clone()),
+            ("idempotency_key", key),
+            ("slug", slug.clone()),
+            ("name", "Platform & Support".to_owned()),
+        ]
+    };
+    let (status, page) = post_form(&f.app, &list, &cookie, &create("bad key".into())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(page.contains("Reload the page and submit the form again."));
+    let key = fresh_key();
+    for _ in 0..2 {
+        let (status, _) = post_form(&f.app, &list, &cookie, &create(key.clone())).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+    }
+    let (status, page) = post_form(&f.app, &list, &cookie, &create(fresh_key())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(page.contains("Back to teams"));
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.team_created").await,
+        1
+    );
+
+    let (status, page) = get_page(&f.app, &detail, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Platform &amp; Support"));
+    assert!(page.contains("This team grants no access yet."));
+    let [csrf_field, key_field] = common();
+    let form = [
+        csrf_field,
+        key_field,
+        ("username", f.member.username.clone()),
+    ];
+    assert_eq!(
+        post_form(&f.app, &detail, &cookie, &form).await.0,
+        StatusCode::SEE_OTHER
+    );
+
+    let [csrf_field, key_field] = common();
+    let form = [
+        csrf_field,
+        key_field,
+        ("repository", f.repo_name.clone()),
+        ("role", "read".into()),
+    ];
+    assert_eq!(
+        post_form(&f.app, &format!("{detail}/grants"), &cookie, &form)
+            .await
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    let (status, page) = get_page(&f.app, &detail, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(&format!("Repository {}", f.repo_name)));
+    let grant_path = page
+        .split(&format!("{detail}/grants/"))
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(grant_path.ends_with("/revoke"));
+    assert_eq!(
+        api(&f.app, "GET", &repo, Some(&f.member.token), None, None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        post_form(
+            &f.app,
+            &format!("{detail}/grants/{grant_path}"),
+            &cookie,
+            &common()
+        )
+        .await
+        .0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        api(&f.app, "GET", &repo, Some(&f.member.token), None, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let remove = format!("{detail}/members/{}/remove", f.member.username);
+    assert_eq!(
+        post_form(&f.app, &remove, &cookie, &common()).await.0,
+        StatusCode::SEE_OTHER
+    );
+    let (status, page) = get_page(&f.app, &detail, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!page.contains(&remove));
+    assert!(page.contains("This team grants no access yet."));
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn team_grant_authorizes_a_push_and_an_api_read_until_removed() {
     let f = fixture().await;
     let team = tag("devs");

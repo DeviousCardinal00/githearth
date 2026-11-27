@@ -370,6 +370,119 @@ async fn json_call(
     (response.status, value, text)
 }
 
+async fn browser_request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    user: Option<&User>,
+    form: &str,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(user) = user {
+        request = request.header(
+            header::COOKIE,
+            format!("githearth_session={}", user.session),
+        );
+    }
+    app.clone()
+        .oneshot(request.body(Body::from(form.to_owned())).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browser_email_change_requires_the_same_account_and_single_use_confirmation() {
+    let db = Db::new().await;
+    let f = fixture(&db.url).await;
+    let owner = user(&f.pool, "change-owner").await;
+    let other = user(&f.pool, "change-other").await;
+    let destination = format!("{}@example.com", tag("browser-change"));
+    let token = request_change_token(&f, &owner, &destination).await;
+    let path = format!("/change-email/{token}");
+
+    let response = browser_request(&f.app, "GET", "/change-email/invalid", None, "").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = browser_request(&f.app, "GET", &path, None, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let page = std::str::from_utf8(&body).unwrap();
+    assert!(page.contains("Sign in, then open this link again"));
+    assert!(!page.contains(&owner.username));
+    for browser_user in [None, Some(&other)] {
+        let response = browser_request(&f.app, "POST", &path, browser_user, "").await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let response = browser_request(&f.app, "GET", &path, Some(&owner), "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let page = std::str::from_utf8(&body).unwrap();
+    assert!(page.contains(&format!("Signed in as {}.", owner.username)));
+    assert!(page.contains("Confirm this address"));
+    let response = browser_request(&f.app, "POST", &path, Some(&owner), "").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/settings");
+    let response = browser_request(&f.app, "POST", &path, Some(&owner), "").await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let (email, verified): (String, bool) =
+        sqlx::query_as("SELECT email, email_verified_at IS NOT NULL FROM accounts WHERE id = $1")
+            .bind(owner.id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!((email, verified), (destination, true));
+
+    finish(f).await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browser_recovery_revokes_the_previous_session_and_consumes_the_link() {
+    let db = Db::new().await;
+    let f = fixture(&db.url).await;
+    let owner = user(&f.pool, "browser-recovery").await;
+    f.mail.fail_next(1);
+    let token = request_recovery_token(&f, &owner.email).await;
+    assert_eq!(f.mail.attempts(), 2);
+    let path = format!("/reset-password/{token}");
+    let valid_form = format!(
+        "email={}&new_password=fixture-password-for-browser-reset",
+        owner.email
+    );
+
+    let response = browser_request(&f.app, "GET", "/reset-password/invalid", None, "").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = browser_request(&f.app, "GET", &path, None, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let page = std::str::from_utf8(&body).unwrap();
+    assert!(page.contains("autocomplete=\"new-password\""));
+    assert!(!page.contains(&owner.email));
+
+    let wrong_form = "email=other%40example.test&new_password=fixture-password-for-browser-reset";
+    let response = browser_request(&f.app, "POST", &path, None, wrong_form).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = browser_request(&f.app, "POST", &path, None, &valid_form).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/login?reset=1");
+    let response = browser_request(&f.app, "POST", &path, None, &valid_form).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE account_id = $1")
+        .bind(owner.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+
+    finish(f).await;
+    db.drop_db().await;
+}
+
 /// Runs the outbox fan-out and the job runner until no notification job is
 /// pending. Mail goes to the in-memory transport, never a socket.
 async fn drain(state: &AppState) {
