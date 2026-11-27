@@ -1292,3 +1292,87 @@ fn a_metadata_io_error_does_not_look_like_an_uncommitted_object() {
     assert_eq!(store.get(tenant, &key, None).unwrap(), b"committed");
     assert!(store.verify_all().unwrap().is_empty());
 }
+
+#[test]
+fn an_unavailable_log_payload_cannot_be_recreated_by_retrying_an_append() {
+    let fixture = Fixture::new("unavailable-log-payload");
+    let store = fixture.store();
+    let tenant = Fixture::tenant();
+    let key = Fixture::key("logs/run");
+    store.create_appendable(tenant, &key).unwrap();
+    let committed = store.append(tenant, &key, b"committed\n").unwrap();
+    let existing = store.create_appendable(tenant, &key).unwrap();
+    assert_eq!(
+        (existing.bytes, existing.sha256),
+        (committed.bytes, committed.sha256.clone())
+    );
+
+    let payload = store.data_path(tenant, &key);
+    let saved = fixture.0.join("verified-log-copy");
+    fs::rename(&payload, &saved).unwrap();
+    let error = store.append(tenant, &key, b"retry\n").unwrap_err();
+    assert!(
+        matches!(error, ObjectStoreError::Corrupt { ref reason, .. } if reason == "payload is missing"),
+        "{error}"
+    );
+    assert!(!payload.exists());
+    fs::create_dir(&payload).unwrap();
+    assert!(matches!(
+        store.append(tenant, &key, b"retry\n"),
+        Err(ObjectStoreError::Io(_))
+    ));
+    assert_eq!(store.stat(tenant, &key).unwrap().sha256, committed.sha256);
+
+    fs::remove_dir(&payload).unwrap();
+    fs::rename(saved, payload).unwrap();
+    assert_eq!(
+        store.append(tenant, &key, b"").unwrap().sha256,
+        committed.sha256
+    );
+    store.append(tenant, &key, b"retry\n").unwrap();
+    assert_eq!(
+        store.get(tenant, &key, None).unwrap(),
+        b"committed\nretry\n"
+    );
+}
+
+#[test]
+fn a_late_multipart_completion_cannot_replace_an_appendable_log() {
+    let fixture = Fixture::new("log-and-upload");
+    let store = fixture.store_with(ObjectStoreOptions {
+        quota_bytes: 16,
+        ..ObjectStoreOptions::default()
+    });
+    let tenant = Fixture::tenant();
+    let key = Fixture::key("logs/run");
+    let upload = store.create_multipart(tenant, &key).unwrap();
+    store
+        .upload_part(tenant, &key, &upload, 1, b"obsolete")
+        .unwrap();
+    store.create_appendable(tenant, &key).unwrap();
+    store.append(tenant, &key, b"live log").unwrap();
+
+    let error = store
+        .complete_multipart(tenant, &key, &upload, None)
+        .unwrap_err();
+    assert!(matches!(error, ObjectStoreError::Conflict(_)), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("completing an upload would replace it")
+    );
+    assert_eq!(store.get(tenant, &key, None).unwrap(), b"live log");
+    assert_eq!(store.usage(tenant).unwrap().bytes, 16);
+
+    store.abort_multipart(tenant, &key, &upload).unwrap();
+    let error = store
+        .upload_part(tenant, &key, &upload, 1, b"retry")
+        .unwrap_err();
+    assert!(
+        matches!(error, ObjectStoreError::InvalidUpload(_)),
+        "{error}"
+    );
+    assert_eq!(store.usage(tenant).unwrap().upload_bytes, 0);
+    store.append(tenant, &key, b" resumes").unwrap();
+    assert_eq!(store.get(tenant, &key, None).unwrap(), b"live log resumes");
+}
