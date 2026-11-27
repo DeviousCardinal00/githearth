@@ -1919,6 +1919,109 @@ async fn a_queued_notice_survives_disabled_mail_and_a_relay_disconnect() {
     db.drop_db().await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn an_outbox_job_retries_when_notification_tables_are_temporarily_locked() {
+    let db = TestDb::new().await;
+    let worker = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET lock_timeout = '200ms'")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&db.url)
+        .await
+        .unwrap();
+    let mail = Arc::new(MemoryTransport::new());
+    let state = sql_state_with_mailer(&worker, mail.clone()).await;
+    let (author, actor, pull, review) = insert_reviewed_rows(&db.pool).await;
+    let address = set_email(&db.pool, author, true).await;
+    let org: Uuid = sqlx::query_scalar("SELECT organization_id FROM repositories")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let event = write_event(
+        &db.pool,
+        Some(org),
+        actor,
+        "pull_request.approved",
+        json!({ "review_id": review, "pull_request_id": pull }),
+    )
+    .await;
+    githearth_server::outbox::fan_out_batch(&state, 10_000)
+        .await
+        .unwrap();
+    let kinds = ["notification.outbox".to_owned()];
+    for (attempt, lock_table) in [
+        (1, "LOCK TABLE notifications IN ACCESS EXCLUSIVE MODE"),
+        (2, "LOCK TABLE email_intents IN ACCESS EXCLUSIVE MODE"),
+    ] {
+        let mut block = db.pool.begin().await.unwrap();
+        sqlx::query(lock_table).execute(&mut *block).await.unwrap();
+        jobs::mark_due_outbox_jobs(&db.pool, &kinds).await;
+        let mut registry = jobs::Registry::new();
+        githearth_server::notifications::register(&mut registry);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let runner = jobs::spawn(state.clone(), registry, shutdown.clone());
+        let pending = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let pending: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'notification.outbox' \
+                     AND attempt >= $1 AND state = 'pending' AND last_error = 'database error')",
+                )
+                .bind(attempt)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+                if pending {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        shutdown.cancel();
+        runner.await.unwrap();
+        pending.expect("an unavailable notification table must leave a durable retry");
+        block.rollback().await.unwrap();
+        let rows: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM notifications), (SELECT count(*) FROM email_intents)",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            (0, 0),
+            "the in-app notification and email intent commit together"
+        );
+        assert_eq!(mail.attempts(), 0);
+    }
+
+    jobs::mark_due_outbox_jobs(&db.pool, &kinds).await;
+    run_jobs(&state, Some(org)).await;
+    await_deliveries(&state, &[event]).await;
+    let sent: (i64, Uuid) = sqlx::query_as(
+        "SELECT count(*) OVER (), i.id FROM email_intents i JOIN notifications n ON n.id = i.notification_id \
+         WHERE n.event_id = $1 AND i.sent_at IS NOT NULL",
+    )
+    .bind(review)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(sent.0, 1);
+    assert_eq!(mail.attempts(), 1);
+    let delivered = mail.delivered();
+    assert_eq!(delivered[0].to, address);
+    assert_eq!(delivered[0].id, sent.1);
+    worker.close().await;
+    db.drop_db().await;
+}
+
 /// Signals when a send has started and waits until the test releases it.
 struct BlockingTransport {
     entered: tokio::sync::Notify,
