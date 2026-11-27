@@ -1742,6 +1742,57 @@ mod tests {
     }
 
     #[test]
+    fn configured_passphrase_rotation_still_opens_legacy_raw_key_envelopes() {
+        let files = tempfile::tempdir().unwrap();
+        let previous = files.path().join("legacy.key");
+        let current = files.path().join("passphrase.key");
+        let passphrase = files.path().join("passphrase");
+        write_new_private(&previous, &[0xb3; DATA_KEY_BYTES]).unwrap();
+        write_new_private(&passphrase, b"fixture passphrase\n").unwrap();
+        let legacy = InstallationKeySet::from_paths(&previous, None, None)
+            .unwrap()
+            .unwrap();
+        let id = Uuid::new_v4();
+        let sealed = seal(&legacy, id, b"fixture encrypted under the raw key").unwrap();
+        let config = Config {
+            installation_key_file: current.clone(),
+            installation_key_previous_file: previous.clone(),
+            installation_key_passphrase_file: Some(passphrase),
+            ..Config::default()
+        };
+        let error = InstallationKeySet::from_config(&config).unwrap_err();
+        assert!(error.to_string().contains("is missing"));
+        generate_passphrase_key_file(&current).unwrap();
+        let unavailable = files.path().join("unmounted");
+        fs::rename(&previous, &unavailable).unwrap();
+        let error = InstallationKeySet::from_config(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("legacy.key") && error.to_string().contains("is missing")
+        );
+        fs::rename(unavailable, previous).unwrap();
+
+        let rotating = InstallationKeySet::from_config(&config).unwrap().unwrap();
+        assert_ne!(rotating.current().id(), legacy.current().id());
+        assert_eq!(
+            rotating.get(legacy.current().id()).unwrap().method(),
+            RAW_WRAP_METHOD
+        );
+        let row = WrappedDataKey {
+            id: sealed.data_key_id,
+            kek_id: sealed.kek_id,
+            wrap_method: sealed.wrap_method,
+            wrapped_key: sealed.wrapped_key,
+            owner_kind: None,
+            owner_id: None,
+            owner_key_id: None,
+        };
+        assert!(
+            open(&rotating, id, &row, &sealed.nonce, &sealed.ciphertext).unwrap()
+                == b"fixture encrypted under the raw key"
+        );
+    }
+
+    #[test]
     fn unsafe_and_malformed_files_are_refused_without_overwriting_a_key() {
         let files = tempfile::tempdir().unwrap();
         let key = files.path().join("key");

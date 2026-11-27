@@ -36,6 +36,103 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn an_incomplete_legacy_audit_batch_fails_closed_and_recovers_with_original_material() {
+    let database = Database::new("legacy_audit_repair").await;
+    let pool = PgPool::connect(&database.url).await.unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let key_file = secrets::test_key_file(files.path(), "installation").unwrap();
+    let keys = secrets::InstallationKeySet::from_paths(&key_file, None, None)
+        .unwrap()
+        .unwrap();
+    let first = Uuid::from_u128(1);
+    let second = Uuid::from_u128(2);
+    let original = [0x42u8; 32];
+    let repaired = [0x35u8; 32];
+    sqlx::query("INSERT INTO audit_ip_keys (id, key) VALUES ($1, $2), ($3, NULL)")
+        .bind(first)
+        .bind(original.as_slice())
+        .bind(second)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let error = secrets::startup(&pool, Some(&keys), 2).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("neither a secret nor migration input")
+    );
+    sqlx::query("UPDATE audit_ip_keys SET key = $2 WHERE id = $1")
+        .bind(second)
+        .bind(&repaired[..31])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let error = secrets::startup(&pool, Some(&keys), 2).await.unwrap_err();
+    assert!(error.to_string().contains("is 31 bytes, not 32"));
+    let unaltered: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT id, octet_length(key) FROM audit_ip_keys WHERE secret_id IS NULL ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(unaltered, [(first, 32), (second, 31)]);
+    let sealed_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM secret_data_keys")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sealed_rows, 0, "the valid row was also rolled back");
+
+    sqlx::query("UPDATE audit_ip_keys SET key = $2 WHERE id = $1")
+        .bind(second)
+        .bind(repaired.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let report = secrets::startup(&pool, Some(&keys), 2).await.unwrap();
+    assert_eq!(report.backfilled, 2);
+    let sealed_id: Uuid = sqlx::query_scalar("SELECT secret_id FROM audit_ip_keys WHERE id = $1")
+        .bind(first)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE audit_ip_keys SET key = $2 WHERE id = $1")
+        .bind(first)
+        .bind(original.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = secrets::startup(&pool, Some(&keys), 2).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("both an encrypted secret and a plaintext column")
+    );
+    sqlx::query("UPDATE audit_ip_keys SET key = NULL WHERE id = $1")
+        .bind(first)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let report = secrets::startup(&pool, Some(&keys), 2).await.unwrap();
+    assert_eq!(report.backfilled, 0);
+    let same_envelope: bool =
+        sqlx::query_scalar("SELECT secret_id = $2 FROM audit_ip_keys WHERE id = $1")
+            .bind(first)
+            .bind(sealed_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(same_envelope);
+    for (id, expected) in [(first, original), (second, repaired)] {
+        assert!(secrets::load_audit_ip_key(&pool, id, &keys).await.unwrap() == expected);
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn owner_secret_custody_distinguishes_rotation_loss_and_deletion() {
     let database = Database::new("owner_custody").await;
     let pool = PgPool::connect(&database.url).await.unwrap();

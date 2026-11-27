@@ -1377,6 +1377,97 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_first_use_adopts_one_organization_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let (keys, directory) = installation(temp.path());
+        fs::create_dir(&directory).unwrap();
+        let organization = Uuid::new_v4();
+        let expected_id = organization_data_key_id(organization);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let handles = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let id =
+                            ensure_organization_data_key(&keys, &directory, organization).unwrap();
+                        assert_eq!(id, expected_id);
+                        test_key_bytes(&keys, &directory, id).unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let published = key_path(&directory, expected_id);
+            for handle in handles {
+                let observed = handle.join().unwrap();
+                assert!(observed == test_key_bytes(&keys, &directory, expected_id).unwrap());
+            }
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+            assert!(published.is_file());
+        });
+    }
+
+    #[test]
+    fn restoring_an_owner_key_to_the_wrong_path_cannot_replace_or_shred_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (keys, directory) = installation(temp.path());
+        let original = Uuid::new_v4();
+        let replacement = Uuid::new_v4();
+        let original_id = ensure_organization_data_key(&keys, &directory, original).unwrap();
+        let replacement_id = organization_data_key_id(replacement);
+        let original_path = key_path(&directory, original_id);
+        let misplaced = key_path(&directory, replacement_id);
+        fs::rename(&original_path, &misplaced).unwrap();
+        let before = fs::read(&misplaced).unwrap();
+
+        let error = ensure_organization_data_key(&keys, &directory, replacement).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not belong to organization")
+        );
+        let error = shred_organization_data_key(&directory, replacement).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to shred the wrong key")
+        );
+        assert!(!tombstone_path(&directory, replacement_id).exists());
+        assert!(fs::read(&misplaced).unwrap() == before);
+
+        fs::rename(misplaced, original_path).unwrap();
+        assert_eq!(
+            ensure_organization_data_key(&keys, &directory, original).unwrap(),
+            original_id
+        );
+        assert_eq!(
+            ensure_organization_data_key(&keys, &directory, replacement).unwrap(),
+            replacement_id
+        );
+        let report = shred_organization_data_key(&directory, original).unwrap();
+        assert!(report.had_key);
+        assert!(test_key_bytes(&keys, &directory, replacement_id).is_ok());
+    }
+
+    #[test]
+    fn legacy_manifest_key_records_default_to_a_key_having_existed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (keys, directory) = installation(temp.path());
+        let organization = Uuid::new_v4();
+        let key = ensure_organization_data_key(&keys, &directory, organization).unwrap();
+        shred_by_reference(&directory, OwnerKind::Organization, key).unwrap();
+        let current = records(&directory).unwrap().pop().unwrap();
+        let mut legacy = serde_json::to_value(&current).unwrap();
+        legacy.as_object_mut().unwrap().remove("had_key");
+        let decoded: DataKeyRecord = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded, current);
+        assert!(decoded.shredded && decoded.had_key);
+
+        let repeated = shred_by_reference(&directory, OwnerKind::Organization, key).unwrap();
+        assert!(repeated.already_shredded && repeated.had_key);
+        assert_eq!(repeated.owner_id, organization);
+    }
+
+    #[test]
     fn shred_by_reference_refuses_a_phantom_key_and_shreds_the_real_one() {
         let temp = tempfile::tempdir().unwrap();
         let (keys, directory) = installation(temp.path());
