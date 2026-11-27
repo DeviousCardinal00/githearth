@@ -21,6 +21,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "support/database.rs"]
+mod database;
+
 const DATABASE: &str = "githearth_b5_metrics";
 
 // ---------------------------------------------------------------------------
@@ -1179,6 +1182,79 @@ async fn a_measured_operation_moves_its_counter() {
     let _ = shutdown.send(());
     cleanup(&root);
     pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn scraper_counts_each_queue_state_and_housekeeping_result() {
+    let db = database::TestDb::new().await;
+    let root = temp_storage();
+    let config = Config {
+        database_url: db.url.clone(),
+        metrics_enabled: true,
+        storage_root: root.clone(),
+        ..Config::default()
+    };
+    let mut state = AppState::new(db.pool.clone(), config).await.unwrap();
+    state.record_job_kinds(&["repository.housekeeping"]);
+    let owner = account(&db.pool, "maintainer").await;
+    let org = organization(&db.pool, owner, "team", "Team").await;
+    // Each state has a different total, so switched labels cannot satisfy the scrape.
+    for (index, (job_state, outcome)) in [
+        ("pending", "never"),
+        ("running", "deferred"),
+        ("done", "completed"),
+        ("dead", "failed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for n in 0..=index {
+            let name = format!("repo-{job_state}-{n}");
+            let repo = repository(&db.pool, org, &name, owner).await;
+            let kind = if n == 0 {
+                "repository.housekeeping"
+            } else {
+                "retired-job"
+            };
+            sqlx::query("INSERT INTO jobs (id, organization_id, kind, payload, dedupe_key, state) VALUES ($1,$2,$3,'{}',$4,$5)")
+                .bind(Uuid::new_v4()).bind(org).bind(kind).bind(&name).bind(job_state)
+                .execute(&db.pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO repository_housekeeping (repository_id, last_outcome) VALUES ($1, $2)",
+            )
+            .bind(repo)
+            .bind(outcome)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+    }
+    let (stop, port) = serve(state).await;
+    let response = scrape(port).await;
+    assert_eq!(response.status, 200);
+    for sample in [
+        "githearth_jobs{state=\"pending\"} 1",
+        "githearth_jobs{state=\"running\"} 2",
+        "githearth_jobs{state=\"done\"} 3",
+        "githearth_jobs{state=\"dead\"} 4",
+        "githearth_jobs_by_kind{kind=\"repository.housekeeping\",state=\"pending\"} 1",
+        "githearth_jobs_by_kind{kind=\"repository.housekeeping\",state=\"running\"} 1",
+        "githearth_jobs_by_kind{kind=\"other\",state=\"running\"} 1",
+        "githearth_housekeeping_repositories{outcome=\"never\"} 1",
+        "githearth_housekeeping_repositories{outcome=\"deferred\"} 2",
+        "githearth_housekeeping_repositories{outcome=\"completed\"} 3",
+        "githearth_housekeeping_repositories{outcome=\"failed\"} 4",
+    ] {
+        assert!(
+            response.body.lines().any(|line| line == sample),
+            "missing {sample}"
+        );
+    }
+    assert!(!response.body.contains("retired-job"));
+    let _ = stop.send(());
+    cleanup(&root);
+    db.drop_db().await;
 }
 
 /// U14: a label value that needs escaping is escaped and the sample stays one
