@@ -47,8 +47,9 @@ the serial workspace run and its own coverage profile.
 | --- | --- | --- | --- |
 | `1b14db6` | 1,638 tests passed. The outbound-client source check failed on a loopback DNS fixture. | 55,008 / 58,962 (93.29%) | HTTP push and clone, SSH clone, private file retrieval and the IPv6 clone URL passed on retry. |
 | `bceb2db` | All 1,653 tests passed after the DNS listener fixture moved to test support. | 55,461 / 59,068 (93.89%) | The same checks passed, including issuance of a package-scoped token for a 36-character organization slug. All 14 doctor checks passed. |
+| `d161102` | All 1,677 tests passed. | 56,122 / 59,283 (94.67%) | A real SSH push and a subsequent HTTP fetch returned the same new commit. All 14 doctor checks passed. |
 
-Both staging runs used the application VM and a separate PostgreSQL 17
+The staging runs used the application VM and a separate PostgreSQL 17
 cluster on the database VM over verified TLS 1.3. On the first attempt at
 `1b14db6`, repository creation returned HTTP 408 while another ARM build
 was running. The fixture reached `active` and creation succeeded with the
@@ -63,6 +64,13 @@ the check. The scoped token read private repository metadata, the browser
 session read the immutable file and a revoked token received HTTP 401.
 The source API work for scoped file reads has its own acceptance check.
 [Delivery backlog](../plan/08-delivery-backlog.md#delivery-9)
+
+For `d161102`, the staged server had SHA-256
+`7ba3b706677b21c5003e6303b86c56763def2b5c2f500702332715a2bf232fde`.
+An SSH client pushed a second commit,
+`c2adc84629737ec41a4e4e9f801b2fbf7befd805`. An independent HTTP client
+fetched that commit and verified its new file. The application reported ready,
+and its staging database session negotiated TLS 1.3 on the separate DB VM.
 
 ## Live pin retention
 
