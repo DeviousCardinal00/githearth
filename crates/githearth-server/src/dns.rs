@@ -24,24 +24,27 @@ pub struct SystemResolver;
 
 impl TxtResolver for SystemResolver {
     fn txt(&self, name: &str) -> Result<Vec<String>, String> {
-        let servers = nameservers();
-        let mut last = "no nameserver answered".to_owned();
-        for server in servers {
-            match query_udp(server, name) {
-                Ok((answers, truncated)) => {
-                    if !truncated {
-                        return Ok(answers);
-                    }
-                    match query_tcp(server, name) {
-                        Ok(answers) => return Ok(answers),
-                        Err(error) => last = error,
-                    }
-                }
-                Err(error) => last = error,
-            }
-        }
-        Err(last)
+        lookup_txt(name, &nameservers())
     }
+}
+
+fn lookup_txt(name: &str, servers: &[SocketAddr]) -> Result<Vec<String>, String> {
+    let mut last = "no nameserver answered".to_owned();
+    for &server in servers {
+        match query_udp(server, name) {
+            Ok((answers, truncated)) => {
+                if !truncated {
+                    return Ok(answers);
+                }
+                match query_tcp(server, name) {
+                    Ok(answers) => return Ok(answers),
+                    Err(error) => last = error,
+                }
+            }
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
 }
 
 fn nameservers() -> Vec<SocketAddr> {
@@ -83,9 +86,14 @@ fn build_query(name: &str) -> Result<Vec<u8>, String> {
 
 fn query_udp(server: SocketAddr, name: &str) -> Result<(Vec<String>, bool), String> {
     let query = build_query(name)?;
+    let local = if server.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
     let socket =
         // outbound-exempt: the DNS resolver owns its UDP/TCP queries; it never speaks HTTP
-        UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("cannot open a DNS socket: {e}"))?;
+        UdpSocket::bind(local).map_err(|e| format!("cannot open a DNS socket: {e}"))?;
     socket
         .set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| format!("cannot set the DNS timeout: {e}"))?;
@@ -217,6 +225,66 @@ fn parse_response(bytes: &[u8]) -> Result<(Vec<String>, bool), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn txt_answer(question: &[u8]) -> Vec<u8> {
+        let mut response = question.to_vec();
+        response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        // One TXT record with two strings, under the name in the question.
+        response.extend_from_slice(&[0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, 6]);
+        response.extend_from_slice(b"\x02ok\x0242");
+        response
+    }
+
+    #[tokio::test]
+    async fn txt_lookup_retries_a_truncated_udp_answer_over_tcp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = udp.local_addr().unwrap();
+        let tcp = tokio::net::TcpListener::bind(address).await.unwrap();
+        let name = "_dmarc.example.test";
+        let expected = build_query(name).unwrap();
+        let client = tokio::task::spawn_blocking(move || lookup_txt(name, &[address]));
+        let server = async {
+            let mut buf = [0u8; 512];
+            let (length, peer) = udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..length], expected);
+            buf[2..4].copy_from_slice(&0x8380u16.to_be_bytes());
+            udp.send_to(&buf[..length], peer).await.unwrap();
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let length = stream.read_u16().await.unwrap();
+            let mut question = vec![0; usize::from(length)];
+            stream.read_exact(&mut question).await.unwrap();
+            assert_eq!(question, expected);
+            let answer = txt_answer(&question);
+            stream.write_u16(answer.len() as u16).await.unwrap();
+            stream.write_all(&answer).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap();
+        assert_eq!(client.await.unwrap().unwrap(), ["ok42"]);
+    }
+
+    #[tokio::test]
+    async fn txt_lookup_can_use_an_ipv6_nameserver_as_its_only_resolver() {
+        let udp = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let address = udp.local_addr().unwrap();
+        let name = "mail.example.test";
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (length, peer) = udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..length], build_query(name).unwrap());
+            udp.send_to(&txt_answer(&buf[..length]), peer)
+                .await
+                .unwrap();
+        });
+        let answers = tokio::task::spawn_blocking(move || lookup_txt(name, &[address]))
+            .await
+            .unwrap();
+        assert_eq!(answers.unwrap(), ["ok42"]);
+        server.await.unwrap();
+    }
 
     #[test]
     fn a_txt_query_has_the_question_and_type() {
