@@ -24,6 +24,8 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "support/recovery_login.rs"]
+mod recovery_login;
 #[path = "support/shutdown.rs"]
 mod shutdown;
 
@@ -1218,6 +1220,161 @@ fn restore_can_recreate_the_filesystem_paths_recorded_in_the_archive() {
     );
     assert!(cat_file(&repo_path(&source.storage(), repo_id), &commit));
     assert!(cat_file(&repo_path(&former_storage, repo_id), &commit));
+}
+
+#[test]
+fn limited_postgres_login_exports_read_only_and_recovers_after_createdb_is_granted() {
+    let login = recovery_login::RecoveryLogin::create(&base_url());
+    let mut source = Installation::new("limited-login");
+    source.setup();
+    source.start();
+    let row = source.create_org_and_repo();
+    let repository: Uuid = row["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    let commit_id = commit_push(&work, "limited PostgreSQL recovery", &source.url());
+    wait_push_count(&source, 1);
+    source.stop();
+
+    let export_dir = source.path.join("export");
+    let source_url = login.url_for(&source.database.url);
+    let export = || {
+        let mut command = server();
+        command.env("GITHEARTH_DATABASE_URL", &source_url);
+        command
+            .args(["export", "--archive"])
+            .arg(&export_dir)
+            .arg("--storage-root")
+            .arg(source.storage());
+        command
+    };
+    let refused = run(export());
+    assert!(
+        !refused.status.success(),
+        "export accepted a login with no source table access"
+    );
+    assert!(
+        both(&refused).contains("permission denied"),
+        "{}",
+        both(&refused)
+    );
+    assert!(!export_dir.exists());
+    login.allow_export_reads(&source.database.url);
+    let exported = run(export());
+    assert!(
+        exported.status.success(),
+        "read-only export: {}",
+        both(&exported)
+    );
+    runtime().block_on(async {
+        let pool = sqlx::PgPool::connect(&source_url).await.unwrap();
+        let error = sqlx::query("UPDATE repositories SET name = name WHERE id = $1")
+            .bind(repository)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("42501")
+        );
+        pool.close().await;
+    });
+
+    let archive = source.path.join("physical.ghbackup");
+    let key = key_file(
+        &source.path,
+        "physical.key",
+        "disposable physical recovery key",
+    );
+    let backup = source.backup(&archive, &key);
+    assert!(backup.status.success(), "{}", both(&backup));
+
+    let mut imported = Installation::reserve("limited-import");
+    imported.database.created = true;
+    let import_path = imported.path.join("imported-storage");
+    let import = || {
+        let mut command = server();
+        command.env(
+            "GITHEARTH_DATABASE_URL",
+            login.url_for(&imported.database.url),
+        );
+        command
+            .args(["import", "--archive"])
+            .arg(&export_dir)
+            .arg("--storage-root")
+            .arg(&import_path);
+        command
+    };
+    let mut restored = Installation::reserve("limited-restore");
+    restored.database.created = true;
+    let restore_path = restored.path.join("restored-storage");
+    let config = restored.path.join("restored-config.toml");
+    let host_key = restored.path.join("restored-host-key");
+    let restore = || {
+        restore_command(
+            &config,
+            &archive,
+            &login.url_for(&restored.database.url),
+            &restore_path,
+            &host_key,
+            Some(&key),
+        )
+    };
+
+    for (label, output) in [("import", run(import())), ("restore", run(restore()))] {
+        assert!(
+            !output.status.success(),
+            "{label} accepted a login without CREATEDB"
+        );
+        assert!(
+            both(&output).contains("cannot create the destination database"),
+            "{label}: {}",
+            both(&output)
+        );
+    }
+    assert!(!imported.database.exists());
+    assert!(!restored.database.exists());
+    for path in [&import_path, &restore_path, &config, &host_key] {
+        assert!(!path.exists(), "failed recovery published {path:?}");
+    }
+
+    login.allow_database_creation();
+    let imported_output = run(import());
+    assert!(
+        imported_output.status.success(),
+        "import retry: {}",
+        both(&imported_output)
+    );
+    let restored_output = run(restore());
+    assert!(
+        restored_output.status.success(),
+        "restore retry: {}",
+        both(&restored_output)
+    );
+    assert_eq!(
+        fs::read(host_key).unwrap(),
+        fs::read(source.host_key()).unwrap()
+    );
+    for (database, root) in [
+        (&imported.database, import_path),
+        (&restored.database, restore_path),
+    ] {
+        assert!(cat_file(&repo_path(&root, repository), &commit_id));
+        runtime().block_on(async {
+            let pool = sqlx::PgPool::connect(&database.url).await.unwrap();
+            let persisted: String =
+                sqlx::query_scalar("SELECT name FROM repositories WHERE id = $1")
+                    .bind(repository)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(persisted, "widget");
+            pool.close().await;
+        });
+    }
 }
 
 #[test]
