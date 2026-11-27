@@ -866,7 +866,7 @@ async fn convert_to_draft_serializes_with_the_merge_executor() {
     .await;
     let number = pull["number"].as_i64().unwrap();
 
-    // Raise a merge intent and drive it to `executing`, as A's worker does.
+    // Raise a merge intent and drive it to `executing`, as the merge worker does.
     let (status, intent) = api(
         &f.app,
         "POST",

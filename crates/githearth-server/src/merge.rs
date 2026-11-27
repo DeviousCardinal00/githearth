@@ -15,7 +15,7 @@ use crate::{AppState, pulls, pushes::ReplayError};
 
 /// Applies a committed merge journal record to PostgreSQL metadata.
 ///
-/// Person A's `record_merge_result` (ADR 0004) is idempotent per journal
+/// `record_merge_result` (ADR 0004) is idempotent per journal
 /// sequence, so applying the same record twice changes nothing. A merge record
 /// journals exactly one ref update; anything else is invalid.
 pub(crate) async fn apply_merge_record(
@@ -269,7 +269,7 @@ pub async fn execute_intent(
         });
     }
 
-    // 4. Only A's worker, which moved the intent to `executing`, may run it.
+    // 4. The worker must move the intent to `executing` before running it.
     if intent.state != "executing" {
         return Ok(MergeOutcome::Stale {
             reason: format!("intent is {}", intent.state),

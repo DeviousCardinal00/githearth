@@ -1,4 +1,4 @@
-//! SSH transport integration tests (ADR 0005, Person B).
+//! SSH transport integration tests (ADR 0005).
 //!
 //! Start one server state with SSH enabled on 127.0.0.1:0, inject a fake
 //! authenticate mapping a generated client key's SHA-256 fingerprint to an
@@ -1180,7 +1180,7 @@ async fn second_session_on_one_connection_is_refused() {
 
 // ---------------------------------------------------------------------------
 // End-to-end: a real key registered through the API, then admitted by
-// ssh_keys::authenticate over the system ssh client (ADR 0005, Person A).
+// ssh_keys::authenticate over the system ssh client (ADR 0005).
 // ---------------------------------------------------------------------------
 
 fn public_key_line(key_path: &Path) -> String {

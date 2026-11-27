@@ -894,7 +894,7 @@ async fn side_branch(fx: &Fixture) -> (PathBuf, String) {
 }
 
 /// A pull request and a merge intent already in `executing`, exactly the state
-/// A's worker hands to `execute_intent`. The digest is the one the API would
+/// the merge worker hands to `execute_intent`. The digest is the one the API would
 /// compute with no approvals and no required checks.
 async fn insert_executing_intent(fx: &Fixture, source: &str) -> Uuid {
     let pull = Uuid::new_v4();

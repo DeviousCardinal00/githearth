@@ -1,4 +1,4 @@
-//! In-app notifications (ADR 0006 "Settled with Person A").
+//! In-app notifications (ADR 0006, notification handlers).
 //!
 //! Since M4.1 one outbox consumer enqueues one `notification.outbox` job per
 //! event, and this module's handler routes it by event kind. Each notification

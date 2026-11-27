@@ -2,8 +2,8 @@
 //!
 //! A repository is created through the API, then filled by a plain `git` CLI
 //! in a temporary work tree pushing `main` and a `feature` branch directly to
-//! the storage path — never through HTTP. Merge intents are Person A's side of
-//! ADR 0004: they validate and record, but never move a ref (Person B does).
+//! the storage path. Under ADR 0004 the API records a validated intent and the
+//! executor moves the ref.
 
 use axum::{
     Router,

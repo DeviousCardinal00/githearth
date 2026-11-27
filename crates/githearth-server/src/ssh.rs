@@ -18,7 +18,7 @@ use std::{
 use uuid::Uuid;
 
 // ------------------------------------------------------------------
-// Types (ADR 0005 boundary between Person A and Person B)
+// Types (ADR 0005, SSH key authentication and Git admission)
 // ------------------------------------------------------------------
 
 #[derive(Clone)]

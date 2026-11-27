@@ -2,8 +2,8 @@
 //!
 //! Each fixture is a real repository on disk with `main` and a feature branch,
 //! an owner, and a merge intent created through the API. The intent is moved
-//! to `executing` with SQL (A's worker does that) before `execute_intent` runs
-//! Person B's side of ADR 0004.
+//! to `executing` with SQL to model the worker claim before `execute_intent`
+//! performs the journaled ref update in ADR 0004.
 
 use axum::{
     Router,

@@ -1,11 +1,11 @@
-//! Merge intents (M3, Person A side of ADR 0004).
+//! Merge intents (M3, ADR 0004).
 //!
 //! An intent is the durable application-side record that stands in for an
 //! atomic commit across PostgreSQL and Git. Creating it validates the pull
 //! request, authorizes the merge through Cedar (with branch protection as
 //! merge facts), and records the policy generation, the target tip it is
 //! expected to be at, and a digest binding approvals/checks to the exact source
-//! commit. The Git side (Person B) claims the intent, builds the candidate and
+//! commit. The merge worker claims the intent, builds the candidate and
 //! moves the ref; `record_merge_result` turns the journaled merge back into a
 //! merged intent, idempotently.
 
