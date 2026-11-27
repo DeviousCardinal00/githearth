@@ -1212,6 +1212,53 @@ mod tests {
             State::Shredded
         ));
         assert!(ensure(&keys, &directory, OwnerKind::Account, account).is_err());
+
+        let active = ensure_organization_data_key(&keys, &directory, Uuid::new_v4()).unwrap();
+        let seen = records(&directory).unwrap();
+        assert_eq!(seen.len(), 2);
+        let tombstone = seen.iter().find(|record| record.key_id == id).unwrap();
+        assert!(tombstone.shredded && tombstone.had_key);
+        let mut legacy = serde_json::to_value(tombstone).unwrap();
+        legacy.as_object_mut().unwrap().remove("had_key");
+        let decoded: DataKeyRecord = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.had_key);
+        assert_eq!(health(&keys, &directory).unwrap().shredded_keys, 1);
+        let unchanged = fs::read(key_path(&directory, active)).unwrap();
+        let outcome = rewrap(&keys, &directory).unwrap();
+        assert_eq!((outcome.rewrapped, outcome.remaining), (0, 0));
+        assert_eq!(fs::read(key_path(&directory, active)).unwrap(), unchanged);
+        assert!(matches!(
+            state(&keys, &directory, id).unwrap(),
+            State::Shredded
+        ));
+    }
+
+    #[test]
+    fn absent_rotation_predecessor_blocks_custody_reads_and_preserves_the_key_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let (old, directory) = installation(temp.path());
+        let owner = Uuid::new_v4();
+        let id = ensure_account_data_key(&old, &directory, owner).unwrap();
+        let path = key_path(&directory, id);
+        let before = fs::read(&path).unwrap();
+        let next = temp.path().join("next-installation.key");
+        secrets::generate_raw_key_file(&next).unwrap();
+        let new = InstallationKeySet::from_paths(&next, None, None)
+            .unwrap()
+            .unwrap();
+        let error = match state(&new, &directory, id) {
+            Err(error) => error,
+            Ok(_) => panic!("a key from an unavailable predecessor opened"),
+        };
+        assert!(error.to_string().contains(old.current().id()));
+        assert!(error.to_string().contains("which is not configured"));
+        let error = rewrap(&new, &directory).unwrap_err();
+        assert!(error.to_string().contains("installation_key_previous_file"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(matches!(
+            state(&old, &directory, id).unwrap(),
+            State::Present(_)
+        ));
     }
 
     #[test]

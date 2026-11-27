@@ -1053,6 +1053,13 @@ async fn restore_onto_taken_name_is_refused_and_row_stays_deleted() {
     let original = create_repo(&env, &name).await;
     delete_repo(&env, &name).await;
 
+    let repository = env.web_path(&name);
+    let cookie = format!("githearth_session={}", env.owner_token);
+    let (status, page_html) = page(&env.app, &repository, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::GONE);
+    let csrf = hidden(&page_html, "csrf_token");
+    let form_id = hidden(&page_html, "idempotency_key");
+
     let replacement = create_repo(&env, &name).await;
     assert_ne!(replacement, original);
     // A live replacement that reused the name must win the path for everyone,
@@ -1068,6 +1075,26 @@ async fn restore_onto_taken_name_is_refused_and_row_stays_deleted() {
     let (status, body) = restore_repo(&env, &name, &env.owner_token, None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "repository name already taken");
+
+    let response = env
+        .app
+        .clone()
+        .oneshot(
+            Request::post(format!("{repository}/restore"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", cookie.as_str())
+                .body(Body::from(format!(
+                    "csrf_token={csrf}&idempotency_key={form_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let html = std::str::from_utf8(&body).unwrap();
+    assert!(html.contains("repository name already taken"));
+    assert!(html.contains(&format!("href=\"{repository}\">Back to repository")));
 
     // The path still belongs to the replacement.
     let (_, live) = api(

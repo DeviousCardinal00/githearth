@@ -796,6 +796,24 @@ async fn rotation_rewraps_data_keys_and_keeps_every_secret_readable() {
 
     let new_key_path = installation.path.join("installation-new.key");
     secrets::generate_raw_key_file(&new_key_path).unwrap();
+    let missing_previous = secrets::InstallationKeySet::from_paths(&new_key_path, None, None)
+        .unwrap()
+        .unwrap();
+    let refusal = secrets::rotate(&pool, &missing_previous, secrets::ROTATE_BATCH)
+        .await
+        .unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("installation_key_previous_file")
+    );
+    assert_eq!(
+        secrets::load_audit_ip_key(&pool, audit_key_id, &old_keys)
+            .await
+            .unwrap(),
+        before
+    );
+
     let new_keys =
         secrets::InstallationKeySet::from_paths(&new_key_path, Some(&installation.key_path), None)
             .unwrap()

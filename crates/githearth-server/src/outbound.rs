@@ -1819,6 +1819,96 @@ mod tests {
         calls: std::sync::atomic::AtomicUsize,
     }
 
+    #[tokio::test]
+    async fn configured_client_sends_post_framing_and_body_to_the_pinned_local_service() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let answers = SystemResolver.resolve("localhost", 0).await.unwrap();
+        let address = answers[0];
+        assert!(answers.iter().all(IpAddr::is_loopback));
+        let listener = tokio::net::TcpListener::bind(SocketAddr::new(address, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = Config {
+            outbound_allowlist: vec![format!("localhost:{port}")],
+            outbound_allow_private: true,
+            ..Config::default()
+        };
+        let client = OutboundClient::from_config(&config).unwrap();
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio::io::BufReader::new(stream);
+            let mut headers = String::new();
+            loop {
+                let offset = headers.len();
+                assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
+                if &headers[offset..] == "\r\n" {
+                    break;
+                }
+            }
+            assert!(headers.starts_with("POST /fixture HTTP/1.1\r\n"));
+            assert!(headers.contains(&format!("Host: localhost:{port}\r\n")));
+            assert!(headers.contains("content-type: text/plain\r\n"));
+            assert!(headers.ends_with("Content-Length: 4\r\n\r\n"));
+            let mut body = [0; 4];
+            socket.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"test");
+            socket
+                .get_mut()
+                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        };
+        let request = OutboundRequest::post(
+            format!("http://localhost:{port}/fixture"),
+            "text/plain",
+            b"test".to_vec(),
+        );
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client.send(request), serve)
+        })
+        .await
+        .unwrap();
+        let response = response.unwrap();
+        assert_eq!(
+            (response.status, response.body.as_slice()),
+            (201, b"ok".as_slice())
+        );
+        assert_eq!(client.records().last().unwrap().address, Some(address));
+    }
+
+    #[tokio::test]
+    async fn a_pinned_service_that_is_not_listening_reports_a_connect_failure() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        socket.bind(SocketAddr::new(address, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let resolver = Arc::new(SequenceResolver::new(vec![vec![address]]));
+        let client = OutboundClient::new(
+            EgressPolicy::new(&[format!("relay.example.test:{port}")], true, false).unwrap(),
+            Limits::default(),
+            Arc::new(TcpTransport),
+            resolver.clone(),
+        );
+        let outcome = client
+            .send(OutboundRequest::get(format!(
+                "http://relay.example.test:{port}/"
+            )))
+            .await;
+        assert_eq!(outcome.unwrap_err(), OutboundError::Transport);
+        assert_eq!(resolver.calls(), 1);
+        let records = client.records();
+        assert_eq!(records.len(), 2);
+        assert!(records[0].allowed);
+        assert!(!records[1].allowed);
+        assert_eq!(records[1].address, Some(address));
+        assert!(
+            records[1]
+                .reason
+                .contains("cannot connect to the checked address")
+        );
+    }
+
     impl SequenceResolver {
         fn new(answers: Vec<Vec<IpAddr>>) -> Self {
             Self {

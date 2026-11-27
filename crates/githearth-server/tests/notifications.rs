@@ -1355,12 +1355,73 @@ async fn a_muted_preference_queues_no_email_at_all() {
     let mail = Arc::new(MemoryTransport::new());
     let f = build_fixture_with(&db.url, mail.clone()).await;
     let email = set_email(&f.pool, f.author_id, true).await;
+    let preferences = "/api/v1/user/notification-preferences";
+    let (status, defaults) = request(
+        &f.app,
+        "GET",
+        preferences,
+        Some(&f.author_token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = defaults.as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row["email"] == true));
+    let (status, unchanged) =
+        request(&f.app, "PUT", preferences, Some(&f.author_token), json!({})).await;
+    assert_eq!((status, unchanged), (StatusCode::OK, defaults));
+    assert_eq!(
+        request(
+            &f.app,
+            "PUT",
+            preferences,
+            Some(&f.author_token),
+            json!({"unknown": false})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let (status, issued) = request(
+        &f.app,
+        "POST",
+        "/api/v1/user/tokens",
+        Some(&f.author_token),
+        json!({
+            "name": "notification reader",
+            "scopes": ["repo:read"],
+            "resource_set": [{"type": "organization", "id": f.org_id}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let token = issued["token"].as_str().unwrap();
+    assert_eq!(
+        request(&f.app, "GET", preferences, Some(token), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            &f.app,
+            "PUT",
+            preferences,
+            Some(token),
+            json!({"pull_request.merged": true})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
 
     // Mute one kind through the API; the default for the others stays on.
     let (status, body) = request(
         &f.app,
         "PUT",
-        "/api/v1/user/notification-preferences",
+        preferences,
         Some(&f.author_token),
         json!({"pull_request.merged": false}),
     )
