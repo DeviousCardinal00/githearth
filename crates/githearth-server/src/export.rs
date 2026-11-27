@@ -2426,6 +2426,160 @@ fn database_name(url: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    fn stage_empty_export(archive: &Path, metadata: &[u8], objects: &[u8]) -> ExportManifest {
+        let manifest = ExportManifest {
+            format: EXPORT_FORMAT.into(),
+            format_version: EXPORT_FORMAT_VERSION,
+            created_unix_seconds: 0,
+            counts: BTreeMap::new(),
+            metadata: Part {
+                name: METADATA_FILE.into(),
+                sha256: sha256_bytes(metadata),
+                bytes: metadata.len() as u64,
+                lines: 1,
+            },
+            objects: ObjectPart {
+                name: OBJECTS_FILE.into(),
+                sha256: sha256_bytes(objects),
+                bytes: objects.len() as u64,
+                records: 0,
+                payload_bytes: 0,
+            },
+            git: Vec::new(),
+            excluded: Vec::new(),
+            notes: Vec::new(),
+        };
+        fs::write(archive.join(METADATA_FILE), metadata).unwrap();
+        fs::write(archive.join(OBJECTS_FILE), objects).unwrap();
+        fs::write(
+            archive.join(MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        manifest
+    }
+
+    fn minimal_header(kind: &str) -> Vec<u8> {
+        let mut header = serde_json::to_vec(&serde_json::json!({
+            "kind": kind,
+            "format": EXPORT_FORMAT,
+            "format_version": EXPORT_FORMAT_VERSION,
+            "created_unix_seconds": 0,
+        }))
+        .unwrap();
+        header.push(b'\n');
+        header
+    }
+
+    #[test]
+    fn import_validates_part_encoding_and_records_even_with_matching_checksums() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path();
+        let header = minimal_header(EXPORT_FORMAT);
+        let wrong_kind = minimal_header("unknown-kind");
+        let invalid_record = [&header[..], b"{\n"].concat();
+        let cases = [
+            (&[][..], "metadata is empty", "object manifest is empty"),
+            (
+                &[0xff],
+                "metadata is not UTF-8",
+                "object manifest is not UTF-8",
+            ),
+            (
+                &b"{\n"[..],
+                "metadata header is not JSON",
+                "object manifest header is not JSON",
+            ),
+            (
+                &wrong_kind,
+                "metadata header has kind",
+                "object manifest header has kind",
+            ),
+            (
+                &invalid_record,
+                "metadata line 2 is not a valid record",
+                "object manifest line 2",
+            ),
+        ];
+        for (part, metadata_error, objects_error) in cases {
+            stage_empty_export(archive, part, &header);
+            let error = inspect_export(archive)
+                .err()
+                .expect("malformed metadata was accepted");
+            assert!(error.to_string().contains(metadata_error), "{error}");
+            stage_empty_export(archive, &header, part);
+            let error = inspect_export(archive)
+                .err()
+                .expect("malformed object manifest was accepted");
+            assert!(error.to_string().contains(objects_error), "{error}");
+        }
+
+        stage_empty_export(archive, &header, &header);
+        let valid = inspect_export(archive).unwrap();
+        assert!(valid.records.is_empty());
+        assert!(valid.objects.is_empty());
+        fs::remove_file(archive.join(OBJECTS_FILE)).unwrap();
+        let error = inspect_export(archive)
+            .err()
+            .expect("a missing part was accepted");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot read the object manifest"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn import_rejects_manifest_and_part_count_disagreements() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path();
+        let header = minimal_header(EXPORT_FORMAT);
+        let pristine = stage_empty_export(archive, &header, &header);
+        for (wrong, expected) in [
+            (
+                ExportManifest {
+                    metadata: Part {
+                        name: "metadata-copy.jsonl".into(),
+                        ..pristine.metadata.clone()
+                    },
+                    ..pristine.clone()
+                },
+                "export manifest names parts",
+            ),
+            (
+                ExportManifest {
+                    metadata: Part {
+                        lines: 2,
+                        ..pristine.metadata.clone()
+                    },
+                    ..pristine.clone()
+                },
+                "metadata part does not agree",
+            ),
+            (
+                ExportManifest {
+                    objects: ObjectPart {
+                        records: 1,
+                        ..pristine.objects.clone()
+                    },
+                    ..pristine.clone()
+                },
+                "object manifest does not agree",
+            ),
+        ] {
+            fs::write(
+                archive.join(MANIFEST_FILE),
+                serde_json::to_vec(&wrong).unwrap(),
+            )
+            .unwrap();
+            let error = inspect_export(archive)
+                .err()
+                .expect("an inconsistent manifest was accepted");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
     #[test]
     fn a_newer_export_version_is_refused_instead_of_guessed() {
         let error = check_header(EXPORT_FORMAT, EXPORT_FORMAT_VERSION + 1).unwrap_err();
