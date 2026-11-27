@@ -733,6 +733,51 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn smtp_auth_refusal_ends_the_session_and_data_refusal_is_not_delivery() {
+        let files = tempfile::tempdir().unwrap();
+        let password = files.path().join("smtp-password");
+        std::fs::write(&password, "fixture-password\n").unwrap();
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode("\0fixture-user\0fixture-password");
+        let auth_command = format!("EHLO localhost\r\nAUTH PLAIN {encoded}\r\n");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let config = Config {
+            smtp_username: Some("fixture-user".into()),
+            smtp_password_file: Some(password.clone()),
+            ..relay_config(&listener)
+        };
+        let auth_refused = b"220 relay ready\r\n250 AUTH PLAIN\r\n535 authentication refused\r\n";
+        let (result, transcript) = relay(listener, &config, &fixture_message(), auth_refused).await;
+        assert_eq!(result, Err(MailError::Auth));
+        assert_eq!(transcript, auth_command);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let config = Config {
+            smtp_username: Some("fixture-user".into()),
+            smtp_password_file: Some(password),
+            ..relay_config(&listener)
+        };
+        let data_refused = concat!(
+            "220 relay ready\r\n250 AUTH PLAIN\r\n235 authenticated\r\n",
+            "250 sender accepted\r\n250 recipient accepted\r\n354 send message\r\n",
+            "451 queue temporarily unavailable\r\n",
+        );
+        let (result, transcript) = relay(
+            listener,
+            &config,
+            &fixture_message(),
+            data_refused.as_bytes(),
+        )
+        .await;
+        assert_eq!(result, Err(MailError::Rejected));
+        assert!(transcript.starts_with(&format!(
+            "{auth_command}MAIL FROM:<forge@example.test>\r\nRCPT TO:<recipient@example.test>\r\nDATA\r\n"
+        )));
+        assert!(transcript.ends_with("\r\n\r\nhello\r\n..one\r\n..\r\nend\r\n.\r\n"));
+    }
+
     #[test]
     fn a_credential_is_not_in_a_transport_debug_or_an_error() {
         let transport = SmtpTransport {
