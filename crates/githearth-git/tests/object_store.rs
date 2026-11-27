@@ -5,7 +5,7 @@
 
 use githearth_git::object_store::{
     ByteRange, FsObjectStore, ObjectKey, ObjectProblemKind, ObjectStore, ObjectStoreError,
-    ObjectStoreOptions, TenantId,
+    ObjectStoreOptions, TenantId, UploadId,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -53,6 +53,14 @@ impl Fixture {
             .join("objects/meta")
             .join(tenant.as_uuid().simple().to_string())
             .join(format!("{key}.json"))
+    }
+
+    fn upload_path(&self, tenant: TenantId, key: &ObjectKey, upload: &UploadId) -> PathBuf {
+        self.0
+            .join("objects/uploads")
+            .join(tenant.as_uuid().simple().to_string())
+            .join(key.as_str())
+            .join(upload.to_string())
     }
 }
 
@@ -884,4 +892,155 @@ fn multipart_completion_streams_and_respects_part_and_object_bounds() {
         matches!(error, ObjectStoreError::TooLarge { limit, .. } if limit == 3 * MIB as u64),
         "{error}"
     );
+}
+
+#[test]
+fn completion_requires_distinct_existing_parts_and_releases_discarded_bytes() {
+    let fixture = Fixture::new("select-parts");
+    let store = fixture.store_with(ObjectStoreOptions {
+        quota_bytes: 9,
+        ..ObjectStoreOptions::default()
+    });
+    let tenant = Fixture::tenant();
+    let key = Fixture::key("artifact");
+    let upload = store.create_multipart(tenant, &key).unwrap();
+    assert_eq!(UploadId::parse(&upload.to_string()).unwrap(), upload);
+    assert!(matches!(
+        UploadId::parse("missing"),
+        Err(ObjectStoreError::InvalidUpload(_))
+    ));
+    for invalid in [0, u32::MAX] {
+        assert!(matches!(
+            store.upload_part(tenant, &key, &upload, invalid, b"bad"),
+            Err(ObjectStoreError::InvalidUpload(_))
+        ));
+    }
+    for (index, bytes) in [(1, b"one"), (2, b"two"), (3, b"end")] {
+        store
+            .upload_part(tenant, &key, &upload, index, bytes)
+            .unwrap();
+    }
+    for invalid in [&[][..], &[0], &[2, 2], &[3, 1], &[4]] {
+        assert!(matches!(
+            store.complete_multipart(tenant, &key, &upload, Some(invalid)),
+            Err(ObjectStoreError::InvalidUpload(_))
+        ));
+        assert!(store.stat(tenant, &key).is_err());
+        assert_eq!(store.list_parts(tenant, &key, &upload).unwrap().len(), 3);
+    }
+    store
+        .complete_multipart(tenant, &key, &upload, Some(&[1, 3]))
+        .unwrap();
+    assert_eq!(store.get(tenant, &key, None).unwrap(), b"oneend");
+    assert_eq!(store.usage(tenant).unwrap().upload_bytes, 0);
+    let other = Fixture::key("fits-after-completion");
+    store.put(tenant, &other, b"yes").unwrap();
+    store.abort_multipart(tenant, &key, &upload).unwrap();
+    assert_eq!(store.usage(tenant).unwrap().bytes, 9);
+}
+
+#[test]
+fn damaged_multipart_payload_does_not_replace_an_object_or_spend_its_credit() {
+    let fixture = Fixture::new("damaged-part");
+    let store = fixture.store_with(ObjectStoreOptions {
+        quota_bytes: 6,
+        ..ObjectStoreOptions::default()
+    });
+    let tenant = Fixture::tenant();
+    let key = Fixture::key("artifact");
+    store.put(tenant, &key, b"old").unwrap();
+    let upload = store.create_multipart(tenant, &key).unwrap();
+    store.upload_part(tenant, &key, &upload, 1, b"new").unwrap();
+    let part = fixture
+        .upload_path(tenant, &key, &upload)
+        .join("part-00001");
+    fs::write(&part, b"x").unwrap();
+    assert!(matches!(
+        store.complete_multipart(tenant, &key, &upload, None),
+        Err(ObjectStoreError::Corrupt { .. })
+    ));
+    fs::write(&part, b"bad").unwrap();
+    assert!(matches!(
+        store.complete_multipart(tenant, &key, &upload, None),
+        Err(ObjectStoreError::ChecksumMismatch { .. })
+    ));
+    assert_eq!(store.get(tenant, &key, None).unwrap(), b"old");
+    assert_eq!(store.list_parts(tenant, &key, &upload).unwrap().len(), 1);
+    assert!(matches!(
+        store.put(tenant, &Fixture::key("outside-quota"), b"x"),
+        Err(ObjectStoreError::QuotaExceeded { .. })
+    ));
+    assert_eq!(fs::read_dir(store.root().join("tmp")).unwrap().count(), 0);
+
+    store.upload_part(tenant, &key, &upload, 1, b"new").unwrap();
+    store
+        .complete_multipart(tenant, &key, &upload, None)
+        .unwrap();
+    assert_eq!(store.get(tenant, &key, None).unwrap(), b"new");
+    assert_eq!(store.usage(tenant).unwrap().bytes, 3);
+}
+
+#[test]
+fn expired_unreadable_upload_manifest_releases_quota() {
+    let fixture = Fixture::new("unreadable-upload");
+    let store = fixture.store_with(ObjectStoreOptions {
+        upload_deadline: Duration::from_secs(60),
+        quota_bytes: 4,
+        ..ObjectStoreOptions::default()
+    });
+    let tenant = Fixture::tenant();
+    let key = Fixture::key("upload");
+    let upload = store.create_multipart(tenant, &key).unwrap();
+    store
+        .upload_part(tenant, &key, &upload, 1, b"held")
+        .unwrap();
+    let dir = fixture.upload_path(tenant, &key, &upload);
+    fs::write(dir.join("upload.json"), b"{").unwrap();
+    let updated = fs::metadata(&dir)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(store.cleanup_abandoned(updated + 60).unwrap().is_empty());
+    assert!(dir.is_dir());
+    assert!(matches!(
+        store.list_parts(tenant, &key, &upload),
+        Err(ObjectStoreError::InvalidUpload(_))
+    ));
+    store.cleanup_abandoned(updated + 61).unwrap();
+    assert!(!dir.exists());
+    assert_eq!(store.usage(tenant).unwrap().upload_bytes, 0);
+    store.put(tenant, &key, b"free").unwrap();
+}
+
+#[test]
+fn a_legacy_range_read_checks_the_entire_object_without_a_chunk_table() {
+    let fixture = Fixture::new("legacy-range");
+    let store = fixture.store();
+    let tenant = Fixture::tenant();
+    let key = Fixture::key("legacy");
+    store.put(tenant, &key, b"abcdef").unwrap();
+    let sidecar = fixture.meta_path(tenant, key.as_str());
+    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+    meta["chunks"] = serde_json::json!([]);
+    fs::write(sidecar, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let range = ByteRange::new(1, 2).unwrap();
+    assert_eq!(store.get(tenant, &key, Some(range)).unwrap(), b"bc");
+    assert!(matches!(
+        store.get(tenant, &key, Some(ByteRange::new(5, 6).unwrap())),
+        Err(ObjectStoreError::RangeNotSatisfiable { len: 6, .. })
+    ));
+
+    let payload = store
+        .root()
+        .join("data")
+        .join(tenant.as_uuid().simple().to_string())
+        .join(key.as_str());
+    fs::write(payload, b"abcdeX").unwrap();
+    assert!(matches!(
+        store.get(tenant, &key, Some(range)),
+        Err(ObjectStoreError::ChecksumMismatch { .. })
+    ));
 }
