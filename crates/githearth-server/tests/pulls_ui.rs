@@ -1698,6 +1698,21 @@ async fn replies_to_earlier_comments_are_rendered_with_a_marker() {
     );
     assert!(!page.contains(&root_body), "root stays on its own page");
 
+    // Follow the marker back to the full thread, where the reply appears once beneath its root.
+    let (status, thread) = get(
+        &f.app,
+        &format!("{}/pulls/1?after=30", f.base),
+        Some(&f.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (before, after) = thread
+        .split_once(&root_body)
+        .expect("the linked page shows the root");
+    assert!(!before.contains(&reply_body));
+    assert_eq!(after.matches(&reply_body).count(), 1);
+    assert!(!after.contains("an earlier comment</a>"));
+
     finish(f).await;
 }
 
