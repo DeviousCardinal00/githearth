@@ -631,6 +631,36 @@ impl OpenedArchive {
     fn manifest(&self) -> githearth_server::backup::Manifest {
         githearth_server::backup::read_manifest(&self.root).unwrap()
     }
+
+    fn repack(&self, manifest: &githearth_server::backup::Manifest, archive: &Path, secret: &str) {
+        fs::write(
+            self.root.join("manifest.json"),
+            serde_json::to_vec(manifest).unwrap(),
+        )
+        .unwrap();
+        let payload = self.work.join("rebuilt.tar");
+        let status = Command::new("tar")
+            .arg("-cf")
+            .arg(&payload)
+            .arg("-C")
+            .arg(&self.root)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(status.success(), "cannot rebuild the archive payload");
+        let salt: [u8; 16] = BASE64
+            .decode(&self.header.salt)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        githearth_server::backup::encrypt_file_with_salt(
+            &payload,
+            archive,
+            secret.as_bytes(),
+            &salt,
+        )
+        .unwrap();
+    }
 }
 
 impl Drop for OpenedArchive {
@@ -1343,38 +1373,11 @@ fn a_damaged_wrapper_archive_is_refused_end_to_end_and_published_nowhere() {
         .expect("the archive carries database.dump");
     part.bytes = fs::metadata(&dump).unwrap().len();
     part.sha256 = sha256_file(&dump);
-    fs::write(
-        opened.root.join("manifest.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
-
-    let payload = opened.work.join("rebuilt.tar");
-    let status = Command::new("tar")
-        .args(["-cf"])
-        .arg(&payload)
-        .arg("-C")
-        .arg(&opened.root)
-        .arg(".")
-        .status()
-        .unwrap();
-    assert!(status.success(), "cannot rebuild the archive payload");
     let damaged = installation.path.join("damaged-wrapper.ghbackup");
-    let salt: [u8; 16] = BASE64
-        .decode(&opened.header.salt)
-        .unwrap()
-        .try_into()
-        .unwrap();
     // Same passphrase and KDF salt, so the archive key id (and therefore
     // `manifest.encryption.key_id`) still matches the header; only the GCM
     // nonce is fresh.
-    githearth_server::backup::encrypt_file_with_salt(
-        &payload,
-        &damaged,
-        b"damaged-archive-passphrase",
-        &salt,
-    )
-    .unwrap();
+    opened.repack(&manifest, &damaged, "damaged-archive-passphrase");
 
     let destination = restore_destination("damaged-archive-dest");
     let output = restore_into(
@@ -1810,4 +1813,147 @@ fn interrupting_an_online_snapshot_reopens_writes_and_removes_the_clone() {
     assert!(retried.status.success(), "{}", both(&retried));
     let bare = repo_path(&installation.storage(), repository_id);
     assert!(cat_file(&bare, &pending));
+}
+
+#[test]
+fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
+    let mut source = Installation::new("restore-checks");
+    source.setup();
+    source.start();
+    let repository = source.create_org_and_repo();
+    let id: Uuid = repository["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    let commit_id = commit(&work, "recoverable repository");
+    assert!(push(&work, &source.url()).status.success());
+    source.stop();
+
+    let secret = "test repository manifest key";
+    let key = key_file(&source.path, "backup.key", secret);
+    let archive = source.path.join("original.ghbackup");
+    let output = source.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+    let opened = open_archive(&archive, secret);
+    let original = opened.manifest();
+    assert_eq!(original.repositories.len(), 1);
+    assert_eq!(original.repositories[0].id, id);
+
+    let destination = restore_destination("verify-retry");
+    let reject = |manifest: &githearth_server::backup::Manifest, expected: &str| {
+        let inconsistent = source.path.join("inconsistent.ghbackup");
+        opened.repack(manifest, &inconsistent, secret);
+        let output = restore_into(
+            &destination,
+            &inconsistent,
+            secret,
+            &source.installation_key(),
+        );
+        assert!(!output.status.success(), "restore accepted {expected}");
+        assert!(both(&output).contains(expected), "{}", both(&output));
+        assert!(!destination.database.exists());
+        for name in [
+            "restored-storage",
+            "restored-config.toml",
+            "restored-ssh-host-key",
+        ] {
+            assert!(
+                !destination.path.join(name).exists(),
+                "published {name} for {expected}"
+            );
+        }
+    };
+
+    let mut manifest = original.clone();
+    manifest.encryption.key_id.push_str("-different");
+    reject(
+        &manifest,
+        "manifest key id does not match the archive header",
+    );
+    let mut manifest = original.clone();
+    manifest.ssh_host_key = None;
+    reject(&manifest, "enables SSH but the archive has no SSH host key");
+    let mut manifest = original.clone();
+    manifest.repositories.clear();
+    reject(&manifest, "manifest has no journal position for it");
+    let mut manifest = original.clone();
+    let unexpected = manifest.repositories[0].journal_position + 1;
+    manifest.repositories[0].journal_position = unexpected;
+    reject(
+        &manifest,
+        &format!("but the manifest recorded {unexpected}"),
+    );
+
+    let staged = tempfile::tempdir().unwrap();
+    let storage_tar = opened.root.join("storage.tar");
+    assert!(
+        Command::new("tar")
+            .arg("-xf")
+            .arg(&storage_tar)
+            .arg("-C")
+            .arg(staged.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_dir_all(repo_path(staged.path(), id)).unwrap();
+    assert!(
+        Command::new("tar")
+            .arg("-cf")
+            .arg(&storage_tar)
+            .arg("-C")
+            .arg(staged.path())
+            .arg(".")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut manifest = original;
+    let storage_part = manifest
+        .parts
+        .iter_mut()
+        .find(|part| part.name == "storage.tar")
+        .unwrap();
+    storage_part.bytes = fs::metadata(&storage_tar).unwrap().len();
+    storage_part.sha256 = sha256_file(&storage_tar);
+    reject(&manifest, "but its storage is missing");
+
+    fs::create_dir(destination.path.join("restored-storage")).unwrap();
+    for (name, expected) in [
+        ("restored-config.toml", "refuses to overwrite it"),
+        ("restored-ssh-host-key", "refuses to overwrite it"),
+        (
+            "restored-storage/existing",
+            "is not empty; restore needs a fresh host",
+        ),
+    ] {
+        let existing = destination.path.join(name);
+        fs::write(&existing, b"preserve existing contents").unwrap();
+        let output = restore_into(&destination, &archive, secret, &source.installation_key());
+        assert!(!output.status.success(), "restore overwrote {name}");
+        assert!(both(&output).contains(expected), "{}", both(&output));
+        assert_eq!(fs::read(&existing).unwrap(), b"preserve existing contents");
+        assert!(!destination.database.exists());
+        fs::remove_file(existing).unwrap();
+    }
+
+    let mut occupied_database = restore_destination("existing-db");
+    occupied_database.database.create();
+    let output = restore_into(
+        &occupied_database,
+        &archive,
+        secret,
+        &source.installation_key(),
+    );
+    assert!(
+        !output.status.success(),
+        "restore accepted an occupied database"
+    );
+    assert!(both(&output).contains("already exists; restore needs a fresh database"));
+    assert!(occupied_database.database.exists());
+    assert!(!occupied_database.path.join("restored-storage").exists());
+
+    let output = restore_into(&destination, &archive, secret, &source.installation_key());
+    assert!(output.status.success(), "restore retry: {}", both(&output));
+    let restored = repo_path(&destination.path.join("restored-storage"), id);
+    assert!(cat_file(&restored, &commit_id));
 }

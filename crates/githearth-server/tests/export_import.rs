@@ -1204,6 +1204,80 @@ fn import_preserves_appendable_logs_and_an_empty_sha256_repository() {
     }
 }
 
+#[test]
+fn export_cleans_up_a_failed_snapshot_and_preserves_an_occupied_destination() {
+    let mut source = Installation::new("export-refusal");
+    let tenant = seed_installation(&mut source);
+    add_object(&source, tenant);
+    let storage_root = source.storage();
+    let archive = source.path.join("export");
+    fs::create_dir(&archive).unwrap();
+    let sentinel = archive.join("existing.txt");
+    fs::write(&sentinel, b"existing archive contents").unwrap();
+    let output = export_from_parts(&source.database.url, &storage_root, &archive);
+    assert!(!output.status.success());
+    assert!(both(&output).contains("is not empty; export needs a new directory"));
+    assert_eq!(fs::read(&sentinel).unwrap(), b"existing archive contents");
+    fs::remove_file(&sentinel).unwrap();
+
+    let refused = |expected: &str| {
+        let output = export_from_parts(&source.database.url, &storage_root, &archive);
+        assert!(!output.status.success(), "export succeeded with {expected}");
+        assert!(both(&output).contains(expected), "{}", both(&output));
+        assert!(!archive.exists());
+        assert!(
+            fs::read_dir(&source.path).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".export.export-")
+            }),
+            "export left a partial snapshot"
+        );
+    };
+
+    let objects = storage_root.join("objects");
+    let moved = source.path.join("moved-objects");
+    fs::rename(&objects, &moved).unwrap();
+    refused("is missing; an installation has one after first start");
+    fs::rename(moved, &objects).unwrap();
+
+    let store = FsObjectStore::open_existing(objects).unwrap();
+    let object = ObjectKey::parse("ci/artifacts/release.bin").unwrap();
+    let payload = store.data_path(TenantId::new(tenant), &object);
+    let original = fs::read(&payload).unwrap();
+    let mut damaged = original.clone();
+    damaged[0] ^= 1;
+    fs::write(&payload, damaged).unwrap();
+    refused("failed integrity verification");
+    fs::write(payload, original).unwrap();
+
+    let storage = githearth_git::layout::Storage::open_existing(&storage_root).unwrap();
+    let scan = storage.scan().unwrap();
+    assert_eq!(scan.repositories.len(), 1);
+    let bare = storage.repository_path(scan.repositories[0]);
+    let moved = source.path.join("moved-repository");
+    fs::rename(&bare, &moved).unwrap();
+    refused("is active but its Git directory");
+    fs::create_dir(&bare).unwrap();
+    refused("cannot export repository");
+    fs::remove_dir(&bare).unwrap();
+    fs::rename(moved, bare).unwrap();
+
+    let mut retry = server();
+    retry
+        .current_dir(&source.path)
+        .env("GITHEARTH_DATABASE_URL", &source.database.url);
+    retry
+        .args(["export", "--archive", "export", "--storage-root"])
+        .arg(storage_root);
+    let output = run(retry);
+    assert!(output.status.success(), "export retry: {}", both(&output));
+    assert_eq!(manifest(&archive)["objects"]["records"], 1);
+    assert_eq!(manifest(&archive)["git"].as_array().unwrap().len(), 1);
+}
+
 /// U30a: export, import into a fresh installation, export again, and compare
 /// counts, checksums, every metadata field against the source database, and
 /// sampled bytes and Git content.
