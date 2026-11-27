@@ -642,41 +642,76 @@ fn failures(response: &Response) -> f64 {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn a_failed_query_still_answers_the_full_exposition_with_the_failure_counted() {
-    let pool = scratch_pool().await;
-    let (state, root) =
-        state_with(&pool, |config: &mut Config| config.metrics_enabled = true).await;
+    let db = database::TestDb::new().await;
+    let root = temp_storage();
+    let config = Config {
+        database_url: db.url.clone(),
+        metrics_enabled: true,
+        storage_root: root.clone(),
+        ..Config::default()
+    };
+    let state = AppState::new(db.pool.clone(), config).await.unwrap();
     let (shutdown, port) = serve(state).await;
+    let pool = &db.pool;
 
-    // Each source is renamed away, scraped twice, then put back and scraped
-    // once more. Every rename is undone before any assertion, so a failure
-    // cannot leave the schema short a table (a migration will not re-create a
-    // dropped one: its version is recorded).
-    rename(&pool, "jobs", "jobs_forced_outage").await;
+    // Take one source at a time offline, then take them all offline. Restore
+    // every source in this fixture before verifying the captured scrapes.
+    rename(pool, "jobs", "jobs_forced_outage").await;
     let jobs_failed = scrape(port).await;
     // The next scrape fails the same way and the counter keeps moving; it is a
     // counter, not a one-off flag.
     let jobs_failed_again = scrape(port).await;
-    rename(&pool, "jobs_forced_outage", "jobs").await;
+    rename(pool, "jobs_forced_outage", "jobs").await;
     let jobs_restored = scrape(port).await;
 
-    rename(&pool, "outbox_events", "outbox_events_forced_outage").await;
+    rename(pool, "outbox_events", "outbox_events_forced_outage").await;
     let outbox_failed = scrape(port).await;
     let outbox_failed_again = scrape(port).await;
-    rename(&pool, "outbox_events_forced_outage", "outbox_events").await;
+    rename(pool, "outbox_events_forced_outage", "outbox_events").await;
+
+    rename(
+        pool,
+        "repository_housekeeping",
+        "housekeeping_forced_outage",
+    )
+    .await;
+    let housekeeping_failed = scrape(port).await;
+    rename(pool, "jobs", "jobs_forced_outage").await;
+    rename(pool, "outbox_events", "outbox_events_forced_outage").await;
+    let all_failed = scrape(port).await;
+    rename(pool, "jobs_forced_outage", "jobs").await;
+    rename(pool, "outbox_events_forced_outage", "outbox_events").await;
+    rename(
+        pool,
+        "housekeeping_forced_outage",
+        "repository_housekeeping",
+    )
+    .await;
+    let all_restored = scrape(port).await;
 
     let _ = shutdown.send(());
     cleanup(&root);
-    // The suite leaves the scratch database as it found it.
-    MIGRATOR.run(&pool).await.expect("re-apply the migrations");
-
     for (source, response) in [
         ("jobs", &jobs_failed),
         ("jobs again", &jobs_failed_again),
         ("jobs restored", &jobs_restored),
         ("outbox_events", &outbox_failed),
         ("outbox_events again", &outbox_failed_again),
+        ("repository_housekeeping", &housekeeping_failed),
+        ("all sources", &all_failed),
+        ("all sources restored", &all_restored),
     ] {
         assert_whole_exposition(source, response);
+    }
+    for outcome in ["completed", "deferred", "failed", "never", "unknown"] {
+        assert_eq!(
+            sample_value(
+                &housekeeping_failed.body,
+                "githearth_housekeeping_repositories",
+                &format!("outcome=\"{outcome}\"")
+            ),
+            0.0
+        );
     }
 
     // The source that could not be read is not invented: its series are present
@@ -718,9 +753,8 @@ async fn a_failed_query_still_answers_the_full_exposition_with_the_failure_count
         );
     }
 
-    // The counter moves once for each failed scrape, for both sources, and does
-    // not move for the healthy scrape in between. It is the signal that tells
-    // an unreadable gauge from a genuine zero.
+    // The counter moves once for a scrape with three failed sources and holds
+    // steady once all the sources recover.
     assert_eq!(
         [
             failures(&jobs_failed),
@@ -728,12 +762,15 @@ async fn a_failed_query_still_answers_the_full_exposition_with_the_failure_count
             failures(&jobs_restored),
             failures(&outbox_failed),
             failures(&outbox_failed_again),
+            failures(&housekeeping_failed),
+            failures(&all_failed),
+            failures(&all_restored),
         ],
-        [1.0, 2.0, 2.0, 3.0, 4.0],
-        "the failure counter did not move once per failed source"
+        [1.0, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.0],
+        "the counter must advance once per failed scrape"
     );
 
-    pool.close().await;
+    db.drop_db().await;
 }
 
 /// M4: `githearth_http_requests_in_flight` counts requests that are being
@@ -828,6 +865,18 @@ async fn the_refusal_is_a_bare_404_and_not_the_not_found_page() {
         config.trusted_proxies = vec!["127.0.0.1".to_owned()];
     })
     .await;
+    let without_peer = tower::ServiceExt::oneshot(
+        router(state.clone()),
+        axum::http::Request::builder()
+            .uri(metrics::PATH)
+            .header("x-forwarded-for", "127.0.0.1")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(without_peer.status(), 404);
+
     let (shutdown, port) = serve(state).await;
 
     let refused = raw(port, metrics::PATH, &[("x-forwarded-for", "198.51.100.7")]).await;
