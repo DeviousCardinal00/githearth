@@ -553,6 +553,39 @@ fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
     assert!(status.status.success(), "{}", stderr(&status));
     assert!(stdout(&status).contains("2 data key(s), 2 secret(s)"));
     assert!(stdout(&status).ends_with("rotation complete\n"));
+
+    // A configuration carried through a previous release can still name the
+    // retired file. An explicit empty override lets the operator take that
+    // file offline after a successful rotation without editing the config.
+    let config = root.path().join("operator.toml");
+    fs::write(
+        &config,
+        toml::to_string(&Config {
+            database_url: schema.url().to_owned(),
+            storage_root: storage,
+            installation_key_file: current,
+            installation_key_previous_file: retired.clone(),
+            ..Config::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(&retired).unwrap();
+    let status_with_file = || {
+        let mut command = server();
+        command
+            .arg("--config")
+            .arg(&config)
+            .args(["secrets", "status"]);
+        command
+    };
+    let stale_config = run(status_with_file());
+    assert_eq!(stale_config.status.code(), Some(1));
+    let mut repaired = status_with_file();
+    repaired.env("GITHEARTH_INSTALLATION_KEY_PREVIOUS_FILE", "");
+    let output = run(repaired);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).ends_with("rotation complete\n"));
 }
 
 #[test]

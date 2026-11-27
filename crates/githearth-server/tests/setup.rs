@@ -1160,6 +1160,69 @@ fn run_that_stopped_before_the_administrator_resumes_it() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn setup_never_replaces_an_existing_non_administrator_account() {
+    let installation = Installation::new();
+    let database = Database::new();
+    let _one = exclusive();
+    let first = run(setup(&installation, &database.url));
+    assert_eq!(first.status.code(), Some(1));
+    assert!(stderr(&first).contains("no administrator exists and no password was read"));
+
+    let id = Uuid::new_v4();
+    let original_hash = "fixture-existing-password-hash";
+    let runtime = runtime();
+    let pool = runtime
+        .block_on(sqlx::PgPool::connect(&database.url))
+        .unwrap();
+    runtime.block_on(async {
+        sqlx::query("INSERT INTO accounts (id, username, password_hash) VALUES ($1, 'admin', $2)")
+            .bind(id)
+            .bind(original_hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+
+    let refused = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
+    assert_eq!(refused.status.code(), Some(1));
+    let report = stderr(&refused);
+    assert!(
+        report.contains("stopped during the administrator step"),
+        "{report}"
+    );
+    assert!(
+        report.contains("bootstrap failed; check schema, database, and username availability"),
+        "{report}"
+    );
+    assert_no_secrets(&refused, &database.url);
+    let existing: (String, bool) = runtime.block_on(async {
+        sqlx::query_as("SELECT password_hash, is_admin FROM accounts WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    assert!(
+        existing.0 == original_hash,
+        "setup did not replace the existing password"
+    );
+    assert!(!existing.1);
+
+    runtime.block_on(async {
+        sqlx::query("DELETE FROM accounts WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    });
+    let resumed = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
+    assert!(resumed.status.success(), "{}", both(&resumed));
+    assert_eq!(admin_count(&database), 1);
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn group_or_world_writable_directories_are_refused() {
     let installation = Installation::new();
     let database = Database::new();
