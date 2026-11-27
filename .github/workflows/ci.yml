@@ -67,7 +67,24 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
+      - name: PostgreSQL 17 clients and a Btrfs filesystem for online snapshots
+        shell: bash
+        run: |
+          curl --fail --silent --show-error https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            | sudo gpg --dearmor --output /usr/share/keyrings/git-test-postgresql.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/git-test-postgresql.gpg] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' \
+            | sudo tee /etc/apt/sources.list.d/git-test-postgresql.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client-17 btrfs-progs
+          PGHOST=127.0.0.1 pg_dump --version
+          sudo truncate -s 6G /btrfs.img
+          sudo mkfs.btrfs -q /btrfs.img
+          sudo mkdir -p /mnt/btrfs
+          sudo mount -o loop /btrfs.img /mnt/btrfs
+          sudo chown "$(id -u):$(id -g)" /mnt/btrfs
       - name: Tests with coverage, including PostgreSQL contract tests
+        env:
+          GITHEARTH_TEST_REFLINK_TMPDIR: /mnt/btrfs
         run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info -- --include-ignored
       - name: Coverage gate
         run: cargo llvm-cov report --summary-only --fail-under-lines 95
@@ -75,43 +92,6 @@ jobs:
         with:
           name: coverage
           path: lcov.info
-
-  online-backup-btrfs:
-    # The copy-on-write snapshot path skips on the ext4 runner above, so the
-    # clone is otherwise evidenced only on APFS. A btrfs loopback gives the
-    # online cases a real reflink filesystem on Linux.
-    runs-on: ubuntu-24.04
-    services:
-      postgres:
-        image: postgres:17-bookworm
-        env:
-          POSTGRES_USER: githearth
-          POSTGRES_PASSWORD: ci-only
-          POSTGRES_DB: githearth_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U githearth -d githearth_test"
-          --health-interval 2s --health-timeout 2s --health-retries 30
-    env:
-      GITHEARTH_TEST_DATABASE_URL: postgres://githearth:ci-only@127.0.0.1:5432/githearth_test
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
-      - uses: Swatinem/rust-cache@v2
-      - name: A btrfs loopback for the storage snapshot
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y btrfs-progs
-          sudo truncate -s 6G /btrfs.img
-          sudo mkfs.btrfs -q /btrfs.img
-          sudo mkdir -p /mnt/btrfs
-          sudo mount -o loop /btrfs.img /mnt/btrfs
-          sudo chown "$(id -u):$(id -g)" /mnt/btrfs
-      - name: Online backup suite with a real clone
-        env:
-          TMPDIR: /mnt/btrfs
-        run: cargo test -p githearth-server --test online_backup --locked -- --include-ignored
 
   image:
     runs-on: ubuntu-24.04

@@ -26,7 +26,15 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "support/shutdown.rs"]
+mod shutdown;
+
 const PASSWORD: &str = "correct horse battery staple for online backup";
+const REFLINK_TMPDIR: &str = "GITHEARTH_TEST_REFLINK_TMPDIR";
+
+fn installation_root() -> PathBuf {
+    std::env::var_os(REFLINK_TMPDIR).map_or_else(std::env::temp_dir, PathBuf::from)
+}
 
 fn base_url() -> String {
     std::env::var("GITHEARTH_TEST_DATABASE_URL").expect(
@@ -211,7 +219,7 @@ struct Installation {
 impl Installation {
     fn new(label: &str) -> Self {
         let path =
-            std::env::temp_dir().join(format!("ghob-{}-{}-{label}", std::process::id(), nonce()));
+            installation_root().join(format!("ghob-{}-{}-{label}", std::process::id(), nonce()));
         fs::create_dir(&path).unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -225,7 +233,7 @@ impl Installation {
     }
 
     fn reserve(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
+        let path = installation_root().join(format!(
             "ghob-{}-{}-{label}-restore",
             std::process::id(),
             nonce()
@@ -310,8 +318,8 @@ impl Installation {
 
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let status = shutdown::terminate(&mut child).unwrap();
+            assert!(status.success(), "serve shut down with {status}");
         }
         wait_refused(self.http_port, self.ssh_port);
     }
@@ -408,8 +416,7 @@ impl Installation {
 impl Drop for Installation {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = shutdown::terminate(&mut child);
         }
         let _ = fs::remove_dir_all(&self.path);
     }
@@ -742,6 +749,11 @@ fn delete_ref(bare: &Path, name: &str) {
 fn copy_on_write(installation: &Installation, case: &str) -> bool {
     let supported =
         githearth_server::backup::copy_on_write_supported(&installation.storage()).unwrap_or(false);
+    assert!(
+        supported || std::env::var_os(REFLINK_TMPDIR).is_none(),
+        "{REFLINK_TMPDIR} was set but {} does not support copy-on-write cloning",
+        installation.storage().display()
+    );
     if !supported {
         eprintln!(
             "skipping {case}: {} does not support copy-on-write cloning, so `auto` selects the \
