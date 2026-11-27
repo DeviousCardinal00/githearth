@@ -1146,3 +1146,84 @@ fn a_part_sidecar_must_name_its_part_and_can_be_reuploaded() {
         .unwrap();
     assert_eq!(store.get(tenant, &key, None).unwrap(), b"onetwo");
 }
+
+#[test]
+fn a_part_publish_failure_rolls_back_its_quota_and_its_temporary_file() {
+    let fixture = Fixture::new("blocked-part");
+    let store = fixture.store_with(ObjectStoreOptions {
+        quota_bytes: 4,
+        ..ObjectStoreOptions::default()
+    });
+    let tenant = Fixture::tenant();
+    let key = Fixture::key("upload");
+    let upload = store.create_multipart(tenant, &key).unwrap();
+    let directory = fixture.upload_path(tenant, &key, &upload);
+    let blocker = directory.join("part-00001");
+    fs::create_dir(&blocker).unwrap();
+
+    let error = store
+        .upload_part(tenant, &key, &upload, 1, b"part")
+        .unwrap_err();
+    assert!(matches!(error, ObjectStoreError::Io(_)), "{error}");
+    assert!(blocker.is_dir());
+    assert!(store.list_parts(tenant, &key, &upload).unwrap().is_empty());
+    assert_eq!(fs::read_dir(directory).unwrap().count(), 2);
+    let other = Fixture::key("proved-quota-released");
+    store.put(tenant, &other, b"fits").unwrap();
+    store.delete(tenant, &other).unwrap();
+
+    fs::remove_dir(blocker).unwrap();
+    store
+        .upload_part(tenant, &key, &upload, 1, b"part")
+        .unwrap();
+    store
+        .complete_multipart(tenant, &key, &upload, None)
+        .unwrap();
+    assert_eq!(store.get(tenant, &key, None).unwrap(), b"part");
+}
+
+#[test]
+fn opening_a_snapshot_for_inventory_never_initializes_its_object_store() {
+    let fixture = Fixture::new("readonly-inventory");
+    let root = fixture.0.join("snapshot-store");
+    let missing = FsObjectStore::open_existing(&root)
+        .err()
+        .expect("no store exists yet");
+    assert!(
+        matches!(missing, ObjectStoreError::Io(error) if error.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert!(!root.exists());
+
+    fs::create_dir(&root).unwrap();
+    let store = FsObjectStore::open_existing(&root).unwrap();
+    let tenant = Fixture::tenant();
+    assert!(store.inventory().unwrap().is_empty());
+    assert!(store.verify_all().unwrap().is_empty());
+    assert!(store.list(tenant, "logs/").unwrap().is_empty());
+    assert!(store.cleanup_abandoned(now()).unwrap().is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
+fn invalid_list_prefixes_are_rejected_even_when_the_tenant_has_no_objects() {
+    let fixture = Fixture::new("invalid-prefixes");
+    let store = fixture.store();
+    let tenant = Fixture::tenant();
+    let too_long = "a".repeat(1025);
+    for prefix in ["logs//part", "logs/space here", too_long.as_str()] {
+        assert!(matches!(
+            store.list(tenant, prefix),
+            Err(ObjectStoreError::InvalidKey(_))
+        ));
+    }
+    for key in [too_long, "b".repeat(256)] {
+        assert!(matches!(
+            ObjectKey::parse(&key),
+            Err(ObjectStoreError::InvalidKey(_))
+        ));
+    }
+    store
+        .put(tenant, &Fixture::key("logs/valid"), b"part")
+        .unwrap();
+    assert_eq!(store.list(tenant, "logs/val").unwrap().len(), 1);
+}
