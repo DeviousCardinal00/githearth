@@ -48,6 +48,7 @@ the serial workspace run and its own coverage profile.
 | `1b14db6` | 1,638 tests passed. The outbound-client source check failed on a loopback DNS fixture. | 55,008 / 58,962 (93.29%) | HTTP push and clone, SSH clone, private file retrieval and the IPv6 clone URL passed on retry. |
 | `bceb2db` | All 1,653 tests passed after the DNS listener fixture moved to test support. | 55,461 / 59,068 (93.89%) | The same checks passed, including issuance of a package-scoped token for a 36-character organization slug. All 14 doctor checks passed. |
 | `d161102` | All 1,677 tests passed. | 56,122 / 59,283 (94.67%) | A real SSH push and a subsequent HTTP fetch returned the same new commit. All 14 doctor checks passed. |
+| `16a7e54` | 1,703 tests passed. One setup assertion counted a legitimate low-disk warning as unexpected. The diagnostic exited with status 1. | 56,755 / 59,717 (95.04%) | Both transports refused writes during a synthetic storage fault and recovered. An encrypted backup restored from the DB VM reproduced all nine repositories. |
 
 The staging runs used the application VM and a separate PostgreSQL 17
 cluster on the database VM over verified TLS 1.3. On the first attempt at
@@ -72,6 +73,27 @@ An SSH client pushed a second commit,
 fetched that commit and verified its new file. The application reported ready,
 and its staging database session negotiated TLS 1.3 on the separate DB VM.
 
+The `16a7e54` restore used a maintenance fence on the staging ext4 filesystem.
+The archive SHA-256 matched on the original file, its off-host copy and the
+returned copy. Restore created a fresh database on the DB VM. A clone from
+the restored storage returned the original main commit and the branch written
+over SSH. The restored SSH host key matched the source. Production readiness
+remained HTTP 200.
+
+The first workspace run of `56c39ae` with CI's default test threading stopped
+when a loopback DNS fixture chose a UDP port that was already in use for TCP.
+It produced no passing coverage gate. The follow-up reserves both transports
+together. Another run found that the login test compared elapsed times that
+included two independent password hashes. Its replacement checks the
+configured minimum delays on real requests, while the unit test checks the
+exact doubling schedule. The setup check distinguishes the backfill warning
+it requires from a disk warning. All three changes preserve the 95% threshold.
+
+Running the M4 harness from a detached checkout also found that the
+authorization fixture pushed from the project checkout. Its seed step now
+pushes the isolated client repository and verifies the exact remote main
+commit before comparing HTTP and SSH permissions.
+
 ## Live pin retention
 
 An isolated installation used a one-day pin retention and zero grace for
@@ -92,7 +114,11 @@ housekeeping retained the head and pruned its control. PostgreSQL recorded
 the head's deadline as 2026-11-28 03:56:52.600353 UTC. The app VM's enabled
 `githearth-u19-observe.timer` runs the after-expiry observation at 03:56:58 UTC
 on November 28. The before and after outcomes are recorded in
-`/var/lib/githearth-u19/witness/witness.json` on that VM.
+`/var/lib/githearth-u19/witness/witness.json` on that VM. The ARM timer
+`githearth-u19-before.timer` also runs housekeeping at 03:55:50 UTC, while
+the pin is still live. The development host has an equivalent check at
+03:16:20 UTC. Each records the remaining time and retained head in
+`near-deadline.json`.
 
 ## Multipart cleanup and legacy writes
 
