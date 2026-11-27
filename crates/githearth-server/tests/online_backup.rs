@@ -1930,6 +1930,38 @@ fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
         record_part(&opened.root, &mut manifest, "storage.tar");
         manifest
     };
+
+    let storage = githearth_git::layout::Storage::open(staged.path()).unwrap();
+    let unknown = Uuid::new_v4();
+    let unmanaged = storage
+        .create(
+            unknown,
+            Uuid::new_v4(),
+            githearth_git::layout::ObjectFormat::Sha1,
+        )
+        .unwrap();
+    let mut mixed_storage = restage_storage();
+    mixed_storage
+        .repositories
+        .push(githearth_server::backup::RepositoryPosition {
+            id: unknown,
+            status: "active".into(),
+            object_format: "sha1".into(),
+            journal_position: 0,
+            journal_applied: 0,
+            refs_digest: None,
+        });
+    reject(
+        &mixed_storage,
+        &format!("manifest repository {unknown} has storage but no metadata row"),
+    );
+    fs::remove_dir_all(unmanaged).unwrap();
+
+    let unexpected_layout = staged.path().join("repositories/unknown-layout");
+    fs::create_dir(&unexpected_layout).unwrap();
+    reject(&restage_storage(), "restored storage failed verification");
+    fs::remove_dir(unexpected_layout).unwrap();
+
     let staged_repository = repo_path(staged.path(), id);
     let journal = staged_repository.join("githearth/journal");
     let mut bytes = fs::read(&journal).unwrap();
