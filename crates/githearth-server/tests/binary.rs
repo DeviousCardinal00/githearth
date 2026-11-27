@@ -1111,6 +1111,74 @@ fn serve_refuses_a_missing_or_invalid_host_key_before_listening() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn serve_recovers_from_an_unreadable_smtp_credential_without_echoing_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let schema = Schema::new();
+    let storage = StorageGuard::new();
+    let files = tempfile::tempdir().unwrap();
+    let damaged = files.path().join("smtp-password");
+    fs::write(&damaged, b"fixture-private\xff\n").unwrap();
+    fs::set_permissions(&damaged, fs::Permissions::from_mode(0o600)).unwrap();
+    let migrated = migrate(&schema);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+    let port = free_port();
+    let command = |credential_path: &std::path::Path| {
+        let mut command = server();
+        command
+            .arg("serve")
+            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_BIND", format!("127.0.0.1:{port}"))
+            .env(storage.env().0, storage.env().1)
+            .env("GITHEARTH_SMTP_HOST", "localhost")
+            .env("GITHEARTH_SMTP_TLS", "starttls")
+            .env("GITHEARTH_SMTP_FROM", "forge@example.test")
+            .env("GITHEARTH_SMTP_USERNAME", "operator")
+            .env("GITHEARTH_SMTP_PASSWORD_FILE", credential_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let spawn = |path: &std::path::Path, input: &[u8]| {
+        let mut child = command(path).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        ChildGuard { child }
+    };
+    let stdin = std::path::Path::new("-");
+    for (path, input, diagnostic) in [
+        (
+            damaged.as_path(),
+            &b""[..],
+            "cannot read the SMTP credential file",
+        ),
+        (
+            stdin,
+            &b"fixture-private\xff\n"[..],
+            "cannot read the SMTP credential from stdin",
+        ),
+    ] {
+        let mut child = spawn(path, input);
+        let status = child
+            .wait_for_exit(Duration::from_secs(10))
+            .expect("serve must exit when its SMTP credential is unreadable");
+        assert_eq!(status.code(), Some(1));
+        let error = child.stderr();
+        assert!(error.contains(diagnostic), "{error}");
+        assert!(!error.contains("fixture-private"));
+        assert!(!child.stdout().contains("HTTP server listening"));
+    }
+
+    let mut healthy = spawn(stdin, b"fixture-private\r\n");
+    wait_for_health(&mut healthy, port, "/health/ready");
+    healthy.child.kill().unwrap();
+    healthy.child.wait().unwrap();
+    assert!(!healthy.stderr().contains("fixture-private"));
+    assert!(!healthy.stdout().contains("fixture-private"));
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn serve_needs_a_key_to_encrypt_legacy_audit_material_before_becoming_ready() {
     let schema = Schema::new();
     let storage = StorageGuard::new();

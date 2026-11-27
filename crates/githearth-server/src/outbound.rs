@@ -3458,6 +3458,94 @@ mod tests {
         assert!(record.reason.contains("pinned"), "{record:?}");
     }
 
+    #[tokio::test]
+    async fn an_approved_upstream_can_recover_on_an_explicit_later_request() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = "upstream.example.test";
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let resolver = Arc::new(SequenceResolver::new(vec![
+            vec![],
+            vec![localhost],
+            vec![localhost],
+        ]));
+        let client = OutboundClient::new(
+            EgressPolicy::new(&[format!("{host}:{port}")], true, false).unwrap(),
+            Limits {
+                timeout: Duration::from_secs(5),
+                ..Limits::default()
+            },
+            Arc::new(TcpTransport),
+            resolver.clone(),
+        );
+        let request = || OutboundRequest::get(format!("http://{host}:{port}/status"));
+        assert_eq!(
+            client.send(request()).await.unwrap_err(),
+            OutboundError::ResolutionFailed { host: host.into() },
+        );
+        assert_eq!(resolver.calls(), 1);
+        let records = client.records();
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].allowed);
+        assert_eq!(records[0].address, None);
+        assert_eq!(
+            records[0].reason,
+            "DNS resolution returned no usable address"
+        );
+
+        for (reply, status, body) in [
+            (
+                "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 15\r\nContent-Length: 0\r\n\r\n",
+                503,
+                &b""[..],
+            ),
+            ("HTTP/1.0 200 OK\r\n\r\nready", 200, &b"ready"[..]),
+        ] {
+            let serve = async {
+                let (socket, peer) = listener.accept().await.unwrap();
+                assert_eq!(peer.ip(), localhost);
+                let mut socket = tokio::io::BufReader::new(socket);
+                let mut head = String::new();
+                loop {
+                    let offset = head.len();
+                    assert_ne!(socket.read_line(&mut head).await.unwrap(), 0);
+                    if &head[offset..] == "\r\n" {
+                        break;
+                    }
+                }
+                assert!(head.starts_with("GET /status HTTP/1.1\r\n"));
+                assert!(head.contains(&format!("Host: {host}:{port}\r\n")));
+                socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                socket.get_mut().shutdown().await.unwrap();
+            };
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(client.send(request()), serve)
+            })
+            .await
+            .unwrap();
+            let response = response.unwrap();
+            assert_eq!(response.status, status);
+            assert_eq!(response.body, body);
+            if status == 503 {
+                assert_eq!(resolver.calls(), 2, "the transport does not retry a 503");
+                assert_eq!(response.header("Retry-After"), Some("15"));
+            }
+        }
+        assert_eq!(resolver.calls(), 3);
+        assert_eq!(
+            client
+                .records()
+                .iter()
+                .filter(|record| record.allowed)
+                .count(),
+            2
+        );
+    }
+
     /// A redirect is a new request and a new connection; the client never
     /// reuses the first hop's socket.
     #[tokio::test]
