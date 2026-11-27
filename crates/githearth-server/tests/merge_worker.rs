@@ -555,6 +555,58 @@ async fn target_moved_ends_stale() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn merge_retries_after_repository_lock_storage_recovers() {
+    let (f, paths) = build_fixture(false).await;
+    let before = main_tip(&paths).await;
+    let (status, intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let op: Uuid = intent["operation_id"].as_str().unwrap().parse().unwrap();
+
+    let locks = f.storage_root.join("locks");
+    let saved = f.storage_root.join("saved-locks");
+    std::fs::rename(&locks, &saved).unwrap();
+    std::fs::write(&locks, b"lock directory unavailable").unwrap();
+    assert_eq!(
+        merge_worker::run_once(&f.state, Some(f.repo_id))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(main_tip(&paths).await, before);
+    let (state, attempt, short_retry): (String, i32, bool) = sqlx::query_as(
+        "SELECT state, lease_attempt, lease_expires_at - updated_at = interval '10 seconds'
+         FROM merge_intents WHERE operation_id = $1",
+    )
+    .bind(op)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "executing");
+    assert_eq!(attempt, 1);
+    assert!(short_retry);
+
+    std::fs::remove_file(&locks).unwrap();
+    std::fs::rename(saved, locks).unwrap();
+    sqlx::query("UPDATE merge_intents SET lease_expires_at = now() WHERE operation_id = $1")
+        .bind(op)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        merge_worker::run_once(&f.state, Some(f.repo_id))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(intent_state(&f, op).await, "merged");
+    let tip = main_tip(&paths).await;
+    let parents = commit_parents(&paths, &tip).await;
+    assert_eq!(&parents[1..], &[before, f.feature_head.clone()]);
+    finish(f, paths).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn live_lease_not_claimed_and_expired_one_is() {
     let (f, paths) = build_fixture(false).await;
     // First intent: held by a live (future) lease from another holder.
