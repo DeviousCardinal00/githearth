@@ -561,4 +561,45 @@ mod tests {
         drop(conn);
         pool.close().await;
     }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+    async fn a_delayed_request_resolves_against_the_attempt_that_reclaimed_it() {
+        let (pool, actor) = test_pool().await;
+        let path = "/operations/fixture";
+        let body = b"attempt";
+        let hash = request_hash("POST", path, body);
+        let reply = serde_json::json!({"receipt": "replacement"});
+        for finished in [false, true] {
+            let key = if finished {
+                "handed-off-completed"
+            } else {
+                "handed-off-running"
+            };
+            let pool = &pool;
+            let result = run(pool, actor, "POST", path, body, Some(key), async |stale| {
+                let mut conn = pool.acquire().await.unwrap();
+                sqlx::query("UPDATE operations SET created_at=clock_timestamp()-interval '1 hour' WHERE actor_id=$1 AND key=$2")
+                    .bind(actor).bind(key).execute(&mut *conn).await.unwrap();
+                let lease = RUNNING_LEASE.as_secs() as f64;
+                let Outcome::Run { claim_id, .. } = check(&mut conn, actor, key, &hash, lease).await.unwrap() else {
+                    panic!("the replacement should own the expired lease");
+                };
+                let replacement = idem(actor, key, claim_id);
+                if finished {
+                    assert!(replacement.store(&mut conn, StatusCode::ACCEPTED, &reply).await.unwrap());
+                }
+                assert!(!stale.store(&mut conn, StatusCode::OK, &Value::Null).await.unwrap());
+                Err(claim_lost())
+            }).await;
+            if finished {
+                let (status, observed) = result.unwrap();
+                assert_eq!(status, StatusCode::ACCEPTED);
+                assert_eq!(observed, reply);
+            } else {
+                assert_eq!(result.unwrap_err().status_code(), StatusCode::CONFLICT);
+            }
+        }
+        pool.close().await;
+    }
 }
