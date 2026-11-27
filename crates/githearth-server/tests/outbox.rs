@@ -1554,11 +1554,52 @@ async fn an_exhausted_delivery_is_dead_and_requeue_recovers_it() {
     assert!(preview.ends_with("would requeue 1 dead delivery(ies)\n"));
     assert_eq!(jobs_command(&db, &["list"]).await, listed);
 
-    let requeued = jobs_command(&db, &args).await;
+    // Two operators found the same dead row. Hold the delivery lock until
+    // both have passed selection and are waiting to recheck it under lock.
+    let mut delivery_lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM outbox_deliveries WHERE id=$1 FOR UPDATE")
+        .bind(delivery_id)
+        .execute(&mut *delivery_lock)
+        .await
+        .unwrap();
+    let release_delivery = async {
+        let waiting = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() \
+                     AND wait_event_type='Lock' AND query LIKE 'SELECT job_key FROM outbox_deliveries%'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        delivery_lock.commit().await.unwrap();
+        waiting.expect("both requeue commands must wait on the same delivery");
+    };
+    let (first, second, ()) = tokio::join!(
+        jobs_command(&db, &args),
+        jobs_command(&db, &args),
+        release_delivery,
+    );
+    let (requeued, raced) = if first.contains("requeued 1") {
+        (first, second)
+    } else {
+        (second, first)
+    };
     assert!(requeued.contains(&format!(
         "requeued delivery {delivery_id} (event {event}) as job key {recovery_key}"
     )));
     assert!(requeued.ends_with("requeued 1 dead delivery(ies)\n"));
+    assert!(raced.contains(&format!(
+        "skipped delivery {delivery_id} (event {event}): no longer dead"
+    )));
+    assert!(raced.ends_with("requeued 0 dead delivery(ies)\n"));
     assert_eq!(jobs_command(&db, &["list"]).await, "no dead deliveries\n");
     let (after_key, requeued_job, requeued_max, requeued_state, requeued_attempts): (
         String,

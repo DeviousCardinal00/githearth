@@ -708,6 +708,8 @@ fn relative_paths_are_recorded_absolute_and_work_from_another_directory() {
         "conf/config.toml",
         "--storage-root",
         "data/repositories",
+        "--ssh-host-key-path",
+        "keys/host/ssh_host_key",
         "--http-port",
         &installation.http_port.to_string(),
         "--ssh-port",
@@ -724,9 +726,10 @@ fn relative_paths_are_recorded_absolute_and_work_from_another_directory() {
 
     let config_path = installation.join("conf/config.toml");
     let storage = installation.join("data/repositories");
-    let key = installation.join("conf/ssh_host_key");
+    let key = installation.join("keys/host/ssh_host_key");
     assert_eq!(mode(&config_path), 0o600);
     assert_eq!(mode(&storage), 0o700);
+    assert_eq!(mode(key.parent().unwrap()), 0o700);
     assert_eq!(mode(&key), 0o600);
     // getcwd resolves the temp-directory symlink, so compare with the resolved
     // base; the product deliberately does not resolve symlinks itself.
@@ -742,7 +745,7 @@ fn relative_paths_are_recorded_absolute_and_work_from_another_directory() {
     assert!(
         text.contains(&format!(
             "ssh_host_key_path = {:?}",
-            base.join("conf/ssh_host_key").to_str().unwrap()
+            base.join("keys/host/ssh_host_key").to_str().unwrap()
         )),
         "the host key path is recorded as an absolute path: {text}"
     );
@@ -1661,6 +1664,57 @@ fn setup_leaves_an_installation_unchanged_until_its_key_path_is_safe() {
     );
     assert!(fs::symlink_metadata(linked).unwrap().is_symlink());
     assert_eq!(mode(&inaccessible), 0o644);
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn setup_preserves_private_files_when_migrations_stop_and_resume() {
+    let installation = Installation::new();
+    let database = Database::new();
+    let _one = exclusive();
+    let execute = |statement: &str| {
+        runtime().block_on(async {
+            let pool = sqlx::PgPool::connect(&database.url).await.unwrap();
+            sqlx::raw_sql(statement).execute(&pool).await.unwrap();
+            pool.close().await;
+        });
+    };
+    execute(
+        "CREATE TABLE accounts (previous_data text); \
+         INSERT INTO accounts VALUES ('preserve this imported row');",
+    );
+
+    let refused = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
+    assert_eq!(refused.status.code(), Some(1), "{}", both(&refused));
+    assert_no_secrets(&refused, &database.url);
+    let error = stderr(&refused);
+    assert!(
+        error.contains("setup stopped during the schema step"),
+        "{error}"
+    );
+    assert!(
+        error.contains("migration failed; inspect database availability and migration history"),
+        "{error}"
+    );
+    assert_eq!(database.count("accounts", "true"), 1);
+    let configuration = fs::read(installation.config()).unwrap();
+    let host_key = fs::read(installation.host_key()).unwrap();
+
+    execute("ALTER TABLE accounts RENAME TO imported_accounts");
+    let resumed = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
+    assert!(resumed.status.success(), "{}", both(&resumed));
+    assert_no_secrets(&resumed, &database.url);
+    assert_eq!(
+        database.count(
+            "imported_accounts",
+            "previous_data='preserve this imported row'"
+        ),
+        1
+    );
+    assert_eq!(admin_count(&database), 1);
+    assert_eq!(audit_count(&database), 1);
+    assert!(fs::read(installation.config()).unwrap() == configuration);
+    assert!(fs::read(installation.host_key()).unwrap() == host_key);
 }
 
 fn terminal_stdin(input: &[u8]) -> (fs::File, Stdio) {
