@@ -894,3 +894,89 @@ fn open_existing_refuses_symlinked_root_and_repositories() {
     let error = Storage::open_existing(&root).err().unwrap();
     assert!(error.to_string().contains("repositories/"), "{error}");
 }
+
+#[test]
+fn copying_a_missing_history_rejects_invalid_commits_and_respects_the_byte_limit() {
+    let fixture = Fixture::new();
+    let storage = Storage::open(fixture.0.join("storage")).unwrap();
+    let source = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let source_repo = storage
+        .create(source, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    let target_repo = storage
+        .create(target, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+
+    let git = |repo: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Storage Test",
+                "-c",
+                "user.email=test@example.test",
+                "--git-dir",
+            ])
+            .arg(repo)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let tree = git(&source_repo, &["mktree"]);
+    let commit = git(
+        &source_repo,
+        &["commit-tree", &tree, "-m", "history to copy"],
+    );
+
+    assert!(!storage.repository_has_object(target, "main").unwrap());
+    assert!(
+        !storage
+            .repository_has_object(Uuid::new_v4(), &commit)
+            .unwrap()
+    );
+    let error = storage
+        .mirror_objects(target, source, "main", None)
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Invalid(_)), "{error}");
+    let error = storage
+        .mirror_objects(target, source, &"1".repeat(40), None)
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Git(_)), "{error}");
+
+    let error = storage
+        .mirror_objects(target, source, &commit, Some(0))
+        .unwrap_err();
+    assert!(
+        matches!(error, StorageError::FetchLimit { incoming, max: 0 } if incoming > 0),
+        "{error}"
+    );
+    assert!(!storage.repository_has_object(target, &commit).unwrap());
+    assert!(git(&target_repo, &["for-each-ref"]).is_empty());
+
+    assert!(
+        storage
+            .mirror_objects(target, source, &commit, None)
+            .unwrap()
+            > 0
+    );
+    assert!(storage.repository_has_object(target, &commit).unwrap());
+    assert!(git(&target_repo, &["for-each-ref"]).is_empty());
+    git(&target_repo, &["update-ref", "refs/heads/main", &commit]);
+    assert_eq!(
+        storage
+            .mirror_objects(target, source, &commit, Some(0))
+            .unwrap(),
+        0
+    );
+}
