@@ -1,0 +1,173 @@
+# M4.2 qualification follow-up
+
+The November 27 follow-up exercises code after the [M4.1 sign-off](m4-1-signoff.md)
+and [M4.2 sign-off](m4-2-signoff.md). Those signatures apply to the commits they
+identify. The x86-64 runtime in this follow-up came from `4252975`. The
+M4 harness snapshot came from `49704a5`.
+
+The M4 workflow harness passed all 13 original scenarios against that runtime with
+Rust 1.89, Git 2.47.3 and PostgreSQL 17.12 on Linux x86-64. It upgraded
+from `9b4a372`, exercised 18 authorization cases and submitted 24 simultaneous
+Git clones. Thirteen completed, eleven received the busy response, and the
+peak was four Git children against an eight-process limit. [M4 workflow harness](../../scripts/verify-m4.py)
+
+## Milestone checks
+
+| Milestone | November 27 verification |
+| --- | --- |
+| M1 | All 12 PostgreSQL foundation tests passed. The [foundation harness](../../scripts/verify-foundation.py) also verified session and organization persistence across database and server process restarts. |
+| M2 | The [Git and issues harness](../../scripts/verify-m2.py) passed all eight scenarios, including crash recovery and restore into a fresh installation. |
+| M3 | All nine [merge exit tests](../../crates/githearth-server/tests/m3_exit.rs) and five [merge queue tests](../../crates/githearth-server/tests/merge_queue.rs) passed. |
+| M4 | All 13 [single-node qualification scenarios](../../scripts/verify-m4.py) passed. A separate private ARM installation and PostgreSQL VM exercised live HTTPS and SSH, an encrypted online backup and recovery from the off-host copy. A clone from a third, freshly restored installation returned the original commit. |
+
+A full run with the final dependency lockfile and test fixture from `a21ebb4`
+passed 1,564 tests across 85 Rust test executables. It included the normally
+ignored PostgreSQL tests and all 11 online-backup tests on Linux Btrfs. The
+four library documentation test targets completed with zero examples.
+Rust 1.89 formatting and Clippy with warnings denied passed. The test
+executables in this run were built with Rust 1.99.1.
+
+The dependency audit passed bans, licenses and sources. Its advisory gate
+reported `chrono` 0.4.45 as unmaintained through `cedar-policy-core` and
+`russh-util`. The advisory lists no fixed release. [RustSec advisory RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543)
+
+## Live pin retention
+
+An isolated installation used a one-day pin retention and zero grace for
+unreachable Git objects. A real HTTP push created a feature branch. Its pull
+request was closed through the API, and the feature and an unrelated control
+branch were deleted through Git HTTP. Housekeeping retained the closed
+request's head and pruned the unpinned control. PostgreSQL reported a deadline
+of 2026-11-28 03:17:23.616152 UTC. The live check ran on November 27 at
+03:17:46.724875 UTC. Neither pin timestamps nor system clocks were adjusted.
+The enabled user timer `githearth-u19-local-observe.timer` checks at
+03:17:30 UTC on November 28 that the head disappears after natural expiry
+while a reachable baseline commit remains. Its record is
+`/var/tmp/githearth-qualification/pin/witness.json` on the development host.
+
+The ARM deployment repeated the fixture against a separate database on the
+database VM. At 2026-11-27 03:56:57.075159 UTC the private instance's
+housekeeping retained the head and pruned its control. PostgreSQL recorded
+the head's deadline as 2026-11-28 03:56:52.600353 UTC. The app VM's enabled
+`githearth-u19-observe.timer` runs the after-expiry observation at 03:56:58 UTC
+on November 28. The before and after outcomes are recorded in
+`/var/lib/githearth-u19/witness/witness.json` on that VM.
+
+## Multipart cleanup and legacy writes
+
+The PostgreSQL integration test `periodic_reconciliation_reclaims_an_abandoned_upload`
+creates an unfinished ten-byte multipart upload, starts the periodic reconciler
+with a five-second interval and waits through the configured 60-second deadline.
+It checks that the tenant regains the quota and the abandoned upload can no
+longer be listed. The `legacy_token_works_until_its_stated_end_then_is_refused`
+test now issues a legacy token with both repository scopes. Its owner reads a
+private repository and creates an issue with HTTP 201. Moving that token's
+cutoff into the past gives HTTP 401 for both operations. [Reconciler test](../../crates/githearth-server/tests/reconcile.rs) · [Token test](../../crates/githearth-server/tests/token_principals.rs)
+
+Both regression cases are present in `4252975` and passed individually on
+Linux x86-64 with PostgreSQL 17.12. The periodic cleanup case took 71.27
+seconds and the legacy read/write case took 13.45 seconds. This closes the
+U25 and U27 coverage conditions in the original sign-off.
+
+## Online backup recovery point
+
+The online mode records a point in time. A write admitted before the gate drains
+appears in the restored archive if it succeeds. A new write arriving during the
+gate is refused. Once the gate reopens, writes can succeed while encryption and
+archiving continue. Recovering those later writes requires a later backup.
+On November 27 the project owner chose this recorded recovery point and
+continued write availability during encryption. **U29 is closed against that
+clarified contract.** [Forge roadmap](../plan/04-forge-roadmap.md) · [Online backup tests](../../crates/githearth-server/tests/online_backup.rs) · [Operator guide](../operations/backup-restore.md)
+
+All 11 tests in the `online_backup` target passed in 470.15 seconds, again
+in 216.68 seconds with the final dependency lockfile, and in 218.83 seconds
+during the uninterrupted workspace run. All three runs used
+PostgreSQL 17.12, matching PostgreSQL clients and a Btrfs loop filesystem on
+Linux x86-64. A direct `cp --reflink=always` probe succeeded. All six cases
+that skip on ext4 executed their copy-on-write paths on this filesystem.
+
+## Tenant latency measurement
+
+`python3 scripts/verify-tenant-latency.py --binary /path/to/githearth-server`
+starts a disposable PostgreSQL 17 container and real server processes. Each
+HTTP measurement starts a new process to reset the fixed windows. Two tenant
+organizations own separate private repositories. At the shipped
+300/organization and 60/account requests per minute, each tenant uses six
+accounts with access to its own issue list. The measured tenant issues 300
+requests and the peer offers 1,200. The harness requires 300 protected
+successes, 300 peer successes and 900 peer quota refusals.
+The single-account comparison uses `--api-org-rate 60 --api-account-rate 600`
+and requires 60 protected successes, 60 peer successes and 180 peer quota
+refusals. The optional `--burst` spends the same budget in six seconds.
+[Measurement script](../../scripts/verify-tenant-latency.py)
+
+The Git leg uses real Smart HTTP `git-upload-pack` requests against two
+private repositories with identical commits containing a 64 KiB random blob.
+Each account authenticates with a repository-scoped Git token. The measured
+organization issues 48 fetches at four in flight, alone and then alongside
+96 peer fetches at four in flight. This matches the default four Git slots
+per organization. The harness verifies the returned pack and its size on every
+request. This measures request admission, database work, Git and pack
+transfer together. [Git transport](../../crates/githearth-server/src/git_http.rs)
+
+The job measurement enqueues 32 distinct review notifications for the measured
+organization. In the shared run another 192 notifications become due one
+millisecond earlier. Each job completes a real SMTP delivery to a loopback
+listener with a 50 ms acknowledgement delay. The test checks every delivery
+intent and first-attempt completion. PostgreSQL measures from the job becoming
+due to its durable completion. Four workers have a two-worker organization cap.
+A second shared run sets the cap to four and must breach the twofold bound.
+Each leg starts a fresh server process. [Job runner](../../crates/githearth-server/src/jobs.rs)
+
+On a shared x86-64 development host with an unoptimized binary and concurrent
+builds and test suites, a preliminary run of the six-second burst yielded
+these p95 ratios. This run used a 128-job peer backlog. A ratio above 2
+exceeds the acceptance threshold. The final fixture uses 192 peer jobs
+because a subsequent run with 128 failed to distinguish the four-worker
+control from the two-worker limit (control ratio 1.88).
+
+| Run | API shared / single | Job shared / single | Job with cap removed / single |
+| --- | ---: | ---: | ---: |
+| 1 | 6.00 | 1.27 | 3.03 |
+| 2 | 2.49 | 1.41 | 2.90 |
+| 3 | 1.98 | 1.28 | 2.25 |
+
+With the paced HTTP load, the 192-job backlog and four Git slots per tenant,
+the same unoptimized development host produced the following ratios. The
+Git baseline changed from 236 ms to 67 ms to 36 ms while concurrent builds
+finished. Two of the three shared Git runs exceeded the bound.
+
+| Run | API shared / single | Git shared / single | Job shared / single | Job with cap removed / single |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1.07 | 1.41 | 0.83 | 3.59 |
+| 2 | 1.59 | 2.29 | 0.94 | 2.67 |
+| 3 | 0.88 | 2.27 | 1.05 | 3.54 |
+
+The Rust 1.89 optimized Linux x86-64 build passed all three legs in three
+consecutive rounds with the single-account API workload and default Git
+concurrency. Entries show p95 in milliseconds, single tenant → shared,
+followed by the shared/single ratio.
+
+| Run | API | Git | Jobs | Jobs with cap removed / single |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 7.04 → 6.03 (0.86×) | 28.05 → 48.27 (1.72×) | 2031.54 → 1996.24 (0.98×) | 3.28× |
+| 2 | 9.04 → 6.09 (0.67×) | 32.54 → 36.83 (1.13×) | 1807.28 → 1983.98 (1.10×) | 3.68× |
+| 3 | 9.60 → 6.22 (0.65×) | 28.24 → 37.49 (1.33×) | 1873.41 → 2119.12 (1.13×) | 3.62× |
+
+The ARM run used the installed optimized server on the one-vCPU app VM, a
+dedicated scratch database on the two-vCPU, 952 MiB PostgreSQL 17.12 VM, and
+the deployment's TLS connection through its SSH tunnel. The load generator
+and SMTP sink ran on the app VM. Each tenant had four Git slots with a floor
+of one and eight global slots. The primary service stayed online. In the
+single-account API workload, all three rounds passed.
+
+| Run | API | Git | Jobs | Jobs with cap removed / single |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 141.14 → 202.42 (1.43×) | 186.78 → 312.05 (1.67×) | 4449.41 → 4172.61 (0.94×) | 2.93× |
+| 2 | 146.35 → 118.80 (0.81×) | 203.84 → 327.32 (1.61×) | 4469.72 → 3993.19 (0.89×) | 2.93× |
+| 3 | 154.92 → 184.52 (1.19×) | 168.85 → 248.30 (1.47×) | 3753.28 → 4039.84 (1.08×) | 3.47× |
+
+At the shipped 300/organization and 60/account API budgets, the six-account
+x86-64 test also met the twofold bound in all three rounds. The measured
+p95s in milliseconds were 6.63 → 4.98 (0.75×), 6.23 → 5.70 (0.92×) and
+7.17 → 7.66 (1.07×).
