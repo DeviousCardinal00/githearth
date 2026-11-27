@@ -1446,6 +1446,59 @@ async fn owner_invitation_promotes_an_existing_member_only_after_the_organizatio
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn accepting_an_older_member_offer_cannot_demote_a_new_owner() {
+    let f = fixture().await;
+    let owner = user(&f.pool, "promoted-after-offer").await;
+    let (invitation_id, token) = invite(&f, &owner.email, false).await;
+    let members = format!("/api/v1/organizations/{}/members", f.org_slug);
+    let (status, _) = api(
+        &f.app,
+        "POST",
+        &members,
+        Some(&f.owner.token),
+        None,
+        Some(&json!({"username": owner.username, "role": "owner"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let path = format!("/invitations/{token}");
+    let cookie = owner.cookie();
+    let (status, page) = get_page(&f.app, &path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let form = [
+        ("csrf_token", hidden(&page, "csrf_token")),
+        ("idempotency_key", hidden(&page, "idempotency_key")),
+    ];
+    let (status, masked) = post_form(&f.app, &path, &cookie, &form).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(masked.contains("Invitation not available"));
+    assert!(!masked.contains(&f.org_slug));
+    let (role, unused): (String, bool) = sqlx::query_as(
+        "SELECT m.role, i.used_at IS NULL FROM invitations i JOIN memberships m USING (organization_id) \
+         WHERE i.id = $1 AND m.account_id = $2",
+    )
+    .bind(invitation_id)
+    .bind(owner.id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(role, "owner");
+    assert!(unused);
+    let list = format!("/organizations/{}/invitations", f.org_slug);
+    assert_eq!(
+        get_page(&f.app, &list, Some(&cookie)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.invitation_accepted").await,
+        0
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn browser_owner_can_correct_an_invalid_invitation_and_revoke_the_right_offer() {
     let f = fixture().await;
     let cookie = f.owner.cookie();

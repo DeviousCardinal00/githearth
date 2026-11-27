@@ -837,6 +837,31 @@ async fn close_reopen_and_edit_issues_from_the_ui() {
     .await;
     assert_eq!(body["state"], "open");
     assert_eq!(body["title"], "edited title");
+
+    // Deletion can begin after an editor has opened a valid form.
+    let edit = format!("{}/issues/1/edit", f.base);
+    let (status, form) = get(&f.app, &edit, Some(&f.cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query("UPDATE repositories SET status = 'deleting' WHERE organization_id = $1")
+        .bind(f.org_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, location, blocked) = post_form(
+        &f.app,
+        &edit,
+        &f.cookie,
+        &[
+            ("csrf_token", &csrf(&form)),
+            ("idempotency_key", &key(&form)),
+            ("title", "draft title"),
+            ("body", "draft body"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(location, None);
+    assert!(blocked.contains("This repository is not accepting changes."));
     let events: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_events WHERE organization_id = $1 AND kind IN ('issue.closed','issue.reopened','issue.updated')",
     )
@@ -845,6 +870,14 @@ async fn close_reopen_and_edit_issues_from_the_ui() {
     .await
     .unwrap();
     assert_eq!(events, 3);
+    let kept_title: String = sqlx::query_scalar(
+        "SELECT i.title FROM issues i JOIN repositories r ON r.id = i.repository_id WHERE r.organization_id = $1",
+    )
+    .bind(f.org_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept_title, "edited title");
     finish(f).await;
 }
 
