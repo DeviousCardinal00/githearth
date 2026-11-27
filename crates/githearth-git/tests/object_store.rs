@@ -1227,3 +1227,68 @@ fn invalid_list_prefixes_are_rejected_even_when_the_tenant_has_no_objects() {
         .unwrap();
     assert_eq!(store.list(tenant, "logs/val").unwrap().len(), 1);
 }
+
+#[test]
+fn verification_reports_misnamed_files_instead_of_treating_them_as_orphans() {
+    let fixture = Fixture::new("invalid-snapshot-paths");
+    let store = fixture.store();
+    let tenant = Fixture::tenant();
+    let key = Fixture::key("artifact");
+    store.put(tenant, &key, b"committed").unwrap();
+    let invalid_payload = store
+        .data_path(tenant, &key)
+        .with_file_name("artifact copy");
+    fs::write(&invalid_payload, b"payload in the wrong place").unwrap();
+    let invalid_sidecar = fixture.meta_path(tenant, "artifact copy");
+    fs::copy(fixture.meta_path(tenant, key.as_str()), &invalid_sidecar).unwrap();
+
+    let problems = store.verify_all().unwrap();
+    assert_eq!(problems.len(), 2);
+    assert!(
+        problems
+            .iter()
+            .all(|problem| problem.kind == ObjectProblemKind::Corrupt)
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.message == "payload path is not a valid key")
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.message == "metadata path is not a valid key")
+    );
+    assert!(invalid_payload.is_file());
+    assert!(invalid_sidecar.is_file());
+    assert_eq!(store.get(tenant, &key, None).unwrap(), b"committed");
+}
+
+#[test]
+fn a_metadata_io_error_does_not_look_like_an_uncommitted_object() {
+    let fixture = Fixture::new("metadata-io-error");
+    let store = fixture.store();
+    let tenant = Fixture::tenant();
+    let key = Fixture::key("artifact");
+    store.put(tenant, &key, b"committed").unwrap();
+    let metadata = fixture.meta_path(tenant, key.as_str());
+    let backup = metadata.with_extension("saved");
+    fs::rename(&metadata, &backup).unwrap();
+    fs::create_dir(&metadata).unwrap();
+
+    assert!(matches!(store.inventory(), Err(ObjectStoreError::Io(_))));
+    assert!(matches!(
+        store.list(tenant, ""),
+        Err(ObjectStoreError::Io(_))
+    ));
+    assert!(matches!(store.verify_all(), Err(ObjectStoreError::Io(_))));
+    assert!(matches!(
+        store.put(tenant, &key, b"replacement"),
+        Err(ObjectStoreError::Io(_))
+    ));
+
+    fs::remove_dir(&metadata).unwrap();
+    fs::rename(backup, metadata).unwrap();
+    assert_eq!(store.get(tenant, &key, None).unwrap(), b"committed");
+    assert!(store.verify_all().unwrap().is_empty());
+}
