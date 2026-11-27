@@ -2694,6 +2694,43 @@ pub fn shown(address: SocketAddr) -> SocketAddr {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn an_existing_destination_database_is_not_claimed_or_replaced() {
+        let url = std::env::var("GITHEARTH_TEST_DATABASE_URL")
+            .expect("set GITHEARTH_TEST_DATABASE_URL to the disposable PostgreSQL fixture");
+        let name = format!("gh_backup_dest_{}", Uuid::new_v4().simple());
+        assert!(create_database(&url, &name).await.unwrap());
+
+        let verify = async {
+            let options = sqlx::postgres::PgConnectOptions::from_str(&url)?.database(&name);
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await?;
+            sqlx::query("CREATE TABLE recovery_marker (label text NOT NULL)")
+                .execute(&pool)
+                .await?;
+            sqlx::query("INSERT INTO recovery_marker VALUES ('existing destination data')")
+                .execute(&pool)
+                .await?;
+            let created_again = create_database(&url, &name).await?;
+            let marker: String = sqlx::query_scalar("SELECT label FROM recovery_marker")
+                .fetch_one(&pool)
+                .await?;
+            pool.close().await;
+            Ok::<_, anyhow::Error>((created_again, marker))
+        }
+        .await;
+        drop_database(&url, &name).await.unwrap();
+
+        let (created_again, marker) = verify.unwrap();
+        assert!(
+            !created_again,
+            "a duplicate claimant must not own the database"
+        );
+        assert_eq!(marker, "existing destination data");
+    }
+
     #[test]
     fn an_empty_key_or_invalid_encryption_parameters_never_publish_an_archive_or_plaintext() {
         let directory = tempfile::tempdir().unwrap();
