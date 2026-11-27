@@ -1181,6 +1181,88 @@ async fn old_path_is_410_on_api_web_and_git_http_then_resolves() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_restore_form_that_ages_out_requires_browser_reauthentication() {
+    let env = setup_with(false).await;
+    let name = tag("restore-auth");
+    let id = create_repo(&env, &name).await;
+    delete_repo(&env, &name).await;
+    let cookie = format!("githearth_session={}", env.owner_token);
+    let repository = env.web_path(&name);
+    let restore = format!("{repository}/restore");
+    let (status, page_html) = page(&env.app, &repository, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::GONE);
+    let csrf = hidden(&page_html, "csrf_token");
+    let key = hidden(&page_html, "idempotency_key");
+    for (sent_csrf, sent_key, expected) in [
+        ("wrong token", key.as_str(), StatusCode::FORBIDDEN),
+        (csrf.as_str(), "wrong key", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, _) = post_form(
+            &env.app,
+            &restore,
+            &cookie,
+            &[("csrf_token", sent_csrf), ("idempotency_key", sent_key)],
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
+    assert_eq!(row_status(&env, id).await, "deleted");
+
+    sqlx::query("UPDATE sessions SET authenticated_at = clock_timestamp() - interval '1 day' WHERE token_hash = sha256($1::bytea)")
+        .bind(&env.owner_token).execute(&env.pool).await.unwrap();
+    let response = env
+        .app
+        .clone()
+        .oneshot(
+            Request::post(restore.as_str())
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", cookie.as_str())
+                .body(Body::from(format!(
+                    "csrf_token={csrf}&idempotency_key={key}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let prompt = std::str::from_utf8(&body).unwrap();
+    assert!(prompt.contains("Confirm your password"));
+    let return_to = hidden(prompt, "return_to");
+    assert_eq!(return_to, repository);
+    assert_eq!(row_status(&env, id).await, "deleted");
+
+    let fields = [
+        ("csrf_token", csrf.as_str()),
+        ("return_to", return_to.as_str()),
+        ("password", "testpass"),
+    ];
+    let (status, location) =
+        post_form(&env.app, "/settings/reauthenticate", &cookie, &fields).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some(repository.as_str()));
+
+    let (status, page_html) = page(&env.app, &repository, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::GONE);
+    let key = hidden(&page_html, "idempotency_key");
+    let (status, location) = post_form(
+        &env.app,
+        &restore,
+        &cookie,
+        &[("csrf_token", &csrf), ("idempotency_key", &key)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some(repository.as_str()));
+    assert_eq!(row_status(&env, id).await, "active");
+    let (status, _) = page(&env.app, &repository, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    env.pool.close().await;
+    std::fs::remove_dir_all(&env.storage_root).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn failed_move_leaves_the_row_retryable() {
     let env = setup_with(false).await;
     let name = tag("retry");
