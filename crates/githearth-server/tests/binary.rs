@@ -423,6 +423,42 @@ fn secrets_keygen_creates_private_files_without_a_database_and_never_overwrites(
 }
 
 #[test]
+fn backup_restore_and_export_import_require_an_explicit_destination_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let archive = directory.path().join("archive");
+    let storage = directory.path().join("distinct-destination");
+    let config = directory.path().join("config.toml");
+    for (action, url) in [("restore", None), ("import", Some("  "))] {
+        let mut command = server();
+        command
+            .arg("--config")
+            .arg(&config)
+            .arg(action)
+            .arg("--archive")
+            .arg(&archive)
+            .arg("--storage-root")
+            .arg(&storage);
+        if let Some(url) = url {
+            command.env("GITHEARTH_DATABASE_URL", url);
+        }
+        let output = if action == "restore" {
+            command.arg("--key-stdin");
+            run_with_stdin(command, b"fixture backup passphrase\n")
+        } else {
+            run(command)
+        };
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            stderr(&output),
+            "GITHEARTH_DATABASE_URL must name the fresh destination database; it is never accepted as an argument\n"
+        );
+        assert!(stdout(&output).is_empty());
+        assert!(!storage.exists());
+        assert!(!config.exists());
+    }
+}
+
+#[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
     let schema = Schema::new();
@@ -987,14 +1023,30 @@ fn audit_rotate_ip_key_creates_key() {
 
     let key_path = temp_file("rotate-installation.key");
     githearth_server::secrets::generate_raw_key_file(&key_path).unwrap();
-    let mut command = server();
-    command.env("GITHEARTH_DATABASE_URL", schema.url());
-    command.env(
-        "GITHEARTH_INSTALLATION_KEY_FILE",
-        key_path.to_str().unwrap(),
+    let rotate = |key: Option<&std::path::Path>, dry_run: bool| {
+        let mut command = server();
+        command.env("GITHEARTH_DATABASE_URL", schema.url());
+        if let Some(key) = key {
+            command.env("GITHEARTH_INSTALLATION_KEY_FILE", key);
+        }
+        command.args(["audit", "rotate-ip-key"]);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        run(command)
+    };
+    let no_key = rotate(None, true);
+    assert_eq!(no_key.status.code(), Some(1));
+    assert!(stderr(&no_key).contains("audit rotate-ip-key needs installation_key_file"));
+
+    let preview = rotate(Some(&key_path), true);
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    assert!(stdout(&preview).contains("DRY RUN: would create new key (id:"));
+    assert_eq!(
+        execute_scalar(schema.url(), "SELECT count(*) FROM audit_ip_keys"),
+        "0"
     );
-    command.args(["audit", "rotate-ip-key"]);
-    let output = run(command);
+    let output = rotate(Some(&key_path), false);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         stdout(&output).contains("created new key"),

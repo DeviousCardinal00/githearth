@@ -133,6 +133,17 @@ struct Installation {
     backup_key: Vec<u8>,
 }
 
+fn server_command() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GITHEARTH_") {
+            command.env_remove(name);
+        }
+    }
+    command.stdin(std::process::Stdio::null());
+    command
+}
+
 impl Installation {
     async fn new(label: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
@@ -189,20 +200,39 @@ impl Installation {
         let path = self.path.join("operator.toml");
         fs::write(&path, toml::to_string(config).unwrap()).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GITHEARTH_") {
-                command.env_remove(name);
-            }
-        }
-        command
+        server_command()
             .arg("--config")
             .arg(&path)
             .args(args)
-            .stdin(std::process::Stdio::null())
             .output()
             .await
             .unwrap()
+    }
+
+    async fn restore_command(&self, options: &RestoreOptions) -> std::process::Output {
+        let key = self.path.join("archive.passphrase");
+        fs::write(&key, &options.passphrase).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut command = server_command();
+        command
+            .env("GITHEARTH_DATABASE_URL", &options.database_url)
+            .env("GITHEARTH_INSTALLATION_KEY_FILE", &self.key_path)
+            .env("GITHEARTH_DATA_KEY_DIRECTORY", &self.data_key_directory)
+            .arg("--config")
+            .arg(&options.config_path)
+            .arg("restore")
+            .arg("--archive")
+            .arg(&options.archive)
+            .arg("--key-file")
+            .arg(&key)
+            .arg("--storage-root")
+            .arg(options.storage_root.as_ref().unwrap())
+            .arg("--ssh-host-key-path")
+            .arg(options.ssh_host_key_path.as_ref().unwrap());
+        if options.accept_shredded {
+            command.arg("--accept-shredded");
+        }
+        command.output().await.unwrap()
     }
 
     async fn backup(&self) -> PathBuf {
@@ -951,7 +981,6 @@ async fn restore_refuses_a_shredded_key_unless_accept_shredded_is_given() {
     )
     .await;
     let key_id = data_keys::account_data_key_id(account);
-    let archive = installation.backup().await;
     pool.close().await;
     data_keys::shred(
         &installation.data_key_directory,
@@ -959,26 +988,47 @@ async fn restore_refuses_a_shredded_key_unless_accept_shredded_is_given() {
         account,
     )
     .unwrap();
+    let archive = installation.backup().await;
 
     let refused = Database::reserve("accept-refused");
     let options = installation.restore_options_with(&archive, &refused, "refused", false);
-    let error = match backup::run_restore(&options).await {
-        Ok(_) => panic!("restore must refuse a shredded key unless the operator accepts it"),
-        Err(error) => format!("{error:#}"),
-    };
+    let output = installation.restore_command(&options).await;
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
     assert!(
-        error.contains("shredded") && error.contains(&key_id.to_string()),
+        error.contains("--accept-shredded") && error.contains(&key_id.to_string()),
         "the refusal names the shredded key: {error}"
     );
     assert!(
         !refused.exists().await,
         "a refused restore publishes no database"
     );
+    assert!(!options.config_path.exists());
+    assert!(!options.storage_root.unwrap().exists());
 
     let accepted = Database::reserve("accept-accepted");
     let options = installation.restore_options_with(&archive, &accepted, "accepted", true);
-    let report = backup::run_restore(&options).await.unwrap();
-    assert_eq!(report.shredded_data_keys, 1);
+    let output = installation.restore_command(&options).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains("1 per-account/organization data key(s) were shredded"),
+        "{report}"
+    );
+    assert!(
+        report.contains("the secrets they protected are unreadable by design"),
+        "{report}"
+    );
+    assert!(
+        report.contains("remain until this backup's retention expires"),
+        "{report}"
+    );
+    assert!(accepted.exists().await);
+    assert!(options.config_path.is_file());
 }
 
 // ---------------------------------------------------------------------------

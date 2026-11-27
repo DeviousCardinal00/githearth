@@ -435,6 +435,26 @@ impl Installation {
         pool
     }
 
+    async fn status_command(&self) -> std::process::Output {
+        let file = self.path.join("status-config.toml");
+        fs::write(&file, toml::to_string(&self.config).unwrap()).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GITHEARTH_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .arg("--config")
+            .arg(&file)
+            .args(["secrets", "status"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .unwrap()
+    }
+
     async fn state(&self) -> AppState {
         let pool = connect(&self.config).await.unwrap();
         AppState::new(pool, self.config.clone()).await.unwrap()
@@ -1287,6 +1307,18 @@ async fn status_and_doctor_report_a_corrupt_wrapper() {
         status.unreadable_key_ids,
         vec![installation.keys().current().id().to_owned()]
     );
+    let output = installation.status_command().await;
+    assert_eq!(output.status.code(), Some(1));
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains(installation.keys().current().id()),
+        "{report}"
+    );
+    assert!(
+        report.contains("cannot be unwrapped (damaged wrapper or wrong key)"),
+        "{report}"
+    );
+    assert!(!report.contains(&installation.key_base64()));
 
     let checks = doctor::report(&installation.config).await;
     let check = checks
@@ -1472,6 +1504,16 @@ async fn rotation_rewraps_a_current_key_row_whose_wrap_method_is_older() {
         status.unreadable_key_ids.is_empty(),
         "the row opens with the method it records, so it is not a damaged wrapper"
     );
+    let output = installation.status_command().await;
+    assert_eq!(output.status.code(), Some(1));
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains("1 data key(s) use an older wrap method under a configured key"),
+        "{report}"
+    );
+    assert!(!report.contains("damaged wrapper or wrong key"), "{report}");
+    assert!(!report.contains(&installation.key_base64()));
+
     let checks = doctor::report(&installation.config).await;
     let check = checks
         .iter()

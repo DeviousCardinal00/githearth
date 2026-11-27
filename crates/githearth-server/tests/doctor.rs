@@ -153,6 +153,7 @@ async fn doctor_reports_specific_checks_when_database_tables_are_unavailable() {
         "ALTER TABLE jobs RENAME TO unavailable_jobs;
          ALTER TABLE outbox_deliveries RENAME TO unavailable_deliveries;
          ALTER TABLE repository_housekeeping RENAME TO unavailable_housekeeping;
+         ALTER TABLE stored_secrets RENAME TO unavailable_secrets;
          ALTER TABLE repositories RENAME TO unavailable_repositories;",
     )
     .execute(&db.pool)
@@ -173,6 +174,7 @@ async fn doctor_reports_specific_checks_when_database_tables_are_unavailable() {
         "fail jobs: cannot query jobs",
         "fail outbox: cannot query outbox deliveries",
         "fail housekeeping: cannot query housekeeping results",
+        "fail installation key: cannot count wrapped data keys",
     ] {
         assert!(report.contains(diagnostic), "{report}");
     }
@@ -181,14 +183,56 @@ async fn doctor_reports_specific_checks_when_database_tables_are_unavailable() {
         "doctor reported failures; see output above\n"
     );
 
-    let tables_unavailable: (bool, bool, bool, bool) = sqlx::query_as(
+    let tables_unavailable: (bool, bool, bool, bool, bool) = sqlx::query_as(
         "SELECT to_regclass('jobs') IS NULL, to_regclass('outbox_deliveries') IS NULL,
-                to_regclass('repository_housekeeping') IS NULL, to_regclass('repositories') IS NULL",
+                to_regclass('repository_housekeeping') IS NULL, to_regclass('repositories') IS NULL,
+                to_regclass('stored_secrets') IS NULL",
     )
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(tables_unavailable, (true, true, true, true));
+    assert_eq!(tables_unavailable, (true, true, true, true, true));
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn doctor_names_a_missing_installation_key_and_misplaced_storage_file() {
+    let db = database::TestDb::new().await;
+    let root = tempfile::tempdir().unwrap();
+    let storage = root.path().join("forge");
+    fs::create_dir(&storage).unwrap();
+    let occupied = storage.join("repositories");
+    fs::write(&occupied, b"unrelated file").unwrap();
+    let missing_key = root.path().join("installation.key");
+    let mut command = server();
+    command
+        .env("GITHEARTH_DATABASE_URL", &db.url)
+        .env("GITHEARTH_STORAGE_ROOT", &storage)
+        .env("GITHEARTH_INSTALLATION_KEY_FILE", &missing_key)
+        .env("GITHEARTH_SMTP_FROM", "stray@example.test")
+        .arg("doctor");
+    let output = run(command);
+    assert_eq!(output.status.code(), Some(1));
+    let report = stdout(&output);
+    assert!(report.contains("fail installation key:"), "{report}");
+    assert!(
+        report.contains(&missing_key.display().to_string()),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!(
+            "fail storage: {} is not a directory",
+            occupied.display()
+        )),
+        "{report}"
+    );
+    assert!(
+        report.contains("warn email: smtp_host is empty, so delivery is disabled"),
+        "{report}"
+    );
+    assert_eq!(fs::read(occupied).unwrap(), b"unrelated file");
+    assert!(!missing_key.exists());
     db.drop_db().await;
 }
 
@@ -236,6 +280,17 @@ async fn doctor_checks_smtp_modes_without_consuming_its_stdin_credential() {
     );
     assert!(
         report.contains("doctor cannot verify it without consuming it"),
+        "{report}"
+    );
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let empty = run_doctor("starttls", "587", Some(file.path().to_str().unwrap()));
+    assert_eq!(empty.status.code(), Some(1));
+    let report = stdout(&empty);
+    assert!(
+        report.contains(&format!(
+            "fail email: credential file {} is empty",
+            file.path().display()
+        )),
         "{report}"
     );
 

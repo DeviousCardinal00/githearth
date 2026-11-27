@@ -1501,6 +1501,21 @@ async fn an_exhausted_delivery_is_dead_and_requeue_recovers_it() {
         "--job-key",
         &before_key,
     ];
+    // Older databases could have a consumer left without a handler. The CLI
+    // must keep its dead delivery recoverable and explain why it skipped it.
+    sqlx::query("UPDATE outbox_consumers SET job_kind = NULL WHERE name = $1")
+        .bind(CONSUMER_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let skipped = jobs_command(&db, &args).await;
+    assert!(skipped.contains(&format!(
+        "skipped delivery {delivery_id} (event {event}): consumer has no handler"
+    )));
+    assert!(skipped.ends_with("requeued 0 dead delivery(ies)\n"));
+    assert_eq!(jobs_command(&db, &["list"]).await, listed);
+    outbox::register(&pool, &consumer).await.unwrap();
+
     let preview = jobs_command(&db, &[&args[..], &["--dry-run"]].concat()).await;
     let recovery_key = format!("{before_key}:r1");
     assert!(preview.contains(&format!(
