@@ -1,6 +1,6 @@
 # Deployment and failure contract
 
-Status: architecture requirements for the foundation experiments. An experimental M1 server/development Compose setup exists, and M4 adds runbook-driven installation and recovery drills; the one `setup` command and any distributed service are not implemented.
+Revised November 27, 2026. The Git service and setup command already run with a private app host and separate PostgreSQL. Hybrid and Scion only are planned installation choices. Cluster support follows independent qualification.
 
 ## One product, different placement
 
@@ -8,16 +8,18 @@ Status: architecture requirements for the foundation experiments. An experimenta
 flowchart LR
     Clients[Browser, Git clients, integrations] --> Gateway[HTTP and SSH gateway]
     Gateway --> Product[Identity and product services]
-    Gateway --> Git[Git storage service]
+    Gateway --> Source[Shared source API]
+    Source --> Git[Hybrid Git history]
+    Source --> Scion[Scion only changesets and contents]
     Product --> Metadata[Selected metadata database]
-    Product --> Git
+    Product --> Source
     Product --> Objects[Large-object storage]
     Metadata --> Workers[Durable jobs and event delivery]
     Workers --> Search[Search indexes]
     Workers --> Runners[Isolated runner pools]
 ```
 
-On one machine, compatible application roles can run together; the database remains a managed separate process. CI execution is isolated even when it shares a physical host. In a cluster, application roles can run separately and scale independently, while the data services gain their qualified redundancy configurations.
+Setup selects one history backend for the whole installation. On one machine, compatible application roles can run together; the database remains a managed separate process. CI execution is isolated even when it shares a physical host. In a cluster, application roles can run separately and scale independently, while the data services gain their qualified redundancy configurations.
 
 This diagram describes ownership and data flow, not mandatory network hops. In-process implementations may avoid serialization, but must preserve the same command semantics, error meanings, authorization, and idempotency contracts as remote implementations.
 
@@ -26,7 +28,7 @@ This diagram describes ownership and data flow, not mandatory network hops. In-p
 | Profile | Purpose | Data behavior |
 | --- | --- | --- |
 | Personal/team single host | Simple setup with all implemented product features | Durable local commits; one host is one failure domain |
-| Single-region distributed | Higher capacity and tolerance of one qualified node failure | Replicated metadata, Git, and large objects; redundant ingress and application roles |
+| Single-region distributed | Higher capacity and tolerance of one qualified node failure | Replicated metadata, the selected history backend and large objects; redundant ingress and application roles |
 | Regional disaster recovery | Later extension | Explicit replication lag and restore/promotion procedures |
 | Multiple write regions | Future decision | Requires a separate latency, consistency, routing, and conflict model |
 
@@ -52,13 +54,17 @@ Compare the two candidates against the same external goal: the same logical tran
 
 ## Git writes and merges
 
-The Git service is the only authority allowed to change repository refs in a product deployment. Product workers submit intents; they do not write directly to repository directories.
+In Hybrid the Git service is the only authority allowed to change repository refs. Product workers submit intents; they do not write directly to repository directories.
 
 A future push protocol must validate and durably place required objects before publishing committed refs. A three-voter Git group is a proposed configuration, not an implemented guarantee. Its log, object durability, membership changes, snapshots, garbage collection, and read consistency need one coherent design.
 
 A merge intent identifies the repository, source object ID, expected target object ID, merge method, candidate result, policy generation, and operation ID. The final branch mutation must compare against the expected target and reject stale work. Checks and approvals must bind to the relevant candidate and policy version. A stale candidate is recomputed and revalidated; a retry cannot silently merge different code.
 
 Metadata status may temporarily lag the committed Git result. A reconciler reads the authoritative operation result and repairs that status. There is no implied atomic transaction across the metadata database and Git journal. The UI must distinguish an in-progress/unknown result from a confirmed failure.
+
+## Scion only writes and recovery
+
+An immutable changeset references durable contents and ordered parents. Once the content is durable, a metadata transaction records the changeset, any conditional ref update, its operation outcome, audit and outbox. Orphan collection protects unpublished in-flight contents. Recovery verifies the entire reference graph. Before a whole-installation cutover, rehearse a fork and a cross-repository review, drain writes, compare both sides at the same position and transfer authority once. Reversal must account for every write acknowledged after cutover. [Conversion and recovery gate](08-delivery-backlog.md#delivery-12)
 
 ## Expansion without replacing the product
 
@@ -76,7 +82,7 @@ Preserve tenant/repository identities, client URLs, API contracts, and export se
 
 ## Recovery and upgrade requirements
 
-Backups cover metadata, Git refs and reachable objects, large objects and configuration, and they record the key id needed to decrypt the archive. The encryption key itself is kept separately, never inside the backup, so one stolen archive does not yield the secrets it protects. Search indexes may be rebuilt. A successful backup job is not enough: restore into a fresh installation and verify relationships, permissions, representative clones, and object integrity.
+Backups cover metadata, the selected history format and configuration. Hybrid captures Git refs and reachable objects. Scion only must capture changesets, refs and their content manifest. Both cover retained large objects, and they record the key id needed to decrypt the archive. The encryption key itself is kept separately, never inside the backup, so one stolen archive does not yield the secrets it protects. Search indexes may be rebuilt. A successful backup job is not enough: restore into a fresh installation and verify relationships, permissions, representative clones, and object integrity.
 
 Upgrades need a supported version window, expand/contract metadata migrations, durable-format compatibility checks, and a tested roll-forward or restore route. Downgrading a binary is not automatically a valid rollback after a data migration.
 

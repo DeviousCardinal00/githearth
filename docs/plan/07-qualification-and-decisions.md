@@ -45,7 +45,7 @@ At each profile measure idle/peak CPU, resident/cache memory, disk bytes and IOP
 | Tokens | Expiry, revocation, resource-set escape, legacy token, run end | Denied at the next admission on every transport |
 | Jobs/CI | Lease expiry, runner loss, duplicate events, stale completion | Fencing; no stale winning result; secrets/cleanup/quotas preserved |
 | Search | Index lag, rebuild, revoked permission, missing shard | No hidden snippets/counts; documented incomplete results |
-| Backup | Interrupted copy, missing key, wrong key, inconsistent watermark, write racing the backup, metadata newer than Git and Git newer than metadata, repository mid-move | Unusable backups are detected. A fresh restore verifies cross-store relationships. For a single node, acknowledged writes through the recorded snapshot survive restore. The distributed case follows [U48](08-two-person-roadmap.md). |
+| Backup | Interrupted copy, missing key, wrong key, inconsistent watermark, write racing the backup, metadata newer than Git and Git newer than metadata, repository mid-move | Unusable backups are detected. A fresh restore verifies cross-store relationships. For a single node, acknowledged writes through the recorded snapshot survive restore. The distributed case follows [U48](08-delivery-backlog.md#m5-acceptance-cases). |
 | Upgrade | Old/new binary overlap, failed migration, format mismatch, mixed-version voter | Declared skew only; no unsafe downgrade assumption; old voter applies and does not stall quorum; tested recovery |
 
 Local process kill tests establish only local process recovery. HA tests require independent failure domains and controlled network faults. Disk/power/region-loss tests have separate claims; three containers on one laptop are not three independent nodes.
@@ -60,12 +60,19 @@ The qualified failure model is stated, not implied: one machine loss, not simult
 
 Expansion gate: version/storage preflight, current backup, establish replicas, verify catch-up and object completeness, add limited traffic, migrate objects and repository placement through fenced resumable records, exercise failure, then publish profile status. Both new Git members are added as learners and promoted only after both catch up. Never copy a live data directory and call it supported migration.
 
+## Verification by installation mode
+
+For every merge, record the tested prospective commit, artifact digest and smoke-test result on the private ARM application VM and separate PostgreSQL VM using an isolated staging instance. Use separate credentials, data roots and resource budgets. Retest if the merge candidate changes. Faults that could exhaust the live hosts use bounded scratch filesystems or independent test machines. [Pre-merge procedure](08-delivery-backlog.md#live-qualification-before-every-merge)
+
+For Hybrid and Scion only, compare equivalent datasets and revision-pinned reads, concurrent edits and fresh restores. Record idle resources, bytes, p95 and backup/restore time with cold and warm caches. Cross-tenant admission, interrupted writes, recovery from the recorded snapshot and conversion fidelity must pass before advertising a mode. The two private VMs qualify this single-node application topology. M5 requires independent storage and metadata failure domains.
+
 ## Decision register
 
 | Decision | Current position | Required evidence / deadline |
 | --- | --- | --- |
-| Product name/visibility | GitHearth, private repo during development | Branding/domain checks before public launch |
+| Product name/visibility | GitHearth, source-available under the project license | Branding/domain checks before public launch |
 | License | Business Source License 1.1, no Additional Use Grant, changing to Apache-2.0 after four years (replaces the MIT OR Apache-2.0 proposal) | Dependency notices before distributing binaries or images |
+| Source installation mode | Whole-site Hybrid (default) or Scion only | M4.3 and M4.4 live acceptance, migration and resource comparison |
 | Metadata | PostgreSQL provisional | Rust workload, restore, HA and sustained load before production |
 | Application | Rust, axum/Tokio, SQLx for M1 | Pinned compatible versions and tests; alternatives need evidence |
 | Authorization | Cedar PBAC engine ([ADR 0002](../decisions/0002-authorization.md)) | Grant/team/protection tables, anonymous principal and list-filter tests before M2 public access; principal kinds for service accounts and run tokens in M4.2; revocation/cache contract before any decision cache or M5 local checks |

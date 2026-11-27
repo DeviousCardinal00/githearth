@@ -6,12 +6,14 @@ GitHearth is a planned source-available development platform for repositories, c
 
 **Current status: verified experimental single-node application.** The repository contains a Rust server with PostgreSQL migrations, administrator bootstrap, administrator-created accounts with disable/re-enable and password reset, failed sign-in throttling, bearer sessions and membership-scoped organizations with API and browser membership administration, Git hosting over Smart HTTP and SSH, repository browsing, issues and pull requests (threaded inline reviews, suggestions, drafts, reviewers and code owners, commit checks, branch and tag protection, signed-commit policy, merge methods, conflict handling, merge queue and auto-merge), forks, notifications, a server-rendered UI, and installation, backup/restore, upgrade and uninstall runbooks with executable drills. Replication, CI integration, packages, security scanning and production hardening remain planned. The repository is public; the code is source-available under BSL 1.1 (see [Licensing](#licensing)).
 
+**Installation roadmap.** The planned setup choices are **Hybrid** (default), for ordinary Git clients and the shared source API, and **Scion only**, for changesets through the GitHearth CLI and API. The choice applies to the whole installation. The current experimental build is the Git baseline. [Phase-by-phase backlog](docs/plan/08-delivery-backlog.md#delivery-phases)
+
 ## Product commitments
 
 - One product supports both a single-machine installation and a distributed deployment.
 - The same APIs, permission rules, identifiers, and durable formats apply in both modes.
 - Rust is the primary implementation language; performance claims require measurements.
-- Users can self-host, export their data, and use standard Git clients.
+- Users can self-host and export their data. Standard Git clients are supported on the existing Git build and planned Hybrid path.
 - GitHearth is licensed under the Business Source License 1.1; see [Licensing](#licensing).
 - Completed features are intended to be available without feature tiers: one commercial license covers the whole product.
 
@@ -84,7 +86,7 @@ Start with the [master plan](docs/plan/00-master-plan.md).
 | [First milestone](docs/plan/05-first-milestone.md) | M1 scope, acceptance criteria and M2 task breakdown |
 | [Capability inventory](docs/plan/06-capability-inventory.md) | Required feature families and their acceptance obligations |
 | [Qualification and decisions](docs/plan/07-qualification-and-decisions.md) | Capacity, faults, deployment profiles, pending choices and release evidence |
-| [Two-person delivery roadmap](docs/plan/08-two-person-roadmap.md) | Phase ownership, increments and acceptance cases, including M4.1–M11a |
+| [Delivery backlog](docs/plan/08-delivery-backlog.md) | Phases 0–22, tasks, subtasks, acceptance cases and the live pre-merge procedure |
 | [Milestone direction decisions](docs/plan/09-milestone-decisions.md) | Build order and the direction chosen for each milestone's main decisions |
 | [M1 verification](docs/verification/m1-foundation.md) | Reviewer evidence, criterion outcomes and limits |
 | [Foundation runbook](docs/foundation.md) | Start the server, migrate, bootstrap, exercise API and run real PostgreSQL tests |

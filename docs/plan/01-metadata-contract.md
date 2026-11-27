@@ -19,14 +19,17 @@ GitHearth will eventually publish its own measured installation profiles. This f
 | Identity | Account, verified identity, session, credential reference | Account and session changes with audit event |
 | Organization | Tenant, membership, team, invitation | Membership grant/revoke and authorization generation |
 | Repository | Stable repository ID, namespace, visibility, placement, policy generation | Name uniqueness and metadata lifecycle |
-| Git storage | Objects, authoritative refs, repository journal | Reference transaction with durable object prerequisites; outside the metadata DB transaction |
+| Hybrid Git storage | Objects, authoritative refs, repository journal | Reference transaction with durable object prerequisites; outside the metadata DB transaction |
+| Scion only history | Immutable changesets, ordered parents, content IDs and named refs | Publish contents first, then commit the changeset, expected-ref outcome, audit and outbox transaction. Grace-period collection protects in-flight writes and backups |
 | Collaboration | Issue, comment, pull request, review, reaction, attachment reference | Local edit, idempotency record, counters, and outbox event |
-| Merge coordination | Merge intent, expected source/target OIDs, policy/check snapshot, result | Intent state transitions; Git journal commits the actual branch change |
+| Merge coordination | Merge intent, expected source/target OIDs, policy/check snapshot, result | Intent state transitions. The Hybrid journal or the Scion only changeset transaction commits the branch change |
 | Automation | Workflow version, run, job, attempt, lease, runner identity | Claim/renew/finish with fencing token and durable events |
 | Packages | Package/version manifests, object references, retention | Version publication after object durability |
 | Administration | Audit record, quota, usage reservation, lifecycle operation | Tenant-local policy mutation and audit event |
 
 Use immutable internal IDs. Human-readable slugs can change without moving identity. Tenant IDs accompany tenant-owned records and index prefixes. Foreign ownership checks must exist in both the relational and key-value designs. Benchmark integer IDs are compact synthetic keys, not a final production ID scheme.
+
+The installation mode and its durable format version travel with backups and exports. Stable tenant, repository and review IDs survive conversion. Store the revision kind and algorithm explicitly wherever a reference can point into either history format.
 
 ## Transaction requirements
 
