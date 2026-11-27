@@ -37,6 +37,33 @@ The dependency audit passed bans, licenses and sources. Its advisory gate
 reported `chrono` 0.4.45 as unmaintained through `cedar-policy-core` and
 `russh-util`. The advisory lists no fixed release. [RustSec advisory RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543)
 
+### Subsequent coverage and private ARM checks
+
+The parallel diagnostic ran the 85 test executables against isolated disposable
+PostgreSQL databases and exercised online backup on Btrfs. The release gate uses
+the serial workspace run and its own coverage profile.
+
+| Revision | Parallel diagnostic | Covered lines | Private ARM staging |
+| --- | --- | --- | --- |
+| `1b14db6` | 1,638 tests passed. The outbound-client source check failed on a loopback DNS fixture. | 55,008 / 58,962 (93.29%) | HTTP push and clone, SSH clone, private file retrieval and the IPv6 clone URL passed on retry. |
+| `bceb2db` | All 1,653 tests passed after the DNS listener fixture moved to test support. | 55,461 / 59,068 (93.89%) | The same checks passed, including issuance of a package-scoped token for a 36-character organization slug. All 14 doctor checks passed. |
+
+Both staging runs used the application VM and a separate PostgreSQL 17
+cluster on the database VM over verified TLS 1.3. On the first attempt at
+`1b14db6`, repository creation returned HTTP 408 while another ARM build
+was running. The fixture reached `active` and creation succeeded with the
+same binary on a fresh fixture while the build was paused. Subsequent stage
+builds and live checks run in sequence on the one-vCPU application host.
+
+For `bceb2db`, the staged server had SHA-256
+`880eedfdf379a15ab97ce6a11211c1165e72abb779bd4850d2c87e6c6e7f1936`.
+Both transports returned commit `d772586879f9dadb326bcd127419b496f52c86e5`.
+The primary application returned HTTP 200 on its readiness endpoint during
+the check. The scoped token read private repository metadata, the browser
+session read the immutable file and a revoked token received HTTP 401.
+The source API work for scoped file reads has its own acceptance check.
+[Delivery backlog](../plan/08-delivery-backlog.md#delivery-9)
+
 ## Live pin retention
 
 An isolated installation used a one-day pin retention and zero grace for
