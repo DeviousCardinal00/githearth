@@ -1131,7 +1131,27 @@ fn run_that_stopped_before_the_administrator_resumes_it() {
     );
     assert_eq!(admin_count(&database), 0);
 
-    // The operator notices and pipes a password: setup completes.
+    for (input, expected) in [
+        (
+            &[0xff, 0xfe][..],
+            "cannot read the administrator password from stdin",
+        ),
+        (&[b'x'; 1026][..], "password input exceeds limit"),
+        (&b"short"[..], "password must"),
+    ] {
+        let rejected = run_with_stdin(setup(&installation, &database.url), input);
+        assert_eq!(rejected.status.code(), Some(1));
+        let error = stderr(&rejected);
+        assert!(
+            error.contains("stopped during the administrator step"),
+            "{error}"
+        );
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(admin_count(&database), 0);
+        assert_no_secrets(&rejected, &database.url);
+    }
+
+    // The operator pipes a valid password and setup completes.
     let resumed = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
     assert!(resumed.status.success(), "{}", both(&resumed));
     assert_eq!(admin_count(&database), 1);
