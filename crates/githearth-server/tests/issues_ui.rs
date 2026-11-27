@@ -720,6 +720,20 @@ async fn close_reopen_and_edit_issues_from_the_ui() {
     assert!(page.contains("Edit"), "{page}");
     assert!(page.contains("original"));
 
+    let (status, _, error) = post_form(
+        &f.app,
+        &format!("{}/issues/1/state", f.base),
+        &f.cookie,
+        &[
+            ("csrf_token", &csrf(&page)),
+            ("idempotency_key", &state_key(&page)),
+            ("state", "unsupported"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error.contains("Check the form and try again."));
+
     // Close the issue.
     let (status, location, _) = post_form(
         &f.app,
@@ -766,13 +780,41 @@ async fn close_reopen_and_edit_issues_from_the_ui() {
     assert_eq!(status, StatusCode::OK);
     assert!(form.contains("original"), "{form}");
     assert!(form.contains("before"), "{form}");
-    let (status, location, _) = post_form(
+    let original_key = key(&form);
+    let draft = "<em>editing & reviewing</em>";
+    let (status, _, correction) = post_form(
         &f.app,
         &format!("{}/issues/1/edit", f.base),
         &f.cookie,
         &[
             ("csrf_token", &csrf(&form)),
-            ("idempotency_key", &key(&form)),
+            ("idempotency_key", &original_key),
+            ("title", " "),
+            ("body", draft),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(key(&correction), original_key);
+    assert!(correction.contains("A title of 1 to 256 characters is required"));
+    assert!(correction.contains("&lt;em&gt;editing &amp; reviewing&lt;/em&gt;"));
+    let (_, unchanged) = api(
+        &f.app,
+        "GET",
+        &format!("{}/issues/1", f.api_base),
+        &f.token,
+        json!(null),
+    )
+    .await;
+    assert_eq!(unchanged["title"], "original");
+    assert_eq!(unchanged["body"], "before");
+    let (status, location, _) = post_form(
+        &f.app,
+        &format!("{}/issues/1/edit", f.base),
+        &f.cookie,
+        &[
+            ("csrf_token", &csrf(&correction)),
+            ("idempotency_key", &key(&correction)),
             ("title", "edited title"),
             ("body", "edited body"),
         ],

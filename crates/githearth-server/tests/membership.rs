@@ -1883,6 +1883,104 @@ async fn members_page_error_paths_refuse_before_validation() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn owner_forms_preserve_invalid_drafts_and_reject_a_stale_last_owner_demotion() {
+    let f = fixture().await;
+    let cookie = f.owner.cookie();
+    let members = format!("/organizations/{}/members", f.org_slug);
+    let (status, page) = get_page(&f.app, &members, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let csrf = csrf(&page);
+    let key = Uuid::new_v4().simple().to_string();
+    let newcomer = user(&f.pool, "browser-new-member").await;
+    let post_add = async |role| {
+        post_form(
+            &f.app,
+            &members,
+            &cookie,
+            &[
+                ("csrf_token", &csrf),
+                ("idempotency_key", &key),
+                ("username", &newcomer.username),
+                ("role", role),
+            ],
+        )
+        .await
+    };
+    let (status, _, body) = post_add("invalid-role").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("role=\"alert\""));
+    assert!(body.contains(&format!("value=\"{}\"", newcomer.username)));
+    assert!(body.contains(&key));
+    assert_eq!(membership_role(&f.pool, f.org_id, newcomer.id).await, None);
+    assert_eq!(post_add("owner").await.0, StatusCode::SEE_OTHER);
+
+    let demote = format!("{members}/{}/role", f.owner.username);
+    let remove = format!("{members}/{}/remove", newcomer.username);
+    let (status, page) = get_page(&f.app, &members, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(&format!("action=\"{demote}\"")));
+
+    for (path, fields) in [
+        (
+            &demote,
+            vec![("csrf_token", csrf.as_str()), ("role", "member")],
+        ),
+        (&remove, vec![("csrf_token", csrf.as_str())]),
+    ] {
+        let (status, _, body) = post_form(&f.app, path, &cookie, &fields).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("Reload the page and submit the form again."));
+    }
+    assert_eq!(
+        membership_role(&f.pool, f.org_id, newcomer.id)
+            .await
+            .as_deref(),
+        Some("owner")
+    );
+
+    let remove_key = Uuid::new_v4().simple().to_string();
+    assert_eq!(
+        post_form(
+            &f.app,
+            &remove,
+            &cookie,
+            &[("csrf_token", &csrf), ("idempotency_key", &remove_key)]
+        )
+        .await
+        .0,
+        StatusCode::SEE_OTHER
+    );
+    let demote_key = Uuid::new_v4().simple().to_string();
+    let (status, _, page) = post_form(
+        &f.app,
+        &demote,
+        &cookie,
+        &[
+            ("csrf_token", &csrf),
+            ("idempotency_key", &demote_key),
+            ("role", "member"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(page.contains("Last owner"));
+    assert!(!page.contains(&format!("action=\"{demote}\"")));
+    assert_eq!(
+        membership_role(&f.pool, f.org_id, f.owner.id)
+            .await
+            .as_deref(),
+        Some("owner")
+    );
+    assert_eq!(membership_role(&f.pool, f.org_id, newcomer.id).await, None);
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.member_demoted").await,
+        0
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn mutations_honor_idempotency_keys() {
     let f = fixture().await;
     let newcomer = user(&f.pool, "idem").await;

@@ -745,15 +745,38 @@ async fn team_browser_forms_create_memberships_and_grants_and_revoke_access() {
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("Platform &amp; Support"));
     assert!(page.contains("This team grants no access yet."));
+    for account in [&f.owner, &f.member] {
+        let [csrf_field, key_field] = common();
+        let form = [
+            csrf_field,
+            key_field,
+            ("username", account.username.clone()),
+        ];
+        assert_eq!(
+            post_form(&f.app, &detail, &cookie, &form).await.0,
+            StatusCode::SEE_OTHER
+        );
+    }
+    let (status, page) = get_page(&f.app, &detail, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Every organization member is already on this team."));
+
     let [csrf_field, key_field] = common();
-    let form = [
+    let absent = [
         csrf_field,
         key_field,
-        ("username", f.member.username.clone()),
+        ("repository", tag("absent-repo")),
+        ("role", "read".into()),
     ];
     assert_eq!(
-        post_form(&f.app, &detail, &cookie, &form).await.0,
-        StatusCode::SEE_OTHER
+        post_form(&f.app, &format!("{detail}/grants"), &cookie, &absent)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.team_grant_added").await,
+        0
     );
 
     let [csrf_field, key_field] = common();
@@ -813,6 +836,25 @@ async fn team_browser_forms_create_memberships_and_grants_and_revoke_access() {
     assert_eq!(status, StatusCode::OK);
     assert!(!page.contains(&remove));
     assert!(page.contains("This team grants no access yet."));
+    assert_eq!(
+        post_form(&f.app, &format!("{detail}/delete"), &cookie, &common())
+            .await
+            .0,
+        StatusCode::SEE_OTHER
+    );
+    let (status, expired) = post_form(&f.app, &format!("{detail}/grants"), &cookie, &form).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!expired.contains("Platform &amp; Support"));
+    assert_eq!(
+        api(&f.app, "GET", &repo, Some(&f.member.token), None, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.team_grant_added").await,
+        1
+    );
     finish(f).await;
 }
 

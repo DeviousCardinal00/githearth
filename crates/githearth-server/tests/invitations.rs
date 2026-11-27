@@ -1351,6 +1351,101 @@ async fn browser_invitee_can_accept_once_after_reviewing_the_offer() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn owner_invitation_promotes_an_existing_member_only_after_the_organization_resumes() {
+    let f = fixture().await;
+    let invitee = user(&f.pool, "member-promotion").await;
+    let member_path = format!("/api/v1/organizations/{}/members", f.org_slug);
+    let (status, _) = api(
+        &f.app,
+        "POST",
+        &member_path,
+        Some(&f.owner.token),
+        None,
+        Some(&json!({"username": invitee.username, "role": "member"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, offer) = api(
+        &f.app,
+        "POST",
+        &invitations_path(&f),
+        Some(&f.owner.token),
+        None,
+        Some(&json!({"email": invitee.email, "role": "owner"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let invite_id: Uuid = offer["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("/invitations/{}", offer["token"].as_str().unwrap());
+    let invitee_cookie = invitee.cookie();
+    let (status, page) = get_page(&f.app, &path, Some(&invitee_cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let accept = [
+        ("csrf_token", hidden(&page, "csrf_token")),
+        ("idempotency_key", hidden(&page, "idempotency_key")),
+    ];
+    let list = format!("/organizations/{}/invitations", f.org_slug);
+    let owner_cookie = f.owner.cookie();
+    let (status, list_page) = get_page(&f.app, &list, Some(&owner_cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let revoke = format!("{list}/{invite_id}/revoke");
+    assert!(list_page.contains(&revoke));
+    let revoke_fields = [
+        ("csrf_token", hidden(&list_page, "csrf_token")),
+        ("idempotency_key", uuid_hex()),
+    ];
+
+    let set_suspended = async |suspended| {
+        sqlx::query("UPDATE organizations SET suspended = $1 WHERE id = $2")
+            .bind(suspended)
+            .bind(f.org_id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    };
+    let membership_and_use = async || {
+        sqlx::query_as::<_, (String, Option<Uuid>)>("SELECT m.role, i.used_by FROM memberships m JOIN invitations i USING (organization_id) WHERE m.account_id = $1 AND i.id = $2")
+            .bind(invitee.id).bind(invite_id).fetch_one(&f.pool).await.unwrap()
+    };
+    set_suspended(true).await;
+    let (status, refusal) = post_form(&f.app, &path, &invitee_cookie, &accept).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(refusal.contains("Invitation not available"));
+    assert!(!refusal.contains(&f.org_slug));
+    assert_eq!(membership_and_use().await, ("member".into(), None));
+
+    set_suspended(false).await;
+    assert_eq!(
+        post_form(&f.app, &path, &invitee_cookie, &accept).await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        membership_and_use().await,
+        ("owner".into(), Some(invitee.id))
+    );
+    assert_eq!(
+        get_page(&f.app, &list, Some(&invitee_cookie)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_form(&f.app, &revoke, &owner_cookie, &revoke_fields)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.invitation_accepted").await,
+        1
+    );
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.invitation_revoked").await,
+        0
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn browser_owner_can_correct_an_invalid_invitation_and_revoke_the_right_offer() {
     let f = fixture().await;
     let cookie = f.owner.cookie();
@@ -1371,7 +1466,30 @@ async fn browser_owner_can_correct_an_invalid_invitation_and_revoke_the_right_of
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("role=\"alert\""));
     assert!(!page.contains("Invitation created"));
-    let (status, page) = post_form(&f.app, &list, &cookie, &create("3")).await;
+    sqlx::query("UPDATE sessions SET authenticated_at = clock_timestamp() - interval '1 day' WHERE account_id = $1")
+        .bind(f.owner.id).execute(&f.pool).await.unwrap();
+    let pending_create = create("3");
+    let (status, prompt) = post_form(&f.app, &list, &cookie, &pending_create).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(prompt.contains("Confirm your password"));
+    assert_eq!(hidden(&prompt, "return_to"), list);
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.invitation_created").await,
+        0
+    );
+    let (status, _) = post_form(
+        &f.app,
+        "/settings/reauthenticate",
+        &cookie,
+        &[
+            ("csrf_token", hidden(&prompt, "csrf_token")),
+            ("return_to", hidden(&prompt, "return_to")),
+            ("password", "correct-horse-battery".into()),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (status, page) = post_form(&f.app, &list, &cookie, &pending_create).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("Invitation created"));
     let id: Uuid = sqlx::query_scalar("SELECT id FROM invitations WHERE organization_id=$1")
