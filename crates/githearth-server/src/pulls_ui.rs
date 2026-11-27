@@ -2203,6 +2203,73 @@ async fn set_draft(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn pull_form_errors_show_recovery_messages_and_preserve_the_status() {
+        let session = Session {
+            account: crate::Account {
+                id: Uuid::new_v4(),
+                username: "reviewer".into(),
+                is_admin: false,
+                read_only: false,
+                confinement: None,
+            },
+            auth_age: 0,
+            csrf: "form-token".into(),
+        };
+        let redirect = api_error(&session, crate::unauthorized()).into_response();
+        assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
+        assert_eq!(redirect.headers()["location"], "/login");
+
+        for (status, diagnostic, heading, body_text) in [
+            (
+                StatusCode::GONE,
+                "repository gone",
+                "Repository gone",
+                "until a restore completes",
+            ),
+            (StatusCode::NOT_FOUND, "not found", "Not found", "Not found"),
+            (
+                StatusCode::FORBIDDEN,
+                "not permitted",
+                "Not permitted",
+                "You do not have permission",
+            ),
+            (
+                StatusCode::CONFLICT,
+                "the head changed",
+                "Conflict",
+                "the head changed",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid request",
+                "Invalid request",
+                "Check the form and try again",
+            ),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "feature branch is missing",
+                "Branch not found",
+                "feature branch is missing",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage unavailable",
+                "Unavailable",
+                "Unavailable",
+            ),
+        ] {
+            let response = api_error(&session, crate::ApiError(status, diagnostic)).into_response();
+            assert_eq!(response.status(), status);
+            let body = axum::body::to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert!(html.contains(&format!("<h1>{heading}</h1>")), "{status}");
+            assert!(html.contains(body_text), "{status}");
+        }
+    }
+
     #[test]
     fn merge_notice_reports_a_generic_conflict_and_forbidden() {
         // An unrelated conflict keeps its generic text.
