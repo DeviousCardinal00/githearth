@@ -2557,6 +2557,66 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn failed_tls_negotiation_never_sends_the_http_request_in_cleartext() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let resolver = Arc::new(SequenceResolver::new(vec![vec![IpAddr::V4(
+            Ipv4Addr::LOCALHOST,
+        )]]));
+        let client = OutboundClient::new(
+            EgressPolicy::new(&[format!("relay.example.test:{port}")], true, false).unwrap(),
+            Limits {
+                timeout: Duration::from_secs(3),
+                ..Limits::default()
+            },
+            Arc::new(TcpTransport),
+            resolver.clone(),
+        );
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 5];
+            socket.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[0], 22, "the first record must be a TLS handshake");
+            let length = u16::from_be_bytes([header[3], header[4]]);
+            let mut first_record = vec![0u8; usize::from(length)];
+            socket.read_exact(&mut first_record).await.unwrap();
+            assert_eq!(
+                first_record.first(),
+                Some(&1),
+                "the TLS record contains a ClientHello"
+            );
+            socket.shutdown().await.unwrap();
+            let mut remainder = Vec::new();
+            socket.read_to_end(&mut remainder).await.unwrap();
+            assert!(
+                remainder.is_empty(),
+                "the client must not send HTTP after the TLS failure"
+            );
+        };
+        let request = OutboundRequest::post(
+            format!("https://relay.example.test:{port}/submit"),
+            "text/plain",
+            b"test body".to_vec(),
+        );
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client.send(request), serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err(), OutboundError::Transport);
+        assert_eq!(resolver.calls(), 1);
+        let records = client.records();
+        assert_eq!(records.len(), 2);
+        assert!(records[0].allowed);
+        assert!(!records[1].allowed);
+        assert_eq!(records[1].address, records[0].address);
+    }
+
     #[test]
     fn an_smtp_destination_uses_the_shared_address_policy() {
         let policy = EgressPolicy::new(&[], false, false).unwrap();
