@@ -1729,3 +1729,85 @@ fn a_gate_that_cannot_drain_is_released_and_the_server_keeps_writing() {
         String::from_utf8_lossy(&pushed.stderr)
     );
 }
+
+#[test]
+fn interrupting_an_online_snapshot_reopens_writes_and_removes_the_clone() {
+    use githearth_server::maintenance::{Phase, STATUS_PATH};
+
+    let mut installation = Installation::new("interrupted-online");
+    installation.setup();
+    if !copy_on_write(
+        &installation,
+        "interrupting_an_online_snapshot_reopens_writes_and_removes_the_clone",
+    ) {
+        return;
+    }
+    installation.start();
+    let repository = installation.create_org_and_repo();
+    let repository_id = repository["id"].as_str().unwrap().parse().unwrap();
+    let work = installation.path.join("work");
+    prepare_work(&work);
+    commit(&work, "baseline");
+    assert!(push(&work, &installation.url()).status.success());
+
+    let archive = installation.path.join("interrupted.ghbackup");
+    let key = key_file(
+        &installation.path,
+        "backup.key",
+        "test interrupted online key",
+    );
+    let marker = installation.path.join("snapshot.marker");
+    let mut backup = installation
+        .backup_held_at(&archive, &key, "BACKUP_AFTER_SNAPSHOT", &marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_marker(&marker);
+
+    let snapshot_count = || {
+        fs::read_dir(installation.storage())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".githearth-backup-snapshot-")
+            })
+            .count()
+    };
+    let clones_during_backup = snapshot_count();
+    let status_during_backup = installation.maintenance("GET", STATUS_PATH);
+    let pending = commit(&work, "write gated during snapshot");
+    let refused = push(&work, &installation.url());
+
+    let status = shutdown::terminate(&mut backup).unwrap();
+    assert!(status.code().is_some_and(|code| code != 0), "{status}");
+    let output = backup.wait_with_output().unwrap();
+    assert!(
+        both(&output).contains("backup was interrupted"),
+        "{}",
+        both(&output)
+    );
+    assert_eq!(clones_during_backup, 1);
+    assert_eq!(status_during_backup.phase, Phase::Drained);
+    assert!(
+        !refused.status.success(),
+        "the snapshot gate admitted a write"
+    );
+    assert!(both(&refused).contains("503"), "{}", both(&refused));
+    assert!(!archive.exists());
+    assert_eq!(snapshot_count(), 0);
+    assert_eq!(
+        installation.maintenance("GET", STATUS_PATH).phase,
+        Phase::Active
+    );
+
+    let retried = push(&work, &installation.url());
+    assert!(retried.status.success(), "{}", both(&retried));
+    let bare = repo_path(&installation.storage(), repository_id);
+    assert!(cat_file(&bare, &pending));
+}
