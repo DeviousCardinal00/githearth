@@ -1302,6 +1302,17 @@ fn sha256_file(path: &Path) -> String {
     hex::encode(digest.finalize())
 }
 
+fn record_part(root: &Path, manifest: &mut githearth_server::backup::Manifest, name: &str) {
+    let path = root.join(name);
+    let part = manifest
+        .parts
+        .iter_mut()
+        .find(|part| part.name == name)
+        .unwrap();
+    part.bytes = fs::metadata(&path).unwrap().len();
+    part.sha256 = sha256_file(&path);
+}
+
 /// An archive the current `backup` refuses to write: it wraps one data key
 /// wrongly, which can only happen to an archive written by an older binary or
 /// edited by hand. `restore` must refuse it end to end — after `pg_restore`,
@@ -1366,13 +1377,7 @@ fn a_damaged_wrapper_archive_is_refused_end_to_end_and_published_nowhere() {
         .status()
         .unwrap();
     assert!(status.success(), "pg_dump of the damaged database failed");
-    let part = manifest
-        .parts
-        .iter_mut()
-        .find(|part| part.name == "database.dump")
-        .expect("the archive carries database.dump");
-    part.bytes = fs::metadata(&dump).unwrap().len();
-    part.sha256 = sha256_file(&dump);
+    record_part(&opened.root, &mut manifest, "database.dump");
     let damaged = installation.path.join("damaged-wrapper.ghbackup");
     // Same passphrase and KDF salt, so the archive key id (and therefore
     // `manifest.encryption.key_id`) still matches the header; only the GCM
@@ -1895,27 +1900,44 @@ fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
             .unwrap()
             .success()
     );
-    fs::remove_dir_all(repo_path(staged.path(), id)).unwrap();
-    assert!(
-        Command::new("tar")
-            .arg("-cf")
-            .arg(&storage_tar)
-            .arg("-C")
-            .arg(staged.path())
-            .arg(".")
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut manifest = original;
-    let storage_part = manifest
-        .parts
-        .iter_mut()
-        .find(|part| part.name == "storage.tar")
-        .unwrap();
-    storage_part.bytes = fs::metadata(&storage_tar).unwrap().len();
-    storage_part.sha256 = sha256_file(&storage_tar);
+    let restage_storage = || {
+        assert!(
+            Command::new("tar")
+                .arg("-cf")
+                .arg(&storage_tar)
+                .arg("-C")
+                .arg(staged.path())
+                .arg(".")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut manifest = original.clone();
+        record_part(&opened.root, &mut manifest, "storage.tar");
+        manifest
+    };
+    let staged_repository = repo_path(staged.path(), id);
+    let journal = staged_repository.join("githearth/journal");
+    let mut bytes = fs::read(&journal).unwrap();
+    assert!(bytes.pop().is_some());
+    fs::write(journal, bytes).unwrap();
+    reject(&restage_storage(), "journal does not verify");
+
+    fs::remove_dir_all(staged_repository).unwrap();
+    let mut manifest = restage_storage();
     reject(&manifest, "but its storage is missing");
+
+    fs::write(
+        opened.root.join("database.dump"),
+        b"incomplete PostgreSQL dump",
+    )
+    .unwrap();
+    record_part(&opened.root, &mut manifest, "database.dump");
+    reject(&manifest, "pg_restore failed");
+
+    fs::write(opened.root.join("config.toml"), b"database_url = [").unwrap();
+    record_part(&opened.root, &mut manifest, "config.toml");
+    reject(&manifest, "archived configuration is not valid TOML");
 
     fs::create_dir(destination.path.join("restored-storage")).unwrap();
     for (name, expected) in [
