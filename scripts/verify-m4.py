@@ -233,6 +233,16 @@ class M4Harness(_m2.Harness):
         st, _ = self.api_json("DELETE", f"/api/v1/user/tokens/{tid}", token=session, base=base)
         if st != 204: raise HarnessError(f"revoke token status {st}")
 
+    def git_read_token(self, session, name, repositories):
+        status, credential = self.api_json(
+            "POST", "/api/v1/user/tokens",
+            {"name": name, "scopes": ["repo:read"], "audience": ["git"],
+             "resource_set": [{"type": "repository", "id": repo["id"]} for repo in repositories]},
+            token=session)
+        if status != 201:
+            raise HarnessError(f"create {name} Git read token status {status}")
+        return credential["token"]
+
     def api_list_tokens(self, session, base=None):
         st, toks = self.api_json("GET", "/api/v1/user/tokens", token=session, base=base)
         return toks if st == 200 else []
@@ -340,7 +350,10 @@ class M4Harness(_m2.Harness):
         if p.returncode != 0:
             raise HarnessError(f"doctor after migrate exit non-0: {p.stdout[:200]} {p.stderr[:200]}")
 
-        self.start_server(MAIN_DB, self.storage_root, "initial")
+        # The four-actor authorization matrix exercises both Git transports
+        # from loopback and authenticates every Smart HTTP exchange.
+        self.start_server(MAIN_DB, self.storage_root, "initial",
+                          extra={"GITHEARTH_ANONYMOUS_LOGIN_PER_ADDRESS": "200"})
         if self.ssh_port is None: raise HarnessError("SSH port not found")
 
         # Set up admin, org, and SSH key for later scenarios
@@ -591,6 +604,7 @@ class M4Harness(_m2.Harness):
     # ================================================================== S4
     def _backup_env(self):
         env = self.server_env(MAIN_DB, self.storage_root)
+        env["GITHEARTH_BACKUP_SNAPSHOT_MODE"] = "fence"
         env["GITHEARTH_BIND"] = f"127.0.0.1:{self.server.http_port}"
         env["GITHEARTH_SSH_BIND"] = (
             f"127.0.0.1:{self.server.ssh_port}" if self.server.ssh_port
@@ -855,10 +869,7 @@ class M4Harness(_m2.Harness):
         old_log_f.close()
 
         # ---- New binary ----
-        nenv = {**os.environ,
-                "GITHEARTH_DATABASE_URL": self.db_url(old_db),
-                "GITHEARTH_STORAGE_ROOT": str(old_st),
-                "GITHEARTH_SECURE_COOKIES": "false"}
+        nenv = self.server_env(old_db, old_st, ssh_enabled=False)
         p = subprocess.run([self.binary, "doctor"], env=nenv, capture_output=True, text=True)
         if p.returncode == 0: raise HarnessError("new doctor should fail with pending migrations")
         if "fail schema" not in (p.stdout + p.stderr):
@@ -1011,10 +1022,17 @@ class M4Harness(_m2.Harness):
             raise HarnessError("s7 postgres startup timed out")
 
         db_url = "postgres://githearth:" + self.db_password + "@" + pg_name + ":5432/githearth"
+        self._s7_keys = vol_name + "-keys"
+        key_path = "/var/lib/githearth-keys/installation.key"
+        keys = ["-v", self._s7_keys + ":/var/lib/githearth-keys",
+                "-e", "GITHEARTH_INSTALLATION_KEY_FILE=" + key_path]
+        subprocess.run(["docker", "run", "--rm", *keys, img,
+                        "secrets", "keygen", "--output", key_path],
+                       check=True, capture_output=True, timeout=30)
         # migrate
         subprocess.run([
             "docker", "run", "--rm", "--network", net,
-            "-v", vol_name + ":/var/lib/githearth",
+            "-v", vol_name + ":/var/lib/githearth", *keys,
             "-e", "GITHEARTH_DATABASE_URL=" + db_url,
             img, "migrate",
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
@@ -1022,7 +1040,7 @@ class M4Harness(_m2.Harness):
         # bootstrap-admin
         subprocess.run([
             "docker", "run", "--rm", "--network", net, "-i",
-            "-v", vol_name + ":/var/lib/githearth",
+            "-v", vol_name + ":/var/lib/githearth", *keys,
             "-e", "GITHEARTH_DATABASE_URL=" + db_url,
             img, "bootstrap-admin", "--username", self.admin_username,
         ], input=self.admin_password, text=True, check=True,
@@ -1031,7 +1049,7 @@ class M4Harness(_m2.Harness):
         # The server's own ssh-keygen; the image sets GITHEARTH_SSH_HOST_KEY_PATH.
         subprocess.run([
             "docker", "run", "--rm",
-            "-v", vol_name + ":/var/lib/githearth",
+            "-v", vol_name + ":/var/lib/githearth", *keys,
             # Config validation needs a database URL even though ssh-keygen never connects.
             "-e", "GITHEARTH_DATABASE_URL=" + db_url,
             img, "ssh-keygen",
@@ -1045,7 +1063,7 @@ class M4Harness(_m2.Harness):
         subprocess.run([
             "docker", "run", "--detach", "--name", srv_name,  # no --rm: keep logs for failures
             "--network", net,
-            "-v", vol_name + ":/var/lib/githearth",
+            "-v", vol_name + ":/var/lib/githearth", *keys,
             "-p", f"127.0.0.1:{hp}:8080",
             "-p", f"127.0.0.1:{sp}:2222",
             "-e", "GITHEARTH_DATABASE_URL=" + db_url,
@@ -1174,7 +1192,7 @@ class M4Harness(_m2.Harness):
         subprocess.run([
             "docker", "run", "--detach", "--rm", "--name", srv_name2,
             "--network", net,
-            "-v", vol_name + ":/var/lib/githearth",
+            "-v", vol_name + ":/var/lib/githearth", *keys,
             "-p", f"127.0.0.1:{hp}:8080",
             "-p", f"127.0.0.1:{sp}:2222",
             "-e", "GITHEARTH_DATABASE_URL=" + db_url,
@@ -1293,7 +1311,9 @@ class M4Harness(_m2.Harness):
             "-e", "GITHEARTH_RECONCILE_INTERVAL_SECONDS=5",
             "-e", "GITHEARTH_RECONCILE_GRACE_SECONDS=30",
             "-e", "GITHEARTH_SECURE_COOKIES=false",
-            img, "-c", "githearth-server ssh-keygen && exec githearth-server serve",
+            "-e", "GITHEARTH_INSTALLATION_KEY_FILE=/var/lib/githearth-keys/installation.key",
+            img, "-ec", 'githearth-server secrets keygen --output "$GITHEARTH_INSTALLATION_KEY_FILE"\n'
+                        'githearth-server ssh-keygen\nexec githearth-server serve',
         ], check=True, stdout=subprocess.DEVNULL, timeout=30)
 
         base = f"http://127.0.0.1:{hp}"
@@ -1471,6 +1491,7 @@ class M4Harness(_m2.Harness):
         if st != 200:
             raise HarnessError(f"s9: list repos status {st}")
         repo_entries = raw if isinstance(raw, list) else raw.get("items", [])
+        mirror_token = self.git_read_token(tok, "uninstall-mirror", repo_entries)
         st, issue = self.api_json(
             "POST",
             f"/api/v1/organizations/{self.org_slug}/repositories/{self.repo_name}/issues",
@@ -1485,7 +1506,7 @@ class M4Harness(_m2.Harness):
             rname = r["name"]
             md = mirror_dir / f"{rname}.git"
             self.git("clone", "--mirror", self._repo_http_url(rname), str(md),
-                     user=self.admin_username, password=self.admin_password, label=f"s9-mirror-{rname}")
+                     user=self.admin_username, password=mirror_token, label=f"s9-mirror-{rname}")
             refs_out = subprocess.run(
                 ["git", "-C", str(md), "ls-remote", "--heads", "--tags", "."],
                 capture_output=True, text=True, check=True).stdout.strip()
@@ -1506,7 +1527,7 @@ class M4Harness(_m2.Harness):
         self.start_server(MAIN_DB, self.storage_root, "keep-data-reinstall")
         for rname, expected_refs in mir_refs.items():
             actual = self.git("ls-remote", "--heads", "--tags", self._repo_http_url(rname),
-                              user=self.admin_username, password=self.admin_password,
+                              user=self.admin_username, password=mirror_token,
                               label=f"s9-ls-{rname}").stdout.strip()
             if not actual:
                 raise HarnessError(f"s9 keep-data: ls-remote empty for {rname}")
@@ -1612,6 +1633,9 @@ class M4Harness(_m2.Harness):
         if st != 201: raise HarnessError(f"s10 create repo status {st}")
         s10_url = f"http://127.0.0.1:{self.server.http_port}/{self.org_slug}/s10-repo.git"
         s10_ssh = self.ssh_repo_url(org=self.org_slug, repo="s10-repo")
+        # Measure Git child admission independently of the password-hashing
+        # limit. The separate login burst below measures password concurrency.
+        clone_env = self.git_env(self.admin_username, self.git_read_token(tok, "s10-clone", [repo]))
 
         try: self.api_register_ssh_key(tok, self.admin_ssh_key.with_suffix(".pub"))
         except HarnessError as e:
@@ -1641,7 +1665,7 @@ class M4Harness(_m2.Harness):
             cd = clone_dirs[i]
             proc = subprocess.Popen(
                 ["git", "-c", f"credential.helper={self.cred_helper}", "clone", s10_url, str(cd)],
-                env=self.git_env(self.admin_username, self.admin_password),
+                env=clone_env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
             procs.append((proc, cd))
 
@@ -2215,7 +2239,7 @@ class M4Harness(_m2.Harness):
             shutil.rmtree(str(cs), ignore_errors=True)
         finally:
             self._compose_base = None
-            subprocess.run(base + ["down", "-v"],
+            subprocess.run(base + ["down", "-v", "--rmi", "local"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
 
     # ================================================================== runner
@@ -2269,7 +2293,7 @@ class M4Harness(_m2.Harness):
             _kill_proc(proc)
         self._extra_procs.clear()
         if getattr(self, "_compose_base", None):
-            subprocess.run(self._compose_base + ["down", "-v"],
+            subprocess.run(self._compose_base + ["down", "-v", "--rmi", "local"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self._compose_base = None
         super().cleanup()
@@ -2283,7 +2307,7 @@ class M4Harness(_m2.Harness):
         # network or image in use cannot be removed; then volumes, networks, the image.
         steps = [
             (("_s7_pg", "_s7_srv", "_s7_srv2", "_s8_pg", "_s8_srv"), ["rm", "--force", "--volumes"]),
-            (("_s7_vol",), ["volume", "rm", "--force"]),
+            (("_s7_vol", "_s7_keys"), ["volume", "rm", "--force"]),
             (("_s7_net", "_s8_net"), ["network", "rm"]),
             (("_s7_img",), ["rmi", "--force"]),
         ]

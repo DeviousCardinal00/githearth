@@ -12,6 +12,9 @@
 2. **Repository mirror export** (optional) — export every repository as a bare
    `git clone --mirror` if you want standalone clones outside GitHearth.
    Loop over repositories listed by the API or read them from the storage root.
+   For HTTP mirrors, use a [short-lived Git token](tokens.md) with `repo:read`
+   for the repositories being exported. The same token can verify the remote
+   refs after a keep-data reinstall.
 
 ## Stop the server
 
