@@ -64,56 +64,31 @@ struct Database {
     admin_url: String,
     name: String,
     url: String,
-    created: bool,
 }
 
 impl Database {
     async fn new(label: &str) -> Self {
-        let admin_url = base_url();
-        let name = format!(
-            "githearth_shred_{}_{}_{}",
-            label,
-            std::process::id(),
-            nonce()
-        );
-        let url = with_database(&admin_url, &name);
-        let mut db = Self {
-            admin_url,
-            name,
-            url,
-            created: false,
-        };
-        db.create().await;
+        let db = Self::reserve(label);
+        let pool = PgPool::connect(&db.admin_url).await.unwrap();
+        sqlx::query(&format!("CREATE DATABASE \"{}\"", db.name))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
         db
     }
 
     fn reserve(label: &str) -> Self {
         let admin_url = base_url();
-        let name = format!(
-            "githearth_shred_{}_{}_{}",
-            label,
-            std::process::id(),
-            nonce()
-        );
+        // Repeated test containers can have the same PID. Each source and
+        // restore destination owns its name, including a DB created by restore.
+        let name = format!("gth_shred_{label}_{}", Uuid::new_v4().simple());
         let url = with_database(&admin_url, &name);
         Self {
             admin_url,
             name,
             url,
-            created: false,
         }
-    }
-
-    async fn create(&mut self) {
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let pool = PgPool::connect(&admin_url).await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
-        self.created = true;
     }
 
     async fn exists(&self) -> bool {
@@ -133,22 +108,12 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
-        if !self.created {
-            return;
-        }
         let admin_url = self.admin_url.clone();
         let name = self.name.clone();
         let _ = std::thread::spawn(move || {
             runtime().block_on(async move {
                 let pool = PgPool::connect(&admin_url).await?;
-                let _ = sqlx::query(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                     WHERE datname = $1 AND pid <> pg_backend_pid()",
-                )
-                .bind(&name)
-                .execute(&pool)
-                .await;
-                sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\""))
+                sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
                     .execute(&pool)
                     .await?;
                 pool.close().await;
