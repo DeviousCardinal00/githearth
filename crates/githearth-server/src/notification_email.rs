@@ -9,11 +9,12 @@
 //! Email is only ever sent when all of these are true:
 //!  * the account has verified its address (`email_verified_at` is not null);
 //!  * the preference for this kind is not muted (a missing row means enabled);
-//!  * no earlier attempt delivered this intent (`sent_at` is set once).
+//!  * no earlier attempt completed this intent (`sent_at` is set once).
 //!
-//! A muted kind or an unverified address writes no intent at all, so there is
-//! nothing queued to discard. Two deliveries of the same notification may run
-//! at once; a short `claim_expires_at` lease makes one of them the sender.
+//! A muted kind or an unverified address writes no intent. Delivery checks
+//! the current preference and closes an existing intent if the kind was muted
+//! after queuing. Two deliveries of the same notification may run at once;
+//! a short `claim_expires_at` lease makes one of them the sender.
 //! Every message is plain text built here from ids and safe names: no token, no
 //! secret and no other account's data.
 
@@ -74,9 +75,7 @@ struct PreferenceJson {
     email: bool,
 }
 
-/// The preference model in one place: a row is a choice, absence is enabled.
-/// Reading and writing both go through this module, and the send path asks the
-/// same function the API does.
+/// A row is a choice. Absence means enabled.
 async fn preference_enabled(
     conn: &mut PgConnection,
     account_id: Uuid,
@@ -238,13 +237,15 @@ pub(crate) async fn deliver(state: &AppState, notification_id: Uuid) -> JobOutco
     let context: Result<Option<Context>, sqlx::Error> = sqlx::query_as(
         "SELECT i.kind, pr.number, r.name AS repository, o.slug AS organization, \
                 r.organization_id AS organization_id, \
-                a.email, a.email_verified_at IS NOT NULL AS verified \
+                a.email, a.email_verified_at IS NOT NULL AS verified, \
+                COALESCE(p.email_enabled, true) AS email_enabled \
          FROM email_intents i \
          JOIN notifications n ON n.id = i.notification_id \
          JOIN pull_requests pr ON pr.id = n.pull_request_id \
          JOIN repositories r ON r.id = pr.repository_id \
          JOIN organizations o ON o.id = r.organization_id \
          JOIN accounts a ON a.id = i.account_id \
+         LEFT JOIN notification_preferences p ON p.account_id = i.account_id AND p.kind = i.kind \
          WHERE i.id = $1 AND NOT a.suspended",
     )
     .bind(intent_id)
@@ -272,6 +273,13 @@ pub(crate) async fn deliver(state: &AppState, notification_id: Uuid) -> JobOutco
         let _ = mark_sent(&state.pool, intent_id).await;
         return JobOutcome::Done;
     };
+    if !context.email_enabled {
+        if mark_sent(&state.pool, intent_id).await.is_err() {
+            let _ = release(&state.pool, intent_id).await;
+            return db_retry();
+        }
+        return JobOutcome::Done;
+    }
 
     // Per-organization email share: one tenant's notification backlog cannot
     // spend every send in the hour. The durable intent stays queued, so a
@@ -329,6 +337,7 @@ struct Context {
     organization_id: Uuid,
     email: Option<String>,
     verified: bool,
+    email_enabled: bool,
 }
 
 async fn mark_sent(pool: &PgPool, intent_id: Uuid) -> Result<(), sqlx::Error> {

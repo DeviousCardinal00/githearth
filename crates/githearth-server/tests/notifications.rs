@@ -1811,27 +1811,58 @@ async fn notification_mail_waits_for_its_organization_budget_without_blocking_an
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn a_queued_notice_survives_disabled_mail_and_a_relay_disconnect() {
+async fn queued_notices_honor_current_preferences_when_smtp_recovers() {
     use githearth_server::{config::SmtpTls, mail::transport_from_config};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let db = TestDb::new().await;
     let disabled = transport_from_config(&Config::default()).unwrap();
     let state = sql_state_with_mailer(&db.pool, disabled).await;
-    let (author, actor, pull, review) = insert_reviewed_rows(&db.pool).await;
-    let address = set_email(&db.pool, author, true).await;
-    let org: Uuid = sqlx::query_scalar("SELECT organization_id FROM repositories")
+    let (recipient, reviewer, reviewed_pull, review) = insert_reviewed_rows(&db.pool).await;
+    let address = set_email(&db.pool, recipient, true).await;
+    let (requester, _, requested_pull, _) = insert_reviewed_rows(&db.pool).await;
+    let request_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO pull_request_review_requests (pull_request_id, reviewer_id, requested_by) \
+         VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(requested_pull)
+    .bind(recipient)
+    .bind(requester)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let org = async |pull_request_id| {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT r.organization_id FROM repositories r JOIN pull_requests p \
+             ON p.repository_id = r.id WHERE p.id = $1",
+        )
+        .bind(pull_request_id)
         .fetch_one(&db.pool)
         .await
-        .unwrap();
-    let event = write_event(
-        &db.pool,
-        Some(org),
-        actor,
-        "pull_request.approved",
-        json!({ "review_id": review, "pull_request_id": pull }),
-    )
-    .await;
+        .unwrap()
+    };
+    let reviewed_org = org(reviewed_pull).await;
+    let requested_org = org(requested_pull).await;
+    let queue = async || {
+        let muted = write_event(
+            &db.pool,
+            Some(reviewed_org),
+            reviewer,
+            "pull_request.approved",
+            json!({ "review_id": review, "pull_request_id": reviewed_pull }),
+        )
+        .await;
+        let eligible = write_event(
+            &db.pool,
+            Some(requested_org),
+            requester,
+            "pull_request.review_requested",
+            json!({ "request_id": request_id, "pull_request_id": requested_pull }),
+        )
+        .await;
+        [muted, eligible]
+    };
+    let [muted_event, eligible_event] = queue().await;
 
     githearth_server::outbox::fan_out_batch(&state, 10_000)
         .await
@@ -1842,14 +1873,14 @@ async fn a_queued_notice_survives_disabled_mail_and_a_relay_disconnect() {
     let runner = jobs::spawn(state.clone(), registry, shutdown.clone());
     let pending = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let pending: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'notification.outbox' \
-                 AND state = 'pending' AND last_error = 'mail transport failed')",
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM jobs WHERE kind = 'notification.outbox' \
+                 AND state = 'pending' AND last_error = 'mail transport failed'",
             )
             .fetch_one(&db.pool)
             .await
             .unwrap();
-            if pending {
+            if pending == 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1858,18 +1889,51 @@ async fn a_queued_notice_survives_disabled_mail_and_a_relay_disconnect() {
     .await;
     shutdown.cancel();
     runner.await.unwrap();
-    pending.expect("disabled mail did not leave a durable retry");
-    let (intent, unsent): (Uuid, bool) = sqlx::query_as(
-        "SELECT i.id, i.sent_at IS NULL AND i.claim_expires_at IS NULL \
-         FROM email_intents i JOIN notifications n ON n.id = i.notification_id \
-         WHERE n.account_id = $1 AND n.event_id = $2",
+    pending.expect("disabled mail did not leave both durable retries");
+
+    let intents: Vec<(String, Uuid, bool)> = sqlx::query_as(
+        "SELECT kind, id, sent_at IS NULL AND claim_expires_at IS NULL \
+         FROM email_intents WHERE account_id = $1",
     )
-    .bind(author)
-    .bind(review)
-    .fetch_one(&db.pool)
+    .bind(recipient)
+    .fetch_all(&db.pool)
     .await
     .unwrap();
-    assert!(unsent);
+    assert_eq!(intents.len(), 2);
+    assert!(intents.iter().all(|(_, _, unsent)| *unsent));
+    let eligible_intent = intents
+        .iter()
+        .find(|(kind, _, _)| kind == "pull_request.review_requested")
+        .unwrap()
+        .1;
+    let muted_intent = intents
+        .iter()
+        .find(|(kind, _, _)| kind == "pull_request.reviewed")
+        .unwrap()
+        .1;
+
+    let token = fixture_session(&db.pool, recipient).await;
+    let app = router(state.clone());
+    let preference = async |enabled| {
+        let (status, body) = request(
+            &app,
+            "PUT",
+            "/api/v1/user/notification-preferences",
+            Some(&token),
+            json!({ "pull_request.reviewed": enabled }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let preferences = body.as_array().unwrap();
+        assert!(
+            preferences.contains(&json!({ "kind": "pull_request.reviewed", "email": enabled }))
+        );
+        assert!(
+            preferences
+                .contains(&json!({ "kind": "pull_request.review_requested", "email": true }))
+        );
+    };
+    preference(false).await;
 
     let relay = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -1883,39 +1947,78 @@ async fn a_queued_notice_survives_disabled_mail_and_a_relay_disconnect() {
         ..Config::default()
     };
     let state = state.with_mailer(transport_from_config(&config).unwrap());
-    let serve =
-        async {
-            let (mut interrupted, _) = relay.accept().await.unwrap();
-            interrupted.shutdown().await.unwrap();
-            drop(interrupted);
-
-            let (mut active, _) = relay.accept().await.unwrap();
-            active.write_all(concat!(
-            "220 relay ready\r\n250 hello\r\n250 sender accepted\r\n",
-            "250 recipient accepted\r\n354 send message\r\n250 queued\r\n221 goodbye\r\n",
-        ).as_bytes()).await.unwrap();
+    let finished = tokio_util::sync::CancellationToken::new();
+    let serve = async {
+        let mut attempts = 0;
+        let mut transcripts = Vec::new();
+        loop {
+            let mut socket = tokio::select! {
+                accepted = relay.accept() => accepted.unwrap().0,
+                _ = finished.cancelled() => break,
+            };
+            attempts += 1;
+            if attempts == 1 {
+                socket.shutdown().await.unwrap();
+                continue;
+            }
+            socket.write_all(concat!(
+                "220 relay ready\r\n250 hello\r\n250 sender accepted\r\n",
+                "250 recipient accepted\r\n354 send message\r\n250 queued\r\n221 goodbye\r\n",
+            ).as_bytes()).await.unwrap();
             let mut transcript = String::new();
-            active.read_to_string(&mut transcript).await.unwrap();
-            transcript
-        };
+            socket.read_to_string(&mut transcript).await.unwrap();
+            transcripts.push(transcript);
+        }
+        (attempts, transcripts)
+    };
     jobs::mark_due_outbox_jobs(&db.pool, &["notification.outbox".into()]).await;
-    let ((), transcript) = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(run_jobs(&state, Some(org)), serve)
+    let drain = async {
+        run_jobs(&state, None).await;
+        await_deliveries(&state, &[muted_event, eligible_event]).await;
+        preference(true).await;
+        let replay = queue().await;
+        run_jobs(&state, None).await;
+        await_deliveries(&state, &replay).await;
+        finished.cancel();
+    };
+    let ((), (attempts, transcripts)) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(drain, serve)
     })
     .await
-    .expect("the same notification must retry after the relay disconnects");
-    await_deliveries(&state, &[event]).await;
+    .expect("the eligible notification must retry after the relay disconnects");
+    assert_eq!(
+        transcripts.len(),
+        1,
+        "only the enabled kind should be delivered, including after replay"
+    );
+    assert_eq!(
+        attempts, 2,
+        "one failed connection and one successful delivery across retries"
+    );
+    let transcript = &transcripts[0];
     assert!(transcript.contains(&format!("RCPT TO:<{address}>\r\n")));
-    assert!(transcript.contains(&format!("Message-ID: <{intent}@example.test>\r\n")));
+    assert!(transcript.contains(&format!("Message-ID: <{eligible_intent}@example.test>\r\n")));
+    assert!(!transcript.contains(&muted_intent.to_string()));
     assert!(transcript.ends_with("\r\n.\r\nQUIT\r\n"));
     let outcome: (i64, bool) = sqlx::query_as(
-        "SELECT count(*), bool_and(id = $1 AND sent_at IS NOT NULL) FROM email_intents",
+        "SELECT count(*), bool_and(sent_at IS NOT NULL AND claim_expires_at IS NULL) \
+         FROM email_intents WHERE id IN ($1, $2)",
     )
-    .bind(intent)
+    .bind(eligible_intent)
+    .bind(muted_intent)
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(outcome, (1, true));
+    assert_eq!(outcome, (2, true), "both original intents are terminal");
+    let completed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM outbox_deliveries WHERE event_id IN ($1, $2) AND state = 'delivered'",
+    )
+    .bind(eligible_event)
+    .bind(muted_event)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(completed, 2);
     db.drop_db().await;
 }
 

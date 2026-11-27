@@ -155,13 +155,14 @@ before an address change cannot verify the new address.
 ## Preferences and deduplication
 
 `GET|PUT /api/v1/user/notification-preferences` controls which notification
-kinds are delivered by email. A missing row means enabled; a muted kind writes
-no email intent at all. Every change is audited. Preferences do not mute the
-verification message.
+kinds are delivered by email. A missing row means enabled. An already muted
+kind queues no email. Muting a kind while an email is queued closes the intent
+on its next delivery attempt. Every change is audited. Verification messages
+use their own transactional delivery rules.
 
 Each in-app notification gets at most one `email_intents` row, unique on the
 notification. The same event delivered twice, or two events naming the same
-source row, produce one email. A failed send retries the same durable
+source row, produce at most one email. A failed send retries the same durable
 `notification.outbox` delivery from that intent; once `sent_at` is set, a later
 duplicate sends nothing. A delivery that exhausts its budget is `dead` and
 `githearth-server jobs requeue` recovers it.

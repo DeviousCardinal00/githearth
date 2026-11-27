@@ -240,9 +240,9 @@ also sends a plain-text email. It sends **only** to `accounts.email` when
 mail. Each notification to a verified, unmuted address writes one
 `email_intents` row in the same transaction as the in-app row, keyed uniquely
 on the notification, so a redelivered event or a second event naming the same
-source row cannot produce a second email. A
-sent intent records `sent_at`; a retry after a failed send sends again, and a
-later duplicate sees `sent_at` and sends nothing. The send runs in the durable
+source row cannot produce a second email. A completed intent records
+`sent_at`. Retries check current eligibility before sending, and a later
+duplicate sees `sent_at` and sends nothing. The send runs in the durable
 `notification.outbox` job, not the request: an SMTP failure retries with the
 outbox delivery's backoff and becomes a `dead` delivery that `jobs requeue`
 recovers, and it never delays the merge or review that produced the event.
@@ -257,10 +257,10 @@ Per-account preferences are managed at
 | `GET /api/v1/user/notification-preferences` | Returns one row per kind (`pull_request.merged`, `pull_request.reviewed`, `pull_request.review_requested`) with `email` true by default |
 | `PUT /api/v1/user/notification-preferences` | JSON object of kind to boolean, e.g. `{"pull_request.merged":false}`; unknown kinds are 400; an empty object is a no-op; the change is audited as `account.notification_preferences_changed` |
 
-A missing preference row means enabled. The send path reads the same
-`notification_preferences` table with the same "missing means true" rule as the
-API, so the two cannot disagree. A muted kind writes no `email_intents` row at
-all: there is nothing queued to discard. Preferences cover notification email
+A missing preference row means enabled. The API, queue and sender read the
+same `notification_preferences` table. An already muted kind queues no email.
+If a kind is muted while an intent is queued for retry, the sender closes that
+intent and keeps the in-app notification. Preferences cover notification email
 only; verification and reset mail are transactional.
 
 ## Email verification
