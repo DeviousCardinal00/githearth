@@ -2,8 +2,46 @@
 
 The November 27 follow-up exercises code after the [M4.1 sign-off](m4-1-signoff.md)
 and [M4.2 sign-off](m4-2-signoff.md). Those signatures apply to the commits they
-identify. The x86-64 runtime in this follow-up came from `4252975`. The
-M4 harness snapshot came from `49704a5`.
+identify. The initial x86-64 runtime came from `4252975`, with the M4
+harness from `49704a5`. The final candidate measurements follow.
+
+## Candidate e34105d
+
+The candidate was `e34105da9c9fb3b4ca93334e4ff94b6cf72964bf` against
+target `efe014a98daf87d42b1024016a5138ce365f5c16`. Rust 1.89 ran all
+**1,711 tests across 85 executables** with default test threading, PostgreSQL
+17 and Btrfs. Both the workspace coverage command and the separate CI
+threshold report exited 0. The raw LCOV and summary agree on **56,857 of
+59,723 lines (95.20%)**, up from 89.64% at the start of qualification.
+[Local CI](../../scripts/ci.sh)
+
+The candidate passed the 12 M1 foundation tests and the process restart
+check, eight M2 scenarios, nine M3 merge exit tests, five M3 queue tests and
+all 13 M4 scenarios. The M4 run included 18 HTTP and SSH authorization
+cases and an upgrade from `9b4a372`. The earlier candidate `56c39ae` and
+this revision produced byte-identical x86-64 server and CLI executables.
+The corrected M4 fixture verified the starting commit in its disposable
+repository before running the authorization cases. [M4 verification script](../../scripts/verify-m4.py)
+
+The optimized ARM server's SHA-256 was
+`73721086cf4204fe17b0db2ea8a8d1a1a717c792ea9f640275a69a0c28beeabc`.
+The staged process used that executable and negotiated TLS 1.3 with the
+separate database VM. HTTP and SSH pushes and clones passed, including an
+HTTP fetch of a commit written over SSH. The test also checked scoped access,
+revocation, storage recovery, and a repeated tag-protection edit. A
+maintenance-fenced backup on ext4 restored 13 repositories into fresh
+storage and a fresh database. The archived bytes matched the off-host copy,
+and both sampled branch tips and the SSH host key matched the originals.
+All 11 online-backup tests ran against Btrfs in the workspace gate.
+
+The local CI script stopped at the dependency advisory for `chrono`
+0.4.45. Bans, licenses and sources passed. Formatting, Clippy, locked
+dependency fetching, third-party notices and the container build passed
+individually. Production remained on `4252975` with email disabled and
+returned HTTP 200 after staging. Formal release approval remains pending.
+[Dependency advisory](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
+
+### Original baseline
 
 The M4 workflow harness passed all 13 original scenarios against that runtime with
 Rust 1.89, Git 2.47.3 and PostgreSQL 17.12 on Linux x86-64. It upgraded
@@ -40,8 +78,8 @@ reported `chrono` 0.4.45 as unmaintained through `cedar-policy-core` and
 ### Subsequent coverage and private ARM checks
 
 The parallel diagnostic ran the 85 test executables against isolated disposable
-PostgreSQL databases and exercised online backup on Btrfs. The release gate uses
-the serial workspace run and its own coverage profile.
+PostgreSQL databases and exercised online backup on Btrfs. The release gate
+ran the standard workspace command with its own coverage profiles.
 
 | Revision | Parallel diagnostic | Covered lines | Private ARM staging |
 | --- | --- | --- | --- |
@@ -154,6 +192,31 @@ Linux x86-64. A direct `cp --reflink=always` probe succeeded. All six cases
 that skip on ext4 executed their copy-on-write paths on this filesystem.
 
 ## Tenant latency measurement
+
+The final ARM candidate ran three paired rounds using the published API
+budgets, six accounts per tenant, four Git slots per organization and a
+two-worker organization cap. The table gives the protected tenant's p95
+under contention divided by its solo p95. The first three columns must
+stay at or below 2×. The last column removes the per-organization worker
+cap, and must exceed 2× to demonstrate that the workload detects the change.
+
+| Database CPU available | Round | API | Git | Jobs | Jobs with cap removed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.60 vCPU | 1 | 1.21× | 0.98× | 0.59× | 1.50× |
+| 0.60 vCPU | 2 | 1.05× | 1.16× | 1.03× | 3.38× |
+| 0.60 vCPU | 3 | 1.06× | 1.80× | 0.96× | 3.29× |
+| Two vCPUs | 1 | 1.02× | 1.40× | 1.05× | 3.73× |
+| Two vCPUs | 2 | 1.29× | 1.15× | 1.17× | 3.44× |
+| Two vCPUs | 3 | 1.21× | 1.61× | 1.08× | 3.19× |
+
+The restricted database run failed its first job control. With both database
+vCPUs available, the same candidate and workload passed all three rounds.
+Both runs used an isolated PostgreSQL cluster on the deployment's database
+VM with a 768 MiB memory ceiling. The temporary CPU limit was restored
+after the second run. The primary service then passed all 14 doctor checks.
+[Latency harness](../../scripts/verify-tenant-latency.py)
+
+### Earlier measurements
 
 `python3 scripts/verify-tenant-latency.py --binary /path/to/githearth-server`
 starts a disposable PostgreSQL 17 container and real server processes. Each
