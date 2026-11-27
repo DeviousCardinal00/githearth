@@ -1083,6 +1083,44 @@ fn form_with_field<'a>(page: &'a str, field: &str) -> &'a str {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn pull_checks_show_the_latest_result_per_context_on_the_current_head() {
+    let f = fixture().await;
+    open_pull(&f).await;
+    let checks = format!("{}/commits/{}/statuses", f.api_base, f.feature_head);
+    for result in [
+        json!({"context":"build","state":"pending","description":"superseded build"}),
+        json!({"context":"build","state":"success","description":"compiled & linked","target_url":"https://ci.example.test/build?r=1&view=full"}),
+        json!({"context":"review","state":"pending"}),
+    ] {
+        assert_eq!(
+            api(&f.app, "POST", &checks, &f.token, result).await.0,
+            StatusCode::CREATED
+        );
+    }
+    let path = format!("{}/pulls/1", f.base);
+    let (status, page) = get(&f.app, &path, Some(&f.cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let section = page
+        .split_once("<h2>Checks</h2>")
+        .unwrap()
+        .1
+        .split_once("</ul>")
+        .unwrap()
+        .0;
+    assert!(section.contains(">success</span> build"));
+    assert!(section.contains("compiled &amp; linked"));
+    assert!(section.contains("href=\"https://ci.example.test/build?r=1&amp;view=full\""));
+    assert!(section.contains(">pending</span> review"));
+    assert!(!section.contains("superseded build"));
+    advance_feature(&f).await;
+    let (status, updated) = get(&f.app, &path, Some(&f.cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!updated.contains("<h2>Checks</h2>"));
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn reviewer_can_correct_an_empty_comment_or_review_in_its_original_form() {
     let f = fixture().await;
     open_pull(&f).await;

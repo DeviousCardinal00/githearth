@@ -971,6 +971,85 @@ fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn oversized_fork_pull_is_refused_and_a_smaller_revision_can_be_submitted() {
+    use rand::{RngCore, SeedableRng, rngs::StdRng};
+    let f =
+        build_fixture_with(|config| config.housekeeping_fork_fetch_limit_bytes = 1024 * 1024).await;
+    let work = f.work.to_str().unwrap();
+    let fork = f.fork_path.to_str().unwrap();
+    let source = format!("{}/{}", f.contrib_org_slug, f.fork_name);
+    let path = repo_href(&f.parent_org_slug, &f.parent_repo_name);
+    let mut big = vec![0; 1_300_000];
+    StdRng::seed_from_u64(42).fill_bytes(&mut big);
+    for (branch, bytes, expected) in [
+        (
+            "large-change",
+            big.as_slice(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            "small-change",
+            b"short contribution".as_slice(),
+            StatusCode::CREATED,
+        ),
+    ] {
+        git_ok(git_cmd(&[
+            "-C", work, "checkout", "-q", "-b", branch, "feature",
+        ]))
+        .await;
+        std::fs::write(f.work.join("payload"), bytes).unwrap();
+        git_ok(git_cmd(&["-C", work, "add", "payload"])).await;
+        git_ok(git_cmd(&[
+            "-C",
+            work,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            branch,
+        ]))
+        .await;
+        let head = git_output(git_cmd(&["-C", work, "rev-parse", "HEAD"])).await;
+        git_ok(git_cmd(&[
+            "-C",
+            work,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "push",
+            "--",
+            fork,
+            branch,
+        ]))
+        .await;
+        assert!(!has_object(&f.parent_repo_path, &head).await);
+        let (status, body) = request(&f.app, "POST", &path, Some(&f.contributor_token),
+            json!({"title":branch,"target_branch":"main","source_branch":branch,"source_repository":source})).await;
+        assert_eq!(status, expected, "{body}");
+        let copied = has_object(&f.parent_repo_path, &head).await;
+        let pulls: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pull_requests WHERE repository_id=$1 AND source_branch=$2",
+        )
+        .bind(f.parent_repo_id)
+        .bind(branch)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if expected == StatusCode::PAYLOAD_TOO_LARGE {
+            assert!(body["error"].as_str().unwrap().contains("fetch cap"));
+            assert!(!copied);
+            assert_eq!(pulls, 0);
+        } else {
+            assert!(copied);
+            assert_eq!(pulls, 1);
+        }
+    }
+    finish(f).await;
+}
+
 /// The plan's cap: a fork pull request's head may add at most
 /// `housekeeping_fork_fetch_limit_bytes` to the target. The bound is measured
 /// **before** the copy runs, so a head too large for the cap writes nothing
