@@ -1,6 +1,7 @@
 //! Loopback DNS servers used to verify the doctor's UDP and TCP client.
 
 use super::*;
+use tokio::net::{TcpListener, UdpSocket};
 
 fn txt_answer(question: &[u8]) -> Vec<u8> {
     let mut response = question.to_vec();
@@ -12,12 +13,24 @@ fn txt_answer(question: &[u8]) -> Vec<u8> {
     response
 }
 
+async fn bind_dns_listeners() -> (UdpSocket, TcpListener, SocketAddr) {
+    for _ in 0..32 {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        match UdpSocket::bind(address).await {
+            Ok(udp) => return (udp, tcp, address),
+            // Ephemeral port allocation only reserves one transport.
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("cannot bind DNS fixture on {address}: {error}"),
+        }
+    }
+    panic!("could not reserve a loopback DNS port for both UDP and TCP");
+}
+
 #[tokio::test]
 async fn txt_lookup_retries_a_truncated_udp_answer_over_tcp() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let address = udp.local_addr().unwrap();
-    let tcp = tokio::net::TcpListener::bind(address).await.unwrap();
+    let (udp, tcp, address) = bind_dns_listeners().await;
     let name = "_dmarc.example.test";
     let expected = build_query(name).unwrap();
     let client = tokio::task::spawn_blocking(move || lookup_txt(name, &[address]));
@@ -44,7 +57,7 @@ async fn txt_lookup_retries_a_truncated_udp_answer_over_tcp() {
 
 #[tokio::test]
 async fn txt_lookup_can_use_an_ipv6_nameserver_as_its_only_resolver() {
-    let udp = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+    let udp = UdpSocket::bind("[::1]:0").await.unwrap();
     let address = udp.local_addr().unwrap();
     let name = "mail.example.test";
     let server = tokio::spawn(async move {
