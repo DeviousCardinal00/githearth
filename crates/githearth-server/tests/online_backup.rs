@@ -2004,7 +2004,13 @@ fn restore_rejects_a_newer_postgres_dump_than_the_storage_snapshot() {
     let work = source.path.join("work");
     prepare_work(&work);
     let recorded = commit(&work, "commit present in the snapshot");
-    assert!(push(&work, &source.url()).status.success());
+    let pushed = push(&work, &source.url());
+    assert!(
+        pushed.status.success(),
+        "initial push: {}\n{}",
+        both(&pushed),
+        fs::read_to_string(source.path.join("serve.log")).unwrap_or_default()
+    );
     wait_for_metadata_push(&source.database, repo_id, 0);
     source.stop();
 
@@ -2020,7 +2026,13 @@ fn restore_rejects_a_newer_postgres_dump_than_the_storage_snapshot() {
 
     source.start();
     let later = commit(&work, "commit after the snapshot");
-    assert!(push(&work, &source.url()).status.success());
+    let pushed = push(&work, &source.url());
+    assert!(
+        pushed.status.success(),
+        "push after snapshot: {}\n{}",
+        both(&pushed),
+        fs::read_to_string(source.path.join("serve.log")).unwrap_or_default()
+    );
     let later_push = wait_for_metadata_push(&source.database, repo_id, position.journal_position);
     source.stop();
     let current_storage = repo_path(&source.storage(), repo_id);
