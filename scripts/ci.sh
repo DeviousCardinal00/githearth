@@ -32,6 +32,8 @@ step fmt
 cargo fmt --all -- --check
 step clippy
 cargo clippy --workspace --all-targets --locked -- -D warnings
+step "staging candidate identity"
+python3 scripts/test_verify_staging_candidate.py
 step deny
 cargo deny check advisories bans licenses sources
 step "fetch locked dependencies (all targets)"
