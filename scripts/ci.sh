@@ -39,6 +39,8 @@ cargo fetch --locked
 step "third-party notices"
 python3 scripts/generate-third-party-notices.py --check
 python3 scripts/test_generate_third_party_notices.py
+step "staging candidate identity"
+python3 scripts/test_verify_staging_candidate.py
 step "tests with coverage (including PostgreSQL)"
 cargo llvm-cov --workspace --locked --summary-only --fail-under-lines "$min_lines" -- --include-ignored
 step "container image"
