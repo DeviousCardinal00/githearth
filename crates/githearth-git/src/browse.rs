@@ -53,6 +53,12 @@ pub(crate) fn cmd(repo: &Path) -> Command {
     c
 }
 
+fn immutable_cmd(repo: &Path) -> Command {
+    let mut command = cmd(repo);
+    command.env("GIT_NO_REPLACE_OBJECTS", "1");
+    command
+}
+
 /// Read a child pipe fully, storing at most `cap + 1` bytes so the caller can
 /// detect truncation while the child never blocks on a full pipe.
 fn read_capped(mut reader: impl Read, cap: usize) -> Vec<u8> {
@@ -196,8 +202,7 @@ pub(crate) fn utf8(bytes: &[u8]) -> Result<String, StorageError> {
 }
 
 pub fn resolve(repo: &Path, rev: &str, timeout: Duration) -> Result<Option<String>, StorageError> {
-    resolve_revision(repo, rev, timeout)
-        .map(|revision| revision.map(|RevisionId::Git(oid)| oid.to_string()))
+    resolve_commit(cmd(repo), rev, timeout).map(|oid| oid.map(|oid| oid.to_string()))
 }
 
 /// Resolve a Git revision expression to its full immutable commit identity.
@@ -206,10 +211,17 @@ pub fn resolve_revision(
     rev: &str,
     timeout: Duration,
 ) -> Result<Option<RevisionId>, StorageError> {
+    resolve_commit(immutable_cmd(repo), rev, timeout).map(|oid| oid.map(RevisionId::Git))
+}
+
+fn resolve_commit(
+    mut command: Command,
+    rev: &str,
+    timeout: Duration,
+) -> Result<Option<ObjectId>, StorageError> {
     if !valid_rev(rev) {
         return Err(StorageError::Invalid("invalid revision".into()));
     }
-    let mut command = cmd(repo);
     command.args(["rev-parse", "--verify", "--quiet", "--end-of-options"]);
     command.arg(format!("{rev}^{{commit}}"));
     let result = run_bounded(command, MAX_OUTPUT_BYTES, timeout)?;
@@ -220,7 +232,7 @@ pub fn resolve_revision(
         .trim()
         .parse::<ObjectId>()
         .map_err(|_| StorageError::Invalid("invalid resolved commit ID".into()))?;
-    Ok(Some(RevisionId::Git(oid)))
+    Ok(Some(oid))
 }
 
 /// Every branch's tip in one `for-each-ref` call, keyed by branch name. Used
@@ -476,7 +488,14 @@ fn blob_impl(
     }
     let max_bytes = max_bytes.min(MAX_BLOB_BYTES);
 
-    let mut command = cmd(repo);
+    let make_command = || {
+        if format.is_some() {
+            immutable_cmd(repo)
+        } else {
+            cmd(repo)
+        }
+    };
+    let mut command = make_command();
     command.args(["rev-parse", "--verify", "--quiet"]);
     let blob_expression = if format.is_some() {
         command.arg("--show-object-format");
@@ -502,7 +521,7 @@ fn blob_impl(
         output.trim().to_owned()
     };
 
-    let mut command = cmd(repo);
+    let mut command = make_command();
     command.args(["cat-file", "-t", &id]);
     let kind = run_bounded(command, MAX_OUTPUT_BYTES, timeout)?;
     // A gitlink points at a commit object that need not exist in this
@@ -511,7 +530,7 @@ fn blob_impl(
         return Ok(None);
     }
 
-    let mut command = cmd(repo);
+    let mut command = make_command();
     command.args(["cat-file", "-s", &id]);
     let size_out = run(command, timeout, MAX_OUTPUT_BYTES)?;
     let size: u64 = String::from_utf8_lossy(&size_out)
@@ -519,7 +538,7 @@ fn blob_impl(
         .parse()
         .map_err(|_| StorageError::Invalid("invalid blob size".into()))?;
 
-    let mut command = cmd(repo);
+    let mut command = make_command();
     command.args(["cat-file", "blob", &id]);
     // The type and size were verified above, so this read cannot fail.
     let result = run_bounded(command, max_bytes, timeout)?;
@@ -1447,6 +1466,64 @@ mod tests {
             Err(StorageError::Invalid(_))
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_resolution_and_blob_reads_ignore_replacement_refs() {
+        let (dir, repo, head) = make_repo();
+        let work = dir.to_str().unwrap();
+        let timeout = Duration::from_secs(5);
+        let old_blob = run_git(&["-C", work, "rev-parse", "HEAD:a.txt"]);
+        std::fs::write(dir.join("replacement.txt"), "replacement blob\n").unwrap();
+        let new_blob = run_git(&["-C", work, "hash-object", "-w", "replacement.txt"]);
+        run_git(&["-C", work, "replace", &old_blob, &new_blob]);
+        let revision = resolve_revision(&repo, "main", timeout).unwrap().unwrap();
+        let read = || {
+            blob_at_revision(&repo, &revision, "a.txt", MAX_BLOB_BYTES, timeout)
+                .unwrap()
+                .unwrap()
+        };
+        let original = read();
+        assert_eq!(original.id, old_blob);
+        assert_eq!(original.size, 6);
+        assert_eq!(original.content, b"hello\n");
+        assert_eq!(
+            blob(&repo, &head, "a.txt", MAX_BLOB_BYTES, timeout)
+                .unwrap()
+                .unwrap()
+                .content,
+            b"replacement blob\n"
+        );
+
+        std::fs::write(dir.join("a.txt"), "replacement commit\n").unwrap();
+        run_git(&[
+            "-C",
+            work,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qam",
+            "next",
+        ]);
+        let latest = run_git(&["-C", work, "rev-parse", "HEAD"]);
+        run_git(&["-C", work, "replace", &head, &latest]);
+        let parent_rev = format!("{head}^");
+        assert_eq!(
+            resolve(&repo, &parent_rev, timeout).unwrap(),
+            Some(head.clone())
+        );
+        assert_eq!(resolve_revision(&repo, &parent_rev, timeout).unwrap(), None);
+        assert_eq!(read(), original);
+        assert_eq!(
+            blob(&repo, &head, "a.txt", MAX_BLOB_BYTES, timeout)
+                .unwrap()
+                .unwrap()
+                .content,
+            b"replacement commit\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
