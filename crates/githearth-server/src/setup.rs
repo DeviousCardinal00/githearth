@@ -776,9 +776,25 @@ fn host_key_directory(path: &Path) -> Result<Outcome> {
 /// marked root, or the legacy Git layout. Never adopt an unrecognized tree.
 fn check_storage(config: &Config) -> Result<()> {
     let root = &config.storage_root;
-    if private_directory_mode(root, current_uid())?.is_none()
-        || config.installation_mode.check_storage(root)?
-    {
+    if private_directory_mode(root, current_uid())?.is_none() {
+        return Ok(());
+    }
+    // A changeset carrier makes this root ambiguous even if its Git layout
+    // or installation marker otherwise looks compatible.
+    let changesets = root.join("changesets");
+    match std::fs::symlink_metadata(&changesets) {
+        Ok(_) => bail!(
+            "storage {} is incompatible with installation mode {}: found {}",
+            root.display(),
+            config.installation_mode.as_str(),
+            changesets.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", changesets.display()));
+        }
+    }
+    if config.installation_mode.check_storage(root)? {
         return Ok(());
     }
 
@@ -811,19 +827,39 @@ fn check_storage(config: &Config) -> Result<()> {
             }
         }
     }
+    let absolute_root = absolute_path(root)?;
+    let host_key = (!config.ssh_host_key_path.as_os_str().is_empty())
+        .then(|| absolute_path(&config.ssh_host_key_path))
+        .transpose()?;
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let kind = entry.file_type()?;
+        let entry_name = entry.file_name();
+        let name = entry_name.to_string_lossy();
+        let absolute_entry = absolute_root.join(&entry_name);
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
         let compatible = match name.as_ref() {
             "repositories" | "lost+found" => kind.is_dir(),
+            InstallationMode::STORAGE_MARKER => config.installation_mode.check_storage(root)?,
+            _ if name
+                .strip_prefix(InstallationMode::MARKER_TEMP_PREFIX)
+                .is_some_and(|id| id.len() == 32 && Uuid::try_parse(id).is_ok()) =>
+            {
+                kind.is_file()
+            }
+            _ if host_key.as_ref() == Some(&absolute_entry) => kind.is_file(),
+            _ if host_key
+                .as_ref()
+                .is_some_and(|key| key.starts_with(&absolute_entry)) =>
+            {
+                kind.is_dir()
+            }
             "tmp" | "trash" | "orphans" | "locks" | "objects" | "hooks" | "run" => {
                 kind.is_dir() && has_git_layout
             }
-            _ if name.starts_with(InstallationMode::MARKER_TEMP_PREFIX) => kind.is_file(),
-            _ if entry.path() == config.ssh_host_key_path => kind.is_file(),
-            InstallationMode::STORAGE_MARKER => config.installation_mode.check_storage(root)?,
             _ => has_git_layout,
         };
         if compatible {
@@ -1045,6 +1081,22 @@ mod tests {
         let directory = tempfile::TempDir::new().unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         directory
+    }
+
+    #[test]
+    fn legacy_storage_can_contain_the_directory_of_its_ssh_host_key() {
+        let root = temp();
+        let host_key = root.path().join("ssh/custody/host_key");
+        std::fs::create_dir_all(host_key.parent().unwrap()).unwrap();
+        std::fs::write(&host_key, "fixture").unwrap();
+        let config = Config {
+            ssh_host_key_path: host_key,
+            storage_root: root.path().to_path_buf(),
+            ..Config::default()
+        };
+
+        check_storage(&config).unwrap();
+        assert!(!config.installation_mode.check_storage(root.path()).unwrap());
     }
 
     fn config_for(root: &Path, database_url: &str) -> Config {

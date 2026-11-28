@@ -346,14 +346,14 @@ async fn run(args: Args) -> Result<()> {
         }
         return Ok(());
     }
-    config.check_storage_mode()?;
-    if let Command::Maintenance { action } = args.command {
-        return run_maintenance(&config, action).await;
-    }
     // Needs no database: an operator creates the key before the first serve.
     if let Command::SshKeygen = args.command {
         // Its errors already name the path and the reason.
         return ssh::generate_host_key(&config.ssh_host_key_path);
+    }
+    config.check_storage_mode()?;
+    if let Command::Maintenance { action } = args.command {
+        return run_maintenance(&config, action).await;
     }
     let pool = connect(&config).await?;
     match args.command {

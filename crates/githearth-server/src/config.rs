@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::SocketAddr,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -19,7 +19,7 @@ pub enum InstallationMode {
 
 impl InstallationMode {
     pub(crate) const STORAGE_MARKER: &str = ".githearth-installation-mode";
-    pub(crate) const MARKER_TEMP_PREFIX: &str = ".githearth-mode-";
+    pub(crate) const MARKER_TEMP_PREFIX: &str = ".githearth-installation-mode.";
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -47,7 +47,7 @@ impl InstallationMode {
             Mode::empty(),
         ) {
             Ok(fd) => fs::File::from(fd),
-            Err(rustix::io::Errno::NOENT) => return Ok(false),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(false),
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!(
@@ -87,29 +87,51 @@ impl InstallationMode {
         if self.check_storage(root)? {
             return Ok(());
         }
-        let temporary = root.join(format!(
+        // Serialize publication on filesystems without an exclusive rename.
+        // Lock the directory itself so there is no extra persistent lock file.
+        let directory = fs::File::open(root)?;
+        directory.lock()?;
+        if self.check_storage(root)? {
+            return Ok(());
+        }
+        let temporary_name = format!(
             "{}{}",
             Self::MARKER_TEMP_PREFIX,
             uuid::Uuid::new_v4().simple()
-        ));
-        let marker = root.join(Self::STORAGE_MARKER);
+        );
+        let temporary = root.join(&temporary_name);
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(0o644)
             .open(&temporary)?;
         let result = (|| -> Result<()> {
             writeln!(file, "{}", self.as_str())?;
+            // Any account already allowed to traverse this storage root can
+            // read the public mode, even when setup ran with a private umask.
+            file.set_permissions(fs::Permissions::from_mode(0o644))?;
             file.sync_all()?;
-            match fs::hard_link(&temporary, &marker) {
-                Ok(()) => fs::File::open(root)?.sync_all()?,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if !self.check_storage(root)? {
-                        bail!("installation mode marker disappeared during publication");
-                    }
-                }
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            let renamed = match rustix::fs::renameat_with(
+                &directory,
+                temporary_name.as_str(),
+                &directory,
+                Self::STORAGE_MARKER,
+                rustix::fs::RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => true,
+                Err(rustix::io::Errno::EXIST) if self.check_storage(root)? => true,
+                Err(
+                    rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP,
+                ) => false,
                 Err(error) => return Err(error.into()),
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+            let renamed = false;
+            if !renamed && !self.check_storage(root)? {
+                fs::rename(&temporary, root.join(Self::STORAGE_MARKER))?;
             }
+            directory.sync_all()?;
             Ok(())
         })();
         let _ = fs::remove_file(&temporary);

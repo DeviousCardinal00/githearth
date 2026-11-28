@@ -1082,6 +1082,12 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let commit = commit_push(&work, "restore-me", &installation.url());
 
     let original_host_key = fs::read(installation.host_key()).unwrap();
+    let operator_file = ".githearth-mode-operator-note";
+    fs::write(
+        installation.storage().join(operator_file),
+        b"operator data\n",
+    )
+    .unwrap();
     let key = key_file(&installation.path, "reproduce.key", "reproduce-passphrase");
     let archive = installation.path.join("reproduce.ghbackup");
     installation.maintenance("POST", githearth_server::maintenance::START_PATH);
@@ -1115,6 +1121,10 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     assert_eq!(
         fs::read_to_string(restored_storage.join(".githearth-installation-mode")).unwrap(),
         "hybrid\n"
+    );
+    assert_eq!(
+        fs::read(restored_storage.join(operator_file)).unwrap(),
+        b"operator data\n"
     );
 
     // Start the restored installation and read the relationships back. The

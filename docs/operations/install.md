@@ -89,8 +89,9 @@ New configurations record `installation_mode = "hybrid"` for the whole
 installation. An existing configuration without the field uses Hybrid, and a
 setup rerun records it in storage while preserving the configuration file.
 Setup checks the recorded storage path and refuses an incompatible directory
-before writing configuration, keys or database state. Scion only is reserved
-for a later release.
+before writing configuration, keys or database state. A top-level `changesets`
+entry is incompatible with Hybrid setup. Scion only is reserved for a later
+release.
 
 On a fresh host, a database connection failure leaves the configuration, keys
 and storage uncreated. Restore database availability or supply a corrected URL

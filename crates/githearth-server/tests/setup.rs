@@ -531,6 +531,58 @@ fn setup_rerun_checks_the_recorded_storage_and_mode_before_writing() {
 }
 
 #[test]
+fn setup_refuses_storage_with_both_git_and_changesets() {
+    const URL: &str = "postgres://githearth@127.0.0.1:1/unused";
+    let installation = Installation::new();
+    let storage = githearth_git::layout::Storage::open(installation.storage()).unwrap();
+    fs::set_permissions(installation.storage(), fs::Permissions::from_mode(0o700)).unwrap();
+    storage
+        .create(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            githearth_git::layout::ObjectFormat::Sha1,
+        )
+        .unwrap();
+    fs::create_dir(installation.storage().join("changesets")).unwrap();
+    for marked in [false, true] {
+        if marked {
+            fs::write(
+                installation.storage().join(".githearth-installation-mode"),
+                "hybrid\n",
+            )
+            .unwrap();
+        }
+        let original = snapshot(&installation.path);
+        let output = run(setup(&installation, URL));
+        assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+        assert!(stderr(&output).contains("incompatible with installation mode"));
+        assert_eq!(snapshot(&installation.path), original);
+    }
+}
+
+#[test]
+fn ssh_keygen_works_with_a_key_outside_incompatible_storage() {
+    let installation = Installation::new();
+    fs::create_dir_all(installation.storage()).unwrap();
+    let marker = installation.storage().join(".githearth-installation-mode");
+    fs::write(&marker, "scion_only\n").unwrap();
+    let key = installation.join("standalone-ssh-key");
+    let mut command = server();
+    command
+        .env(
+            "GITHEARTH_DATABASE_URL",
+            "postgres://githearth@127.0.0.1:1/unused",
+        )
+        .env("GITHEARTH_STORAGE_ROOT", installation.storage())
+        .env("GITHEARTH_SSH_HOST_KEY_PATH", &key)
+        .arg("ssh-keygen");
+    let output = run(command);
+    assert!(output.status.success(), "{}", both(&output));
+    assert_eq!(mode(&key), 0o600);
+    assert_eq!(fs::read_to_string(marker).unwrap(), "scion_only\n");
+}
+
+#[test]
 fn setup_rejects_invalid_arguments_without_touching_the_disk() {
     let installation = Installation::new();
     let _one = exclusive();
@@ -737,6 +789,10 @@ fn clean_host_reaches_a_doctor_clean_running_installation() {
     assert_eq!(
         fs::read_to_string(installation.storage().join(".githearth-installation-mode")).unwrap(),
         "hybrid\n"
+    );
+    assert_eq!(
+        mode(&installation.storage().join(".githearth-installation-mode")),
+        0o644
     );
     assert!(text.contains("ssh_enabled = true"), "{text}");
     assert!(

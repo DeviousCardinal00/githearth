@@ -921,7 +921,6 @@ fn copy_on_write_snapshot(source: &Path, destination: &Path) -> Result<()> {
         let name = name.to_string_lossy();
         if matches!(name.as_ref(), "run" | "tmp" | "hooks" | "locks")
             || name.starts_with(SNAPSHOT_PREFIX)
-            || name.starts_with(InstallationMode::MARKER_TEMP_PREFIX)
         {
             continue;
         }
@@ -1833,7 +1832,6 @@ async fn build_backup(
                 "./objects/usage",
                 "./objects/uploads",
                 "./.githearth-backup-snapshot-*",
-                "./.githearth-mode-*",
             ],
         )?;
     }
