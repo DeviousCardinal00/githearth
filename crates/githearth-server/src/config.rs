@@ -1,14 +1,149 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
+    fs,
+    io::{Read, Write},
     net::SocketAddr,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
+
+/// The source storage format for an entire GitHearth installation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallationMode {
+    #[default]
+    Hybrid,
+    ScionOnly,
+}
+
+impl InstallationMode {
+    pub(crate) const STORAGE_MARKER: &str = ".githearth-installation-mode";
+    pub(crate) const MARKER_TEMP_PREFIX: &str = ".githearth-installation-mode.";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::ScionOnly => "scion_only",
+        }
+    }
+
+    pub(crate) fn require_supported(self) -> Result<()> {
+        if self == Self::ScionOnly {
+            bail!("installation_mode = \"scion_only\" is unavailable in this release");
+        }
+        Ok(())
+    }
+
+    /// Missing markers are allowed for storage created before modes existed.
+    /// Any marker that is present must agree with the effective configuration.
+    pub(crate) fn check_storage(self, root: &Path) -> Result<bool> {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let path = root.join(Self::STORAGE_MARKER);
+        let file = match open(
+            &path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fs::File::from(fd),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "cannot open the installation mode marker {}",
+                        path.display()
+                    )
+                });
+            }
+        };
+        let mut value = Vec::new();
+        if !file.metadata()?.is_file() {
+            bail!(
+                "installation mode marker {} must be a regular file",
+                path.display()
+            );
+        }
+        file.take(32).read_to_end(&mut value)?;
+        let found = match value.as_slice() {
+            b"hybrid\n" => Self::Hybrid,
+            b"scion_only\n" => Self::ScionOnly,
+            _ => bail!("unrecognized installation mode marker {}", path.display()),
+        };
+        if found != self {
+            bail!(
+                "storage {} records installation mode {}, but this operation requires {}; use a compatible storage directory",
+                root.display(),
+                found.as_str(),
+                self.as_str()
+            );
+        }
+        Ok(true)
+    }
+
+    /// Publish a marker without replacing one installed by a concurrent process.
+    pub(crate) fn record_in_storage(self, root: &Path) -> Result<()> {
+        self.require_supported()?;
+        if self.check_storage(root)? {
+            return Ok(());
+        }
+        // Serialize publication on filesystems without an exclusive rename.
+        // Lock the directory itself so there is no extra persistent lock file.
+        let directory = fs::File::open(root)?;
+        directory.lock()?;
+        if self.check_storage(root)? {
+            return Ok(());
+        }
+        let temporary_name = format!(
+            "{}{}",
+            Self::MARKER_TEMP_PREFIX,
+            uuid::Uuid::new_v4().simple()
+        );
+        let temporary = root.join(&temporary_name);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&temporary)?;
+        let result = (|| -> Result<()> {
+            writeln!(file, "{}", self.as_str())?;
+            // Any account already allowed to traverse this storage root can
+            // read the public mode, even when setup ran with a private umask.
+            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+            file.sync_all()?;
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            let renamed = match rustix::fs::renameat_with(
+                &directory,
+                temporary_name.as_str(),
+                &directory,
+                Self::STORAGE_MARKER,
+                rustix::fs::RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => true,
+                Err(rustix::io::Errno::EXIST) if self.check_storage(root)? => true,
+                Err(
+                    rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP,
+                ) => false,
+                Err(error) => return Err(error.into()),
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+            let renamed = false;
+            if !renamed && !self.check_storage(root)? {
+                fs::rename(&temporary, root.join(Self::STORAGE_MARKER))?;
+            }
+            directory.sync_all()?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(&temporary);
+        result.with_context(|| format!("cannot record the installation mode in {}", root.display()))
+    }
+}
 
 // Deliberately no Debug: database_url contains credentials.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub installation_mode: InstallationMode,
     pub database_url: String,
     pub bind: SocketAddr,
     pub database_max_connections: u32,
@@ -363,6 +498,7 @@ impl std::str::FromStr for SmtpTls {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            installation_mode: InstallationMode::default(),
             database_url: String::new(),
             bind: "127.0.0.1:8080".parse().unwrap(),
             database_max_connections: 10,
@@ -705,6 +841,14 @@ pub const MAX_JOB_BUDGET_SECONDS: u64 =
     MAX_HOUSEKEEPING_STEP_TIMEOUT_SECONDS * HOUSEKEEPING_STEPS + HOUSEKEEPING_JOB_SLACK_SECONDS;
 
 impl Config {
+    /// Checks the installation marker at the effective storage root without
+    /// creating or modifying storage.
+    pub fn check_storage_mode(&self) -> Result<()> {
+        self.installation_mode.require_supported()?;
+        self.installation_mode.check_storage(&self.storage_root)?;
+        Ok(())
+    }
+
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let mut c: Self = match path {
             Some(path) => toml::from_str(
@@ -1033,6 +1177,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.installation_mode.require_supported()?;
         let housekeeping_budget = self.housekeeping_job_timeout_seconds();
         if !(self.database_url.starts_with("postgres://")
             || self.database_url.starts_with("postgresql://"))

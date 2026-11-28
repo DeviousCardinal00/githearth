@@ -3,6 +3,11 @@
 Before upgrading: read the release notes for the supported upgrade window.  
 Upgrades are forward-only; an older binary refuses a newer schema.
 
+Existing Git-backed installations are Hybrid. The server reads a configuration
+without `installation_mode` as Hybrid. If you rerun setup, it checks the storage
+root and records the mode there while preserving your configuration and Git
+repositories. Backups created before installation modes restore as Hybrid.
+
 ## Steps
 
 1. **Fence writes for the backup**
@@ -62,4 +67,3 @@ this binary`). Roll back by restoring the pre-upgrade backup
 ## Not covered
 
 - No expand/contract online upgrade (a maintenance window is required).
-- No journal or storage format versioning beyond what already exists.

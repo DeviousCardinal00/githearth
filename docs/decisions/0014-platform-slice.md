@@ -731,12 +731,12 @@ implicit:
 
 ### Open item 7: export contract versioning and tolerances
 
-**One version domain per container.** The export format is version **1**;
-the backup archive is its own domain at version **3** (1 and 2 are still
-read), so neither number moves when the other container changes. They do not
-share a number because they do not share a reader. `manifest.json` and both
-JSON Lines headers carry the export version, and the reader accepts 1 only. A
-future bump is required whenever a version-1 reader would accept the new bytes
+**One version domain per container.** The export and backup formats are
+versioned independently. `manifest.json` and both JSON Lines headers carry the
+export version. Export version **2** and backup version **4** add the installation
+mode to their respective manifests. Export version 1 and backup versions 1–3
+remain readable and default to Hybrid when no mode is recorded. A future bump
+is required whenever an older reader would accept the new bytes
 and then skip or misread a part. Strict record parsing (`deny_unknown_fields`)
 makes an unknown field a refusal rather than a silent partial read, but it is
 not a substitute for the version: the bump is what tells a reader that the

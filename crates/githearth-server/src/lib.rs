@@ -227,6 +227,7 @@ impl AppState {
 
     async fn build(pool: PgPool, config: Config, write_token: bool) -> anyhow::Result<Self> {
         config.validate()?;
+        config.check_storage_mode()?;
         // Pin the operator's legacy deprecation date onto every legacy token.
         // The stored instant is the first instant of the UTC day after that
         // date, so the date the operator reads (config, `doctor`, the docs) is

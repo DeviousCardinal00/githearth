@@ -451,6 +451,138 @@ fn setup_without_a_database_url_fails_before_writing_anything() {
 }
 
 #[test]
+fn setup_refuses_incompatible_roots_before_writing() {
+    const URL: &str = "postgres://githearth@127.0.0.1:1/unused";
+    for (filename, contents, expected) in [
+        (
+            "changesets",
+            "preserve me\n",
+            "incompatible with installation mode",
+        ),
+        (
+            ".githearth-installation-mode",
+            "scion_only\n",
+            "records installation mode scion_only",
+        ),
+        (
+            ".githearth-installation-mode",
+            "unknown\n",
+            "unrecognized installation mode marker",
+        ),
+    ] {
+        let installation = Installation::new();
+        fs::create_dir_all(installation.storage()).unwrap();
+        fs::set_permissions(installation.storage(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(installation.storage().join(filename), contents).unwrap();
+        let original = snapshot(&installation.path);
+
+        let output = run(setup(&installation, URL));
+        assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+        assert!(stderr(&output).contains(expected), "{}", both(&output));
+        assert_eq!(snapshot(&installation.path), original);
+    }
+}
+
+#[test]
+fn setup_rerun_checks_the_recorded_storage_and_mode_before_writing() {
+    const URL: &str = "postgres://githearth@127.0.0.1:1/unused";
+    let installation = Installation::new();
+    fs::create_dir_all(installation.config().parent().unwrap()).unwrap();
+    let recorded = installation.join("recorded-storage");
+    fs::create_dir(&recorded).unwrap();
+    fs::set_permissions(&recorded, fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = recorded.join(".githearth-installation-mode");
+    std::os::unix::fs::symlink(recorded.join("absent"), &marker).unwrap();
+    let config = installation.config();
+    let legacy = format!(
+        "database_url = {URL:?}\nstorage_root = {:?}\n",
+        recorded.to_str().unwrap()
+    );
+    fs::write(&config, &legacy).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let original = snapshot(&installation.path);
+
+    let output = run(setup(&installation, URL));
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        stderr(&output).contains("cannot open the installation mode marker"),
+        "{}",
+        both(&output)
+    );
+    assert_eq!(snapshot(&installation.path), original);
+    assert!(!installation.storage().exists());
+
+    fs::remove_file(&marker).unwrap();
+    fs::write(&marker, "hybrid\n").unwrap();
+    fs::write(
+        &config,
+        format!("{legacy}installation_mode = \"scion_only\"\n"),
+    )
+    .unwrap();
+    let original = snapshot(&installation.path);
+    let output = run(setup(&installation, URL));
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        stderr(&output).contains("installation_mode = \"scion_only\" is unavailable"),
+        "{}",
+        both(&output)
+    );
+    assert_eq!(snapshot(&installation.path), original);
+}
+
+#[test]
+fn setup_refuses_storage_with_both_git_and_changesets() {
+    const URL: &str = "postgres://githearth@127.0.0.1:1/unused";
+    let installation = Installation::new();
+    let storage = githearth_git::layout::Storage::open(installation.storage()).unwrap();
+    fs::set_permissions(installation.storage(), fs::Permissions::from_mode(0o700)).unwrap();
+    storage
+        .create(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            githearth_git::layout::ObjectFormat::Sha1,
+        )
+        .unwrap();
+    fs::create_dir(installation.storage().join("changesets")).unwrap();
+    for marked in [false, true] {
+        if marked {
+            fs::write(
+                installation.storage().join(".githearth-installation-mode"),
+                "hybrid\n",
+            )
+            .unwrap();
+        }
+        let original = snapshot(&installation.path);
+        let output = run(setup(&installation, URL));
+        assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+        assert!(stderr(&output).contains("incompatible with installation mode"));
+        assert_eq!(snapshot(&installation.path), original);
+    }
+}
+
+#[test]
+fn ssh_keygen_works_with_a_key_outside_incompatible_storage() {
+    let installation = Installation::new();
+    fs::create_dir_all(installation.storage()).unwrap();
+    let marker = installation.storage().join(".githearth-installation-mode");
+    fs::write(&marker, "scion_only\n").unwrap();
+    let key = installation.join("standalone-ssh-key");
+    let mut command = server();
+    command
+        .env(
+            "GITHEARTH_DATABASE_URL",
+            "postgres://githearth@127.0.0.1:1/unused",
+        )
+        .env("GITHEARTH_STORAGE_ROOT", installation.storage())
+        .env("GITHEARTH_SSH_HOST_KEY_PATH", &key)
+        .arg("ssh-keygen");
+    let output = run(command);
+    assert!(output.status.success(), "{}", both(&output));
+    assert_eq!(mode(&key), 0o600);
+    assert_eq!(fs::read_to_string(marker).unwrap(), "scion_only\n");
+}
+
+#[test]
 fn setup_rejects_invalid_arguments_without_touching_the_disk() {
     let installation = Installation::new();
     let _one = exclusive();
@@ -653,6 +785,15 @@ fn clean_host_reaches_a_doctor_clean_running_installation() {
     let config_path = installation.config();
     assert_eq!(mode(&config_path), 0o600);
     let text = fs::read_to_string(&config_path).unwrap();
+    assert!(text.contains("installation_mode = \"hybrid\""));
+    assert_eq!(
+        fs::read_to_string(installation.storage().join(".githearth-installation-mode")).unwrap(),
+        "hybrid\n"
+    );
+    assert_eq!(
+        mode(&installation.storage().join(".githearth-installation-mode")),
+        0o644
+    );
     assert!(text.contains("ssh_enabled = true"), "{text}");
     assert!(
         text.contains(&format!(
@@ -1352,8 +1493,8 @@ fn an_operators_edit_is_kept_and_the_rerun_uses_it() {
     let first = setup_with_password(&installation, &database.url);
     assert!(first.status.success(), "{}", both(&first));
 
-    // The operator moves storage and turns off secure cookies over loopback
-    // HTTP: the next `setup` must use those values, not overwrite them.
+    // Use a legacy config with an edited storage path and cookie setting.
+    // A setup rerun uses those values and records the default mode in storage.
     let moved = installation.join("moved-repositories");
     let edited = fs::read_to_string(installation.config())
         .unwrap()
@@ -1364,7 +1505,8 @@ fn an_operators_edit_is_kept_and_the_rerun_uses_it() {
             ),
             &format!("storage_root = {:?}", moved.to_str().unwrap()),
         )
-        .replace("secure_cookies = true", "secure_cookies = false");
+        .replace("secure_cookies = true", "secure_cookies = false")
+        .replace("installation_mode = \"hybrid\"\n", "");
     fs::write(installation.config(), &edited).unwrap();
     fs::set_permissions(installation.config(), fs::Permissions::from_mode(0o600)).unwrap();
 
@@ -1377,9 +1519,14 @@ fn an_operators_edit_is_kept_and_the_rerun_uses_it() {
     );
     let out = stdout(&second);
     assert!(out.contains("unchanged"), "{out}");
+    assert!(out.contains("installation mode hybrid"), "{out}");
     assert_eq!(fs::read_to_string(installation.config()).unwrap(), edited);
     assert!(moved.is_dir(), "the edited storage root is created");
     assert_eq!(mode(&moved), 0o700);
+    assert_eq!(
+        fs::read_to_string(moved.join(".githearth-installation-mode")).unwrap(),
+        "hybrid\n"
+    );
 }
 
 #[test]

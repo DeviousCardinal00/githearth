@@ -6,8 +6,13 @@
 //! missing. The database URL and the administrator password are read from the
 //! environment or standard input, never from command arguments, and neither is
 //! ever written to output.
-use crate::{MIGRATOR, bootstrap_admin, config::Config, connect, doctor, ssh};
+use crate::{
+    MIGRATOR, bootstrap_admin,
+    config::{Config, InstallationMode},
+    connect, doctor, ssh,
+};
 use anyhow::{Context, Result, bail};
+use githearth_git::layout::Storage;
 use std::{
     io::{self, IsTerminal, Read},
     net::SocketAddr,
@@ -207,12 +212,16 @@ pub async fn run(options: &Options, password: &mut dyn PasswordSource) -> Result
     };
     let (config, configuration, pool) = match read_existing(&options.config)? {
         Some(existing) => {
-            let outcome =
-                recorded_settings(&options.config, &existing.config, existing.mode, options);
-            (existing.config, outcome, None)
+            let outcome = report.step_result(
+                "configuration",
+                recorded_settings(&options.config, &existing.config, existing.mode, options),
+            )?;
+            report.step_result("storage directory", check_storage(&existing.config))?;
+            (existing.config, Ok(outcome), None)
         }
         None => {
             let config = options.configuration()?;
+            report.step_result("storage directory", check_storage(&config))?;
             // Do not publish installation files until PostgreSQL accepts the
             // supplied URL. Use the same pool for the schema step.
             let pool = report.step_result("database connection", connect(&config).await)?;
@@ -225,10 +234,7 @@ pub async fn run(options: &Options, password: &mut dyn PasswordSource) -> Result
         "installation key",
         installation_key(&config.installation_key_file),
     )?;
-    report.step(
-        "storage directory",
-        prepare_directories(&config.storage_root),
-    )?;
+    report.step("storage directory", prepare_directories(&config))?;
     if config.ssh_enabled {
         report.step(
             "SSH host key directory",
@@ -394,8 +400,9 @@ fn recorded_settings(
         );
     }
     Ok(Outcome::AlreadyPresent(format!(
-        "{} (mode {mode:04o}, existing settings used{})",
+        "{} (mode {mode:04o}, installation mode {}, existing settings used{})",
         path.display(),
+        recorded.installation_mode.as_str(),
         ignored_flags_note(path, options)
     )))
 }
@@ -451,6 +458,10 @@ fn write_config(path: &Path, config: &Config) -> Result<Outcome> {
             )
         })?;
         let mismatch = [
+            (
+                "installation_mode",
+                existing.installation_mode != config.installation_mode,
+            ),
             ("database_url", existing.database_url != config.database_url),
             ("storage_root", existing.storage_root != config.storage_root),
             ("bind", existing.bind != config.bind),
@@ -544,7 +555,11 @@ fn render(config: &Config) -> String {
     out.push_str("database_url = ");
     out.push_str(&toml_string(&config.database_url));
     out.push('\n');
-    let rows: [(&str, String); 9] = [
+    let rows: [(&str, String); 10] = [
+        (
+            "installation_mode",
+            toml_string(config.installation_mode.as_str()),
+        ),
         ("bind", toml_string(&config.bind.to_string())),
         (
             "storage_root",
@@ -697,8 +712,20 @@ fn create_private_dir_for(path: &Path, uid: u32) -> Result<DirOutcome> {
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("cannot set the mode of {}", directory.display()))?;
     }
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("cannot inspect {}", path.display()))?;
+    let mode = private_directory_mode(path, uid)?
+        .with_context(|| format!("directory {} disappeared during creation", path.display()))?;
+    Ok(DirOutcome { created, mode })
+}
+
+fn private_directory_mode(path: &Path, uid: u32) -> Result<Option<u32>> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+        }
+    };
     if metadata.file_type().is_symlink() {
         bail!(
             "{} is a symbolic link; use a real directory so its permissions can be checked",
@@ -718,7 +745,7 @@ fn create_private_dir_for(path: &Path, uid: u32) -> Result<DirOutcome> {
             path.display()
         );
     }
-    Ok(DirOutcome { created, mode })
+    Ok(Some(mode))
 }
 
 /// The directory that must hold the host key: the key's own directory, or the
@@ -745,9 +772,120 @@ fn host_key_directory(path: &Path) -> Result<Outcome> {
     })
 }
 
-fn prepare_directories(path: &Path) -> Result<Outcome> {
+/// Before publishing any setup state, recognize a missing or empty root, a
+/// marked root, or the legacy Git layout. Never adopt an unrecognized tree.
+fn check_storage(config: &Config) -> Result<()> {
+    let root = &config.storage_root;
+    if private_directory_mode(root, current_uid())?.is_none() {
+        return Ok(());
+    }
+    // A changeset carrier makes this root ambiguous even if its Git layout
+    // or installation marker otherwise looks compatible.
+    let changesets = root.join("changesets");
+    match std::fs::symlink_metadata(&changesets) {
+        Ok(_) => bail!(
+            "storage {} is incompatible with installation mode {}: found {}",
+            root.display(),
+            config.installation_mode.as_str(),
+            changesets.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", changesets.display()));
+        }
+    }
+    if config.installation_mode.check_storage(root)? {
+        return Ok(());
+    }
+
+    let repositories = root.join("repositories");
+    let has_git_layout =
+        std::fs::symlink_metadata(&repositories).is_ok_and(|metadata| metadata.is_dir());
+    if has_git_layout {
+        let storage = Storage::open_existing(root)?;
+        let scan = storage.scan()?;
+        if let Some(path) = scan.malformed.first() {
+            bail!(
+                "storage {} has an incompatible Git repository path {path}",
+                root.display()
+            );
+        }
+        let mut seen = std::collections::HashSet::new();
+        for id in scan.repositories {
+            let path = storage.repository_path(id);
+            if !seen.insert(id)
+                || !std::fs::symlink_metadata(path.join("HEAD"))
+                    .is_ok_and(|metadata| metadata.is_file())
+                || !std::fs::symlink_metadata(path.join("objects"))
+                    .is_ok_and(|metadata| metadata.is_dir())
+            {
+                bail!(
+                    "storage {} has an incompatible Git repository at {}",
+                    root.display(),
+                    path.display()
+                );
+            }
+        }
+    }
+    let absolute_root = absolute_path(root)?;
+    let host_key = (!config.ssh_host_key_path.as_os_str().is_empty())
+        .then(|| absolute_path(&config.ssh_host_key_path))
+        .transpose()?;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let entry_name = entry.file_name();
+        let name = entry_name.to_string_lossy();
+        let absolute_entry = absolute_root.join(&entry_name);
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let compatible = match name.as_ref() {
+            "repositories" | "lost+found" => kind.is_dir(),
+            InstallationMode::STORAGE_MARKER => config.installation_mode.check_storage(root)?,
+            _ if name
+                .strip_prefix(InstallationMode::MARKER_TEMP_PREFIX)
+                .is_some_and(|id| id.len() == 32 && Uuid::try_parse(id).is_ok()) =>
+            {
+                kind.is_file()
+            }
+            _ if host_key.as_ref() == Some(&absolute_entry) => kind.is_file(),
+            _ if host_key
+                .as_ref()
+                .is_some_and(|key| key.starts_with(&absolute_entry)) =>
+            {
+                kind.is_dir()
+            }
+            "tmp" | "trash" | "orphans" | "locks" | "objects" | "hooks" | "run" => {
+                kind.is_dir() && has_git_layout
+            }
+            _ => has_git_layout,
+        };
+        if compatible {
+            continue;
+        } else if config.installation_mode.check_storage(root)? {
+            // A concurrent installer recorded the mode after the first read.
+            return Ok(());
+        } else {
+            bail!(
+                "storage {} is incompatible with installation mode {}: unrecognized entry {}",
+                root.display(),
+                config.installation_mode.as_str(),
+                entry.path().display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn prepare_directories(config: &Config) -> Result<Outcome> {
+    let path = &config.storage_root;
+    check_storage(config)?;
     let label = path.display();
     let DirOutcome { created, mode } = create_private_dir(path)?;
+    config.installation_mode.record_in_storage(path)?;
     match created {
         Some(_) => Ok(Outcome::Created(format!("{label} (mode {mode:04o})"))),
         None => Ok(Outcome::AlreadyPresent(format!(
@@ -943,6 +1081,22 @@ mod tests {
         let directory = tempfile::TempDir::new().unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         directory
+    }
+
+    #[test]
+    fn legacy_storage_can_contain_the_directory_of_its_ssh_host_key() {
+        let root = temp();
+        let host_key = root.path().join("ssh/custody/host_key");
+        std::fs::create_dir_all(host_key.parent().unwrap()).unwrap();
+        std::fs::write(&host_key, "fixture").unwrap();
+        let config = Config {
+            ssh_host_key_path: host_key,
+            storage_root: root.path().to_path_buf(),
+            ..Config::default()
+        };
+
+        check_storage(&config).unwrap();
+        assert!(!config.installation_mode.check_storage(root.path()).unwrap());
     }
 
     fn config_for(root: &Path, database_url: &str) -> Config {
@@ -1217,7 +1371,11 @@ mod tests {
         assert_eq!(outcome.mode, 0o755, "the reported mode is the one read");
         assert!(outcome.created.is_none());
 
-        let Outcome::AlreadyPresent(detail) = prepare_directories(&shared).unwrap() else {
+        let config = Config {
+            storage_root: shared.clone(),
+            ..Config::default()
+        };
+        let Outcome::AlreadyPresent(detail) = prepare_directories(&config).unwrap() else {
             panic!("an existing directory is unchanged");
         };
         assert!(detail.contains("mode 0755"), "{detail}");

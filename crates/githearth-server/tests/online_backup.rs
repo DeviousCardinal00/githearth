@@ -832,6 +832,12 @@ fn online_backup_with_a_writer_running_restores_consistently() {
 
     let key = key_file(&installation.path, "online.key", "online-passphrase");
     let archive = installation.path.join("online.ghbackup");
+    let operator_file = ".githearth-mode-operator-note";
+    fs::write(
+        installation.storage().join(operator_file),
+        b"operator data\n",
+    )
+    .unwrap();
     let output = installation.backup(&archive, &key);
     let push = push_thread.join().unwrap();
     assert!(
@@ -879,6 +885,10 @@ fn online_backup_with_a_writer_running_restores_consistently() {
         Some(&installation.installation_key()),
     ));
     assert!(output.status.success(), "restore: {}", both(&output));
+    assert_eq!(
+        fs::read(restored_storage.join(operator_file)).unwrap(),
+        b"operator data\n"
+    );
     let bare = repo_path(&restored_storage, repo_id);
     assert!(cat_file(&bare, &baseline), "the baseline commit is missing");
     assert!(

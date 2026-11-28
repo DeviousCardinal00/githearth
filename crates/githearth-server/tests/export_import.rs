@@ -735,7 +735,7 @@ fn lines_without_header(path: &Path) -> Vec<String> {
     let text = fs::read_to_string(path).unwrap();
     let mut lines = text.lines();
     let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-    assert_eq!(header["format_version"], 1);
+    assert_eq!(header["format_version"], 2);
     lines
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
@@ -1394,7 +1394,13 @@ fn export_import_round_trip_agrees_on_counts_checksums_and_content() {
     let first_manifest = manifest(&first);
     let second_manifest = manifest(&second);
     assert_eq!(first_manifest["format"], "githearth-export");
-    assert_eq!(first_manifest["format_version"], 1);
+    assert_eq!(first_manifest["format_version"], 2);
+    assert_eq!(first_manifest["installation_mode"], "hybrid");
+    assert_eq!(second_manifest["installation_mode"], "hybrid");
+    assert_eq!(
+        fs::read_to_string(imported_storage.join(".githearth-installation-mode")).unwrap(),
+        "hybrid\n"
+    );
     assert_eq!(
         first_manifest["counts"], second_manifest["counts"],
         "metadata counts must match"
@@ -1894,7 +1900,7 @@ fn unknown_versions_and_non_empty_destinations_are_refused() {
     // Unknown version: bump the manifest only. The reader must refuse it
     // before the metadata header could disagree.
     let mut changed = manifest(&archive);
-    changed["format_version"] = Value::from(2);
+    changed["format_version"] = Value::from(3);
     fs::write(
         archive.join("manifest.json"),
         serde_json::to_vec_pretty(&changed).unwrap(),
@@ -1905,24 +1911,49 @@ fn unknown_versions_and_non_empty_destinations_are_refused() {
     let output = import_export(&archive, &destination.database.url, &storage);
     assert!(!output.status.success(), "{}", both(&output));
     assert!(
-        both(&output).contains("unsupported export format version 2"),
+        both(&output).contains("unsupported export format version 3"),
         "{}",
         both(&output)
     );
     assert!(!destination.database.exists());
     assert!(!storage.exists());
 
-    // Restore version 1 and import for real; then the same destination must be
-    // refused on a re-run.
-    changed["format_version"] = Value::from(1);
+    changed["format_version"] = Value::from(2);
+    changed["installation_mode"] = Value::from("scion_only");
     fs::write(
         archive.join("manifest.json"),
         serde_json::to_vec_pretty(&changed).unwrap(),
     )
     .unwrap();
     let output = import_export(&archive, &destination.database.url, &storage);
+    assert!(!output.status.success(), "{}", both(&output));
+    assert!(both(&output).contains("installation_mode = \"scion_only\" is unavailable"));
+    assert!(!destination.database.exists());
+    assert!(!storage.exists());
+
+    // A version 1 export has no mode and uses version 1 in both part headers.
+    // It imports into a Hybrid root. A second import is refused.
+    changed["format_version"] = Value::from(1);
+    changed.as_object_mut().unwrap().remove("installation_mode");
+    for (part, name) in [("metadata", "metadata.jsonl"), ("objects", "objects.jsonl")] {
+        let path = archive.join(name);
+        let original = fs::read_to_string(&path).unwrap();
+        let (header, records) = original.split_once('\n').unwrap();
+        let mut header: Value = serde_json::from_str(header).unwrap();
+        header["format_version"] = Value::from(1);
+        let legacy = format!("{header}\n{records}");
+        fs::write(&path, &legacy).unwrap();
+        changed[part]["bytes"] = Value::from(legacy.len());
+        changed[part]["sha256"] = Value::from(sha256_hex(legacy.as_bytes()));
+    }
+    write_manifest(&archive, &changed);
+    let output = import_export(&archive, &destination.database.url, &storage);
     assert!(output.status.success(), "first import: {}", both(&output));
     destination.database.created = true;
+    assert_eq!(
+        fs::read_to_string(storage.join(".githearth-installation-mode")).unwrap(),
+        "hybrid\n"
+    );
     let output = import_export(&archive, &destination.database.url, &storage);
     assert!(!output.status.success(), "a re-run must be refused");
     assert!(

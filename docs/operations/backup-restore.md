@@ -6,6 +6,12 @@ only proven by restoring it. The M4 manual dump/tar procedure did not stop
 writes and is replaced by these commands (see the correction in
 [m4-qualification.md](../verification/m4-qualification.md)).
 
+Backup format 4 records the installation mode in the manifest and the
+configuration inside the encrypted archive. Restore reads older Git-backed
+archives as Hybrid and records the mode in the restored configuration and
+storage. For rollback to an earlier server binary, use the backup created
+before upgrading.
+
 ## Which path `backup` takes
 
 `backup` probes the storage filesystem for copy-on-write cloning before it

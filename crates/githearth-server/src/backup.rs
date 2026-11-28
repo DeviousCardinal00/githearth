@@ -14,7 +14,7 @@
 //! the configuration and the host key. A refusal or failure removes whatever
 //! staging it created and leaves the destination untouched.
 
-use crate::config::Config;
+use crate::config::{Config, InstallationMode};
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit},
@@ -43,9 +43,9 @@ use uuid::Uuid;
 
 const MAGIC: &str = "GITHEARTH-BACKUP1";
 /// Version 2 added the required object manifest; version 3 added the
-/// installation-key record (`key_id`, algorithm and wrap method, never the key).
-/// Older archives are still read; this binary only writes 3.
-const FORMAT_VERSION: u32 = 3;
+/// installation-key record. Version 4 records the installation mode.
+/// Older archives are still read as Hybrid.
+const FORMAT_VERSION: u32 = 4;
 const MIN_FORMAT_VERSION: u32 = 1;
 const CHUNK_BYTES: usize = 1 << 20;
 const CIPHER: &str = "AES-256-GCM";
@@ -140,6 +140,8 @@ pub struct EncryptionRecord {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
     pub format_version: u32,
+    #[serde(default)]
+    pub installation_mode: Option<InstallationMode>,
     pub created_unix_seconds: u64,
     pub fence: FenceRecord,
     /// How the storage tree was captured. Absent in archives written before
@@ -1476,6 +1478,9 @@ pub fn read_manifest(directory: &Path) -> Result<Manifest> {
     if manifest.format_version < 2 && !manifest.objects.is_empty() {
         return Err(ArchiveError::Corrupt("a pre-2 manifest cannot carry objects".into()).into());
     }
+    if manifest.format_version >= 4 && manifest.installation_mode.is_none() {
+        bail!("the backup manifest is missing its installation mode");
+    }
     Ok(manifest)
 }
 
@@ -1529,6 +1534,7 @@ pub async fn run_backup(
     output: &Path,
 ) -> Result<BackupReport> {
     config.validate()?;
+    config.check_storage_mode()?;
     if passphrase.is_empty() {
         return Err(ArchiveError::MissingKey.into());
     }
@@ -1899,6 +1905,7 @@ async fn build_backup(
     let owner_data_keys = crate::data_keys::records(&config.data_key_directory())?;
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
+        installation_mode: Some(config.installation_mode),
         created_unix_seconds: now_unix_seconds(),
         fence: FenceRecord {
             kind: fence.kind().into(),
@@ -2012,6 +2019,9 @@ fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> 
     let root = verify.join("root");
     extract_tar(&payload, &root)?;
     let manifest = read_manifest(&root)?;
+    if manifest.format_version != header.format_version {
+        bail!("the archive header and manifest disagree on the backup format version");
+    }
     if manifest.encryption.key_id != header.key_id {
         return Err(ArchiveError::Corrupt(
             "manifest key id does not match the archive header".into(),
@@ -2021,6 +2031,7 @@ fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> 
     verify_parts(&root, &manifest)?;
     let storage_dir = verify.join("storage");
     extract_tar(&root.join("storage.tar"), &storage_dir)?;
+    archived_configuration(&root, &storage_dir, &manifest)?;
     let storage = Storage::open_existing(&storage_dir)?;
     verify_objects(&storage_dir, &manifest.objects)?;
     verify_snapshot_refs(&storage_dir, &manifest.repositories)?;
@@ -2034,6 +2045,20 @@ fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> 
         );
     }
     Ok(())
+}
+
+fn archived_configuration(root: &Path, storage: &Path, manifest: &Manifest) -> Result<Config> {
+    let archived: Config = toml::from_str(
+        &fs::read_to_string(root.join("config.toml"))
+            .context("the archive has no readable config.toml")?,
+    )
+    .map_err(|_| anyhow::anyhow!("the archived configuration is not valid TOML"))?;
+    if archived.installation_mode != manifest.installation_mode.unwrap_or_default() {
+        bail!("the archive manifest and configuration disagree on the installation mode");
+    }
+    archived.installation_mode.require_supported()?;
+    archived.installation_mode.check_storage(storage)?;
+    Ok(archived)
 }
 
 async fn repository_positions(
@@ -2266,6 +2291,9 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
     let root = staging.path.join("payload");
     let manifest = read_manifest(&root)?;
     verify_parts(&root, &manifest)?;
+    if manifest.format_version != header.format_version {
+        bail!("the archive header and manifest disagree on the backup format version");
+    }
     if manifest.encryption.key_id != header.key_id {
         return Err(ArchiveError::Corrupt(
             "manifest key id does not match the archive header".into(),
@@ -2276,13 +2304,8 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
     // The staged storage tree is verified before any destination is touched.
     extract_tar(&root.join("storage.tar"), &staging.path.join("storage"))?;
     let staged_storage = staging.path.join("storage");
+    let archived = archived_configuration(&root, &staged_storage, &manifest)?;
     let storage = Storage::open_existing(&staged_storage)?;
-
-    let archived: Config = toml::from_str(
-        &fs::read_to_string(root.join("config.toml"))
-            .context("the archive has no readable config.toml")?,
-    )
-    .map_err(|_| anyhow::anyhow!("the archived configuration is not valid TOML"))?;
     let installation_keys = restored_installation_keys(&archived)?;
     let data_key_directory = restored_data_key_directory(&archived);
     let pre_key_archive = manifest.format_version >= 3 && manifest.data_keys.is_empty();
@@ -2405,6 +2428,9 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
         verify_objects(&staged_storage, &manifest.objects)?;
         verify_snapshot_refs(&staged_storage, &manifest.repositories)?;
 
+        archived
+            .installation_mode
+            .record_in_storage(&staged_storage)?;
         publish_storage(&staged_storage, &destination_storage)?;
         storage_published = true;
 
@@ -2413,6 +2439,7 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
             &options.database_url,
             &destination_storage,
             &destination_host_key,
+            archived.installation_mode,
             std::env::var("GITHEARTH_INSTALLATION_KEY_FILE")
                 .ok()
                 .filter(|value| !value.is_empty())
@@ -2551,6 +2578,7 @@ fn rewrite_configuration(
     database_url: &str,
     storage_root: &Path,
     ssh_host_key_path: &Path,
+    installation_mode: InstallationMode,
     installation_key_file: Option<&Path>,
     data_key_directory: Option<&Path>,
 ) -> Result<String> {
@@ -2563,6 +2591,10 @@ fn rewrite_configuration(
     table.insert(
         "database_url".into(),
         toml::Value::String(database_url.to_owned()),
+    );
+    table.insert(
+        "installation_mode".into(),
+        toml::Value::String(installation_mode.as_str().into()),
     );
     table.insert(
         "storage_root".into(),
@@ -2813,6 +2845,7 @@ mod tests {
         let material = key_material(b"storage-check").unwrap();
         let manifest = Manifest {
             format_version: FORMAT_VERSION,
+            installation_mode: Some(InstallationMode::Hybrid),
             created_unix_seconds: 0,
             fence: FenceRecord {
                 kind: "not-running".into(),
