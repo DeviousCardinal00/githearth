@@ -1,6 +1,6 @@
 # Full forge implementation roadmap
 
-Updated November 27, 2026. This plan covers one self-hostable forge, from personal hosting to a qualified single-region deployment with a 100,000-account workload profile. It describes intended work, not delivered capability or a calendar promise.
+Updated November 28, 2026. This plan covers one self-hostable forge, from personal hosting to a qualified single-region deployment with a 100,000-account workload profile. It describes intended work, not delivered capability or a calendar promise.
 
 ## Product endpoint and architecture
 
@@ -29,9 +29,9 @@ Architectural rules:
 | M2 | Usable Git and issues workflow | M1 | Verified experimental; accepted 2026-10-29 ([report](../verification/m2-workflow.md)) |
 | M3 | Reviews and safe merge coordination | M2 | Verified experimental; signed off 2026-11-13 ([sign-off](../verification/m3-signoff.md)), with the candidate-binding correction of 2026-11-15 |
 | M4 | Recoverable single-node alpha | M2, M3 | Exit criteria verified; signed off 2026-11-14 ([sign-off](../verification/m4-signoff.md)). Build-list remainder moved to M4.1 |
-| M4.1 | Usable team alpha: accounts, membership, housekeeping and operator tooling | M4 | Signed on 2026-11-16 with a retention qualification. The later case audit also found a U09 setup discrepancy. [Sign-off](../verification/m4-1-signoff.md), [follow-up](../verification/m4-2-followup.md) |
-| M4.2 | Platform slice: object storage, scoped short-lived tokens, secrets at rest, per-organization limits, single-node online backup | M4.1 | The four M4.2 conditions were closed on 2026-11-27 for the recorded backup point and tested workloads. [Original sign-off](../verification/m4-2-signoff.md), [follow-up measurements](../verification/m4-2-followup.md) |
-| M4.3 | Phases 8–10. Hybrid setup, scoped reads, protected edits and candidate verification | M4.2. Phase 8 gates apply before merge | Planned |
+| M4.1 | Usable team alpha: accounts, membership, housekeeping and operator tooling | M4 | Released in the experimental Git baseline. The November 28 follow-up verified the U09 setup correction and both U19 retention observations. [Original sign-off](../verification/m4-1-signoff.md) · [Follow-up](../verification/m4-2-followup.md) |
+| M4.2 | Platform slice: object storage, scoped short-lived tokens, secrets at rest, per-organization limits, single-node online backup | M4.1 | Released 2026-11-28 for the recorded backup point and tested workloads. [Release sign-off](https://github.com/DeviousCardinal00/githearth/pull/1#issuecomment-7236738336) · [Follow-up measurements](../verification/m4-2-followup.md) |
+| M4.3 | Phases 8–10. Hybrid setup, scoped reads, protected edits and candidate verification | M4.2. Phase 8 gates apply before merge | Phase 8 coverage, installation settings and staging verified on 2026-11-28. The dependency gate remained open on that run. Phases 9–10 planned. [Checked backlog](08-delivery-backlog.md#delivery-8) |
 | M4.4 | Phases 11–12. Scion only, recovery and whole-installation conversion | M4.3 | Planned |
 | M11a | Identity, recovery, MFA, service accounts and deletion | M4.1, M4.2. Runs alongside phases 8–12 | Implementation present in part. Case audit and qualification required |
 | M6 | Phase 13. Isolated CI on a single node | M11a and M4.3. Scion only CI also requires M4.4 | Planned |
@@ -45,9 +45,13 @@ Architectural rules:
 | M13 | Phase 21. Stable qualification | M4.3, M4.4 and all required M5–M12 outcomes | Planned |
 | M14 | Phase 22. Optional extensions | Separate selection and prerequisites for each module | Deferred |
 
-The November 27 private staging run exercised the Git baseline. Candidate `e34105d` passed the 95% coverage gate. The November 28 release decision records the M4.2 advisory exception. Phase 8 still tracks the published Cedar and SSH replacements, a clean audit and staging on the exact replacement candidate. [Release evidence](../verification/m4-2-followup.md) · [Release decision](../verification/m4-2-followup.md#release-decision)
+On November 28, 2026, the experimental Git baseline shipped at `c47fae32` after 1,718 tests, 95.20% workspace line coverage and private ARM staging. The one-time advisory exception applied to that release. [Release sign-off](https://github.com/DeviousCardinal00/githearth/pull/1#issuecomment-7236738336) · [Qualification results](https://github.com/DeviousCardinal00/githearth/pull/1#issuecomment-7236688145)
 
-The setup selector, Hybrid source edits and Scion only engine are future deliverables. The [delivery backlog](08-delivery-backlog.md#delivery-phases) defines tasks, subtasks and completion evidence for phases 0–22 and the parallel identity work. The [installation design](09-milestone-decisions.md#installation-modes-and-delivery-order) specifies both interfaces and their write authorities.
+The November 28 Phase 8 run verified 8.1.a, 8.2 and 8.3 on candidate `2473eb6c`. The candidate passed all 1,725 tests and private ARM staging, with 95.13% workspace line coverage. The strict advisory check failed on that run, leaving 8.1.b and Phase 8 open in the review record. [Candidate review](https://github.com/DeviousCardinal00/githearth/pull/8#pullrequestreview-6097870432) · [Checked backlog](08-delivery-backlog.md#delivery-8) · [Dependency issue](https://github.com/DeviousCardinal00/githearth/issues/6)
+
+On November 28, the owner allowed `RUSTSEC-2026-0543` as the sole advisory exception for reviewed merges that pass live qualification and the other checks while issue #6 is open. Record the strict audit result. Production deployment requires its own decision. [Merge decision](https://github.com/DeviousCardinal00/githearth/issues/6#issuecomment-7239994780)
+
+The two-mode setup selector, scoped Hybrid reads and edits, and the Scion only engine are future deliverables. The [delivery backlog](08-delivery-backlog.md#delivery-phases) defines tasks, subtasks and completion evidence for phases 0–22 and the parallel identity work. The [installation design](09-milestone-decisions.md#installation-modes-and-delivery-order) specifies both interfaces and their write authorities.
 
 ```mermaid
 flowchart TD

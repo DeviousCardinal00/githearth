@@ -503,17 +503,19 @@ async fn run(args: Args) -> Result<()> {
             let _housekeeping = githearth_server::housekeeping::spawn(state.clone());
             let _outbox = githearth_server::outbox::spawn(state.clone(), jobs_shutdown.clone());
             let jobs = jobs::spawn(state.clone(), registry, jobs_shutdown.clone());
+            let listener = tokio::net::TcpListener::bind(config.bind)
+                .await
+                .context("cannot bind HTTP listener")?;
             let _ssh = if config.ssh_enabled {
                 ssh::load_host_key(&config.ssh_host_key_path)?;
                 let authenticate = githearth_server::ssh_keys::authenticator(state.pool.clone());
-                let (handle, _port_rx) = ssh::spawn(state.clone(), authenticate);
+                let (handle, port_rx) = ssh::spawn(state.clone(), authenticate);
+                // Wait until SSH has bound or failed before clients discover transports.
+                let _ = port_rx.await;
                 Some(handle)
             } else {
                 None
             };
-            let listener = tokio::net::TcpListener::bind(config.bind)
-                .await
-                .context("cannot bind HTTP listener")?;
             tracing::info!(bind = %config.bind, "HTTP server listening; use loopback or a trusted TLS proxy");
             if config.metrics_enabled {
                 tracing::info!(

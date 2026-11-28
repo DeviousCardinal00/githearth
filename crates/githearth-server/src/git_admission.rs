@@ -903,6 +903,7 @@ mod tests {
         let limits = Arc::new(crate::limits::Limits::from_config(&config));
         AppState {
             pool,
+            ssh_listeners: Arc::default(),
             config,
             auth_slots: Arc::new(tokio::sync::Semaphore::new(10)),
             git_scheduler: crate::fairness::GitScheduler::new(git_slots.clone(), 10, 1, 6),

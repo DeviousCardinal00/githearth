@@ -12,7 +12,10 @@ use githearth_git::layout;
 use std::{
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use uuid::Uuid;
@@ -783,6 +786,7 @@ async fn run_server(
         .with_context(|| format!("cannot bind SSH listener on {bind}"))?;
 
     let bound_addr = listener.local_addr()?;
+    let _active = ActiveListener::new(&state.ssh_listeners);
     let _ = port_tx.send(bound_addr);
 
     tracing::info!(bind = %bound_addr, "SSH server listening");
@@ -862,6 +866,21 @@ async fn run_server(
             }
             drop(conn.unauthenticated_permit.lock().unwrap().take());
         });
+    }
+}
+
+struct ActiveListener<'a>(&'a AtomicUsize);
+
+impl<'a> ActiveListener<'a> {
+    fn new(listeners: &'a AtomicUsize) -> Self {
+        listeners.fetch_add(1, Ordering::Relaxed);
+        Self(listeners)
+    }
+}
+
+impl Drop for ActiveListener<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

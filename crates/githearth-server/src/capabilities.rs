@@ -1,0 +1,161 @@
+use axum::{
+    Json,
+    extract::State,
+    http::{StatusCode, header::CACHE_CONTROL},
+    response::IntoResponse,
+};
+use githearth_core::GitObjectFormat;
+use serde::Serialize;
+use std::sync::atomic::Ordering;
+
+use crate::{AppState, config::InstallationMode};
+
+#[derive(Serialize)]
+struct Capabilities {
+    installation_mode: InstallationMode,
+    revision_formats: [RevisionFormat; 1],
+    transports: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+struct RevisionFormat {
+    format: &'static str,
+    algorithms: [&'static str; 2],
+}
+
+pub(crate) async fn discover(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let installation_mode = state.config.installation_mode;
+    if installation_mode != InstallationMode::Hybrid {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let transports: &[_] =
+        if state.config.ssh_enabled && state.ssh_listeners.load(Ordering::Relaxed) > 0 {
+            &["git-smart-http", "git-ssh"]
+        } else {
+            &["git-smart-http"]
+        };
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(Capabilities {
+            installation_mode,
+            revision_formats: [RevisionFormat {
+                format: "git",
+                algorithms: [
+                    GitObjectFormat::Sha1.as_str(),
+                    GitObjectFormat::Sha256.as_str(),
+                ],
+            }],
+            transports,
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, router, ssh};
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, header::CONTENT_TYPE},
+    };
+    use serde_json::{Value, json};
+    use sqlx::postgres::PgPoolOptions;
+    use std::{sync::Arc, time::Duration};
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    async fn test_state(config: Config) -> AppState {
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy(&config.database_url)
+            .unwrap();
+        AppState::new(pool, config).await.unwrap()
+    }
+
+    async fn capabilities(app: Router) -> Value {
+        let response = app
+            .oneshot(
+                Request::get("/api/v1/capabilities")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn legacy_config_exposes_anonymous_hybrid_discovery_without_ssh() {
+        let installation = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(
+            r#"database_url = "postgres://githearth:secret@127.0.0.1:1/unused"
+public_url = "https://operator.example"
+ssh_enabled = false"#,
+        )
+        .unwrap();
+        config.storage_root = installation.path().join("storage");
+        let actual = capabilities(router(test_state(config).await)).await;
+        assert_eq!(
+            actual,
+            json!({
+                "installation_mode": "hybrid",
+                "revision_formats": [{"format": "git", "algorithms": ["sha1", "sha256"]}],
+                "transports": ["git-smart-http"]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_tracks_an_enabled_ssh_listener_that_can_bind() {
+        let installation = tempfile::tempdir().unwrap();
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            database_url: "postgres://127.0.0.1:1/unused".into(),
+            storage_root: installation.path().join("storage"),
+            ssh_enabled: true,
+            ssh_bind: occupied.local_addr().unwrap(),
+            ssh_host_key_path: installation.path().join("ssh_host_key"),
+            ..Config::default()
+        };
+        ssh::generate_host_key(&config.ssh_host_key_path).unwrap();
+        let state = test_state(config).await;
+        let app = router(state.clone());
+        let authenticate: ssh::Authenticate = Arc::new(|_| Box::pin(async { Ok(None) }));
+
+        let (failed, bound) = ssh::spawn(state.clone(), authenticate.clone());
+        assert!(
+            bound.await.is_err(),
+            "an occupied port must refuse the bind"
+        );
+        failed.await.unwrap();
+        assert_eq!(
+            capabilities(app.clone()).await["transports"],
+            json!(["git-smart-http"])
+        );
+
+        drop(occupied);
+        let (running, bound) = ssh::spawn(state, authenticate);
+        let address = bound.await.unwrap();
+        assert_eq!(
+            TcpListener::bind(address).await.unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            capabilities(app.clone()).await["transports"],
+            json!(["git-smart-http", "git-ssh"])
+        );
+        running.abort();
+        assert!(running.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            capabilities(app).await["transports"],
+            json!(["git-smart-http"])
+        );
+    }
+}

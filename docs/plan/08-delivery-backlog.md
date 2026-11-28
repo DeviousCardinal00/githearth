@@ -1,10 +1,12 @@
 # Delivery backlog
 
-Revised November 27, 2026. This is the task and acceptance index for the [forge roadmap](04-forge-roadmap.md#sequence-and-dependencies). Phases 0–7 record the existing Git delivery sequence. Phases 8–22 cover the next increments, with M11a identity running alongside phases 8–12. Read the [verification follow-up](../verification/m4-2-followup.md) for the actual release status. A planned gate describes the evidence required for completion.
+Revised November 28, 2026. This is the task and acceptance index for the [forge roadmap](04-forge-roadmap.md#sequence-and-dependencies). Phases 0–7 record the [released experimental Git baseline](https://github.com/DeviousCardinal00/githearth/pull/1#issuecomment-7236738336). Phases 8–22 track the next increments and their verified work, with M11a identity running alongside phases 8–12. A planned gate describes the evidence required for completion.
 
 ## How to close work
 
 A subtask closes when its named check produces the stated result on an identified revision. A task closes when its subtasks pass together and the task outcome is demonstrated. A phase closes when all its required tasks and acceptance cases pass on an integrated candidate, the required live checks run, and the evidence records the review decision. Record the command or fixture, commit, artifact digest, expected and observed result, limitations and evidence location. A failing or unrun check stays open. Any team size can execute the backlog.
+
+Add ✓ to the existing backlog item in its PR as soon as its named checks pass. Keep the item ID and acceptance text and link the evidence. Label reviewed or verified candidates with their scope and record merge and deployment as they occur.
 
 ## Live qualification before every merge
 
@@ -17,20 +19,22 @@ Run the standard local gates on the integrated candidate. The reviewer also runs
 
 The M4.1 one-day retention drill applies to changes affecting retention and release qualification. Ordinary merge requests run their focused live checks without adding a one-day wait. [Installation modes and phase gates](09-milestone-decisions.md#installation-modes-and-delivery-order)
 
-On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace line coverage from 89.64% to 95.20%. Both U19 witnesses passed on November 28. The owner approved a one-release exception for the `chrono` advisory while the published replacements remain tracked in task 8.1.b. Independent review and private staging on the exact merge candidate still apply. [Candidate measurements](../verification/m4-2-followup.md#candidate-e34105d) · [Live pin retention](../verification/m4-2-followup.md#live-pin-retention) · [Release decision](../verification/m4-2-followup.md#release-decision)
+On November 28, 2026, the experimental Git release `c47fae32` passed 1,718 tests, reached 95.20% workspace line coverage and passed private ARM staging before deployment. The one-time `chrono` advisory exception applied to that release. The same day, Phase 8 candidate `2473eb6c` passed 1,725 tests with 95.13% line coverage and passed private ARM staging. The strict advisory check failed on that run. [Release sign-off](https://github.com/DeviousCardinal00/githearth/pull/1#issuecomment-7236738336) · [Qualification results](https://github.com/DeviousCardinal00/githearth/pull/1#issuecomment-7236688145) · [Phase 8 candidate review](https://github.com/DeviousCardinal00/githearth/pull/8#pullrequestreview-6097870432)
+
+The November 28 merge decision allows `RUSTSEC-2026-0543` as the sole advisory exception while issue #6 is open. Candidates still require exact review and live qualification, a recorded strict audit result and passing remaining checks, including the audit with that advisory omitted. Production deployment requires its own decision. [Scoped merge exception](https://github.com/DeviousCardinal00/githearth/issues/6#issuecomment-7239994780)
 
 ## Delivery phases
 
 | Phase | Deliverable | Milestone | Tasks |
 | --- | --- | --- | ---: |
-| 0 | [Foundation and integration baseline](#delivery-0) | M0, M1 | 2 |
-| 1 | [Repository lifecycle](#delivery-1) | M2 | 2 |
-| 2 | [Hosted Git](#delivery-2) | M2 | 2 |
-| 3 | [Git and issues workflow](#delivery-3) | M2 | 2 |
-| 4 | [Reviews and protected merges](#delivery-4) | M3 | 2 |
-| 5 | [Merge queue and recoverable alpha](#delivery-5) | M3, M4 | 2 |
-| 6 | [Team alpha and operations](#delivery-6) | M4.1 | 3 |
-| 7 | [Platform services](#delivery-7) | M4.2 | 3 |
+| 0 | [Foundation and integration baseline](#delivery-0) ✓ | M0, M1 | 2 |
+| 1 | [Repository lifecycle](#delivery-1) ✓ | M2 | 2 |
+| 2 | [Hosted Git](#delivery-2) ✓ | M2 | 2 |
+| 3 | [Git and issues workflow](#delivery-3) ✓ | M2 | 2 |
+| 4 | [Reviews and protected merges](#delivery-4) ✓ | M3 | 2 |
+| 5 | [Merge queue and recoverable alpha](#delivery-5) ✓ | M3, M4 | 2 |
+| 6 | [Team alpha and operations](#delivery-6) ✓ | M4.1 | 3 |
+| 7 | [Platform services](#delivery-7) ✓ | M4.2 | 3 |
 | 8 | [Installation contract and pre-merge verification](#delivery-8) | M4.3A | 3 |
 | 9 | [Hybrid reads](#delivery-9) | M4.3B | 2 |
 | 10 | [Hybrid writes and review](#delivery-10) | M4.3C | 2 |
@@ -48,6 +52,8 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 | 21 | [Stable release qualification](#delivery-21) | M13 | 2 |
 | 22 | [Optional extensions](#delivery-22) | M14 | 2 |
 
+Phases 0–7 are checked for the experimental Git scope released at `c47fae3`. The M3 correction still leaves automated checks on the exact merge candidate to U39. The M4.1 and M4.2 follow-up records the U09 setup correction, both U19 retention observations and the qualified online recovery point and latency workload. [Release sign-off](https://github.com/DeviousCardinal00/githearth/pull/1#issuecomment-7236738336) · [M3 candidate-binding correction](../verification/m3-signoff.md#the-candidate-binding-gap) · [M4.1 and M4.2 follow-up](../verification/m4-2-followup.md)
+
 <a id="delivery-0"></a>
 ## Phase 0 — Foundation and integration baseline
 
@@ -60,21 +66,21 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 0.1.a | Define the transaction fixture | The same tenant, idempotency and retry assertions run against both candidates. |
-| 0.1.b | Run the local comparison | The results include dataset, concurrency, resource use and restart behavior. |
+| 0.1.a | Define the transaction fixture ✓ | The same tenant, idempotency and retry assertions run against both candidates. |
+| 0.1.b | Run the local comparison ✓ | The results include dataset, concurrency, resource use and restart behavior. |
 
-**Task is finished when** the decision record identifies the provisional engine, its workload and the remaining HA gate.
+✓ **Task is finished when** the decision record identifies the provisional engine, its workload and the remaining HA gate.
 
 <a id="task-0-2"></a>
 ### 0.2 Deliver the server foundation
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 0.2.a | Implement migrations and bootstrap | A second bootstrap fails and the administrator can sign in. |
-| 0.2.b | Connect storage and probes | Bounded reads and readiness pass on a fresh setup and an upgraded fixture. |
-| 0.2.c | Exercise degraded dependencies | Readiness reports a database outage, the process remains bounded and a healthy restart restores service. |
+| 0.2.a | Implement migrations and bootstrap ✓ | A second bootstrap fails and the administrator can sign in. |
+| 0.2.b | Connect storage and probes ✓ | Bounded reads and readiness pass on a fresh setup and an upgraded fixture. |
+| 0.2.c | Exercise degraded dependencies ✓ | Readiness reports a database outage, the process remains bounded and a healthy restart restores service. |
 
-**Task is finished when** a fresh installation serves an authenticated request after database and server restart.
+✓ **Task is finished when** a fresh installation serves an authenticated request after database and server restart.
 
 
 <a id="delivery-1"></a>
@@ -89,21 +95,21 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 1.1.a | Persist IDs and namespace constraints | Duplicate creates return a documented outcome. |
-| 1.1.b | Enforce admission | An unrelated account cannot list or read the new private repository. |
-| 1.1.c | Check concurrent names and grants | Two conflicting creates produce one owner and a stable, recoverable result. |
+| 1.1.a | Persist IDs and namespace constraints ✓ | Duplicate creates return a documented outcome. |
+| 1.1.b | Enforce admission ✓ | An unrelated account cannot list or read the new private repository. |
+| 1.1.c | Check concurrent names and grants ✓ | Two conflicting creates produce one owner and a stable, recoverable result. |
 
-**Task is finished when** a private repository appears only to an authorized user and tenant.
+✓ **Task is finished when** a private repository appears only to an authorized user and tenant.
 
 <a id="task-1-2"></a>
 ### 1.2 Recover lifecycle operations
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 1.2.a | Connect metadata to storage | The sharded repository can be opened after restart. |
-| 1.2.b | Exercise rename and deletion | A stale URL cannot disclose the replacement owner's repository. |
+| 1.2.a | Connect metadata to storage ✓ | The sharded repository can be opened after restart. |
+| 1.2.b | Exercise rename and deletion ✓ | A stale URL cannot disclose the replacement owner's repository. |
 
-**Task is finished when** retrying an interrupted lifecycle operation converges to one recorded outcome.
+✓ **Task is finished when** retrying an interrupted lifecycle operation converges to one recorded outcome.
 
 
 <a id="delivery-2"></a>
@@ -118,21 +124,21 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 2.1.a | Bound transport workers and bytes | Over-limit requests return the documented response. |
-| 2.1.b | Connect repository policy | The same push credential succeeds on its allowed target and is denied outside it. |
+| 2.1.a | Bound transport workers and bytes ✓ | Over-limit requests return the documented response. |
+| 2.1.b | Connect repository policy ✓ | The same push credential succeeds on its allowed target and is denied outside it. |
 
-**Task is finished when** a real client receives a valid pack and can push an authorized ref.
+✓ **Task is finished when** a real client receives a valid pack and can push an authorized ref.
 
 <a id="task-2-2"></a>
 ### 2.2 Make acknowledgements durable
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 2.2.a | Journal expected-ref changes | An incorrect old tip leaves the target unchanged. |
-| 2.2.b | Replay interrupted work | The metadata, audit and outbox each record the operation once. |
-| 2.2.c | Cover object formats | The advertised SHA-1 and SHA-256 repository fixtures clone and retain their respective IDs. |
+| 2.2.a | Journal expected-ref changes ✓ | An incorrect old tip leaves the target unchanged. |
+| 2.2.b | Replay interrupted work ✓ | The metadata, audit and outbox each record the operation once. |
+| 2.2.c | Cover object formats ✓ | The advertised SHA-1 and SHA-256 repository fixtures clone and retain their respective IDs. |
 
-**Task is finished when** an acknowledged tip survives recovery and an uncertain operation can be resolved.
+✓ **Task is finished when** an acknowledged tip survives recovery and an uncertain operation can be resolved.
 
 
 <a id="delivery-3"></a>
@@ -147,21 +153,21 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 3.1.a | Read paths and history | Text, binary and missing-path fixtures return the documented results. |
-| 3.1.b | Create an issue and retry its comment | The stored discussion contains one copy of the comment. |
-| 3.1.c | Bound browsing output | Binary, truncated and oversized resources return documented outputs without consuming unbounded memory. |
+| 3.1.a | Read paths and history ✓ | Text, binary and missing-path fixtures return the documented results. |
+| 3.1.b | Create an issue and retry its comment ✓ | The stored discussion contains one copy of the comment. |
+| 3.1.c | Bound browsing output ✓ | Binary, truncated and oversized resources return documented outputs without consuming unbounded memory. |
 
-**Task is finished when** the UI and API show the same commit, file bytes, issue and comment.
+✓ **Task is finished when** the UI and API show the same commit, file bytes, issue and comment.
 
 <a id="task-3-2"></a>
 ### 3.2 Exercise restart and recovery
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 3.2.a | Restart mid-workflow | The authorized account can resume and the outsider is denied. |
-| 3.2.b | Restore an independent fixture | Repository history and sampled issue metadata match. |
+| 3.2.a | Restart mid-workflow ✓ | The authorized account can resume and the outsider is denied. |
+| 3.2.b | Restore an independent fixture ✓ | Repository history and sampled issue metadata match. |
 
-**Task is finished when** a clone from a fresh restored instance matches the original private repository.
+✓ **Task is finished when** a clone from a fresh restored instance matches the original private repository.
 
 
 <a id="delivery-4"></a>
@@ -176,21 +182,21 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 4.1.a | Create and review a draft | A draft cannot merge and reviewed lines stay attached to their revision. |
-| 4.1.b | Apply branch rules | The accepted and denied fixtures produce the expected audit outcomes. |
-| 4.1.c | Exercise threaded reviews and suggestions | Resolved threads retain the reviewed commit and stale suggestions cannot update a changed target. |
+| 4.1.a | Create and review a draft ✓ | A draft cannot merge and reviewed lines stay attached to their revision. |
+| 4.1.b | Apply branch rules ✓ | The accepted and denied fixtures produce the expected audit outcomes. |
+| 4.1.c | Exercise threaded reviews and suggestions ✓ | Resolved threads retain the reviewed commit and stale suggestions cannot update a changed target. |
 
-**Task is finished when** a changed source revision invalidates the approval according to policy.
+✓ **Task is finished when** a changed source revision invalidates the approval according to policy.
 
 <a id="task-4-2"></a>
 ### 4.2 Execute one merge
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 4.2.a | Exercise supported methods | Merge, squash and fast-forward create their documented histories. |
-| 4.2.b | Race and retry workers | A stale candidate is rejected and the winner's result is recoverable. |
+| 4.2.a | Exercise supported methods ✓ | Merge, squash and fast-forward create their documented histories. |
+| 4.2.b | Race and retry workers ✓ | A stale candidate is rejected and the winner's result is recoverable. |
 
-**Task is finished when** the expected target moves at most once for the operation ID.
+✓ **Task is finished when** the expected target moves at most once for the operation ID.
 
 
 <a id="delivery-5"></a>
@@ -205,21 +211,21 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 5.1.a | Exercise queue cancellation and retry | Duplicate jobs publish one merge result. |
-| 5.1.b | Clone and push through both transports | Returned refs and permission decisions agree. |
+| 5.1.a | Exercise queue cancellation and retry ✓ | Duplicate jobs publish one merge result. |
+| 5.1.b | Clone and push through both transports ✓ | Returned refs and permission decisions agree. |
 
-**Task is finished when** HTTP and SSH agree on repository contents and permissions, and the queue recovers.
+✓ **Task is finished when** HTTP and SSH agree on repository contents and permissions, and the queue recovers.
 
 <a id="task-5-2"></a>
 ### 5.2 Qualify a clean installation
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 5.2.a | Exercise upgrade and disk pressure | The fixture recovers consistently and the documented errors are observed. |
-| 5.2.b | Restore independently | Storage integrity passes and a real clone matches the original commit. |
-| 5.2.c | Check uninstall and mirrors | The verified mirror retains its refs and the uninstall leaves exactly the data the operator selected to preserve. |
+| 5.2.a | Exercise upgrade and disk pressure ✓ | The fixture recovers consistently and the documented errors are observed. |
+| 5.2.b | Restore independently ✓ | Storage integrity passes and a real clone matches the original commit. |
+| 5.2.c | Check uninstall and mirrors ✓ | The verified mirror retains its refs and the uninstall leaves exactly the data the operator selected to preserve. |
 
-**Task is finished when** install, upgrade, disaster recovery and uninstall evidence identify the tested release.
+✓ **Task is finished when** install, upgrade, disaster recovery and uninstall evidence identify the tested release.
 
 
 <a id="delivery-6"></a>
@@ -234,32 +240,32 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 6.1.a | Exercise provisioning, invitations and teams | Accepted, expired, duplicate and unauthorized actions match the case matrix. |
-| 6.1.b | Disable an account and rotate credentials | New HTTP, SSH and API admissions are denied as specified. |
+| 6.1.a | Exercise provisioning, invitations and teams ✓ | Accepted, expired, duplicate and unauthorized actions match the case matrix. |
+| 6.1.b | Disable an account and rotate credentials ✓ | New HTTP, SSH and API admissions are denied as specified. |
 
-**Task is finished when** three accounts collaborate through normal UI/API paths, with removal and last-owner protections verified.
+✓ **Task is finished when** three accounts collaborate through normal UI/API paths, with removal and last-owner protections verified.
 
 <a id="task-6-2"></a>
 ### 6.2 Protect and reclaim storage
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 6.2.a | Exercise quota, trash and pins | Reachable content and pinned review history survive maintenance. |
-| 6.2.b | Observe U19 on both sides of its deadline | Before the recorded deadline, housekeeping retains the closed PR head and prunes the unrelated unreachable control. After natural expiry it prunes the head and retains a reachable baseline commit. The evidence records both observations against the original timestamps. |
-| 6.2.c | Rehearse restore from trash and transfer | The original repository ID and issues return and revoked access remains denied. |
+| 6.2.a | Exercise quota, trash and pins ✓ | Reachable content and pinned review history survive maintenance. |
+| 6.2.b | Observe U19 on both sides of its deadline ✓ | Before the recorded deadline, housekeeping retains the closed PR head and prunes the unrelated unreachable control. After natural expiry it prunes the head and retains a reachable baseline commit. The evidence records both observations against the original timestamps. |
+| 6.2.c | Rehearse restore from trash and transfer ✓ | The original repository ID and issues return and revoked access remains denied. |
 
-**Task is finished when** housekeeping retains every required object and reclaims the expired unreachable head on a real clock.
+✓ **Task is finished when** housekeeping retains every required object and reclaims the expired unreachable head on a real clock.
 
 <a id="task-6-3"></a>
 ### 6.3 Operate and recover the forge
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 6.3.a | Exercise outbox and administration | Retries do not duplicate accepted events and diagnostics identify the injected condition. |
-| 6.3.b | Restore the encrypted off-host copy | Verify data/metadata consistency and clone the expected revision. |
-| 6.3.c | Resolve the U09 setup failure boundary | A fresh setup with a supplied URL for an unreachable PostgreSQL service fails before creating installation files and succeeds once PostgreSQL is reachable. |
+| 6.3.a | Exercise outbox and administration ✓ | Retries do not duplicate accepted events and diagnostics identify the injected condition. |
+| 6.3.b | Restore the encrypted off-host copy ✓ | Verify data/metadata consistency and clone the expected revision. |
+| 6.3.c | Resolve the U09 setup failure boundary ✓ | A fresh setup with a supplied URL for an unreachable PostgreSQL service fails before creating installation files and succeeds once PostgreSQL is reachable. |
 
-**Task is finished when** the operator runbooks reproduce the backup, restore, diagnostics and recovery outcomes on separate targets.
+✓ **Task is finished when** the operator runbooks reproduce the backup, restore, diagnostics and recovery outcomes on separate targets.
 
 
 <a id="delivery-7"></a>
@@ -274,31 +280,31 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 7.1.a | Resume and expire multipart uploads | The periodic reconciler returns the abandoned quota. |
-| 7.1.b | Exercise user, service and run tokens | Out-of-scope, expired and revoked credentials are denied. |
+| 7.1.a | Resume and expire multipart uploads ✓ | The periodic reconciler returns the abandoned quota. |
+| 7.1.b | Exercise user, service and run tokens ✓ | Out-of-scope, expired and revoked credentials are denied. |
 
-**Task is finished when** objects survive restart and restore, and each principal is confined to its granted scope.
+✓ **Task is finished when** objects survive restart and restore, and each principal is confined to its granted scope.
 
 <a id="task-7-2"></a>
 ### 7.2 Recover secrets and durable data
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 7.2.a | Rotate installation keys | Every retained secret remains readable and the wrong key produces a clear refusal. |
-| 7.2.b | Race writes with the online snapshot | Pre-snapshot acknowledged content is restored and the gate reopens during encryption. |
-| 7.2.c | Verify key custody | A fresh target with a missing or incorrect installation key fails before publishing a partially restored installation. |
+| 7.2.a | Rotate installation keys ✓ | Every retained secret remains readable and the wrong key produces a clear refusal. |
+| 7.2.b | Race writes with the online snapshot ✓ | Pre-snapshot acknowledged content is restored and the gate reopens during encryption. |
+| 7.2.c | Verify key custody ✓ | A fresh target with a missing or incorrect installation key fails before publishing a partially restored installation. |
 
-**Task is finished when** a restored installation decrypts the expected secrets with the right keys and refuses an unusable archive.
+✓ **Task is finished when** a restored installation decrypts the expected secrets with the right keys and refuses an unusable archive.
 
 <a id="task-7-3"></a>
 ### 7.3 Qualify fairness and portability
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 7.3.a | Measure API, Git and jobs | Record per-round p95s, actual quota refusals and the uncapped control. |
-| 7.3.b | Exercise export, abuse and outbound policy | Counts, checksums, documented refusals and audit outcomes match U30a–U30c. |
+| 7.3.a | Measure API, Git and jobs ✓ | Record per-round p95s, actual quota refusals and the uncapped control. |
+| 7.3.b | Exercise export, abuse and outbound policy ✓ | Counts, checksums, documented refusals and audit outcomes match U30a–U30c. |
 
-**Task is finished when** the agreed tenant-latency loads pass the twofold bound and the complete export/import fixture matches.
+✓ **Task is finished when** the agreed tenant-latency loads pass the twofold bound and the complete export/import fixture matches.
 
 
 <a id="delivery-8"></a>
@@ -313,32 +319,39 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 8.1.a | Cover real failure and recovery paths | The unchanged workspace line gate measures at least 95% on the integrated candidate. |
+| 8.1.a | Cover real failure and recovery paths ✓ | The unchanged workspace line gate measures at least 95% on the integrated candidate. |
 | 8.1.b | Adopt published Cedar and SSH dependency replacements | The locked build graph for all features and targets has no active `chrono` dependency, existing authorization and SSH workflows pass, and the strict advisory, bans, licenses and sources checks pass. Record the registry versions and any unused optional adapter still listed in `Cargo.lock`. |
 
 **Task is finished when** the standard local gate reports its actual exit code on the candidate and every blocking dependency finding has a recorded resolution.
+
+On November 28, candidate `2473eb6c` passed the unchanged workspace line-coverage gate at 95.13%. The strict advisory check exited 1 on `chrono`. Task 8.1.b, its parent 8.1, and Phase 8 remained open in that review. [Candidate review](https://github.com/DeviousCardinal00/githearth/pull/8#pullrequestreview-6097870432) · [Dependency issue](https://github.com/DeviousCardinal00/githearth/issues/6)
 
 <a id="task-8-2"></a>
 ### 8.2 Define installation settings and revision identity
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 8.2.a | Persist Hybrid by default | An old config and an old backup open with their existing Git IDs, URLs and permissions. |
-| 8.2.b | Define Scion only and format-tagged revisions | Inventory existing Git-ID, bare-repository and subprocess dependencies. A setup rerun reads the stored mode and rejects an incompatible data directory before writing. |
-| 8.2.c | Publish compatibility capabilities | Clients can discover the chosen mode, revision algorithms and available transports before their first repository operation. |
+| 8.2.a | Persist Hybrid by default ✓ | An old config and an old backup open with their existing Git IDs, URLs and permissions. |
+| 8.2.b | Define Scion only and format-tagged revisions ✓ | Inventory existing Git-ID, bare-repository and subprocess dependencies. A setup rerun reads the stored mode and rejects an incompatible data directory before writing. |
+| 8.2.c | Publish compatibility capabilities ✓ | Clients can discover the chosen mode, revision algorithms and available transports before their first repository operation. |
 
-**Task is finished when** the schema, setup, capability discovery and compatibility tests agree on two installation-wide values.
+✓ **Task is finished when** the schema, setup, capability discovery and compatibility tests agree on two installation-wide values.
+
+On November 28, 8.2 and its subtasks passed the named checks on candidate `2473eb6c`. Hybrid is the supported setup mode. Scion only is reserved for its later installation gates. [Installation and recovery review](https://github.com/DeviousCardinal00/githearth/pull/7#pullrequestreview-6097800877) · [Git dependency inventory](10-git-dependency-inventory.md) · [Capability staging review](https://github.com/DeviousCardinal00/githearth/pull/8#pullrequestreview-6097870432)
 
 <a id="task-8-3"></a>
 ### 8.3 Establish candidate staging
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 8.3.a | Isolate data and credentials | The staging role can operate on its database and cannot read or modify the live database or repositories. |
-| 8.3.b | Record candidate identity | Changing the proposed merge commit invalidates its evidence and rerunning on the replacement records its digest. |
+| 8.3.a | Isolate data and credentials ✓ | The staging role can operate on its database and cannot read or modify the live database or repositories. |
+| 8.3.b | Record candidate identity ✓ | Changing the proposed merge commit invalidates its evidence and rerunning on the replacement records its digest. |
 
-**Task is finished when** a reviewer can reproduce which commit and artifact passed on the private ARM app and PostgreSQL VM.
+✓ **Task is finished when** a reviewer can reproduce which commit and artifact passed on the private ARM app and PostgreSQL VM.
 
+On candidate `2473eb6c`, staging could use its own database and repository directory. Production rejected the staging database credentials and denied the staging account access to the live repository paths. [Staging isolation evidence](https://github.com/DeviousCardinal00/githearth/pull/8#issuecomment-7239597050)
+
+The candidate identity checks reject earlier evidence when the merge commit changes and record the replacement candidate’s artifact digest on rerun. The reviewer rechecked the running artifact for `2473eb6c` on private ARM staging with the separate PostgreSQL VM. [Identity verifier regression](../../scripts/test_verify_staging_candidate.py) · [Staging procedure](../verification/staging-candidate.md) · [Candidate review](https://github.com/DeviousCardinal00/githearth/pull/8#pullrequestreview-6097870432)
 
 <a id="delivery-9"></a>
 ## Phase 9 — Hybrid reads
