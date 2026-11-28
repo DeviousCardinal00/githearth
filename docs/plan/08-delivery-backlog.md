@@ -1,6 +1,6 @@
 # Delivery backlog
 
-Revised November 27, 2026. This is the task and acceptance index for the [forge roadmap](04-forge-roadmap.md#sequence-and-dependencies). Phases 0–7 record the existing Git delivery sequence. Phases 8–22 cover the next increments, with M11a identity running alongside phases 8–12. Read the [verification follow-up](../verification/m4-2-followup.md) for the actual release status. A planned gate describes the evidence required for completion.
+Revised November 28, 2026. This is the task and acceptance index for the [forge roadmap](04-forge-roadmap.md#sequence-and-dependencies). Phases 0–7 record the [released experimental Git baseline](https://github.com/DeviousCardinal00/githearth/pull/1#issuecomment-7236738336). Phases 8–22 track the next increments and their verified work, with M11a identity running alongside phases 8–12. A planned gate describes the evidence required for completion.
 
 ## How to close work
 
@@ -19,7 +19,9 @@ Run the standard local gates on the integrated candidate. The reviewer also runs
 
 The M4.1 one-day retention drill applies to changes affecting retention and release qualification. Ordinary merge requests run their focused live checks without adding a one-day wait. [Installation modes and phase gates](09-milestone-decisions.md#installation-modes-and-delivery-order)
 
-On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace line coverage from 89.64% to 95.20%. Both U19 witnesses passed on November 28. The owner approved a one-release exception for the `chrono` advisory while the published replacements remain tracked in task 8.1.b. Independent review and private staging on the exact merge candidate still apply. [Candidate measurements](../verification/m4-2-followup.md#candidate-e34105d) · [Live pin retention](../verification/m4-2-followup.md#live-pin-retention) · [Release decision](../verification/m4-2-followup.md#release-decision)
+On November 28, 2026, the experimental Git release `c47fae32` passed 1,718 tests, reached 95.20% workspace line coverage and passed private ARM staging before deployment. The one-time `chrono` advisory exception applied to that release. The same day, Phase 8 candidate `2473eb6c` passed 1,725 tests with 95.13% line coverage and passed private ARM staging. The strict advisory check failed on that run. [Release sign-off](https://github.com/DeviousCardinal00/githearth/pull/1#issuecomment-7236738336) · [Qualification results](https://github.com/DeviousCardinal00/githearth/pull/1#issuecomment-7236688145) · [Phase 8 candidate review](https://github.com/DeviousCardinal00/githearth/pull/8#pullrequestreview-6097870432)
+
+The November 28 merge decision allows `RUSTSEC-2026-0543` as the sole advisory exception while issue #6 is open. Candidates still require exact review and live qualification, a recorded strict audit result and passing remaining checks, including the audit with that advisory omitted. Production deployment requires its own decision. [Scoped merge exception](https://github.com/DeviousCardinal00/githearth/issues/6#issuecomment-7239994780)
 
 ## Delivery phases
 
@@ -322,7 +324,7 @@ Phases 0–7 are checked for the experimental Git scope released at `c47fae3`. T
 
 **Task is finished when** the standard local gate reports its actual exit code on the candidate and every blocking dependency finding has a recorded resolution.
 
-Candidate `2473eb6c` passed the unchanged workspace line-coverage gate at 95.13%. The strict advisory check exited 1 on `chrono` and keeps 8.1.b, 8.1 and phase 8 open. [Candidate review](https://github.com/DeviousCardinal00/githearth/pull/8#pullrequestreview-6097870432) · [Dependency issue](https://github.com/DeviousCardinal00/githearth/issues/6)
+On November 28, candidate `2473eb6c` passed the unchanged workspace line-coverage gate at 95.13%. The strict advisory check exited 1 on `chrono`. Task 8.1.b, its parent 8.1, and Phase 8 remained open in that review. [Candidate review](https://github.com/DeviousCardinal00/githearth/pull/8#pullrequestreview-6097870432) · [Dependency issue](https://github.com/DeviousCardinal00/githearth/issues/6)
 
 <a id="task-8-2"></a>
 ### 8.2 Define installation settings and revision identity
@@ -335,7 +337,7 @@ Candidate `2473eb6c` passed the unchanged workspace line-coverage gate at 95.13%
 
 ✓ **Task is finished when** the schema, setup, capability discovery and compatibility tests agree on two installation-wide values.
 
-8.2 and its subtasks are verified on candidate `2473eb6c` pending merge and release. Hybrid is the supported setup mode. Scion only is reserved for its later installation gates. [Installation and recovery review](https://github.com/DeviousCardinal00/githearth/pull/7#pullrequestreview-6097800877) · [Git dependency inventory](10-git-dependency-inventory.md) · [Capability staging review](https://github.com/DeviousCardinal00/githearth/pull/8#pullrequestreview-6097870432)
+On November 28, 8.2 and its subtasks passed the named checks on candidate `2473eb6c`. Hybrid is the supported setup mode. Scion only is reserved for its later installation gates. [Installation and recovery review](https://github.com/DeviousCardinal00/githearth/pull/7#pullrequestreview-6097800877) · [Git dependency inventory](10-git-dependency-inventory.md) · [Capability staging review](https://github.com/DeviousCardinal00/githearth/pull/8#pullrequestreview-6097870432)
 
 <a id="task-8-3"></a>
 ### 8.3 Establish candidate staging
