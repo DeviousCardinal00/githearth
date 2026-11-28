@@ -17,7 +17,7 @@ Run the standard local gates on the integrated candidate. The reviewer also runs
 
 The M4.1 one-day retention drill applies to changes affecting retention and release qualification. Ordinary merge requests run their focused live checks without adding a one-day wait. [Installation modes and phase gates](09-milestone-decisions.md#installation-modes-and-delivery-order)
 
-On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace line coverage from 89.64% to 95.20%. The project owner chose to wait for published upstream replacements for both active `chrono` paths. Merge is on hold until those releases pass the strict audit, workspace checks and private deployment tests. Phase 6 requires its own M4.1 one-day retention observation. [Candidate measurements](../verification/m4-2-followup.md#candidate-e34105d) · [Live pin retention](../verification/m4-2-followup.md#live-pin-retention)
+On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace line coverage from 89.64% to 95.20%. Both U19 witnesses passed on November 28. The owner approved a one-release exception for the `chrono` advisory while the published replacements remain tracked in task 8.1.b. Independent review and private staging on the exact merge candidate still apply. [Candidate measurements](../verification/m4-2-followup.md#candidate-e34105d) · [Live pin retention](../verification/m4-2-followup.md#live-pin-retention) · [Release decision](../verification/m4-2-followup.md#release-decision)
 
 ## Delivery phases
 
@@ -304,7 +304,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 <a id="delivery-8"></a>
 ## Phase 8 — Installation contract and pre-merge verification
 
-**Entry.** M4.2 evidence is available. Track the dependency audit and the U19 retention observation separately. The U09 setup correction is covered by the CLI tests in 6.3.c.
+**Entry.** M4.2 evidence is available. The follow-up records the U09 setup correction, the U19 retention observations and the advisory exception for this release. [Qualification follow-up](../verification/m4-2-followup.md)
 
 **Phase is finished when** the reviewed M4.2 upgrade passes the local gates and the exact candidate preserves existing repository IDs, commit IDs, URLs and permissions on the isolated two-VM staging service. The exercise pushes and clones a new repository over both transports, reviews and merges a change, then restores onto a clean target.
 

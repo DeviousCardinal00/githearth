@@ -45,7 +45,7 @@ Architectural rules:
 | M13 | Phase 21. Stable qualification | M4.3, M4.4 and all required M5–M12 outcomes | Planned |
 | M14 | Phase 22. Optional extensions | Separate selection and prerequisites for each module | Deferred |
 
-The private deployment runs the Git baseline. Candidate `e34105d` passed the M4.2 follow-up checks and the 95% coverage gate. Merge remains on hold pending published replacements for the Cedar and SSH dependency paths and a passing audit and staging run on the replacement candidate. [Release evidence](../verification/m4-2-followup.md#candidate-e34105d)
+The November 27 private staging run exercised the Git baseline. Candidate `e34105d` passed the 95% coverage gate. The November 28 release decision records the M4.2 advisory exception. Phase 8 still tracks the published Cedar and SSH replacements, a clean audit and staging on the exact replacement candidate. [Release evidence](../verification/m4-2-followup.md) · [Release decision](../verification/m4-2-followup.md#release-decision)
 
 The setup selector, Hybrid source edits and Scion only engine are future deliverables. The [delivery backlog](08-delivery-backlog.md#delivery-phases) defines tasks, subtasks and completion evidence for phases 0–22 and the parallel identity work. The [installation design](09-milestone-decisions.md#installation-modes-and-delivery-order) specifies both interfaces and their write authorities.
 

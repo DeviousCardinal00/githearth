@@ -3,7 +3,18 @@
 The November 27 follow-up exercises code after the [M4.1 sign-off](m4-1-signoff.md)
 and [M4.2 sign-off](m4-2-signoff.md). Those signatures apply to the commits they
 identify. The initial x86-64 runtime came from `4252975`, with the M4
-harness from `49704a5`. The final candidate measurements follow.
+harness from `49704a5`.
+
+## Release decision
+
+On November 28, 2026, the owner accepted RustSec advisory
+`RUSTSEC-2026-0543` for merging and deploying PRs #1–5 once the other
+checks pass. The strict audit reported the advisory on all five prospective
+merges checked that day. The exception covers this advisory for this release only.
+The other CI checks, independent review and private staging on the exact
+merge candidate still apply. Task 8.1.b tracks the published dependency
+replacements and qualification with the strict audit passing.
+[Dependency follow-up and exception](https://github.com/DeviousCardinal00/githearth/issues/6) · [Exact candidate qualification](../plan/08-delivery-backlog.md#live-qualification-before-every-merge)
 
 ## Candidate e34105d
 
@@ -38,9 +49,9 @@ The local CI script stopped at the dependency advisory for `chrono`
 0.4.45. Bans, licenses and sources passed. Formatting, Clippy, locked
 dependency fetching, third-party notices and the container build passed
 individually. Production remained on `4252975` with email disabled and
-returned HTTP 200 after staging. The project owner chose to hold the merge
-until both dependency paths stop resolving `chrono` and the strict audit
-passes using published upstream releases.
+returned HTTP 200 after staging. The initial decision held the merge
+pending published replacements and a passing strict audit. The November 28
+[release decision](#release-decision) superseded that hold for PRs #1–5.
 [Dependency advisory](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
 
 **Dependency replacement checks.** The upstream SSH project merged its
@@ -63,9 +74,9 @@ licenses and sources. Cargo still lists the optional `serde_with`
 adapter in the lockfile. Its `chrono_0_4` feature was inactive.
 Backporting the date change to Cedar 4.14.0 passed 22 authorization tests
 under Rust 1.89 with warnings denied, workspace Clippy, and an ARM64
-authorization compilation check. The owner chose to wait for published
-upstream releases. The tested release candidate above still fails its
-audit. [Cedar tracking for the optional adapter](https://github.com/cedar-policy/cedar/issues/2720)
+authorization compilation check. The test used local replacements.
+Candidate `e34105d` still failed its strict audit using published dependencies.
+[Cedar tracking for the optional adapter](https://github.com/cedar-policy/cedar/issues/2720)
 
 ### Original baseline
 
@@ -87,6 +98,14 @@ asserted that a missing database left those files available for a retry. The his
 sign-off marked U09 as met. The outage check above contradicts that part
 of the sign-off and remains separate from the U19 retention drill.
 [Original cases](../plan/08-delivery-backlog.md#m41-acceptance-cases) · [Setup tests at `e34105d`](https://github.com/DeviousCardinal00/githearth/blob/e34105da9c9fb3b4ca93334e4ff94b6cf72964bf/crates/githearth-server/tests/setup.rs) · [Current runbook](../operations/install.md)
+
+**The U09 correction passed private staging on November 28.** With
+PostgreSQL unavailable, fresh setup exited with status 1 and left the
+installation directory empty. It succeeded once the database was reachable
+over verified TLS. Setup created one administrator and one bootstrap audit
+event, and all 14 `doctor` checks passed. Repeating setup preserved the
+installation and its keys.
+[U09 qualification](https://github.com/DeviousCardinal00/githearth/pull/2)
 
 **U22 has additional browser coverage.** The original description mentions
 site administration. The repository restore form also prompts a user whose
@@ -185,22 +204,28 @@ branch were deleted through Git HTTP. Housekeeping retained the closed
 request's head and pruned the unpinned control. PostgreSQL reported a deadline
 of 2026-11-28 03:17:23.616152 UTC. The live check ran on November 27 at
 03:17:46.724875 UTC. Neither pin timestamps nor system clocks were adjusted.
-The enabled user timer `githearth-u19-local-observe.timer` checks at
-03:17:30 UTC on November 28 that the head disappears after natural expiry
-while a reachable baseline commit remains. Its record is
-`/var/tmp/githearth-qualification/pin/witness.json` on the development host.
 
 The ARM deployment repeated the fixture against a separate database on the
 database VM. At 2026-11-27 03:56:57.075159 UTC the private instance's
 housekeeping retained the head and pruned its control. PostgreSQL recorded
-the head's deadline as 2026-11-28 03:56:52.600353 UTC. The app VM's enabled
-`githearth-u19-observe.timer` runs the after-expiry observation at 03:56:58 UTC
-on November 28. The before and after outcomes are recorded in
-`/var/lib/githearth-u19/witness/witness.json` on that VM. The ARM timer
-`githearth-u19-before.timer` also runs housekeeping at 03:55:50 UTC, while
-the pin is still live. The development host has an equivalent check at
-03:16:20 UTC. Each records the remaining time and retained head in
-`near-deadline.json`.
+the head's deadline as 2026-11-28 03:56:52.600353 UTC.
+
+Both witnesses passed on November 28, 2026. Housekeeping retained each
+closed pull request's head before expiry and pruned it after natural expiry.
+It pruned the unrelated unpinned control before expiry and preserved the
+reachable baseline throughout. Both observation services on each machine
+exited 0.
+
+| Fixture | Head retained (UTC) | PostgreSQL deadline (UTC) | Head pruned (UTC) |
+| --- | --- | --- | --- |
+| Private ARM | 03:55:51 | 03:56:52.600353 | 03:56:59 |
+| Development host | 03:16:21 | 03:17:23.616152 | 03:17:31 |
+
+The development host recorded the expiry observation in
+`/var/tmp/githearth-qualification/pin/witness.json`. The private app VM
+recorded it in `/var/lib/githearth-u19/witness/witness.json`. Each fixture
+recorded the near-deadline observation in `near-deadline.json`.
+[Combined observations](https://github.com/DeviousCardinal00/githearth/pull/1#issuecomment-7234326242)
 
 ## Multipart cleanup and legacy writes
 
