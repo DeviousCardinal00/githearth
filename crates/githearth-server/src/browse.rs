@@ -237,7 +237,7 @@ async fn git_local_read<T>(
     repo_id: Uuid,
     deadline: Instant,
     scoped: bool,
-    work: impl FnOnce(&browse::LocalRepository, &FsPath) -> Result<T, StorageError> + Send + 'static,
+    work: impl FnOnce(&browse::LocalRepository<'_>, &FsPath) -> Result<T, StorageError> + Send + 'static,
 ) -> Result<T, ApiError>
 where
     T: Send + 'static,
@@ -841,6 +841,16 @@ async fn compare(
     };
     let (base, head) = (base.to_owned(), head.to_owned());
     let repo_id = loaded.repo.id;
+    let pins = if scoped {
+        Vec::new()
+    } else {
+        let candidates: Vec<_> = [&base, &head]
+            .into_iter()
+            .filter(|rev| is_commit_id(rev))
+            .map(|rev| rev.to_ascii_lowercase())
+            .collect();
+        crate::pulls::readable_compare_pins(&state, &loaded, &candidates).await?
+    };
     let comparison = git_local_read(
         &state,
         loaded.org_id,
@@ -848,7 +858,17 @@ async fn compare(
         deadline,
         scoped,
         move |local, scratch| {
-            let (Some(base), Some(head)) = (local.resolve(&base)?, local.resolve(&head)?) else {
+            let resolve = |rev: &str| {
+                if let Some(pin) = pins.iter().find(|oid| oid.eq_ignore_ascii_case(rev)) {
+                    let oid = pin
+                        .parse()
+                        .map_err(|_| StorageError::Invalid("invalid pin".into()))?;
+                    local.resolve_pinned(&oid)
+                } else {
+                    local.resolve(rev)
+                }
+            };
+            let (Some(base), Some(head)) = (resolve(&base)?, resolve(&head)?) else {
                 return Ok(None);
             };
             local.compare(scratch, &base, &head).map(Some)

@@ -164,9 +164,10 @@ and deletes only loose objects outside it:
    `housekeeping_fork_fetch_limit_bytes` (64 MiB by default).
 
    The target pin keeps the copy for the lifetime of the request and for
-   `housekeeping_pin_retention_days` after it closes or merges. A general
-   repository browse API request can read the head only if a branch or tag
-   in that repository reaches it. The pin alone grants no browse visibility.
+   `housekeeping_pin_retention_days` after it closes or merges. Sessions and
+   legacy tokens with pull request read access can compare the target copy
+   by full commit ID while the pin is live. Scoped comparisons and batch
+   reads require a branch or tag in the named repository to reach the head.
 
    Once the target pin expires, a target prune releases the copy.
    The authoritative objects remain in the fork under its own pin.

@@ -1386,8 +1386,9 @@ async fn a_closed_pull_request_still_renders_its_diff_after_its_branch_is_pruned
 
 /// The product-level half of the pin: after the branch is deleted, the pull
 /// request is closed and maintenance prunes, a GET still resolves the head to
-/// the pinned commit and the pull request page renders the changed file.
-/// Repository compare requires a branch or tag that reaches the commit.
+/// the pinned commit and the diff endpoint renders the changed file. The
+/// storage test above proves the objects survive; this proves the read path
+/// actually uses the pin (review 2, M1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn a_closed_pull_requests_pinned_head_renders_after_its_branch_is_pruned() {
@@ -1483,35 +1484,54 @@ async fn a_closed_pull_requests_pinned_head_renders_after_its_branch_is_pruned()
     );
     assert_eq!(body["base_id"].as_str(), Some(fx.base_commit.as_str()));
 
-    let (status, diff) = call(
+    // The diff endpoint renders the pinned commit: the UI's "Files changed"
+    // path uses the same base and head.
+    let compare_url = format!(
+        "/api/v1/organizations/{}/repositories/{}/compare/main...{head}",
+        fx.org_slug, fx.repo_name
+    );
+    let (status, diff) = call(&fx, "GET", &compare_url, None).await;
+    assert_eq!(status, StatusCode::OK, "{diff}");
+    assert!(
+        diff["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["new_path"] == "side.txt"),
+        "the diff names the changed file: {diff}"
+    );
+
+    let (status, scoped) = call(
         &fx,
-        "GET",
-        &format!(
-            "/api/v1/organizations/{}/repositories/{}/compare/main...{head}",
-            fx.org_slug, fx.repo_name
-        ),
-        None,
+        "POST",
+        "/api/v1/user/tokens",
+        Some(serde_json::json!({
+            "name": "scoped compare",
+            "scopes": ["repo:read"],
+            "resource_set": [{"type": "repository", "id": fx.repo_id}],
+            "audience": ["api"],
+            "expires_in_seconds": 600,
+        })),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{diff}");
-    assert_eq!(diff["error"], "revision not found");
-
-    let page = router(fx.state.clone())
+    assert_eq!(status, StatusCode::CREATED, "{scoped}");
+    let response = router(fx.state.clone())
         .oneshot(
             Request::builder()
-                .uri(format!(
-                    "/organizations/{}/repositories/{}/pulls/{number}",
-                    fx.org_slug, fx.repo_name
-                ))
-                .header("cookie", format!("githearth_session={}", fx.token))
+                .uri(&compare_url)
+                .header(
+                    "authorization",
+                    format!("Bearer {}", scoped["token"].as_str().unwrap()),
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(page.status(), StatusCode::OK);
-    let html = page.into_body().collect().await.unwrap().to_bytes();
-    assert!(String::from_utf8_lossy(&html).contains("side.txt"));
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"], "revision not found");
 
     let _ = std::fs::remove_dir_all(&dir);
     teardown(fx).await;

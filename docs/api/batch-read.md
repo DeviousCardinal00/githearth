@@ -12,6 +12,12 @@ resource set covering the repository or its organization. Scoped credentials
 can also use the repository's `refs`, `tree/{rev}`, `blob/{rev}?path=…`,
 `commits/{rev}`, `commit/{id}`, and `compare/{base}...{head}` GET routes.
 
+Scoped comparisons require both commits to be reachable from the named
+repository's branches or tags. Sessions and legacy tokens can also compare
+live pull request pins by full commit ID. The source repository's readers
+can compare its retained heads. Comparing a pin in the target repository
+requires read access to that pull request.
+
 ## Request
 
 ```json

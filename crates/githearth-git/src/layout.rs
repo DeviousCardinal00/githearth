@@ -370,16 +370,16 @@ impl Storage {
     }
 
     /// Open a read-only view backed by verified repository-local objects.
-    pub fn local_repository(
+    pub fn local_repository<'a>(
         &self,
         repo: &Path,
-        scratch: &ScratchDir,
+        scratch: &'a ScratchDir,
         deadline: std::time::Instant,
         scoped: bool,
-    ) -> Result<crate::browse::LocalRepository, StorageError> {
+    ) -> Result<crate::browse::LocalRepository<'a>, StorageError> {
         crate::browse::LocalRepository::open(
             repo,
-            scratch.path(),
+            scratch,
             &self.root.join("tmp"),
             &self.local_objects,
             deadline,
@@ -940,8 +940,8 @@ impl Storage {
     /// row that the live-set query will observe — because the API commits the
     /// row *before* it creates `tmp/<operation>`.
     ///
-    /// Entries whose file name is not a valid UUID are always removable (they
-    /// cannot correspond to an in-flight create).  An entry that no longer
+    /// Scratch directories with a shared lease are skipped. Other entries
+    /// whose name is not a UUID cannot belong to a create. An entry that no longer
     /// exists (e.g. the create finished and renamed it) is silently skipped
     /// (`NotFound` is not an error).  Returns the number of entries actually
     /// removed.
@@ -959,23 +959,18 @@ impl Storage {
                 continue;
             }
             let path = self.root.join("tmp").join(&candidate.name);
-            // A cached object directory may be shared by multiple Git readers.
             // Keep the exclusive lease through removal so new readers miss it.
-            let _lease = if candidate
-                .name
-                .starts_with(crate::browse::OBJECT_VIEW_PREFIX)
+            let _lease = if candidate.name.starts_with(SCRATCH_PREFIX)
+                || candidate
+                    .name
+                    .starts_with(crate::browse::OBJECT_VIEW_PREFIX)
             {
-                let file = match fs::File::open(&path) {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
+                let Some(lease) =
+                    tmp_lease(&path, rustix::fs::FlockOperation::NonBlockingLockExclusive)?
+                else {
+                    continue;
                 };
-                match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-                {
-                    Ok(()) => Some(file),
-                    Err(rustix::io::Errno::WOULDBLOCK) => continue,
-                    Err(error) => return Err(io::Error::from(error).into()),
-                }
+                Some(lease)
             } else {
                 None
             };
@@ -992,23 +987,56 @@ impl Storage {
         Ok(removed)
     }
 
-    /// Create a fresh scratch directory under `tmp/` for read-only commands
-    /// that must write objects without touching any repository (e.g. compare's
-    /// merge-tree). Its UUID name is removed on drop and, if leaked, by the
-    /// existing two-phase [`clean_tmp`] (which removes UUID-named entries that
-    /// are not live `creating` operations). If `clean_tmp` removes it while
-    /// still in use, any Git command writing through it fails instead of
-    /// producing a wrong answer.
+    /// Create leased scratch for read-only commands (e.g. compare's merge-tree).
     pub fn scratch_dir(&self) -> Result<ScratchDir, StorageError> {
-        let path = self.tmp_path(Uuid::new_v4());
-        fs::create_dir(&path)?;
-        Ok(ScratchDir { path })
+        let (path, lease) = leased_tmp_dir(&self.root.join("tmp"), SCRATCH_PREFIX)?;
+        Ok(ScratchDir {
+            path,
+            _lease: lease,
+        })
     }
+}
+
+const SCRATCH_PREFIX: &str = "githearth-scratch-";
+
+pub(crate) fn tmp_lease(
+    path: &Path,
+    operation: rustix::fs::FlockOperation,
+) -> Result<Option<fs::File>, StorageError> {
+    use rustix::fs::{CWD, Mode, OFlags, flock, openat};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = match openat(CWD, path, flags, Mode::empty()) {
+        Ok(file) => file,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(io::Error::from(error).into()),
+    };
+    match flock(&file, operation) {
+        Ok(()) if path.is_dir() => Ok(Some(file.into())),
+        Ok(()) | Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(error) => Err(io::Error::from(error).into()),
+    }
+}
+
+pub(crate) fn leased_tmp_dir(
+    root: &Path,
+    prefix: &str,
+) -> Result<(PathBuf, fs::File), StorageError> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let path = root.join(format!("{prefix}{}", Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&path)?;
+    // Reconciliation can win the race between mkdir and flock.
+    let lease = tmp_lease(&path, rustix::fs::FlockOperation::NonBlockingLockShared)?
+        .ok_or(StorageError::Timeout)?;
+    Ok((path, lease))
 }
 
 /// A fresh scratch directory under `<root>/tmp/`; removed on drop.
 pub struct ScratchDir {
     path: PathBuf,
+    _lease: fs::File,
 }
 
 impl ScratchDir {

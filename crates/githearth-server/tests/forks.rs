@@ -606,10 +606,20 @@ fn dir_bytes(dir: &Path) -> u64 {
     total
 }
 
-/// A target-side pin preserves a fork's copied head through a zero-grace
-/// prune and charges the target organization for the stored bytes. The pull
-/// request can use the copy, while repository browse requires a branch or
-/// tag that reaches the head. Expiring the pin releases the target copy.
+/// The reviewer's reproduction (`cross-174.md` §2), now the promised behaviour:
+/// a fork pull request's head is copied into the target and **pinned there**,
+/// so after the fork's source branch is deleted and the target prunes with zero
+/// grace, the target's `compare` still renders the diff (it answered 404
+/// before this fix) and the copy is charged to the target organization.
+///
+/// The copy is readable **while the target's pin is live** (ADR 0013 "What is
+/// live", 8); there is no re-copy (cross-review 2, F1). The second half of this
+/// test is the assertion that binds the documents to the code: release the
+/// target's pins, run a **real** maintenance pass on the target at zero grace,
+/// and the copy is gone — the target's `compare` answers 404, the pull request
+/// still names its head from the fork's pin, and the fork still renders the
+/// diff from its own copy. A test that never prunes cannot see the difference
+/// between "survives" and "was never deleted", so this one prunes.
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_closed_fork_requests_target_copy_survives_a_target_prune_and_is_charged_there() {
@@ -702,22 +712,16 @@ async fn a_closed_fork_requests_target_copy_survives_a_target_prune_and_is_charg
     );
     assert_ne!(before, 0);
 
+    // The promise: `compare` on the target renders the diff.
     let (status, diff) = request(&f.app, "GET", &compare, Some(&f.owner_token), json!(null)).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{diff}");
-    assert_eq!(diff["error"], "revision not found");
-    let (status, pull_page) = get_body(
-        &f.app,
-        &format!(
-            "/organizations/{}/repositories/{}/pulls/{}",
-            f.parent_org_slug, f.parent_repo_name, f.number
-        ),
-        Some(&format!("githearth_session={}", f.owner_token)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{diff}");
     assert!(
-        pull_page.contains("contribution.txt"),
-        "the pull request still renders the pinned diff"
+        diff["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["new_path"] == "feat.txt"),
+        "the target's compare names the changed file: {diff}"
     );
 
     // The copy is charged to the target organization, not the fork's.
@@ -808,8 +812,20 @@ async fn a_closed_fork_requests_target_copy_survives_a_target_prune_and_is_charg
         "an expired target pin releases the copied head on a real prune"
     );
 
-    // After target pruning, the pull request can still resolve its head
-    // from the authoritative copy in the fork.
+    // The documented consequence, not a re-copy: the target's `compare` for a
+    // copy it no longer holds answers `revision not found`. If a re-copy is
+    // ever implemented, this is the assertion that has to change with the
+    // documents (ADR 0013 "What is live", 8).
+    let reread = request(&f.app, "GET", &compare, Some(&f.owner_token), json!(null)).await;
+    assert_eq!(
+        reread.0,
+        StatusCode::NOT_FOUND,
+        "the target no longer renders the diff once its pin has expired: {}",
+        reread.1
+    );
+
+    // Nothing is lost: the pull request still names its head from the fork's
+    // pin, and the fork's own copy still renders the diff.
     let (status, body) = request(
         &f.app,
         "GET",
@@ -841,21 +857,37 @@ async fn a_closed_fork_requests_target_copy_survives_a_target_prune_and_is_charg
         "the authoritative objects remain in the fork ({})",
         fork_objects.display()
     );
-    let fork_diff = git_output(git_cmd(&[
-        "--git-dir",
-        f.fork_path.to_str().unwrap(),
-        "diff",
-        "--name-only",
-        &format!("main...{}", f.fork_feature_head),
-    ]))
+    let (status, fork_diff) = request(
+        &f.app,
+        "GET",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{}/compare/main...{}",
+            f.contrib_org_slug, f.fork_name, f.fork_feature_head
+        ),
+        Some(&f.contributor_token),
+        json!(null),
+    )
     .await;
+    assert_eq!(status, StatusCode::OK, "{fork_diff}");
     assert!(
-        fork_diff.lines().any(|path| path == "feat.txt"),
-        "{fork_diff}"
+        fork_diff["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["new_path"] == "feat.txt"),
+        "the fork still renders the diff: {fork_diff}"
     );
     assert!(
-        fork_diff.lines().any(|path| path == "contribution.txt"),
-        "{fork_diff}"
+        !fork_diff["files"].as_array().unwrap().is_empty(),
+        "the fork's diff names the changed file: {fork_diff}"
+    );
+    assert!(
+        fork_diff["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["new_path"] == "contribution.txt"),
+        "the fork's diff is the fork's own copy of the head: {fork_diff}"
     );
 
     finish(f).await;

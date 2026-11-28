@@ -451,33 +451,54 @@ pub(crate) async fn may_merge_permission(
         .is_allowed()
 }
 
+fn pull_allowed(
+    state: &AppState,
+    loaded: &Loaded,
+    id: Uuid,
+    author: Uuid,
+    target_branch: &str,
+    action: Action,
+) -> bool {
+    let authz_repo = repositories::authz_repository(&loaded.repo);
+    let entity = PullRequest {
+        id,
+        repository: loaded.repo.id,
+        author,
+        // shortcut: no protection rules yet; they arrive with branch protection.
+        target: Ref {
+            repository: loaded.repo.id,
+            name: format!("refs/heads/{target_branch}"),
+            protection: None,
+            exists: true,
+        },
+    };
+    state
+        .authz
+        .authorize(&loaded.facts.request(
+            action,
+            Resource::PullRequest(&authz_repo, &entity),
+            Some(Duration::from_secs(loaded.auth_age)),
+        ))
+        .is_allowed()
+}
+
 pub(crate) fn require_pull(
     state: &AppState,
     loaded: &Loaded,
     pull: &PullJson,
     action: Action,
 ) -> Result<(), ApiError> {
-    let authz_repo = repositories::authz_repository(&loaded.repo);
-    let entity = PullRequest {
-        id: pull.id,
-        repository: loaded.repo.id,
-        author: pull.author_id,
-        // shortcut: no protection rules yet; they arrive with branch protection.
-        target: Ref {
-            repository: loaded.repo.id,
-            name: format!("refs/heads/{}", pull.target_branch),
-            protection: None,
-            exists: true,
-        },
-    };
-    let decision = state.authz.authorize(&loaded.facts.request(
+    if pull_allowed(
+        state,
+        loaded,
+        pull.id,
+        pull.author_id,
+        &pull.target_branch,
         action,
-        Resource::PullRequest(&authz_repo, &entity),
-        Some(Duration::from_secs(loaded.auth_age)),
-    ));
-    if decision.is_allowed() {
+    ) {
         return Ok(());
     }
+    let authz_repo = repositories::authz_repository(&loaded.repo);
     let read_ok = state
         .authz
         .authorize(&loaded.facts.request(
@@ -491,6 +512,42 @@ pub(crate) fn require_pull(
     } else {
         Err(not_found())
     }
+}
+
+/// Find live pins for a repository comparison. Repository readers can use
+/// the source repository's own retained heads. Copies in a different target
+/// repository require read access to the pull request that brought them in.
+pub(crate) async fn readable_compare_pins(
+    state: &AppState,
+    loaded: &Loaded,
+    candidates: &[String],
+) -> Result<Vec<String>, ApiError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pins: Vec<(String, Uuid, Uuid, String, bool)> = sqlx::query_as(
+        "SELECT p.commit_oid, pr.id, pr.author_id, pr.target_branch, \
+           pr.repository_id <> $1 AS own_fork_head \
+         FROM pinned_commits p \
+         JOIN pull_requests pr ON pr.id = COALESCE(p.pull_request_id, p.base_of_pull_request_id) \
+         WHERE p.repository_id = $1 \
+           AND (pr.repository_id = $1 \
+                OR (p.pull_request_id IS NOT NULL AND pr.source_repository_id = $1)) \
+           AND p.commit_oid = ANY($2) \
+           AND (p.retain_until IS NULL OR p.retain_until > now())",
+    )
+    .bind(loaded.repo.id)
+    .bind(candidates)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(pins
+        .into_iter()
+        .filter_map(|(oid, id, author, target, own_fork_head)| {
+            (own_fork_head
+                || pull_allowed(state, loaded, id, author, &target, Action::PullRequestRead))
+            .then_some(oid)
+        })
+        .collect())
 }
 
 /// Whether `actor_id` may close this pull request right now. The browser page
