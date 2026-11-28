@@ -1365,9 +1365,14 @@ dependencies = [
 name = "githearth-cli"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
  "githearth-core",
  "githearth-git",
+ "rustls",
+ "serde",
+ "serde_json",
  "uuid",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]
