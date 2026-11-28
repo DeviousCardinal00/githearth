@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -85,6 +86,19 @@ class CandidateIdentityTests(unittest.TestCase):
     def record(self):
         return json.loads(self.evidence.read_text(encoding="utf-8"))
 
+    def verifier(self):
+        spec = importlib.util.spec_from_file_location("candidate_verifier", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def invoke(self, verifier, action):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", [str(SCRIPT), action, *self.arguments()]):
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                result = verifier.main()
+        return result, stdout.getvalue(), stderr.getvalue()
+
     def test_records_exact_inputs_and_does_not_overwrite_previous_evidence(self):
         # A dirty checkout must not replace the committed migration inventory.
         (self.migration.parent / "0011_uncommitted.sql").touch()
@@ -156,6 +170,13 @@ class CandidateIdentityTests(unittest.TestCase):
         self.git("update-ref", "-d", SOURCE)
         self.check("verify", candidate=self.candidate, failure="could not read source")
 
+    def test_recorded_candidate_ref_cannot_be_bypassed_with_its_pinned_id(self):
+        self.check("record")
+        self.check("verify", candidate=self.candidate, failure="differs in candidate")
+        replacement = self.commit("new candidate", self.target, self.source)
+        self.git("update-ref", CANDIDATE, replacement)
+        self.check("verify", candidate=self.candidate, failure="differs in candidate")
+
     def test_supplied_files_and_reported_versions_are_rechecked(self):
         self.check("record")
         artifact = self.artifact.read_bytes()
@@ -169,9 +190,7 @@ class CandidateIdentityTests(unittest.TestCase):
         self.check("verify", failure="configuration")
 
     def test_inputs_must_stay_the_same_until_record_and_verify_finish(self):
-        spec = importlib.util.spec_from_file_location("candidate_verifier", SCRIPT)
-        verifier = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verifier)
+        verifier = self.verifier()
         digest = verifier.file_digest
         read_evidence = verifier.read_evidence
         replacement = self.root / "replacement artifact"
@@ -195,14 +214,79 @@ class CandidateIdentityTests(unittest.TestCase):
             with self.subTest(action=action):
                 if action == "verify":
                     self.check("record")
-                stdout, stderr = io.StringIO(), io.StringIO()
-                argv = [str(SCRIPT), action, *self.arguments()]
-                with patch.object(verifier, name, hook), patch.object(sys, "argv", argv):
-                    with redirect_stdout(stdout), redirect_stderr(stderr):
-                        self.assertEqual(verifier.main(), 1)
-                self.assertIn(f"{label} changed during the identity check", stderr.getvalue())
-                self.assertEqual(stdout.getvalue(), "")
+                with patch.object(verifier, name, hook):
+                    result, stdout, stderr = self.invoke(verifier, action)
+                self.assertEqual(result, 1)
+                self.assertIn(f"{label} changed during the identity check", stderr)
+                self.assertEqual(stdout, "")
                 self.assertEqual(self.evidence.exists(), action == "verify")
+
+    def test_final_ref_transaction_detects_drift_and_does_not_change_other_refs(self):
+        self.check("record")
+        verifier = self.verifier()
+        run = subprocess.run
+        replacement = self.commit("moved before final comparison", self.target, self.source)
+        transactions = []
+
+        def advance_candidate(args, **kwargs):
+            if args[-3:] == ["update-ref", "--stdin", "-z"]:
+                transactions.append(kwargs["input"])
+                self.git("update-ref", CANDIDATE, replacement)
+            return run(args, **kwargs)
+
+        with patch.object(verifier.subprocess, "run", advance_candidate):
+            result, stdout, stderr = self.invoke(verifier, "verify")
+        self.assertEqual(result, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("moved or could not be locked", stderr)
+        self.assertEqual(transactions, [(
+            f"start\0verify {CANDIDATE}\0{self.candidate}\0verify {TARGET}\0{self.target}\0"
+            f"verify {SOURCE}\0{self.source}\0prepare\0abort\0"
+        ).encode("ascii")])
+        self.assertEqual(self.git("rev-parse", TARGET, SOURCE, CANDIDATE).splitlines(),
+                         [self.target, self.source, replacement])
+
+    def test_final_transaction_accepts_repeated_ref_and_fails_when_a_lock_is_unavailable(self):
+        verifier = self.verifier()
+        repo = verifier.Repository(self.repo)
+        args = SimpleNamespace(candidate=TARGET, target_ref=TARGET, source_ref=SOURCE)
+        tips = {"candidate": self.target, "target": self.target, "source": self.source}
+        refs = self.git("show-ref")
+        repo.check_tips(args, tips)
+        self.assertEqual(self.git("show-ref"), refs)
+        with self.assertRaisesRegex(verifier.IdentityError, "same ref resolved to different tips"):
+            repo.check_tips(args, dict(tips, candidate=self.candidate))
+
+        self.check("record")
+        lock = self.repo / f".git/{SOURCE}.lock"
+        lock.touch()
+        self.check("verify", failure="moved or could not be locked")
+        self.assertTrue(lock.is_file())
+        self.assertEqual(self.git("show-ref"), refs)
+
+    def test_verify_rejects_evidence_replacement_or_removal_after_reading(self):
+        verifier = self.verifier()
+        read_evidence = verifier.read_evidence
+        for replace in (True, False):
+            with self.subTest(replace=replace):
+                self.check("record")
+
+                def change_evidence(path):
+                    result = read_evidence(path)
+                    if replace:
+                        other = path.with_suffix(".new")
+                        other.write_bytes(path.read_bytes())
+                        other.replace(path)
+                    else:
+                        path.unlink()
+                    return result
+
+                with patch.object(verifier, "read_evidence", change_evidence):
+                    result, stdout, stderr = self.invoke(verifier, "verify")
+                self.assertEqual(result, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn("evidence changed during the identity check", stderr)
+                self.evidence.unlink(missing_ok=True)
 
     def test_rejects_wrong_parentage_revision_expressions_and_non_commit_objects(self):
         wrong = self.commit("wrong parent order", self.source, self.target)

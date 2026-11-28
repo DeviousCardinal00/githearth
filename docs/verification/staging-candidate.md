@@ -6,10 +6,12 @@ and artifact identity for [live qualification before every merge](../plan/08-del
 ## Capture what ran
 
 1. Fetch the current target and source into fully qualified refs in the review
-   checkout, including the source from its fork when applicable. Keep a ref for
-   the prospective commit. Its first parent must be the current target tip and
-   its second parent must be the current source tip. Build that exact commit in
-   an isolated, clean checkout and retain the ARM server executable.
+   checkout. For a fork PR, prefer the merge provider's source ref in the
+   target repository when it offers one. Otherwise use the source from the
+   fork. Keep a ref for the prospective commit. Its first parent must be the
+   current target tip and its second parent must be the current source tip.
+   Build that exact commit in an isolated, clean checkout and retain the ARM
+   server executable.
 2. On the private ARM app VM, run the binary in the dedicated staging service.
    Use `file` to check its architecture and `sha256sum` on the running process's
    `/proc/<pid>/exe` to check the executable bytes against the build artifact.
@@ -29,11 +31,12 @@ and artifact identity for [live qualification before every merge](../plan/08-del
 
 ## Record and recheck the identity
 
-Run from the review checkout on Linux with Git 2.29 or newer and Python 3.9 or
-newer. The evidence directory must support hard links for the script to
-publish a complete record without replacing existing evidence. The sample uses
-Bash and example ref names, paths and observed versions. Use the candidate you
-will promote and the versions measured for its staging run.
+Run from a trusted review checkout on Linux with Git 2.40 or newer and
+Python 3.9 or newer. Git needs permission to lock the checked refs. The
+evidence directory must support hard links for the script to publish a complete
+record without replacing existing evidence. The sample uses Bash and example
+ref names, paths and observed versions. Use the candidate you will promote and
+the versions measured for its staging run.
 
 ```bash
 identity_args=(
@@ -65,21 +68,27 @@ sanitized configuration snapshot and observed versions again:
 python3 scripts/verify-staging-candidate.py verify "${identity_args[@]}"
 ```
 
-Verification resolves the refs in the checkout at the time of the command.
-Keep the same fully qualified refs from the record. The candidate selector
-also accepts a full commit ID. If using a full ID, confirm it is the commit
-currently proposed for promotion. A moved ref, different merge commit,
-changed file contents or different reported version fails the check. Retain
-the verified executable and snapshot in a private location protected from
-rebuilds or edits, and promote the retained executable bytes. If the candidate
-or its staging inputs change, requalify and use a fresh evidence path.
+Use the target and source ref names and the candidate selector from the
+record. You can choose a full candidate commit ID when recording. Recording
+with a ref binds the record to that moving ref, so verification requires
+the same selector even if a full ID still names the recorded commit. When
+using a full ID, confirm that it remains the commit proposed for promotion.
 
-At delivery, condition the target update on both authoritative refs still
-pointing at the verified tips. For refs in the same authoritative Git
-repository, `git update-ref --stdin` can verify the source tip and update the
-target from its expected old tip in a single transaction. Where the delivery
-workflow cannot make both checks atomic with the update, hold promotion.
-A moved source or target requires another candidate and qualification run.
+The final Git check prepares and aborts a verify-only transaction to compare
+the local refs together. The script also checks the local file identities,
+including the evidence file during verification. These checks establish
+point-in-time observations of the local refs and files. Retain the verified
+executable and snapshot in a private location protected from rebuilds or
+edits, and promote the retained executable bytes.
+
+At delivery, use a provider or broker that can publish the exact tested commit
+only if its authoritative source and target tips still match the recorded
+values. When both refs are in the same authoritative Git repository,
+`git update-ref --stdin` can verify the source and conditionally update the
+target in one transaction. For a fork PR, the merge provider can use its own
+authoritative PR source ref and target ref for the conditional update.
+Hold promotion when the delivery path cannot enforce those conditions.
+A moved source, target, candidate or staging input requires fresh qualification.
 
 ## Record the qualification decision
 
@@ -88,8 +97,8 @@ and artifact digest in the report. For each local gate and live scenario record
 the command or fixture, expected and observed outcome, and evidence path.
 Record pass, failure or blocked status and any limitations. Include the result
 of matching the running executable digest with the artifact digest. The
-identity command reads Git and local files. The reviewer's report documents
-what ran on each VM and the merge decision.
+identity command verifies local Git and file observations. The reviewer's
+report documents what ran on each VM and the merge decision.
 
 The offline regressions use disposable Git repositories and artifacts:
 

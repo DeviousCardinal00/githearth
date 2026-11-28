@@ -57,6 +57,25 @@ class Repository:
             "source": self.commit(args.source_ref, "source"),
         }
 
+    def check_tips(self, args, tips):
+        refs = {}
+        for selector, role in ((args.candidate, "candidate"), (args.target_ref, "target"), (args.source_ref, "source")):
+            if selector.startswith("refs/"):
+                expected = refs.setdefault(selector, tips[role])
+                if expected != tips[role]:
+                    raise IdentityError("the same ref resolved to different tips during the identity check")
+        transaction = [b"start\0"]
+        for ref, oid in refs.items():
+            transaction.extend((b"verify " + os.fsencode(ref) + b"\0", oid.encode("ascii") + b"\0"))
+        transaction.append(b"prepare\0abort\0")
+        # Prepare checks and locks the refs together. Abort releases the locks without updating refs.
+        result = subprocess.run(
+            self.command + ["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin", "-z"],
+            env=self.env, input=b"".join(transaction), capture_output=True,
+        )
+        if result.returncode:
+            raise IdentityError("candidate, target or source moved or could not be locked during the identity check")
+
     def parents(self, oid):
         commit = self.git("cat-file", "commit", oid, subject="candidate commit")
         headers = commit.split(b"\n\n", 1)[0].splitlines()
@@ -138,14 +157,20 @@ def identity(args):
         },
     }
 
-    def check_current():
-        if repo.tips(args) != tips:
-            raise IdentityError("candidate, target or source moved during the identity check")
-        for path, revision, label in (
+    def check_current(evidence_revision=None):
+        repo.check_tips(args, tips)
+        files = [
             (args.artifact, artifact_revision, "artifact"),
             (args.config_snapshot, config_revision, "configuration snapshot"),
-        ):
-            if file_revision(path.stat()) != revision:
+        ]
+        if evidence_revision is not None:
+            files.append((args.evidence, evidence_revision, "evidence"))
+        for path, revision, label in files:
+            try:
+                current = file_revision(path.stat())
+            except FileNotFoundError:
+                current = None
+            if current != revision:
                 raise IdentityError(f"{label} changed during the identity check")
 
     return record, check_current
@@ -171,9 +196,14 @@ def read_evidence(path):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         with os.fdopen(fd, "r", encoding="utf-8") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode):
                 raise IdentityError("evidence must be a regular file")
-            return json.load(stream, object_pairs_hook=unique_keys)
+            record = json.load(stream, object_pairs_hook=unique_keys)
+            revision = file_revision(before)
+            if revision != file_revision(os.fstat(stream.fileno())):
+                raise IdentityError("evidence changed while it was being read")
+            return record, revision
     except (UnicodeError, ValueError) as error:
         raise IdentityError("evidence is not valid JSON") from error
 
@@ -210,13 +240,13 @@ def main():
             write_evidence(args.evidence, current, check_current)
             print("Recorded staging candidate identity.")
         else:
-            recorded = read_evidence(args.evidence)
+            recorded, evidence_revision = read_evidence(args.evidence)
             if not isinstance(recorded, dict) or recorded.keys() != current.keys():
                 raise IdentityError("evidence has an unexpected structure")
             changed = [key for key in current if current[key] != recorded[key]]
             if changed:
                 raise IdentityError(f"candidate identity differs in {', '.join(changed)}")
-            check_current()
+            check_current(evidence_revision)
             print("Staging candidate identity matches.")
     except FileExistsError:
         print("error: evidence already exists", file=sys.stderr)
