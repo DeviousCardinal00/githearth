@@ -26,6 +26,8 @@ class Repository:
         self.command = ["git", "--no-replace-objects", "-C", str(path)]
         # Environment from a Git hook or another checkout must not redirect this repository.
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        # The empty allowlist also blocks promisor fetches on Git versions without GIT_NO_LAZY_FETCH.
+        self.env.update(GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
         object_format = self.git("rev-parse", "--show-object-format", subject="repository").strip()
         self.oid_length = {b"sha1": 40, b"sha256": 64}.get(object_format)
         if self.oid_length is None:
@@ -181,9 +183,24 @@ def write_evidence(path, record, check_current):
         json.dump(record, stream, indent=2, sort_keys=True)
         stream.write("\n")
         stream.flush()
+        try:
+            os.fsync(stream.fileno())
+        except OSError as error:
+            raise IdentityError(f"could not sync evidence contents before publication: {error}") from error
         check_current()
-        # Publish a complete record without replacing evidence from an earlier run.
-        os.link(stream.name, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            # Publish a complete record without replacing evidence from an earlier run.
+            try:
+                os.link(stream.name, path.name, dst_dir_fd=directory)
+            except FileExistsError as error:
+                raise IdentityError("evidence already exists") from error
+            try:
+                os.fsync(directory)
+            except OSError as error:
+                raise IdentityError(f"evidence was published but its directory could not be synced: {error}") from error
+        finally:
+            os.close(directory)
 
 
 def read_evidence(path):
@@ -248,9 +265,6 @@ def main():
                 raise IdentityError(f"candidate identity differs in {', '.join(changed)}")
             check_current(evidence_revision)
             print("Staging candidate identity matches.")
-    except FileExistsError:
-        print("error: evidence already exists", file=sys.stderr)
-        return 1
     except (IdentityError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

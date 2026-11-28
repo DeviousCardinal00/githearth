@@ -2,12 +2,14 @@
 """Exercise the offline candidate identity check with disposable files and refs."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -286,6 +288,68 @@ class CandidateIdentityTests(unittest.TestCase):
                 self.assertEqual(result, 1)
                 self.assertEqual(stdout, "")
                 self.assertIn("evidence changed during the identity check", stderr)
+                self.evidence.unlink(missing_ok=True)
+
+    def test_missing_promisor_object_fails_without_invoking_transport(self):
+        helper = self.root / "transport"
+        marker = self.root / "invoked"
+        helper.write_text('#!/bin/sh\nprintf invoked > "$1"\n', encoding="utf-8")
+        helper.chmod(0o700)
+        self.git("config", "core.repositoryformatversion", "1")
+        self.git("config", "extensions.partialClone", "fixture")
+        self.git("config", "remote.fixture.promisor", "true")
+        self.git("config", "remote.fixture.url", f"ext::{helper} {marker}")
+        self.git("config", "protocol.ext.allow", "always")
+        (self.repo / ".git/objects" / self.tree[:2] / self.tree[2:]).unlink()
+
+        # Confirm that an ordinary Git object read would invoke the local stand-in for a remote.
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("cat-file", "-t", self.tree)
+        self.assertTrue(marker.is_file())
+        marker.unlink()
+
+        env = dict(os.environ, GIT_ALLOW_PROTOCOL="ext", GIT_NO_LAZY_FETCH="0", GIT_TERMINAL_PROMPT="1")
+        self.check("record", failure="candidate migration tree", env=env)
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.evidence.exists())
+
+        # The transport allowlist must still deny the fetch when Git ignores the lazy-fetch setting.
+        verifier = self.verifier()
+        repo = verifier.Repository(self.repo)
+        del repo.env["GIT_NO_LAZY_FETCH"]
+        with self.assertRaisesRegex(verifier.IdentityError, "could not read fixture tree"):
+            repo.git("cat-file", "-t", self.tree, subject="fixture tree")
+        self.assertFalse(marker.exists())
+
+    def test_evidence_sync_precedes_publication_and_success(self):
+        verifier = self.verifier()
+        fsync = os.fsync
+        stages = []
+        for failure in ("file", "directory", None):
+            with self.subTest(failure=failure):
+                stages.clear()
+
+                def sync(fd):
+                    stage = "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+                    stages.append(stage)
+                    self.assertEqual(self.evidence.exists(), stage == "directory")
+                    if stage == failure:
+                        raise OSError(errno.EIO, "fixture sync failure")
+                    fsync(fd)
+
+                with patch.object(verifier.os, "fsync", sync):
+                    result, stdout, stderr = self.invoke(verifier, "record")
+                self.assertEqual(stages, ["file"] if failure == "file" else ["file", "directory"])
+                self.assertEqual(self.evidence.exists(), failure != "file")
+                if failure is None:
+                    self.assertEqual(result, 0)
+                    self.assertIn("Recorded staging candidate identity.", stdout)
+                else:
+                    self.assertEqual(result, 1)
+                    self.assertEqual(stdout, "")
+                    message = ("could not sync evidence contents" if failure == "file"
+                               else "evidence was published but its directory could not be synced")
+                    self.assertIn(message, stderr)
                 self.evidence.unlink(missing_ok=True)
 
     def test_rejects_wrong_parentage_revision_expressions_and_non_commit_objects(self):
