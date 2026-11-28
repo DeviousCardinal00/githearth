@@ -354,9 +354,13 @@ async fn blob(
         return Err(invalid());
     }
     let repo_id = loaded.repo.id;
-    let id = resolve(&state, loaded.org_id, repo_id, rev.clone()).await?;
+    let revision = git_read(&state, loaded.org_id, repo_id, move |fs_path, timeout| {
+        browse::resolve_revision(fs_path, &rev, timeout)
+    })
+    .await?
+    .ok_or_else(revision_not_found)?;
     let blob = git_read(&state, loaded.org_id, repo_id, move |fs_path, timeout| {
-        browse::blob(fs_path, &id, &path, browse::MAX_BLOB_BYTES, timeout)
+        browse::blob_at_revision(fs_path, &revision, &path, browse::MAX_BLOB_BYTES, timeout)
     })
     .await?
     .ok_or_else(not_found)?;

@@ -6,6 +6,7 @@
 //! user-controlled paths and revisions are validated before Git sees them.
 
 use crate::{StorageError, git};
+use githearth_core::{GitObjectFormat, ObjectId, RevisionId};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -195,6 +196,16 @@ pub(crate) fn utf8(bytes: &[u8]) -> Result<String, StorageError> {
 }
 
 pub fn resolve(repo: &Path, rev: &str, timeout: Duration) -> Result<Option<String>, StorageError> {
+    resolve_revision(repo, rev, timeout)
+        .map(|revision| revision.map(|RevisionId::Git(oid)| oid.to_string()))
+}
+
+/// Resolve a Git revision expression to its full immutable commit identity.
+pub fn resolve_revision(
+    repo: &Path,
+    rev: &str,
+    timeout: Duration,
+) -> Result<Option<RevisionId>, StorageError> {
     if !valid_rev(rev) {
         return Err(StorageError::Invalid("invalid revision".into()));
     }
@@ -205,8 +216,11 @@ pub fn resolve(repo: &Path, rev: &str, timeout: Duration) -> Result<Option<Strin
     if !result.success {
         return Ok(None);
     }
-    let id = String::from_utf8_lossy(&result.stdout);
-    Ok(Some(id.trim().to_owned()))
+    let oid = utf8(&result.stdout)?
+        .trim()
+        .parse::<ObjectId>()
+        .map_err(|_| StorageError::Invalid("invalid resolved commit ID".into()))?;
+    Ok(Some(RevisionId::Git(oid)))
 }
 
 /// Every branch's tip in one `for-each-ref` call, keyed by branch name. Used
@@ -426,20 +440,67 @@ pub fn blob(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Option<Blob>, StorageError> {
+    blob_impl(repo, commit, None, path, max_bytes, timeout)
+}
+
+/// Read a path at a full Git revision. A revision in another object format
+/// cannot address this repository, even if Git recognizes it as a prefix.
+pub fn blob_at_revision(
+    repo: &Path,
+    revision: &RevisionId,
+    path: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Option<Blob>, StorageError> {
+    let RevisionId::Git(oid) = revision;
+    blob_impl(
+        repo,
+        oid.as_str(),
+        Some(oid.format()),
+        path,
+        max_bytes,
+        timeout,
+    )
+}
+
+fn blob_impl(
+    repo: &Path,
+    commit: &str,
+    format: Option<GitObjectFormat>,
+    path: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Option<Blob>, StorageError> {
     if !valid_path(path) {
         return Err(StorageError::Invalid("invalid path".into()));
     }
     let max_bytes = max_bytes.min(MAX_BLOB_BYTES);
 
     let mut command = cmd(repo);
-    command.args(["rev-parse", "--verify", "--quiet", "--end-of-options"]);
-    command.arg(format!("{commit}:{path}"));
+    command.args(["rev-parse", "--verify", "--quiet"]);
+    let blob_expression = if format.is_some() {
+        command.arg("--show-object-format");
+        format!("{commit}^{{commit}}:{path}")
+    } else {
+        format!("{commit}:{path}")
+    };
+    command.arg("--end-of-options").arg(blob_expression);
     let result = run_bounded(command, MAX_OUTPUT_BYTES, timeout)?;
     if !result.success {
         return Ok(None);
     }
-    let id = String::from_utf8_lossy(&result.stdout);
-    let id = id.trim().to_owned();
+    let output = String::from_utf8_lossy(&result.stdout);
+    let id = if let Some(format) = format {
+        let (repo_format, oid) = output
+            .split_once('\n')
+            .ok_or_else(|| StorageError::Invalid("missing Git object format".into()))?;
+        if repo_format != format.as_str() {
+            return Ok(None);
+        }
+        oid.trim().to_owned()
+    } else {
+        output.trim().to_owned()
+    };
 
     let mut command = cmd(repo);
     command.args(["cat-file", "-t", &id]);
@@ -1288,10 +1349,17 @@ mod tests {
 
     /// A small repository on disk: returns (work tree, git dir, HEAD commit).
     fn make_repo() -> (std::path::PathBuf, std::path::PathBuf, String) {
+        make_repo_with_format(GitObjectFormat::Sha1)
+    }
+
+    fn make_repo_with_format(
+        format: GitObjectFormat,
+    ) -> (std::path::PathBuf, std::path::PathBuf, String) {
         let dir = std::env::temp_dir().join(format!("browse-unit-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let d = dir.to_str().unwrap();
-        run_git(&["init", "-q", "-b", "main", d]);
+        let object_format = format!("--object-format={}", format.as_str());
+        run_git(&["init", "-q", &object_format, "-b", "main", d]);
         std::fs::create_dir_all(dir.join("docs")).unwrap();
         std::fs::write(dir.join("docs/guide.md"), "guide\n").unwrap();
         std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
@@ -1310,6 +1378,65 @@ mod tests {
         ]);
         let head = run_git(&["-C", d, "rev-parse", "HEAD"]);
         (dir.clone(), dir.join(".git"), head)
+    }
+
+    #[test]
+    fn typed_blob_reads_the_resolved_commit_in_both_object_formats() {
+        for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
+            let (dir, repo, head) = make_repo_with_format(format);
+            let timeout = Duration::from_secs(5);
+            let revision = resolve_revision(&repo, "main", timeout).unwrap().unwrap();
+            assert_eq!(
+                revision.to_string(),
+                format!("git:{}:{head}", format.as_str())
+            );
+            assert_eq!(
+                resolve(&repo, "main", timeout).unwrap().as_deref(),
+                Some(head.as_str())
+            );
+            assert_eq!(
+                resolve_revision(&repo, "no-such-branch", timeout).unwrap(),
+                None
+            );
+
+            let work = dir.to_str().unwrap();
+            std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+            run_git(&[
+                "-C",
+                work,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qam",
+                "next",
+            ]);
+            let old = blob_at_revision(&repo, &revision, "a.txt", MAX_BLOB_BYTES, timeout)
+                .unwrap()
+                .unwrap();
+            let latest = blob(&repo, "main", "a.txt", MAX_BLOB_BYTES, timeout)
+                .unwrap()
+                .unwrap();
+            assert_eq!(old.content, b"hello\n");
+            assert_eq!(latest.content, b"changed\n");
+
+            if format == GitObjectFormat::Sha256 {
+                let prefix = &head[..40];
+                let wrong_format: RevisionId = format!("git:sha1:{prefix}").parse().unwrap();
+                assert!(
+                    blob(&repo, prefix, "a.txt", MAX_BLOB_BYTES, timeout)
+                        .unwrap()
+                        .is_some()
+                );
+                assert_eq!(
+                    blob_at_revision(&repo, &wrong_format, "a.txt", MAX_BLOB_BYTES, timeout)
+                        .unwrap(),
+                    None
+                );
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

@@ -448,6 +448,17 @@ async fn nested_tree_and_text_blob() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["text"], "guide\n");
     assert!(body["base64"].is_null());
+    assert_eq!(body["id"].as_str().unwrap().len(), 40);
+    let (status, by_commit) = request(
+        &f.app,
+        "GET",
+        &format!("{}/blob/{}?path=docs/guide.md", f.base(), f.head),
+        Some(&f.token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_commit, body);
     finish(f).await;
 }
 
@@ -802,6 +813,7 @@ async fn sha256_repository_browses() {
     ]))
     .await;
     let head = git_output(git_cmd(&["-C", tw, "rev-parse", "HEAD"])).await;
+    let blob_id = git_output(git_cmd(&["-C", tw, "rev-parse", "HEAD:f.txt"])).await;
     assert_eq!(head.len(), 64);
     std::fs::remove_dir_all(&work).unwrap();
 
@@ -817,6 +829,17 @@ async fn sha256_repository_browses() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["text"], "sha256\n");
+    assert_eq!(body["id"], blob_id);
+    let (status, by_commit) = request(
+        &app,
+        "GET",
+        &format!("{base}/blob/{head}?path=f.txt"),
+        Some(&token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_commit, body);
 
     let _ = std::fs::remove_dir_all(&storage_root);
     pool.close().await;
