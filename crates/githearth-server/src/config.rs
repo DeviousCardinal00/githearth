@@ -5,10 +5,36 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The source storage format for an entire GitHearth installation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallationMode {
+    #[default]
+    Hybrid,
+    ScionOnly,
+}
+
+impl InstallationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::ScionOnly => "scion_only",
+        }
+    }
+
+    pub(crate) fn require_supported(self) -> Result<()> {
+        if self == Self::ScionOnly {
+            bail!("installation_mode = \"scion_only\" is unavailable in this release");
+        }
+        Ok(())
+    }
+}
+
 // Deliberately no Debug: database_url contains credentials.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub installation_mode: InstallationMode,
     pub database_url: String,
     pub bind: SocketAddr,
     pub database_max_connections: u32,
@@ -363,6 +389,7 @@ impl std::str::FromStr for SmtpTls {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            installation_mode: InstallationMode::default(),
             database_url: String::new(),
             bind: "127.0.0.1:8080".parse().unwrap(),
             database_max_connections: 10,
@@ -1033,6 +1060,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.installation_mode.require_supported()?;
         let housekeeping_budget = self.housekeeping_job_timeout_seconds();
         if !(self.database_url.starts_with("postgres://")
             || self.database_url.starts_with("postgresql://"))
