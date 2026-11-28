@@ -58,6 +58,8 @@ class CandidateIdentityTests(unittest.TestCase):
 
     def git(self, *args):
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        # Fixture setup relies on Git's default templates and files ref storage.
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         result = subprocess.run(["git", *args], cwd=self.repo, env=env, check=True,
                                 capture_output=True, text=True, timeout=10)
         return result.stdout.strip()
