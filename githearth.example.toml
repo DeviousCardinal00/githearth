@@ -1,5 +1,7 @@
 # Copy to a private location; prefer GITHEARTH_DATABASE_URL for the secret URL.
 # database_url = "postgres://githearth:GENERATED_LOCAL_PASSWORD@127.0.0.1:54329/githearth"
+# The installation and every repository use Hybrid. An omitted setting also uses Hybrid.
+installation_mode = "hybrid"
 bind = "127.0.0.1:8080"
 database_max_connections = 10
 database_timeout_seconds = 3

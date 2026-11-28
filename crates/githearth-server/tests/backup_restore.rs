@@ -1109,6 +1109,13 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
         original_host_key,
         "the host key must survive the round trip"
     );
+    let restored: toml::Value =
+        toml::from_str(&fs::read_to_string(&restored_config).unwrap()).unwrap();
+    assert_eq!(restored["installation_mode"].as_str(), Some("hybrid"));
+    assert_eq!(
+        fs::read_to_string(restored_storage.join(".githearth-installation-mode")).unwrap(),
+        "hybrid\n"
+    );
 
     // Start the restored installation and read the relationships back. The
     // restored configuration already names the restored database and storage;
@@ -2077,6 +2084,11 @@ fn manifest_checksums_catch_a_flipped_byte_in_every_part_and_never_hold_the_key(
 
     let (root, header) = open_archive(&archive, secret);
     let manifest = githearth_server::backup::read_manifest(&root).unwrap();
+    assert_eq!(manifest.format_version, 4);
+    assert_eq!(
+        manifest.installation_mode,
+        Some(githearth_server::config::InstallationMode::Hybrid)
+    );
     let text = fs::read_to_string(root.join("manifest.json")).unwrap();
     assert!(!text.contains(secret), "the manifest contains the key");
     assert_eq!(manifest.encryption.key_id, header);

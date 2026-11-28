@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
+    fs,
+    io::{Read, Write},
     net::SocketAddr,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -15,6 +18,9 @@ pub enum InstallationMode {
 }
 
 impl InstallationMode {
+    pub(crate) const STORAGE_MARKER: &str = ".githearth-installation-mode";
+    pub(crate) const MARKER_TEMP_PREFIX: &str = ".githearth-mode-";
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Hybrid => "hybrid",
@@ -27,6 +33,87 @@ impl InstallationMode {
             bail!("installation_mode = \"scion_only\" is unavailable in this release");
         }
         Ok(())
+    }
+
+    /// Missing markers are allowed for storage created before modes existed.
+    /// Any marker that is present must agree with the effective configuration.
+    pub(crate) fn check_storage(self, root: &Path) -> Result<bool> {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let path = root.join(Self::STORAGE_MARKER);
+        let file = match open(
+            &path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fs::File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "cannot open the installation mode marker {}",
+                        path.display()
+                    )
+                });
+            }
+        };
+        let mut value = Vec::new();
+        if !file.metadata()?.is_file() {
+            bail!(
+                "installation mode marker {} must be a regular file",
+                path.display()
+            );
+        }
+        file.take(32).read_to_end(&mut value)?;
+        let found = match value.as_slice() {
+            b"hybrid\n" => Self::Hybrid,
+            b"scion_only\n" => Self::ScionOnly,
+            _ => bail!("unrecognized installation mode marker {}", path.display()),
+        };
+        if found != self {
+            bail!(
+                "storage {} records installation mode {}, but this operation requires {}; use a compatible storage directory",
+                root.display(),
+                found.as_str(),
+                self.as_str()
+            );
+        }
+        Ok(true)
+    }
+
+    /// Publish a marker without replacing one installed by a concurrent process.
+    pub(crate) fn record_in_storage(self, root: &Path) -> Result<()> {
+        self.require_supported()?;
+        if self.check_storage(root)? {
+            return Ok(());
+        }
+        let temporary = root.join(format!(
+            "{}{}",
+            Self::MARKER_TEMP_PREFIX,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let marker = root.join(Self::STORAGE_MARKER);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        let result = (|| -> Result<()> {
+            writeln!(file, "{}", self.as_str())?;
+            file.sync_all()?;
+            match fs::hard_link(&temporary, &marker) {
+                Ok(()) => fs::File::open(root)?.sync_all()?,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !self.check_storage(root)? {
+                        bail!("installation mode marker disappeared during publication");
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_file(&temporary);
+        result.with_context(|| format!("cannot record the installation mode in {}", root.display()))
     }
 }
 
@@ -732,6 +819,14 @@ pub const MAX_JOB_BUDGET_SECONDS: u64 =
     MAX_HOUSEKEEPING_STEP_TIMEOUT_SECONDS * HOUSEKEEPING_STEPS + HOUSEKEEPING_JOB_SLACK_SECONDS;
 
 impl Config {
+    /// Checks the installation marker at the effective storage root without
+    /// creating or modifying storage.
+    pub fn check_storage_mode(&self) -> Result<()> {
+        self.installation_mode.require_supported()?;
+        self.installation_mode.check_storage(&self.storage_root)?;
+        Ok(())
+    }
+
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let mut c: Self = match path {
             Some(path) => toml::from_str(

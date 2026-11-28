@@ -287,13 +287,19 @@ fn check_storage(config: &Config, checks: &mut Vec<Check>) {
         Ok(m) if m.permissions().mode() & 0o002 != 0 => {
             Check::fail("storage", format_args!("{shown} is world-writable"))
         }
-        Ok(_) => match rustix::fs::access(root, rustix::fs::Access::WRITE_OK) {
-            Ok(()) => Check::ok("storage", format_args!("{shown} writable")),
-            Err(_) => Check::fail(
-                "storage",
-                format_args!("{shown} not writable by this process"),
-            ),
-        },
+        Ok(_) => {
+            if let Err(error) = config.check_storage_mode() {
+                Check::fail("storage", error)
+            } else {
+                match rustix::fs::access(root, rustix::fs::Access::WRITE_OK) {
+                    Ok(()) => Check::ok("storage", format_args!("{shown} writable")),
+                    Err(_) => Check::fail(
+                        "storage",
+                        format_args!("{shown} not writable by this process"),
+                    ),
+                }
+            }
+        }
     });
 
     // serve creates these subdirectories; when the root exists, check each that also exists.

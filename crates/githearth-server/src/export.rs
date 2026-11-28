@@ -26,11 +26,10 @@
 //! storage staged. A failure drops the database it created and removes the
 //! staging directory; a database a concurrent import created is left alone.
 //!
-//! The contract is versioned with [`EXPORT_FORMAT_VERSION`]. A reader refuses
-//! any other version instead of guessing: a version 2 export read by version 1
-//! could silently skip a new part.
+//! The contract is versioned with [`EXPORT_FORMAT_VERSION`]. Version 1 exports
+//! predate installation modes and are read as Hybrid.
 
-use crate::config::Config;
+use crate::config::{Config, InstallationMode};
 use anyhow::{Context, Result, bail};
 use githearth_git::layout::{ObjectFormat, Storage, StorageOptions};
 use githearth_git::object_store::{
@@ -52,10 +51,11 @@ use std::{
 use uuid::Uuid;
 
 pub const EXPORT_FORMAT: &str = "githearth-export";
-/// The only version this binary writes and reads. A bump is required whenever a
+/// The version this binary writes. A bump is required whenever a
 /// reader of the previous version would accept the new bytes and then misread
 /// or skip a part (ADR 0014 open item 7).
-pub const EXPORT_FORMAT_VERSION: u32 = 1;
+pub const EXPORT_FORMAT_VERSION: u32 = 2;
+const MIN_EXPORT_FORMAT_VERSION: u32 = 1;
 const METADATA_FILE: &str = "metadata.jsonl";
 const OBJECTS_FILE: &str = "objects.jsonl";
 const MANIFEST_FILE: &str = "manifest.json";
@@ -70,6 +70,8 @@ const CHUNK_BYTES: usize = 1 << 20;
 pub struct ExportManifest {
     pub format: String,
     pub format_version: u32,
+    #[serde(default)]
+    pub installation_mode: Option<InstallationMode>,
     pub created_unix_seconds: u64,
     /// Records per metadata kind. The harness compares these across the two
     /// exports; a reader can size a destination before parsing.
@@ -413,6 +415,7 @@ pub struct ExportOptions {
     pub archive: PathBuf,
     pub database_url: String,
     pub storage_root: PathBuf,
+    pub installation_mode: InstallationMode,
 }
 
 pub struct ImportOptions {
@@ -432,6 +435,10 @@ pub async fn run_export(options: &ExportOptions) -> Result<ExportReport> {
     if options.database_url.trim().is_empty() {
         bail!("no database URL; set GITHEARTH_DATABASE_URL or the configuration file");
     }
+    options.installation_mode.require_supported()?;
+    options
+        .installation_mode
+        .check_storage(&options.storage_root)?;
 
     let target = &options.archive;
     if target.exists() {
@@ -599,6 +606,7 @@ async fn export_into(staging: &Path, options: &ExportOptions) -> Result<()> {
     let manifest = ExportManifest {
         format: EXPORT_FORMAT.into(),
         format_version: EXPORT_FORMAT_VERSION,
+        installation_mode: Some(options.installation_mode),
         created_unix_seconds: created,
         counts,
         metadata: metadata_part,
@@ -1313,6 +1321,10 @@ fn import_storage(
     if normalize_inventory(&imported) != normalize_inventory(&expected) {
         bail!("the imported object inventory does not match the export manifest");
     }
+    manifest
+        .installation_mode
+        .unwrap_or_default()
+        .record_in_storage(staging)?;
     Ok(())
 }
 
@@ -1664,6 +1676,13 @@ pub fn read_manifest(archive: &Path) -> Result<ExportManifest> {
     let manifest: ExportManifest = serde_json::from_slice(&bytes)
         .with_context(|| format!("cannot parse the export manifest {}", path.display()))?;
     check_header(&manifest.format, manifest.format_version)?;
+    if manifest.format_version >= 2 && manifest.installation_mode.is_none() {
+        bail!("the export manifest is missing its installation mode");
+    }
+    manifest
+        .installation_mode
+        .unwrap_or_default()
+        .require_supported()?;
     if manifest.metadata.name != METADATA_FILE || manifest.objects.name != OBJECTS_FILE {
         bail!(
             "the export manifest names parts {:?} and {:?}; expected {METADATA_FILE} and \
@@ -1679,10 +1698,10 @@ fn check_header(format: &str, version: u32) -> Result<()> {
     if format != EXPORT_FORMAT {
         bail!("unrecognized export format {format:?}; expected {EXPORT_FORMAT:?}");
     }
-    if version != EXPORT_FORMAT_VERSION {
+    if !(MIN_EXPORT_FORMAT_VERSION..=EXPORT_FORMAT_VERSION).contains(&version) {
         bail!(
             "unsupported export format version {version}; this binary reads \
-             {EXPORT_FORMAT_VERSION} only"
+             {MIN_EXPORT_FORMAT_VERSION}..={EXPORT_FORMAT_VERSION}"
         );
     }
     Ok(())
@@ -2430,6 +2449,7 @@ mod tests {
         let manifest = ExportManifest {
             format: EXPORT_FORMAT.into(),
             format_version: EXPORT_FORMAT_VERSION,
+            installation_mode: Some(InstallationMode::Hybrid),
             created_unix_seconds: 0,
             counts: BTreeMap::new(),
             metadata: Part {

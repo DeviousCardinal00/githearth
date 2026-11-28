@@ -339,15 +339,16 @@ async fn run(args: Args) -> Result<()> {
     {
         return run_backup(args.config, config, output, key_file, key_stdin).await;
     }
-    if let Command::Maintenance { action } = args.command {
-        return run_maintenance(&config, action).await;
-    }
     if let Command::Doctor = args.command {
         let exit_code = doctor::run(&config).await;
         if exit_code != 0 {
             anyhow::bail!("doctor reported failures; see output above");
         }
         return Ok(());
+    }
+    config.check_storage_mode()?;
+    if let Command::Maintenance { action } = args.command {
+        return run_maintenance(&config, action).await;
     }
     // Needs no database: an operator creates the key before the first serve.
     if let Command::SshKeygen = args.command {
@@ -943,6 +944,7 @@ async fn run_backup(
     key_file: Option<PathBuf>,
     key_stdin: bool,
 ) -> Result<()> {
+    config.check_storage_mode()?;
     let key = read_backup_key(&config, key_file, key_stdin)?;
     let output = match output {
         Some(path) => path,
@@ -1006,6 +1008,7 @@ async fn run_export(config: Config, archive: PathBuf, storage_root: Option<PathB
         archive,
         database_url: config.database_url.clone(),
         storage_root: storage_root.unwrap_or_else(|| config.storage_root.clone()),
+        installation_mode: config.installation_mode,
     };
     let report = githearth_server::export::run_export(&options).await?;
     println!(

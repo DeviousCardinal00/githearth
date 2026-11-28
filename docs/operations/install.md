@@ -25,7 +25,8 @@ and `openssh-client`.
 `githearth-server setup` takes a clean host with a reachable PostgreSQL to a
 `doctor`-clean installation. It performs the manual steps below in one run:
 
-1. on a fresh installation, connects to PostgreSQL with the supplied URL,
+1. checks the storage directory for compatibility with the installation
+   mode. On a fresh installation, connects to PostgreSQL with the supplied URL,
    then writes the configuration file (mode `0600`) from its flags and safe
    defaults. An existing file must be a regular file owned by the current user,
    with access restricted to the owner;
@@ -34,7 +35,8 @@ and `openssh-client`.
    wrapped by it, and it is kept outside `storage_root` so a storage backup
    never carries it;
 3. creates the storage root and the host key's directory (mode `0700`), refusing
-   a path that is group- or world-writable or owned by another user;
+   a path that is group- or world-writable or owned by another user. Records the
+   mode in `.githearth-installation-mode` at the storage root;
 4. generates the SSH host key (Ed25519, mode `0600`) when it is absent;
 5. runs migrations;
 6. creates the first administrator, `admin`;
@@ -82,6 +84,13 @@ untouched. When `GITHEARTH_DATABASE_URL` is not set, a run with an existing
 configuration uses the recorded URL. Supply the password if the administrator
 still needs to be created. A run that fails names the step that stopped it and
 lists the steps already completed.
+
+New configurations record `installation_mode = "hybrid"` for the whole
+installation. An existing configuration without the field uses Hybrid, and a
+setup rerun records it in storage while preserving the configuration file.
+Setup checks the recorded storage path and refuses an incompatible directory
+before writing configuration, keys or database state. Scion only is reserved
+for a later release.
 
 On a fresh host, a database connection failure leaves the configuration, keys
 and storage uncreated. Restore database availability or supply a corrected URL
