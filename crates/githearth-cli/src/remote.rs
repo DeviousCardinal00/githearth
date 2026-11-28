@@ -8,14 +8,35 @@
 
 use base64::Engine as _;
 use githearth_core::{ObjectId, RevisionId};
+use http_body_util::{
+    BodyExt, Full, LengthLimitError, Limited, StreamBody, combinators::UnsyncBoxBody,
+};
+use hyper::{
+    Request, Uri,
+    body::{Body, Bytes, Frame},
+    client::conn::http1,
+    header,
+};
+// outbound-exempt: HTTP adapter for the CLI's explicitly selected server
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
 use serde::Deserialize;
 use std::{
+    convert::Infallible,
     error::Error,
-    io::{self, BufRead, BufReader, Read, Write},
-    net::{IpAddr, TcpStream},
+    io::{self, Write},
+    net::{IpAddr, Ipv6Addr},
     sync::Arc,
     time::Duration,
 };
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    runtime::{Builder, Runtime},
+    sync::Notify,
+    time::timeout,
+};
+use tokio_rustls::TlsConnector;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -25,8 +46,12 @@ const MAX_PATHS_PER_REQUEST: usize = 100;
 /// JSON overhead fits well within this, and so does a bounded compare.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
+const EXPECT_CONTINUE_THRESHOLD: usize = 64 * 1024;
+const EXPECT_CONTINUE_TIMEOUT: Duration = Duration::from_secs(1);
 const TOKEN_VAR: &str = "GITHEARTH_TOKEN";
 const LOOPBACK_HTTP_VAR: &str = "GITHEARTH_ALLOW_LOOPBACK_HTTP";
+const INVALID_URL: &str = "invalid server URL; expected http(s)://host[:port]";
+type RequestBody = UnsyncBoxBody<Bytes, Infallible>;
 
 pub fn usage() -> &'static str {
     "       githearth remote read <server-url> <org>/<repo> <commit> <path>...\n       \
@@ -58,6 +83,7 @@ pub fn run(args: &[String]) -> Result<()> {
         server,
         repository,
         token,
+        runtime: Builder::new_current_thread().enable_all().build()?,
     };
     let mut out = io::stdout().lock();
     match command.as_str() {
@@ -231,7 +257,7 @@ fn diff(
     }
     out.flush()?;
     if compare.truncated {
-        eprintln!("githearth: warning: the server truncated this diff");
+        return Err("the server truncated this diff; any emitted patch may be partial".into());
     }
     Ok(())
 }
@@ -240,6 +266,7 @@ struct Client {
     server: Server,
     repository: String,
     token: String,
+    runtime: Runtime,
 }
 
 impl Client {
@@ -251,7 +278,7 @@ impl Client {
         match self.request(
             "POST",
             &format!("{}/batch-read", self.repository),
-            Some(body.to_string().as_bytes()),
+            Some(body.to_string()),
         ) {
             Ok(body) => {
                 let response: BatchResponse =
@@ -286,22 +313,29 @@ impl Client {
         &self,
         method: &str,
         path: &str,
-        body: Option<&[u8]>,
-    ) -> std::result::Result<Vec<u8>, RequestError> {
+        body: Option<String>,
+    ) -> std::result::Result<Bytes, RequestError> {
         let target = format!("{}/api/v1/{path}", self.server.prefix);
-        // outbound-exempt: CLI request to the server explicitly selected on the command line
-        let (status, body) = self.server.round_trip(method, &target, &self.token, body)?;
-        if (200..300).contains(&status) {
-            return Ok(body);
-        }
-        Err(RequestError::Status(status))
+        let request = make_request(
+            method,
+            &target,
+            &self.server.host_header(),
+            &self.token,
+            body,
+        )?;
+        self.runtime.block_on(async {
+            // outbound-exempt: CLI request to the server explicitly selected on the command line
+            timeout(TIMEOUT, self.server.round_trip(request))
+                .await
+                .map_err(|_| RequestError::Transport("request timed out"))?
+        })
     }
 }
 
 #[derive(Debug)]
 enum RequestError {
     Status(u16),
-    Transport(String),
+    Transport(&'static str),
 }
 
 impl From<RequestError> for Box<dyn Error> {
@@ -310,12 +344,6 @@ impl From<RequestError> for Box<dyn Error> {
             RequestError::Status(status) => format!("server answered HTTP {status}").into(),
             RequestError::Transport(message) => message.into(),
         }
-    }
-}
-
-impl From<io::Error> for RequestError {
-    fn from(error: io::Error) -> Self {
-        RequestError::Transport(format!("request failed: {error}"))
     }
 }
 
@@ -330,27 +358,26 @@ struct Server {
 
 impl Server {
     fn parse(url: &str, allow_loopback_http: bool) -> Result<Self> {
-        const INVALID: &str = "invalid server URL; expected http(s)://host[:port]";
-        let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
-            (true, rest)
-        } else if let Some(rest) = url.strip_prefix("http://") {
-            (false, rest)
-        } else {
-            return Err(INVALID.into());
+        if url.contains(['?', '#']) {
+            return Err(INVALID_URL.into());
+        }
+        let uri = url.parse::<Uri>().map_err(|_| INVALID_URL)?;
+        let tls = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") => false,
+            _ => return Err(INVALID_URL.into()),
         };
-        let (authority, prefix) = match rest.find('/') {
-            Some(i) => (&rest[..i], rest[i..].trim_end_matches('/')),
-            None => (rest, ""),
-        };
-        if prefix.contains(['?', '#']) || authority.contains('@') {
-            return Err(INVALID.into());
+        let authority = uri.authority().ok_or(INVALID_URL)?.as_str();
+        if authority.contains('@') {
+            return Err(INVALID_URL.into());
         }
         let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-            let (host, after) = bracketed.split_once(']').ok_or(INVALID)?;
+            let (host, after) = bracketed.split_once(']').ok_or(INVALID_URL)?;
+            host.parse::<Ipv6Addr>().map_err(|_| INVALID_URL)?;
             let port = if after.is_empty() {
                 None
             } else {
-                Some(after.strip_prefix(':').ok_or(INVALID)?)
+                Some(after.strip_prefix(':').ok_or(INVALID_URL)?)
             };
             (host, port)
         } else {
@@ -359,11 +386,9 @@ impl Server {
                 None => (authority, None),
             }
         };
-        if host.is_empty() {
-            return Err(INVALID.into());
-        }
+        ServerName::try_from(host).map_err(|_| INVALID_URL)?;
         let port = match port {
-            Some(port) => port.parse().map_err(|_| INVALID)?,
+            Some(port) => port.parse().map_err(|_| INVALID_URL)?,
             None if tls => 443,
             None => 80,
         };
@@ -379,7 +404,7 @@ impl Server {
             tls,
             host: host.to_owned(),
             port,
-            prefix: prefix.to_owned(),
+            prefix: uri.path().trim_end_matches('/').to_owned(),
         })
     }
 
@@ -395,50 +420,118 @@ impl Server {
         }
     }
 
-    fn round_trip(
+    async fn round_trip(
         &self,
-        method: &str,
-        target: &str,
-        token: &str,
-        body: Option<&[u8]>,
-    ) -> std::result::Result<(u16, Vec<u8>), RequestError> {
+        request: Request<RequestBody>,
+    ) -> std::result::Result<Bytes, RequestError> {
         // outbound-exempt: CLI connects to the user-selected server using TLS or explicitly enabled loopback HTTP
-        let tcp = TcpStream::connect((self.host.as_str(), self.port)).map_err(|e| {
-            RequestError::Transport(format!("cannot connect to {}: {e}", self.host_header()))
-        })?;
-        tcp.set_read_timeout(Some(TIMEOUT))?;
-        tcp.set_write_timeout(Some(TIMEOUT))?;
-        let mut stream: Box<dyn ReadWrite> = if self.tls {
-            let name = rustls::pki_types::ServerName::try_from(self.host.clone())
-                .map_err(|_| RequestError::Transport("invalid TLS server name".into()))?;
-            let connection = rustls::ClientConnection::new(tls_config(), name)
-                .map_err(|e| RequestError::Transport(format!("TLS setup failed: {e}")))?;
-            Box::new(rustls::StreamOwned::new(connection, tcp))
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))
+            .await
+            .map_err(|_| RequestError::Transport("cannot connect to the server"))?;
+        if self.tls {
+            let name = ServerName::try_from(self.host.clone())
+                .map_err(|_| RequestError::Transport(INVALID_URL))?;
+            let stream = TlsConnector::from(tls_config())
+                .connect(name, tcp)
+                .await
+                .map_err(|_| RequestError::Transport("TLS connection failed"))?;
+            send_request(stream, request).await
         } else {
-            Box::new(tcp)
-        };
-        let body = body.unwrap_or_default();
-        let mut head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: githearth-cli/{}\r\n\
-             Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\
-             Authorization: Bearer {token}\r\n",
-            self.host_header(),
-            env!("CARGO_PKG_VERSION"),
-        );
-        if method != "GET" {
-            head.push_str("Content-Type: application/json\r\n");
-            head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            send_request(tcp, request).await
         }
-        head.push_str("\r\n");
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(body)?;
-        stream.flush()?;
-        read_response(&mut BufReader::new(stream))
     }
 }
 
-trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
+fn make_request(
+    method: &str,
+    target: &str,
+    host: &str,
+    token: &str,
+    body: Option<String>,
+) -> std::result::Result<Request<RequestBody>, RequestError> {
+    let mut authorization = header::HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| RequestError::Transport("invalid GITHEARTH_TOKEN"))?;
+    authorization.set_sensitive(true);
+    let mut request = Request::builder()
+        .method(method)
+        .uri(target)
+        .header(header::HOST, host)
+        .header(
+            header::USER_AGENT,
+            concat!("githearth-cli/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(header::ACCEPT, "application/json")
+        .header(header::ACCEPT_ENCODING, "identity")
+        .header(header::CONNECTION, "close")
+        .header(header::AUTHORIZATION, authorization);
+    if let Some(body) = &body {
+        request = request
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, body.len());
+    }
+    let body = Bytes::from(body.unwrap_or_default());
+    let invalid = |_| RequestError::Transport("cannot build HTTP request");
+    if body.len() < EXPECT_CONTINUE_THRESHOLD {
+        return request
+            .body(Full::new(body).boxed_unsync())
+            .map_err(invalid);
+    }
+
+    // Give a gateway a chance to reject a large upload from its headers.
+    // Start sending after a bounded wait if the gateway ignores Expect.
+    let allow_upload = Arc::new(Notify::new());
+    let continue_signal = Arc::clone(&allow_upload);
+    let frames = futures_util::stream::once(async move {
+        let _ = timeout(EXPECT_CONTINUE_TIMEOUT, continue_signal.notified()).await;
+        Ok(Frame::data(body))
+    });
+    let mut request = request
+        .header(header::EXPECT, "100-continue")
+        .body(StreamBody::new(frames).boxed_unsync())
+        .map_err(invalid)?;
+    hyper::ext::on_informational(&mut request, move |response| {
+        if response.status() == 100 {
+            allow_upload.notify_one();
+        }
+    });
+    Ok(request)
+}
+
+async fn send_request(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    request: Request<RequestBody>,
+) -> std::result::Result<Bytes, RequestError> {
+    let failed = |_| RequestError::Transport("HTTP request failed");
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(failed)?;
+    let connection = tokio::spawn(connection);
+    let result = async {
+        let response = sender.send_request(request).await.map_err(failed)?;
+        if !response.status().is_success() {
+            return Err(RequestError::Status(response.status().as_u16()));
+        }
+
+        let body = response.into_body();
+        if body.size_hint().lower() > MAX_RESPONSE_BYTES as u64 {
+            return Err(RequestError::Transport("response too large"));
+        }
+        let body = Limited::new(body, MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|error| {
+                if error.is::<LengthLimitError>() {
+                    RequestError::Transport("response too large")
+                } else {
+                    RequestError::Transport("invalid or incomplete HTTP response body")
+                }
+            })?;
+        Ok(body.to_bytes())
+    }
+    .await;
+    connection.abort();
+    result
+}
 
 fn tls_config() -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
@@ -448,96 +541,6 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
-}
-
-fn protocol(what: &str) -> RequestError {
-    RequestError::Transport(format!("invalid HTTP response: {what}"))
-}
-
-fn read_line(reader: &mut impl BufRead) -> std::result::Result<String, RequestError> {
-    let mut line = Vec::new();
-    reader.take(8192).read_until(b'\n', &mut line)?;
-    if !line.ends_with(b"\n") {
-        return Err(protocol("unterminated line"));
-    }
-    let line = String::from_utf8(line).map_err(|_| protocol("non-UTF-8 header"))?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
-}
-
-fn read_response(reader: &mut impl BufRead) -> std::result::Result<(u16, Vec<u8>), RequestError> {
-    let mut status;
-    let mut length = None;
-    let mut chunked = false;
-    loop {
-        let line = read_line(reader)?;
-        let mut parts = line.split_whitespace();
-        if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
-            return Err(protocol("bad status line"));
-        }
-        status = parts
-            .next()
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| protocol("bad status code"))?;
-        // Error bodies may contain sensitive request data. The status alone
-        // determines the diagnostic and whether the batch can be retried.
-        if !(100..300).contains(&status) {
-            return Ok((status, Vec::new()));
-        }
-        for _ in 0..200 {
-            let line = read_line(reader)?;
-            if line.is_empty() {
-                break;
-            }
-            let (name, value) = line.split_once(':').ok_or_else(|| protocol("bad header"))?;
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                length = Some(
-                    value
-                        .parse::<usize>()
-                        .map_err(|_| protocol("bad content length"))?,
-                );
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                chunked = value.to_ascii_lowercase().contains("chunked");
-            }
-        }
-        // Skip interim 1xx responses; they carry no body.
-        if !(100..200).contains(&status) {
-            break;
-        }
-    }
-    let too_large = || RequestError::Transport("response too large".into());
-    let mut body = Vec::new();
-    if chunked {
-        loop {
-            let line = read_line(reader)?;
-            let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
-                .map_err(|_| protocol("bad chunk size"))?;
-            if size == 0 {
-                break;
-            }
-            if size > MAX_RESPONSE_BYTES - body.len() {
-                return Err(too_large());
-            }
-            let start = body.len();
-            body.resize(start + size, 0);
-            reader.read_exact(&mut body[start..])?;
-            read_line(reader)?;
-        }
-    } else if let Some(length) = length {
-        if length > MAX_RESPONSE_BYTES {
-            return Err(too_large());
-        }
-        body.resize(length, 0);
-        reader.read_exact(&mut body)?;
-    } else {
-        reader
-            .take(MAX_RESPONSE_BYTES as u64 + 1)
-            .read_to_end(&mut body)?;
-        if body.len() > MAX_RESPONSE_BYTES {
-            return Err(too_large());
-        }
-    }
-    Ok((status, body))
 }
 
 #[cfg(test)]
@@ -608,37 +611,5 @@ mod tests {
         for bad in ["main", "abc123", &"g".repeat(40), &"a".repeat(41)] {
             assert!(full_commit(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn responses_parse_with_length_chunked_and_eof_bodies() {
-        let mut fixed =
-            &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiXX"[..];
-        assert_eq!(read_response(&mut fixed).unwrap(), (200, b"hi".to_vec()));
-        let mut chunked =
-            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1;x\r\nd\r\n0\r\n\r\n"[..];
-        assert_eq!(
-            read_response(&mut chunked).unwrap(),
-            (200, b"abcd".to_vec())
-        );
-        let mut eof = &b"HTTP/1.0 200 OK\r\n\r\nrest"[..];
-        assert_eq!(read_response(&mut eof).unwrap(), (200, b"rest".to_vec()));
-        let mut big = &b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n"[..];
-        assert!(read_response(&mut big).is_err());
-        let mut garbage = &b"SSH-2.0-OpenSSH\r\n"[..];
-        assert!(read_response(&mut garbage).is_err());
-    }
-
-    #[test]
-    fn overflowing_chunk_size_is_rejected() {
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n{:x}\r\n",
-            usize::MAX
-        );
-        let error = read_response(&mut response.as_bytes()).unwrap_err();
-        assert_eq!(
-            Box::<dyn Error>::from(error).to_string(),
-            "response too large"
-        );
     }
 }

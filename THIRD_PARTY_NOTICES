@@ -377,6 +377,7 @@ tinystr 0.8.5 — Unicode-3.0
 tinyvec 1.13.3 — Zlib OR Apache-2.0 OR MIT
 tokio 1.54.1 — MIT
 tokio-macros 2.7.2 — MIT
+tokio-rustls 0.26.6 — MIT OR Apache-2.0
 tokio-stream 0.1.19 — MIT
 tokio-util 0.7.20 — MIT
 toml 0.8.23 — MIT OR Apache-2.0
@@ -393,6 +394,7 @@ tracing-core 0.1.36 — MIT
 tracing-log 0.2.0 — MIT
 tracing-serde 0.2.0 — MIT
 tracing-subscriber 0.3.23 — MIT
+try-lock 0.2.5 — MIT
 typed-arena 2.0.2 — MIT
 typenum 1.20.1 — MIT OR Apache-2.0
 unicode-bidi 0.3.18 — MIT OR Apache-2.0
@@ -414,6 +416,7 @@ valuable 0.1.1 — MIT
 vcpkg 0.2.15 — MIT/Apache-2.0
 version_check 0.9.5 — MIT/Apache-2.0
 walkdir 2.5.0 — Unlicense/MIT
+want 0.3.2 — MIT
 wasi 0.11.1+wasi-snapshot-preview1 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 wasite 0.1.0 — Apache-2.0 OR BSL-1.0 OR MIT
 wasm-bindgen 0.2.129 — MIT OR Apache-2.0

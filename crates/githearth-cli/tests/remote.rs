@@ -53,11 +53,7 @@ impl Stub {
     ) -> Self {
         Self::start_response(move |request| {
             let (status, content_type, body) = handler(request);
-            format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
+            response_with_length(status, content_type, &body)
         })
     }
 
@@ -83,7 +79,15 @@ impl Stub {
     }
 }
 
-fn read_request(reader: &mut impl BufRead) -> Request {
+fn response_with_length(status: u16, content_type: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn read_request_headers(reader: &mut impl BufRead) -> Request {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     let mut parts = line.split_whitespace();
@@ -100,18 +104,26 @@ fn read_request(reader: &mut impl BufRead) -> Request {
         let (name, value) = line.split_once(':').unwrap();
         headers.push((name.to_owned(), value.trim().to_owned()));
     }
-    let length = headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-        .map_or(0, |(_, v)| v.parse().unwrap());
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
     Request {
         method,
         target,
         headers,
-        body,
+        body: Vec::new(),
     }
+}
+
+fn read_body(reader: &mut impl BufRead, request: &mut Request) {
+    let length = request
+        .header("content-length")
+        .map_or(0, |value| value.parse().unwrap());
+    request.body.resize(length, 0);
+    reader.read_exact(&mut request.body).unwrap();
+}
+
+fn read_request(reader: &mut impl BufRead) -> Request {
+    let mut request = read_request_headers(reader);
+    read_body(reader, &mut request);
+    request
 }
 
 fn remote(args: &[&str]) -> Output {
@@ -271,11 +283,11 @@ fn reads_two_files_and_their_diff_without_a_clone() {
 }
 
 #[test]
-fn whole_diff_is_printed_without_paths_and_truncation_warns() {
+fn whole_diff_is_printed_without_paths_and_renames_match_either_path() {
     let stub = Stub::start(|_| {
         (
             200,
-            json!({"base_id": BASE, "head_id": HEAD, "truncated": true, "files": [
+            json!({"base_id": BASE, "head_id": HEAD, "truncated": false, "files": [
                 {"old_path": "a", "new_path": "b", "patch": "rename\n"},
                 {"old_path": "c", "new_path": "c", "patch": "change\n"}]}),
         )
@@ -283,13 +295,32 @@ fn whole_diff_is_printed_without_paths_and_truncation_warns() {
     let output = remote(&["diff", &stub.url, "acme/w", BASE, HEAD]);
     assert!(output.status.success());
     assert_eq!(stdout(&output), "rename\nchange\n");
-    assert_eq!(
-        stderr(&output),
-        "githearth: warning: the server truncated this diff\n"
-    );
-    // A renamed file is selected by either of its paths.
-    let output = remote(&["diff", &stub.url, "acme/w", BASE, HEAD, "a"]);
-    assert_eq!(stdout(&output), "rename\n");
+    assert!(output.stderr.is_empty());
+    for path in ["a", "b"] {
+        let output = remote(&["diff", &stub.url, "acme/w", BASE, HEAD, path]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "rename\n");
+    }
+}
+
+#[test]
+fn truncated_diffs_fail_even_when_the_requested_path_is_omitted() {
+    let stub = Stub::start(|_| {
+        (
+            200,
+            json!({"base_id": BASE, "head_id": HEAD, "truncated": true, "files": [
+                {"old_path": "included", "new_path": "included", "patch": "change\n"}]}),
+        )
+    });
+    for (path, patch) in [("omitted", ""), ("included", "change\n")] {
+        let output = remote(&["diff", &stub.url, "acme/w", BASE, HEAD, path]);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(stdout(&output), patch);
+        assert_eq!(
+            stderr(&output),
+            "githearth: the server truncated this diff; any emitted patch may be partial\n"
+        );
+    }
 }
 
 #[test]
@@ -487,6 +518,107 @@ fn assert_batches_are_halved(content_type: &'static str, error: &'static str) {
 }
 
 #[test]
+fn a_gateway_can_reject_a_large_batch_from_its_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let gateway = thread::spawn(move || {
+        let mut first = BufReader::new(listener.accept().unwrap().0);
+        let request = read_request_headers(&mut first);
+        assert_eq!(request.method, "POST");
+        assert!(request.target.ends_with("/batch-read"));
+        assert!(
+            request
+                .header("content-length")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+                > 100_000
+        );
+        assert_eq!(request.header("expect"), Some("100-continue"));
+        assert!(first.buffer().is_empty());
+        first
+            .get_mut()
+            .write_all(
+                b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        drop(first);
+
+        let mut retries = Vec::new();
+        for send_continue in [true, false] {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            let mut request = read_request_headers(&mut stream);
+            assert_eq!(request.header("expect"), Some("100-continue"));
+            if send_continue {
+                stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .unwrap();
+            }
+            read_body(&mut stream, &mut request);
+            retries.push(request.json()["paths"].clone());
+            let (status, body) = batch(&request);
+            let response = response_with_length(status, "application/json", &body.to_string());
+            stream.get_mut().write_all(response.as_bytes()).unwrap();
+        }
+        retries
+    });
+    let paths: Vec<_> = (0..48)
+        .map(|i| format!("f{i}-{}", "x".repeat(3000)))
+        .collect();
+    let mut args = vec!["read", &url, "acme/w", BASE];
+    args.extend(paths.iter().map(String::as_str));
+    let output = remote(&args);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        gateway.join().unwrap(),
+        [json!(paths[..24]), json!(paths[24..])]
+    );
+    let order: Vec<_> = stdout(&output)
+        .lines()
+        .filter_map(|line| line.strip_prefix("### "))
+        .map(|line| line.split(' ').next().unwrap().trim_matches('"').to_owned())
+        .collect();
+    assert_eq!(order, paths);
+}
+
+#[test]
+fn http_response_framing_and_size_limits_are_enforced() {
+    let body = json!({
+        "base_id": BASE,
+        "head_id": HEAD,
+        "truncated": false,
+        "files": [{"old_path": "a", "new_path": "a", "patch": "change\n"}],
+    });
+    let body = body.to_string();
+    for response in [
+        format!("HTTP/1.0 200 OK\r\n\r\n{body}"),
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x};x\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        ),
+    ] {
+        let stub = Stub::start_response(move |_| response.clone());
+        let output = remote(&["diff", &stub.url, "acme/w", BASE, HEAD]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "change\n");
+    }
+    for response in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n".to_owned(),
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n{:x}\r\n",
+            usize::MAX
+        ),
+        "SSH-2.0-OpenSSH\r\n".to_owned(),
+    ] {
+        let stub = Stub::start_response(move |_| response.clone());
+        let output = remote(&["diff", &stub.url, "acme/w", BASE, HEAD]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
 fn server_errors_are_reported_without_echoing_credentials() {
     let stub = Stub::start(|request| {
         if request.method == "GET" {
@@ -522,6 +654,24 @@ fn credential_bearing_urls_are_rejected_without_echoing_the_url() {
         stderr(&output),
         "githearth: invalid server URL; expected http(s)://host[:port]\n"
     );
+}
+
+#[test]
+fn server_url_queries_and_fragments_are_rejected_without_echoing_them() {
+    for url in [
+        "https://git.example.test?token=dummy-secret",
+        "https://git.example.test#dummy-secret",
+        "https://git.example.test/prefix?token=dummy-secret",
+        "https://git.example.test/prefix#dummy-secret",
+    ] {
+        let output = remote(&["read", url, "acme/w", BASE, "a"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            stderr(&output),
+            "githearth: invalid server URL; expected http(s)://host[:port]\n"
+        );
+    }
 }
 
 #[test]
