@@ -7,6 +7,7 @@ pub mod backup;
 pub mod branch_protection_ui;
 pub mod browse;
 mod browse_ui;
+mod capabilities;
 pub mod client_ip;
 pub mod codeowners;
 pub mod config;
@@ -134,6 +135,8 @@ tokio::task_local! {
 pub struct AppState {
     pub pool: PgPool,
     pub(crate) config: Config,
+    /// Bound SSH listeners shared by the HTTP and SSH tasks.
+    pub(crate) ssh_listeners: Arc<std::sync::atomic::AtomicUsize>,
     // pub so the password-reset saturation test can hold the only permit.
     pub auth_slots: Arc<Semaphore>,
     // pub so the concurrency-exhaustion integration test can hold a permit.
@@ -339,6 +342,7 @@ impl AppState {
             limits: request_limits,
             housekeeping_slots: Arc::new(Semaphore::new(config.housekeeping_concurrency)),
             config,
+            ssh_listeners: Arc::default(),
             dummy_hash: Arc::new(dummy_hash),
             authz: Arc::new(Engine::new()?),
             storage: Arc::new(storage),
@@ -478,6 +482,7 @@ pub fn router(state: AppState) -> Router {
     let json = Router::new()
         .route("/health/live", get(|| async { StatusCode::OK }))
         .route("/health/ready", get(ready))
+        .route("/api/v1/capabilities", get(capabilities::discover))
         // The team and invitation API and pages. They are merged deliberately,
         // not appended as empty nested routers: axum 0.8 routes by path shape
         // and method, so each route below is registered like every other one.

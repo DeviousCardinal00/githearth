@@ -1133,6 +1133,7 @@ mod tests {
             .unwrap();
         let state = AppState {
             pool,
+            ssh_listeners: Arc::default(),
             config: crate::config::Config {
                 storage_root: root.clone(),
                 database_url: "postgres://localhost/unused".into(),
