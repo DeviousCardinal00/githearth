@@ -257,7 +257,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 | --- | --- | --- |
 | 6.3.a | Exercise outbox and administration | Retries do not duplicate accepted events and diagnostics identify the injected condition. |
 | 6.3.b | Restore the encrypted off-host copy | Verify data/metadata consistency and clone the expected revision. |
-| 6.3.c | Resolve the U09 setup failure boundary | Setup with a supplied URL for an unreachable PostgreSQL service satisfies the historical no-configuration-write criterion, or an approved acceptance change records and tests the resumable behavior. |
+| 6.3.c | Resolve the U09 setup failure boundary | A fresh setup with a supplied URL for an unreachable PostgreSQL service fails before creating installation files and succeeds once PostgreSQL is reachable. |
 
 **Task is finished when** the operator runbooks reproduce the backup, restore, diagnostics and recovery outcomes on separate targets.
 
@@ -304,7 +304,7 @@ On November 27, candidate `e34105d` passed all 1,711 tests and raised workspace 
 <a id="delivery-8"></a>
 ## Phase 8 — Installation contract and pre-merge verification
 
-**Entry.** M4.2 evidence is available. Track the dependency audit, the U09 setup discrepancy and the U19 retention observation separately.
+**Entry.** M4.2 evidence is available. Track the dependency audit and the U19 retention observation separately. The U09 setup correction is covered by the CLI tests in 6.3.c.
 
 **Phase is finished when** the reviewed M4.2 upgrade passes the local gates and the exact candidate preserves existing repository IDs, commit IDs, URLs and permissions on the isolated two-VM staging service. The exercise pushes and clones a new repository over both transports, reviews and merges a change, then restores onto a clean target.
 
@@ -835,7 +835,7 @@ These case IDs remain valid for earlier sign-offs, implementation tests and the 
 
 **Current acceptance notes.**
 
-- **U09.** The historical no-configuration-write clause remains open for an unreachable PostgreSQL service with a supplied URL. The current test verifies a credential-free schema-step failure after setup writes the private configuration and host key. Setup stops before migrations or administrator bootstrap and resumes once the database is reachable. On a fresh host with no URL available from the environment or stdin, setup stops before writing configuration. Setup connects to PostgreSQL through SQLx, so the presence of the local `psql` tool is a separate condition. [Setup tests](../../crates/githearth-server/tests/setup.rs)
+- **U09.** Fresh setup connects using the supplied PostgreSQL URL before creating the configuration, keys or storage directory. The CLI tests cover a credential-free error for a malformed URL or unavailable PostgreSQL, a successful retry once the database becomes available, and a retry using a corrected URL. A later migration failure retains the private files for recovery. [Setup tests](../../crates/githearth-server/tests/setup.rs) · [Installation runbook](../operations/install.md)
 - **U13.** The stated refusal applies to the maintenance-fenced M4.1 backup. U29 covers the M4.2 online mode, where the command closes and drains the gate for the recorded snapshot and reopens it during archiving. [Backup and restore](../operations/backup-restore.md)
 - **U22.** Browser re-authentication also covers repository restore. API-only actions still return the machine-readable refusal. The Git freshness policy applies to both transports. [Repository restore integration test](../../crates/githearth-server/tests/repository_restore.rs) · [Fresh authentication integration tests](../../crates/githearth-server/tests/fresh_auth.rs)
 

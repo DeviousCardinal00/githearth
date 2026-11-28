@@ -1,6 +1,6 @@
 # GitHearth master plan
 
-The private deployment runs the experimental Git baseline. M4.2's four follow-up conditions passed for the recorded recovery point and workload. Candidate `e34105d` remains on hold until published Cedar and SSH dependencies replace both active `chrono` paths and the replacement candidate passes the release checks. The M4.1 case audit tracks the natural-retention observation and the U09 setup discrepancy. A failed database check can leave the generated configuration and SSH host key on disk. [Release evidence](../verification/m4-2-followup.md) · [Delivery backlog](08-delivery-backlog.md#delivery-phases)
+The private deployment runs the experimental Git baseline. M4.2's four follow-up conditions passed for the recorded recovery point and workload. Candidate `e34105d` remains on hold until published Cedar and SSH dependencies replace both active `chrono` paths and the replacement candidate passes the release checks. Fresh setup now checks its PostgreSQL connection before writing any installation files, as required by U09. The U19 natural-retention observation remains open. [Release evidence](../verification/m4-2-followup.md) · [M4.1 acceptance cases](08-delivery-backlog.md#m41-acceptance-cases)
 
 ## 1. Objective
 

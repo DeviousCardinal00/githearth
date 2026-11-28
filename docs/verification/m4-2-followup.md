@@ -77,17 +77,16 @@ peak was four Git children against an eight-process limit. [M4 workflow harness]
 
 ## M4.1 setup and browser acceptance corrections
 
-**U09 is open for its database-outage clause.** The original case requires
+**Candidate `e34105d` did not meet U09's database-outage clause.** The original case requires
 a clean installation to fail before writing configuration when PostgreSQL is
 absent. On candidate `e34105d`, we supplied a database URL to a clean
 container with loopback networking and no PostgreSQL service. Setup exited
 with status 1 at the schema step. It had already created the configuration
-and SSH host key, both with mode `0600`. The existing integration test also
-checks that a missing database leaves those files available for a retry.
-The operator runbook describes the shipped retry procedure. The historical
+and SSH host key, both with mode `0600`. The integration test at that revision
+asserted that a missing database left those files available for a retry. The historical
 sign-off marked U09 as met. The outage check above contradicts that part
 of the sign-off and remains separate from the U19 retention drill.
-[Original cases](../plan/08-delivery-backlog.md#m41-acceptance-cases) · [Setup tests](../../crates/githearth-server/tests/setup.rs) · [Operator runbook](../operations/install.md)
+[Original cases](../plan/08-delivery-backlog.md#m41-acceptance-cases) · [Setup tests at `e34105d`](https://github.com/DeviousCardinal00/githearth/blob/e34105da9c9fb3b4ca93334e4ff94b6cf72964bf/crates/githearth-server/tests/setup.rs) · [Current runbook](../operations/install.md)
 
 **U22 has additional browser coverage.** The original description mentions
 site administration. The repository restore form also prompts a user whose

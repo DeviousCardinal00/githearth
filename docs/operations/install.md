@@ -25,10 +25,10 @@ and `openssh-client`.
 `githearth-server setup` takes a clean host with a reachable PostgreSQL to a
 `doctor`-clean installation. It performs the manual steps below in one run:
 
-1. writes the configuration file (mode `0600`) from its flags and safe defaults;
-   an existing file must be a regular file owned by the current user that group
-   or others cannot read, otherwise the run stops and prints the mode it
-   actually read;
+1. on a fresh installation, connects to PostgreSQL with the supplied URL,
+   then writes the configuration file (mode `0600`) from its flags and safe
+   defaults. An existing file must be a regular file owned by the current user,
+   with access restricted to the owner;
 2. generates the installation key (mode `0600`, default
    `<config dir>/installation.key`) when it is absent; every stored secret is
    wrapped by it, and it is kept outside `storage_root` so a storage backup
@@ -79,14 +79,15 @@ Re-running `setup` is safe and is the documented way to finish an interrupted
 run: every step detects completed work, prints `created`, `unchanged` or
 `skipped`, and leaves an existing configuration file, host key or administrator
 untouched. When `GITHEARTH_DATABASE_URL` is not set, a run with an existing
-configuration uses the URL recorded in it and reads nothing from stdin, so a
-resumed install needs only the password (and none once the administrator
-exists). A run that fails names the step that stopped it and lists the steps
-already completed. Fix the reported problem and run the same command again,
-except when the problem is the database URL itself: the URL recorded in the
-configuration file is authoritative, so correct `database_url` there (or remove
-the file and start again) before rerunning. Passing a corrected URL only in the
-environment cannot repair the run.
+configuration uses the recorded URL. Supply the password if the administrator
+still needs to be created. A run that fails names the step that stopped it and
+lists the steps already completed.
+
+On a fresh host, a database connection failure leaves the configuration, keys
+and storage uncreated. Restore database availability or supply a corrected URL
+and rerun `setup`. For a failure after the configuration has been written, fix
+the reported problem and rerun `setup`. If the recorded URL needs correcting,
+edit `database_url` in the file first.
 
 Once the configuration file exists it is the source of truth: its settings are
 used for the remaining steps, so an operator's later edits (`bind`,
