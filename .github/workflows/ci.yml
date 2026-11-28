@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Staging candidate identity regressions
+        run: python3 scripts/test_verify_staging_candidate.py
       - uses: dtolnay/rust-toolchain@1.89
         with:
           components: rustfmt, clippy
@@ -41,8 +43,6 @@ jobs:
         run: cargo fetch --locked
       - name: Third-party notices are up to date
         run: python3 scripts/generate-third-party-notices.py --check
-      - name: Staging candidate identity regressions
-        run: python3 scripts/test_verify_staging_candidate.py
 
   test:
     runs-on: ubuntu-24.04
