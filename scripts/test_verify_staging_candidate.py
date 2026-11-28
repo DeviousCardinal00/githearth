@@ -291,14 +291,13 @@ class CandidateIdentityTests(unittest.TestCase):
                 self.evidence.unlink(missing_ok=True)
 
     def test_missing_promisor_object_fails_without_invoking_transport(self):
-        helper = self.root / "transport"
-        marker = self.root / "invoked"
-        helper.write_text('#!/bin/sh\nprintf invoked > "$1"\n', encoding="utf-8")
-        helper.chmod(0o700)
+        helper = self.repo / "fixture-transport"
+        marker = self.repo / "fixture-invoked"
+        helper.write_text('printf invoked > "$1"\n', encoding="utf-8")
         self.git("config", "core.repositoryformatversion", "1")
         self.git("config", "extensions.partialClone", "fixture")
         self.git("config", "remote.fixture.promisor", "true")
-        self.git("config", "remote.fixture.url", f"ext::{helper} {marker}")
+        self.git("config", "remote.fixture.url", "ext::/bin/sh ./fixture-transport ./fixture-invoked")
         self.git("config", "protocol.ext.allow", "always")
         (self.repo / ".git/objects" / self.tree[:2] / self.tree[2:]).unlink()
 

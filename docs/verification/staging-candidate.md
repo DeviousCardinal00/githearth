@@ -34,13 +34,15 @@ and artifact identity for [live qualification before every merge](../plan/08-del
 Run from a trusted review checkout on Linux with Git 2.40 or newer and
 Python 3.9 or newer. Git needs permission to lock the checked refs. The
 script works offline using the objects already in that checkout. Fetch any
-missing objects separately before recording or verifying. The evidence
-directory must support hard links and directory sync for the script to publish
-a durable record without replacing existing evidence. If directory sync fails
-after publication, the file may be visible even though recording failed. Use a
-fresh evidence path on a supported filesystem. The sample uses Bash and example
-ref names, paths and observed versions. Use the candidate you will promote
-and the versions measured for its staging run.
+missing objects separately before recording or verifying. The recording user
+needs read, write and search permission on the evidence directory. Mode `0700`
+supplies these permissions for a directory you own. The filesystem must
+support hard links and directory sync for the script to publish a durable
+record without replacing existing evidence. If directory sync fails after
+publication, the file may be visible even though recording failed. Use a
+fresh evidence path on a supported filesystem. The sample uses Bash and
+example ref names, paths and observed versions. Use the candidate you will
+promote and the versions measured for its staging run.
 
 ```bash
 identity_args=(
