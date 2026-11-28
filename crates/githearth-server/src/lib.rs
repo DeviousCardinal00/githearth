@@ -600,11 +600,19 @@ pub fn router(state: AppState) -> Router {
 /// routes are not under `/api/v1` and keep their own transport check.
 async fn enforce_read_only_boundary(
     State(state): State<AppState>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let method = request.method().clone();
     let is_api = request.uri().path().starts_with("/api/v1");
+    let reads_only = browse::is_batch_read(&method, request.uri().path());
+    // Carry the HTTP budget into blocking browse workers, including time spent
+    // in authentication and body parsing.
+    let deadline =
+        std::time::Instant::now() + Duration::from_secs(state.config.request_timeout_seconds);
+    request
+        .extensions_mut()
+        .insert(browse::ReadDeadline(deadline));
 
     // Resolve the credential on the API (for the published org/account budget)
     // and on every non-GET/HEAD request (for the read-only boundary). An
@@ -676,7 +684,13 @@ async fn enforce_read_only_boundary(
     if method == Method::GET || method == Method::HEAD {
         return next.run(request).await;
     }
+    // The batch read carries its path list in a POST body but only reads.
     match admitted {
+        Some((token_hash, account, age)) if reads_only => {
+            ADMITTED_TOKEN
+                .scope((token_hash, account, age), next.run(request))
+                .await
+        }
         Some((_, account, _)) if account.is_read_only() => read_only_denied().into_response(),
         Some((token_hash, account, age)) => {
             ADMITTED_TOKEN

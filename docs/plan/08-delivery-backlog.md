@@ -369,7 +369,7 @@ On the private two-VM staging installation, a signed-in account read a file by f
 | --- | --- | --- |
 | 9.1.a | Authorize scoped reads and extend the existing tree and blob operations | A token limited to one repository, the API audience and `repo:read` reads paths at a full commit ID. Bounded batches return the correct text, binary and missing-path results. |
 | 9.1.b | Implement the remote CLI | It reads two files plus their diff without downloading a complete repository. |
-| 9.1.c | Handle large files and path limits | The batch API documents truncation and rejects over-budget requests without returning bytes from another repository. |
+| 9.1.c | Handle large files and path limits | The [batch API](../api/batch-read.md) documents truncation and rejects over-budget requests without returning bytes from another repository. |
 
 **Task is finished when** the same revision and paths return the expected Git bytes and typed IDs.
 

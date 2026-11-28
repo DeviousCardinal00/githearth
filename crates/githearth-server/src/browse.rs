@@ -1,26 +1,31 @@
 //! Read-only repository browsing API (trees, files, commits, diffs).
 //!
 //! Authorization matches every other repository read: an authenticated bearer
-//! token, the repository loaded by name, and a `repository.read` decision.
+//! credential (a session, a legacy token, or a scoped token whose audience
+//! includes `api` and whose resource set and scopes are enforced by the policy
+//! engine), the repository loaded by name, and a `repository.read` decision.
 //! Non-active repositories are unreadable (404 with no detail). Each Git
 //! invocation set takes the organization's slot from the Git share scheduler
 //! (never the raw `git_slots` semaphore) and runs on the blocking pool.
 
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
-    routing::get,
+    Extension, Json, Router,
+    extract::{Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, Method, StatusCode},
+    routing::{get, post},
 };
 use githearth_authz::Action;
-use githearth_core::{RepositoryStatus, RevisionId};
+use githearth_core::{ObjectId, RepositoryStatus, RevisionId};
 use githearth_git::{StorageError, browse};
 use serde::{Deserialize, Serialize};
 use std::path::Path as FsPath;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-use crate::{ApiError, AppState, authenticate, invalid, repository_api, repository_api::Loaded};
+use crate::{
+    ApiError, AppState, Transport, authenticate_actor, invalid, repository_api,
+    repository_api::Loaded,
+};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -48,7 +53,28 @@ pub fn router() -> Router<AppState> {
             "/api/v1/organizations/{org}/repositories/{repo}/compare/{spec}",
             get(compare),
         )
+        .route(
+            "/api/v1/organizations/{org}/repositories/{repo}/batch-read",
+            post(batch_read),
+        )
 }
+
+/// Whether a request path is the batch read: a POST that only reads, so the
+/// read-only token boundary must not refuse it as a write.
+pub(crate) fn is_batch_read(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    matches!(
+        segments.as_slice(),
+        ["", "api", "v1", "organizations", org, "repositories", repo, "batch-read"]
+            if !org.is_empty() && !repo.is_empty()
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReadDeadline(pub(crate) Instant);
 
 fn not_found() -> ApiError {
     ApiError(StatusCode::NOT_FOUND, "not found")
@@ -67,8 +93,8 @@ async fn load_readable(
     org: &str,
     repo: &str,
 ) -> Result<Loaded, ApiError> {
-    let (actor, auth_age) = authenticate(&state.pool, headers).await?;
-    let loaded = repository_api::load_repo(state, actor.id, auth_age, org, repo).await?;
+    let (actor, auth_age) = authenticate_actor(&state.pool, headers, Transport::Api).await?;
+    let loaded = repository_api::load_repo_actor(state, &actor, auth_age, org, repo).await?;
     repository_api::require(state, &loaded, Action::RepositoryRead)?;
     if loaded.repo.status != RepositoryStatus::Active {
         return Err(not_found());
@@ -183,6 +209,9 @@ fn map_storage_error(repo_id: Uuid, error: StorageError) -> ApiError {
         StorageError::TooLarge { .. } => {
             ApiError(StatusCode::PAYLOAD_TOO_LARGE, "response too large")
         }
+        StorageError::MemoryLimit => {
+            ApiError(StatusCode::SERVICE_UNAVAILABLE, "git memory limit exceeded")
+        }
         StorageError::Timeout => {
             ApiError(StatusCode::SERVICE_UNAVAILABLE, "git operation timed out")
         }
@@ -197,17 +226,27 @@ fn map_storage_error(repo_id: Uuid, error: StorageError) -> ApiError {
     }
 }
 
-async fn resolve(
+async fn git_local_read<T>(
     state: &AppState,
     organization: Uuid,
     repo_id: Uuid,
-    rev: String,
-) -> Result<String, ApiError> {
-    git_read(state, organization, repo_id, move |path, timeout| {
-        browse::resolve(path, &rev, timeout)
-    })
-    .await?
-    .ok_or_else(revision_not_found)
+    deadline: Instant,
+    work: impl FnOnce(&browse::LocalRepository, &FsPath) -> Result<T, StorageError> + Send + 'static,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+{
+    git_compare(
+        state,
+        organization,
+        repo_id,
+        move |path, scratch, timeout| {
+            let deadline = deadline.min(Instant::now() + timeout);
+            let local = browse::LocalRepository::open(path, scratch, deadline)?;
+            work(&local, scratch)
+        },
+    )
+    .await
 }
 
 pub(crate) fn is_commit_id(value: &str) -> bool {
@@ -229,12 +268,16 @@ struct RefsJson {
 
 async fn refs(
     State(state): State<AppState>,
+    Extension(ReadDeadline(deadline)): Extension<ReadDeadline>,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Result<Json<RefsJson>, ApiError> {
     let loaded = load_readable(&state, &headers, &org, &repo).await?;
     let repo_id = loaded.repo.id;
-    let result = git_read(&state, loaded.org_id, repo_id, browse::refs).await?;
+    let result = git_local_read(&state, loaded.org_id, repo_id, deadline, |local, _| {
+        browse::refs(local.path(), local.timeout()?)
+    })
+    .await?;
     Ok(Json(RefsJson {
         default_branch: result.default_branch,
         branches: result
@@ -279,6 +322,7 @@ struct TreeJson {
 
 async fn tree(
     State(state): State<AppState>,
+    Extension(ReadDeadline(deadline)): Extension<ReadDeadline>,
     headers: HeaderMap,
     Path((org, repo, rev)): Path<(String, String, String)>,
     Query(query): Query<TreeQuery>,
@@ -293,14 +337,21 @@ async fn tree(
         return Err(invalid());
     }
     let repo_id = loaded.repo.id;
-    let id = resolve(&state, loaded.org_id, repo_id, rev.clone()).await?;
-    let path = query.path.clone();
-    let id_for_git = id.clone();
-    let entries = git_read(&state, loaded.org_id, repo_id, move |fs_path, timeout| {
-        browse::tree(fs_path, &id_for_git, path.as_deref(), timeout)
+    let result = git_local_read(&state, loaded.org_id, repo_id, deadline, move |local, _| {
+        let Some(id) = local.resolve(&rev)? else {
+            return Ok(None);
+        };
+        let entries = browse::tree(
+            local.path(),
+            id.as_str(),
+            query.path.as_deref(),
+            local.timeout()?,
+        )?;
+        Ok(Some((id.to_string(), entries)))
     })
-    .await?
-    .ok_or_else(not_found)?;
+    .await?;
+    let (id, entries) = result.ok_or_else(revision_not_found)?;
+    let entries = entries.ok_or_else(not_found)?;
     Ok(Json(TreeJson {
         id,
         entries: entries
@@ -341,6 +392,7 @@ struct BlobJson {
 
 async fn blob(
     State(state): State<AppState>,
+    Extension(ReadDeadline(deadline)): Extension<ReadDeadline>,
     headers: HeaderMap,
     Path((org, repo, rev)): Path<(String, String, String)>,
     Query(query): Query<BlobQuery>,
@@ -358,17 +410,26 @@ async fn blob(
         return Err(invalid());
     }
     let repo_id = loaded.repo.id;
-    let blob = if let Some(revision) = tagged {
-        git_read(&state, loaded.org_id, repo_id, move |fs_path, timeout| {
-            browse::blob_at_revision(fs_path, &revision, &path, browse::MAX_BLOB_BYTES, timeout)
-        })
-        .await?
+    let typed = tagged.is_some();
+    let result = git_local_read(&state, loaded.org_id, repo_id, deadline, move |local, _| {
+        let id = if let Some(RevisionId::Git(expected)) = tagged {
+            local
+                .resolve(expected.as_str())?
+                .filter(|id| id == &expected)
+        } else {
+            local.resolve(&rev)?
+        };
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let blob = local.blob(&id, &path, browse::MAX_BLOB_BYTES, typed)?;
+        Ok(Some(blob))
+    })
+    .await?;
+    let blob = if typed {
+        result.ok_or_else(not_found)?
     } else {
-        let id = resolve(&state, loaded.org_id, repo_id, rev).await?;
-        git_read(&state, loaded.org_id, repo_id, move |fs_path, timeout| {
-            browse::blob(fs_path, &id, &path, browse::MAX_BLOB_BYTES, timeout)
-        })
-        .await?
+        result.ok_or_else(revision_not_found)?
     }
     .ok_or_else(not_found)?;
 
@@ -393,6 +454,138 @@ async fn blob(
 fn encode_base64(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// A bounded read of several paths at one full commit ID.
+///
+/// Limits: at most [`browse::MAX_BATCH_PATHS`] paths (more is `413`); each
+/// file returns at most `max_bytes_per_file` bytes (default and ceiling
+/// [`browse::MAX_BLOB_BYTES`]) and is marked `truncated` when its blob is
+/// larger, with `size` always the full blob size; the truncated contents
+/// together may not exceed [`browse::MAX_BATCH_BYTES`], otherwise the whole
+/// request is refused with `413` and no file content. Bytes come only from the
+/// repository in the URL, at a commit reachable from its branches or tags.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchReadRequest {
+    commit: String,
+    paths: Vec<String>,
+    max_bytes_per_file: Option<usize>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum BatchFileJson {
+    Ok {
+        path: String,
+        id: String,
+        size: u64,
+        binary: bool,
+        truncated: bool,
+        encoding: &'static str,
+        content: String,
+    },
+    Missing {
+        path: String,
+    },
+}
+
+#[derive(Serialize)]
+struct BatchReadJson {
+    commit: String,
+    revision: String,
+    files: Vec<BatchFileJson>,
+    total_bytes: u64,
+}
+
+fn batch_over_budget() -> ApiError {
+    ApiError(StatusCode::PAYLOAD_TOO_LARGE, "batch over budget")
+}
+
+async fn batch_read(
+    State(state): State<AppState>,
+    Extension(ReadDeadline(deadline)): Extension<ReadDeadline>,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    input: Result<Json<BatchReadRequest>, JsonRejection>,
+) -> Result<Json<BatchReadJson>, ApiError> {
+    let Json(input) = input.map_err(|error| match error {
+        JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => invalid(),
+        _ => ApiError(error.status(), "invalid input"),
+    })?;
+    let loaded = load_readable(&state, &headers, &org, &repo).await?;
+    if !is_commit_id(&input.commit) || input.paths.is_empty() {
+        return Err(invalid());
+    }
+    if input.paths.len() > browse::MAX_BATCH_PATHS {
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "too many paths"));
+    }
+    if !input.paths.iter().all(|path| browse::valid_path(path)) {
+        return Err(invalid());
+    }
+    let max_bytes = input.max_bytes_per_file.unwrap_or(browse::MAX_BLOB_BYTES);
+    if !(1..=browse::MAX_BLOB_BYTES).contains(&max_bytes) {
+        return Err(invalid());
+    }
+    let commit = input.commit.to_ascii_lowercase();
+    let revision = RevisionId::Git(commit.parse().map_err(|_| invalid())?);
+    let paths = input.paths;
+    let revision_for_git = revision.clone();
+    let paths_for_git = paths.clone();
+    let read = git_local_read(
+        &state,
+        loaded.org_id,
+        loaded.repo.id,
+        deadline,
+        move |local, _| {
+            browse::blobs_at_revision(
+                local,
+                &revision_for_git,
+                &paths_for_git,
+                max_bytes,
+                browse::MAX_BATCH_BYTES,
+            )
+        },
+    )
+    .await?;
+    let blobs = match read {
+        browse::BatchRead::RevisionNotFound => return Err(revision_not_found()),
+        browse::BatchRead::OverBudget { .. } => return Err(batch_over_budget()),
+        browse::BatchRead::Files(blobs) => blobs,
+    };
+    let mut total_bytes = 0u64;
+    let files = paths
+        .into_iter()
+        .zip(blobs)
+        .map(|(path, blob)| match blob {
+            None => BatchFileJson::Missing { path },
+            Some(blob) => {
+                total_bytes += blob.content.len() as u64;
+                let (encoding, content) = match blob.binary {
+                    false => match String::from_utf8(blob.content) {
+                        Ok(text) => ("utf-8", text),
+                        Err(error) => ("base64", encode_base64(error.as_bytes())),
+                    },
+                    true => ("base64", encode_base64(&blob.content)),
+                };
+                BatchFileJson::Ok {
+                    path,
+                    id: blob.id,
+                    size: blob.size,
+                    binary: blob.binary,
+                    truncated: blob.truncated,
+                    encoding,
+                    content,
+                }
+            }
+        })
+        .collect();
+    Ok(Json(BatchReadJson {
+        commit,
+        revision: revision.to_string(),
+        files,
+        total_bytes,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -428,6 +621,7 @@ struct LogJson {
 
 async fn log(
     State(state): State<AppState>,
+    Extension(ReadDeadline(deadline)): Extension<ReadDeadline>,
     headers: HeaderMap,
     Path((org, repo, rev)): Path<(String, String, String)>,
     Query(query): Query<LogQuery>,
@@ -455,22 +649,25 @@ async fn log(
         return Err(invalid());
     }
 
-    let repo_id = loaded.repo.id;
-    let id = resolve(&state, loaded.org_id, repo_id, rev.clone()).await?;
-    let path = query.path.clone();
     let limit = limit as usize;
-    let id_for_git = id.clone();
-    let summaries = git_read(&state, loaded.org_id, repo_id, move |fs_path, timeout| {
-        browse::log(
-            fs_path,
-            &id_for_git,
-            path.as_deref(),
-            Some(after),
-            limit + 1,
-            timeout,
-        )
-    })
-    .await?;
+    let repo_id = loaded.repo.id;
+    let (id, summaries) =
+        git_local_read(&state, loaded.org_id, repo_id, deadline, move |local, _| {
+            let Some(id) = local.resolve(&rev)? else {
+                return Ok(None);
+            };
+            let summaries = browse::log(
+                local.path(),
+                id.as_str(),
+                query.path.as_deref(),
+                Some(after),
+                limit + 1,
+                local.timeout()?,
+            )?;
+            Ok(Some((id.to_string(), summaries)))
+        })
+        .await?
+        .ok_or_else(revision_not_found)?;
 
     let has_more = summaries.len() > limit;
     let mut items = summaries;
@@ -526,6 +723,7 @@ struct CommitJson {
 
 async fn commit(
     State(state): State<AppState>,
+    Extension(ReadDeadline(deadline)): Extension<ReadDeadline>,
     headers: HeaderMap,
     Path((org, repo, id)): Path<(String, String, String)>,
 ) -> Result<Json<CommitJson>, ApiError> {
@@ -534,8 +732,12 @@ async fn commit(
         return Err(invalid());
     }
     let repo_id = loaded.repo.id;
-    let detail = git_read(&state, loaded.org_id, repo_id, move |fs_path, timeout| {
-        browse::commit(fs_path, &id, timeout)
+    let expected: ObjectId = id.to_ascii_lowercase().parse().map_err(|_| invalid())?;
+    let detail = git_local_read(&state, loaded.org_id, repo_id, deadline, move |local, _| {
+        if local.resolve(expected.as_str())?.as_ref() != Some(&expected) {
+            return Ok(None);
+        }
+        browse::commit(local.path(), expected.as_str(), local.timeout()?)
     })
     .await?
     .ok_or_else(revision_not_found)?;
@@ -592,6 +794,7 @@ struct CompareJson {
 
 async fn compare(
     State(state): State<AppState>,
+    Extension(ReadDeadline(deadline)): Extension<ReadDeadline>,
     headers: HeaderMap,
     Path((org, repo, spec)): Path<(String, String, String)>,
 ) -> Result<Json<CompareJson>, ApiError> {
@@ -601,11 +804,23 @@ async fn compare(
     };
     let (base, head) = (base.to_owned(), head.to_owned());
     let repo_id = loaded.repo.id;
-    let comparison = git_compare(
+    let comparison = git_local_read(
         &state,
         loaded.org_id,
         repo_id,
-        move |fs_path, scratch, timeout| browse::compare(fs_path, scratch, &base, &head, timeout),
+        deadline,
+        move |local, scratch| {
+            let (Some(base), Some(head)) = (local.resolve(&base)?, local.resolve(&head)?) else {
+                return Ok(None);
+            };
+            browse::compare(
+                local.path(),
+                scratch,
+                base.as_str(),
+                head.as_str(),
+                local.timeout()?,
+            )
+        },
     )
     .await?
     .ok_or_else(revision_not_found)?;
@@ -754,9 +969,7 @@ mod tests {
             ),
             recorder: None,
             job_kinds: None,
-            maintenance: crate::maintenance::Maintenance::new(
-                std::env::temp_dir().join(format!("githearth-maint-{}.json", Uuid::new_v4())),
-            ),
+            maintenance: crate::maintenance::Maintenance::new(root.join("maintenance.json")),
             maintenance_token: Arc::from("test-token"),
             installation_keys: None,
         };
@@ -794,6 +1007,55 @@ mod tests {
             state.git_slots.available_permits(),
             4,
             "every permit returned"
+        );
+        let _ = std::fs::remove_dir_all(&state.config.storage_root);
+    }
+
+    #[tokio::test]
+    async fn batch_post_passes_the_maintenance_fence_without_a_write_permit() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let (state, _) = test_state("browse-fence", 2);
+        let maintenance = state.maintenance.clone();
+        let observed = maintenance.clone();
+        let app = Router::new()
+            .fallback(move || async move {
+                assert_eq!(observed.status().in_flight, 0);
+                StatusCode::OK
+            })
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::maintenance::fence,
+            ));
+        let path = "/api/v1/organizations/org/repositories/repo/batch-read";
+        for fenced in [false, true] {
+            if fenced {
+                maintenance.start();
+            }
+            let request = Request::post(path).body(Body::empty()).unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        for (method, path) in [
+            (Method::PATCH, path.to_owned()),
+            (Method::POST, format!("{path}/extra")),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        assert_eq!(
+            maintenance.status().phase,
+            crate::maintenance::Phase::Drained
         );
         let _ = std::fs::remove_dir_all(&state.config.storage_root);
     }

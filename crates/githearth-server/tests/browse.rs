@@ -154,6 +154,7 @@ struct Fixture {
     pool: PgPool,
     storage_root: PathBuf,
     repo_path: PathBuf,
+    owner: Uuid,
     org_slug: String,
     token: String,
     repo_name: String,
@@ -214,6 +215,7 @@ async fn build_fixture() -> Fixture {
     std::fs::write(work.join("файл.txt"), "unicode\n").unwrap();
     std::fs::write(work.join("<script>alert(1).txt"), "xss\n").unwrap();
     std::fs::write(work.join("latin1.txt"), [0xFF, 0xFE]).unwrap();
+    std::fs::write(work.join("utf8.txt"), "é").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("README.md", work.join("link")).unwrap();
 
@@ -345,6 +347,7 @@ async fn build_fixture() -> Fixture {
         pool,
         storage_root,
         repo_path,
+        owner,
         org_slug,
         token,
         repo_name,
@@ -1402,6 +1405,454 @@ impl CompareFixture {
             self.org_slug, self.repo_name
         )
     }
+}
+
+// ---- Batch read (roadmap 9.1.a, 9.1.c) ----
+
+async fn repository_id(f: &Fixture, name: &str) -> Uuid {
+    let (status, body) = request(
+        &f.app,
+        "GET",
+        &format!("/api/v1/organizations/{}/repositories/{name}", f.org_slug),
+        Some(&f.token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["id"].as_str().unwrap().parse().unwrap()
+}
+
+/// Issue an access token from the fixture owner's session. `resource` absent
+/// issues a legacy two-scope token.
+async fn issue_token(
+    f: &Fixture,
+    scopes: &[&str],
+    resource: Option<Uuid>,
+    audience: &[&str],
+) -> (Uuid, String) {
+    let mut body = json!({"name": tag("token"), "scopes": scopes});
+    if let Some(resource) = resource {
+        body["resource_set"] = json!([{"type": "repository", "id": resource}]);
+        body["audience"] = json!(audience);
+        body["expires_in_seconds"] = json!(600);
+    }
+    let (status, value) =
+        request(&f.app, "POST", "/api/v1/user/tokens", Some(&f.token), body).await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    (
+        value["id"].as_str().unwrap().parse().unwrap(),
+        value["token"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn batch(f: &Fixture, repo: &str, token: &str, body: Value) -> (StatusCode, Value) {
+    request(
+        &f.app,
+        "POST",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{repo}/batch-read",
+            f.org_slug
+        ),
+        Some(token),
+        body,
+    )
+    .await
+}
+
+/// A repository whose only commit holds `secret.txt`; returns its name and commit ID.
+async fn secret_repository(f: &Fixture, org: &str) -> (String, String) {
+    let name = tag("other");
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!("/api/v1/organizations/{org}/repositories"),
+        Some(&f.token),
+        json!({"name": name}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let work = std::env::temp_dir().join(format!("git-browse-other-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&work).unwrap();
+    let tw = work.to_str().unwrap();
+    git_ok(git_cmd(&["-C", tw, "init", "-b", "main"])).await;
+    std::fs::write(work.join("secret.txt"), "only in the other repository\n").unwrap();
+    std::fs::write(work.join("README.md"), "other readme\n").unwrap();
+    git_ok(git_cmd(&["-C", tw, "add", "-A"])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        tw,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-m",
+        "secret",
+    ]))
+    .await;
+    let commit = git_output(git_cmd(&["-C", tw, "rev-parse", "HEAD"])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        tw,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "push",
+        "--",
+        state_repo_path(&f.storage_root, id).to_str().unwrap(),
+        "main",
+    ]))
+    .await;
+    std::fs::remove_dir_all(&work).unwrap();
+    (name, commit)
+}
+
+fn assert_no_secret(body: &Value) {
+    let text = body.to_string();
+    assert!(!text.contains("only in the other repository"), "{text}");
+    assert!(!text.contains("other readme"), "{text}");
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn scoped_token_reads_paths_at_a_full_commit_id() {
+    let f = build_fixture().await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+
+    // The existing tree, blob and compare reads accept the scoped token.
+    let (status, body) = request(
+        &f.app,
+        "GET",
+        &format!("{}/blob/{}?path=README.md", f.base(), f.root_commit),
+        Some(&scoped),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["text"], "hello\n");
+    let (status, _) = request(
+        &f.app,
+        "GET",
+        &format!("{}/tree/{}", f.base(), f.root_commit),
+        Some(&scoped),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = request(
+        &f.app,
+        "GET",
+        &format!("{}/compare/{}...{}", f.base(), f.root_commit, f.head),
+        Some(&scoped),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &scoped,
+        json!({
+            "commit": f.root_commit.to_uppercase(),
+            "paths": ["README.md", "docs/guide.md", "bin.dat", "big.bin", "nope.txt",
+                      "docs", "latin1.txt", "sp ace.txt", "README.md"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["commit"], f.root_commit);
+    assert_eq!(body["revision"], format!("git:sha1:{}", f.root_commit));
+    let files = body["files"].as_array().unwrap();
+    assert_eq!(files.len(), 9);
+    assert_eq!(files[0]["path"], "README.md");
+    assert_eq!(files[0]["status"], "ok");
+    assert_eq!(files[0]["encoding"], "utf-8");
+    assert_eq!(files[0]["content"], "hello\n");
+    assert_eq!(files[0]["binary"], false);
+    assert_eq!(files[1]["content"], "guide\n");
+    assert_eq!(files[2]["binary"], true);
+    assert_eq!(files[2]["encoding"], "base64");
+    assert_eq!(files[2]["content"], "AAECAwD/");
+    assert_eq!(files[3]["truncated"], true);
+    assert_eq!(files[3]["size"], 1_100_000);
+    assert_eq!(files[3]["content"].as_str().unwrap().len(), 1 << 20);
+    assert_eq!(files[4], json!({"path": "nope.txt", "status": "missing"}));
+    assert_eq!(files[5]["status"], "missing");
+    assert_eq!(files[6]["binary"], false);
+    assert_eq!(files[6]["encoding"], "base64");
+    assert_eq!(files[6]["content"], "//4=");
+    assert_eq!(files[7]["content"], "space\n");
+    assert_eq!(files[8], files[0]);
+    assert_eq!(body["total_bytes"], 6 + 6 + 6 + (1 << 20) + 2 + 6 + 6);
+    // The blob IDs are Git's own.
+    let readme = git_output(git_cmd(&[
+        "--git-dir",
+        f.repo_path.to_str().unwrap(),
+        "rev-parse",
+        &format!("{}:README.md", f.root_commit),
+    ]))
+    .await;
+    assert_eq!(files[0]["id"], readme);
+
+    // A smaller per-file cap truncates text.
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &scoped,
+        json!({"commit": f.root_commit, "paths": ["docs/guide.md"], "max_bytes_per_file": 3}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"][0]["content"], "gui");
+    assert_eq!(body["files"][0]["truncated"], true);
+    assert_eq!(body["files"][0]["size"], 6);
+
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &scoped,
+        json!({"commit": f.root_commit, "paths": ["utf8.txt"], "max_bytes_per_file": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"][0]["encoding"], "base64");
+    assert_eq!(body["files"][0]["content"], "ww==");
+    assert_eq!(body["files"][0]["binary"], false);
+    assert_eq!(body["files"][0]["truncated"], true);
+    assert_eq!(body["total_bytes"], 1);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn batch_read_rejects_bad_and_over_budget_requests() {
+    let f = build_fixture().await;
+    let base = json!({"commit": f.root_commit, "paths": ["README.md"]});
+    let (status, _) = batch(&f, &f.repo_name, &f.token, base).await;
+    assert_eq!(status, StatusCode::OK);
+
+    for body in [
+        json!({"commit": "main", "paths": ["README.md"]}),
+        json!({"commit": &f.root_commit[..12], "paths": ["README.md"]}),
+        json!({"commit": f.root_commit, "paths": []}),
+        json!({"commit": f.root_commit, "paths": ["../etc/passwd"]}),
+        json!({"commit": f.root_commit, "paths": ["/README.md"]}),
+        json!({"commit": f.root_commit, "paths": ["README.md"], "max_bytes_per_file": 0}),
+        json!({"commit": f.root_commit, "paths": ["README.md"], "max_bytes_per_file": -1}),
+        json!({"commit": f.root_commit, "paths": ["README.md"], "max_bytes_per_file": (1 << 20) + 1}),
+        json!({"commit": f.root_commit, "paths": ["README.md"], "extra": true}),
+    ] {
+        let (status, value) = batch(&f, &f.repo_name, &f.token, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {value}");
+        assert_eq!(value, json!({"error": "invalid input"}));
+    }
+
+    let many: Vec<String> = (0..101).map(|i| format!("f{i}.txt")).collect();
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &f.token,
+        json!({"commit": f.root_commit, "paths": many}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"], "too many paths");
+
+    // Nine truncated 1 MiB reads exceed the 8 MiB budget: refused whole.
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &f.token,
+        json!({"commit": f.root_commit, "paths": vec!["big.bin"; 9]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body, json!({"error": "batch over budget"}));
+    // Eight fit exactly.
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &f.token,
+        json!({"commit": f.root_commit, "paths": vec!["big.bin"; 8]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total_bytes"], 8 << 20);
+
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &f.token,
+        json!({"commit": "0".repeat(40), "paths": ["README.md"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "revision not found");
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn batch_read_never_returns_bytes_from_another_repository() {
+    let f = build_fixture().await;
+    let (other, other_commit) = secret_repository(&f, &f.org_slug).await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    let paths = json!(["secret.txt", "README.md"]);
+    let other_id = repository_id(&f, &other).await;
+    let other_path = state_repo_path(&f.storage_root, other_id);
+    std::fs::write(
+        f.repo_path.join("objects/info/alternates"),
+        format!("{}\n", other_path.join("objects").display()),
+    )
+    .unwrap();
+
+    // The other repository's commit is not resolved through this repository,
+    // for the scoped token and for the owner who may read both.
+    for token in [&scoped, &f.token] {
+        let (status, body) = batch(
+            &f,
+            &f.repo_name,
+            token,
+            json!({"commit": other_commit, "paths": paths}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "revision not found");
+        assert_no_secret(&body);
+    }
+    // All revision-based browse endpoints share the local object boundary.
+    for suffix in [
+        format!("tree/{other_commit}"),
+        format!("blob/{other_commit}?path=secret.txt"),
+        format!("blob/git:sha1:{other_commit}?path=secret.txt"),
+        format!("commits/{other_commit}"),
+        format!("commit/{other_commit}"),
+        format!("compare/{}...{other_commit}", f.root_commit),
+    ] {
+        let (status, body) = request(
+            &f.app,
+            "GET",
+            &format!("{}/{suffix}", f.base()),
+            Some(&scoped),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{suffix}: {body}");
+        assert_no_secret(&body);
+    }
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &scoped,
+        json!({"commit": f.root_commit, "paths": ["README.md"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"][0]["content"], "hello\n");
+
+    // A token for this repository cannot name the other one.
+    let (status, body) = batch(
+        &f,
+        &other,
+        &scoped,
+        json!({"commit": other_commit, "paths": paths}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_no_secret(&body);
+    // The owner reads the other repository itself.
+    let (status, body) = batch(
+        &f,
+        &other,
+        &f.token,
+        json!({"commit": other_commit, "paths": paths}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["files"][0]["content"],
+        "only in the other repository\n"
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn batch_read_enforces_the_credential_boundary() {
+    let f = build_fixture().await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let body = json!({"commit": f.root_commit, "paths": ["README.md"]});
+
+    // A legacy read-only token is not refused as a write: the POST only reads.
+    let (legacy_id, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
+    let (status, value) = batch(&f, &f.repo_name, &legacy, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (status, value) = request(
+        &f.app,
+        "POST",
+        &format!("/api/v1/organizations/{}/repositories", f.org_slug),
+        Some(&legacy),
+        json!({"name": tag("denied")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(value, json!({"error": "read-only token"}));
+
+    let (expired_id, expired) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    sqlx::query(
+        "UPDATE access_tokens SET expires_at = clock_timestamp() - interval '1 second' \
+         WHERE id IN ($1, $2)",
+    )
+    .bind(legacy_id)
+    .bind(expired_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    for token in [&legacy, &expired] {
+        let (status, value) = batch(&f, &f.repo_name, token, body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(value.get("files").is_none());
+    }
+
+    // A Git-only audience is not an API credential.
+    let (_, git_only) = issue_token(&f, &["repo:read"], Some(repo_id), &["git"]).await;
+    let (status, value) = batch(&f, &f.repo_name, &git_only, body.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(value.get("files").is_none());
+
+    let (id, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    let (status, _) = batch(&f, &f.repo_name, &scoped, body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The owner can read in both organizations, but the token is confined.
+    let (_, other_org) = fixture_organization(&f.pool, f.owner).await;
+    let (other_repo, other_commit) = secret_repository(&f, &other_org).await;
+    let endpoint =
+        format!("/api/v1/organizations/{other_org}/repositories/{other_repo}/batch-read");
+    let payload = json!({"commit": other_commit, "paths": ["secret.txt"]});
+    let (status, value) = request(&f.app, "POST", &endpoint, Some(&f.token), payload.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (status, value) = request(&f.app, "POST", &endpoint, Some(&scoped), payload).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(value.get("files").is_none());
+
+    // A revoked token reads nothing.
+    let (status, _) = request(
+        &f.app,
+        "DELETE",
+        &format!("/api/v1/user/tokens/{id}"),
+        Some(&f.token),
+        Value::Null,
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    let (status, value) = batch(&f, &f.repo_name, &scoped, body).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(value.get("files").is_none());
+    finish(f).await;
 }
 
 async fn finish_cmp(f: CompareFixture) {

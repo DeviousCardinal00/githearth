@@ -606,20 +606,10 @@ fn dir_bytes(dir: &Path) -> u64 {
     total
 }
 
-/// The reviewer's reproduction (`cross-174.md` §2), now the promised behaviour:
-/// a fork pull request's head is copied into the target and **pinned there**,
-/// so after the fork's source branch is deleted and the target prunes with zero
-/// grace, the target's `compare` still renders the diff (it answered 404
-/// before this fix) and the copy is charged to the target organization.
-///
-/// The copy is readable **while the target's pin is live** (ADR 0013 "What is
-/// live", 8); there is no re-copy (cross-review 2, F1). The second half of this
-/// test is the assertion that binds the documents to the code: release the
-/// target's pins, run a **real** maintenance pass on the target at zero grace,
-/// and the copy is gone — the target's `compare` answers 404, the pull request
-/// still names its head from the fork's pin, and the fork still renders the
-/// diff from its own copy. A test that never prunes cannot see the difference
-/// between "survives" and "was never deleted", so this one prunes.
+/// A target-side pin preserves a fork's copied head through a zero-grace
+/// prune and charges the target organization for the stored bytes. The pull
+/// request can use the copy, while repository browse requires a branch or
+/// tag that reaches the head. Expiring the pin releases the target copy.
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_closed_fork_requests_target_copy_survives_a_target_prune_and_is_charged_there() {
@@ -712,16 +702,22 @@ async fn a_closed_fork_requests_target_copy_survives_a_target_prune_and_is_charg
     );
     assert_ne!(before, 0);
 
-    // The promise: `compare` on the target renders the diff.
     let (status, diff) = request(&f.app, "GET", &compare, Some(&f.owner_token), json!(null)).await;
-    assert_eq!(status, StatusCode::OK, "{diff}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{diff}");
+    assert_eq!(diff["error"], "revision not found");
+    let (status, pull_page) = get_body(
+        &f.app,
+        &format!(
+            "/organizations/{}/repositories/{}/pulls/{}",
+            f.parent_org_slug, f.parent_repo_name, f.number
+        ),
+        Some(&format!("githearth_session={}", f.owner_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     assert!(
-        diff["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|file| file["new_path"] == "feat.txt"),
-        "the target's compare names the changed file: {diff}"
+        pull_page.contains("contribution.txt"),
+        "the pull request still renders the pinned diff"
     );
 
     // The copy is charged to the target organization, not the fork's.
@@ -812,20 +808,8 @@ async fn a_closed_fork_requests_target_copy_survives_a_target_prune_and_is_charg
         "an expired target pin releases the copied head on a real prune"
     );
 
-    // The documented consequence, not a re-copy: the target's `compare` for a
-    // copy it no longer holds answers `revision not found`. If a re-copy is
-    // ever implemented, this is the assertion that has to change with the
-    // documents (ADR 0013 "What is live", 8).
-    let reread = request(&f.app, "GET", &compare, Some(&f.owner_token), json!(null)).await;
-    assert_eq!(
-        reread.0,
-        StatusCode::NOT_FOUND,
-        "the target no longer renders the diff once its pin has expired: {}",
-        reread.1
-    );
-
-    // Nothing is lost: the pull request still names its head from the fork's
-    // pin, and the fork's own copy still renders the diff.
+    // After target pruning, the pull request can still resolve its head
+    // from the authoritative copy in the fork.
     let (status, body) = request(
         &f.app,
         "GET",
@@ -857,37 +841,21 @@ async fn a_closed_fork_requests_target_copy_survives_a_target_prune_and_is_charg
         "the authoritative objects remain in the fork ({})",
         fork_objects.display()
     );
-    let (status, fork_diff) = request(
-        &f.app,
-        "GET",
-        &format!(
-            "/api/v1/organizations/{}/repositories/{}/compare/main...{}",
-            f.contrib_org_slug, f.fork_name, f.fork_feature_head
-        ),
-        Some(&f.contributor_token),
-        json!(null),
-    )
+    let fork_diff = git_output(git_cmd(&[
+        "--git-dir",
+        f.fork_path.to_str().unwrap(),
+        "diff",
+        "--name-only",
+        &format!("main...{}", f.fork_feature_head),
+    ]))
     .await;
-    assert_eq!(status, StatusCode::OK, "{fork_diff}");
     assert!(
-        fork_diff["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|file| file["new_path"] == "feat.txt"),
-        "the fork still renders the diff: {fork_diff}"
+        fork_diff.lines().any(|path| path == "feat.txt"),
+        "{fork_diff}"
     );
     assert!(
-        !fork_diff["files"].as_array().unwrap().is_empty(),
-        "the fork's diff names the changed file: {fork_diff}"
-    );
-    assert!(
-        fork_diff["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|file| file["new_path"] == "contribution.txt"),
-        "the fork's diff is the fork's own copy of the head: {fork_diff}"
+        fork_diff.lines().any(|path| path == "contribution.txt"),
+        "{fork_diff}"
     );
 
     finish(f).await;
@@ -1326,6 +1294,109 @@ async fn private_fork_is_hidden_from_unrelated_users_over_api_ui_and_git_http() 
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn target_browse_cannot_read_mirrored_private_fork_history() {
+    let f = build_fixture().await;
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        "/api/v1/user/tokens",
+        Some(&f.owner_token),
+        json!({
+            "name": tag("target-reader"),
+            "scopes": ["repo:read"],
+            "audience": ["api"],
+            "resource_set": [{"type": "repository", "id": f.parent_repo_id}],
+            "expires_in_seconds": 600,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let token = body["token"].as_str().unwrap();
+    let target = format!(
+        "/api/v1/organizations/{}/repositories/{}",
+        f.parent_org_slug, f.parent_repo_name
+    );
+    let fork = format!(
+        "/api/v1/organizations/{}/repositories/{}",
+        f.contrib_org_slug, f.fork_name
+    );
+    let id = &f.fork_feature_head;
+    let git_dir = f.parent_repo_path.to_str().unwrap();
+    assert_eq!(
+        git_output(git_cmd(&[
+            "--git-dir",
+            git_dir,
+            "show",
+            &format!("{id}:contribution.txt"),
+        ]))
+        .await,
+        "contributed",
+        "the pull request must have mirrored the private blob into the target"
+    );
+
+    let payload = json!({"commit": id, "paths": ["contribution.txt"]});
+    let (status, _) = request(
+        &f.app,
+        "POST",
+        &format!("{fork}/batch-read"),
+        Some(token),
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!("{target}/batch-read"),
+        Some(token),
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "revision not found");
+    for suffix in [
+        format!("tree/{id}"),
+        format!("blob/{id}?path=contribution.txt"),
+        format!("blob/git:sha1:{id}?path=contribution.txt"),
+        format!("commits/{id}"),
+        format!("commit/{id}"),
+        format!("compare/{}...{id}", f.main_head),
+    ] {
+        let (status, body) = request(
+            &f.app,
+            "GET",
+            &format!("{target}/{suffix}"),
+            Some(token),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{suffix}: {body}");
+    }
+
+    // Publication through a target tag makes the same commit readable.
+    git_ok(git_cmd(&[
+        "--git-dir",
+        git_dir,
+        "update-ref",
+        "refs/tags/published",
+        id,
+    ]))
+    .await;
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!("{target}/batch-read"),
+        Some(token),
+        payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"][0]["content"], "contributed\n");
     finish(f).await;
 }
 

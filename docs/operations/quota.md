@@ -85,7 +85,7 @@ quota exactly like reachable objects; a pin protects them from pruning, it does
 not exempt them from the limit.
 
 A fork pull request's head is also copied into the **target** repository (the
-target's `compare`, code-owner checks and mergeability resolve it there) and
+pull request diffs, code-owner checks and mergeability resolve it there) and
 pinned there, so those bytes are charged to the **target organization**:
 they are part of the target's measured `objects/`, and
 `repository_fork_fetches` records how many bytes and fetches each fork has
