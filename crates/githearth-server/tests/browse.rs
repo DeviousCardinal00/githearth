@@ -153,6 +153,7 @@ struct Fixture {
     app: Router,
     pool: PgPool,
     storage_root: PathBuf,
+    repo_path: PathBuf,
     org_slug: String,
     token: String,
     repo_name: String,
@@ -343,6 +344,7 @@ async fn build_fixture() -> Fixture {
         app,
         pool,
         storage_root,
+        repo_path,
         org_slug,
         token,
         repo_name,
@@ -459,6 +461,107 @@ async fn nested_tree_and_text_blob() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(by_commit, body);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn legacy_tree_and_blob_honor_replacements_and_tagged_blob_uses_original_commit() {
+    let f = build_fixture().await;
+    let repo = f.repo_path.to_str().unwrap();
+    let original_blob = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "rev-parse",
+        &format!("{}:renamed.md", f.head),
+    ]))
+    .await;
+    let replacement_blob = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "rev-parse",
+        "main:docs/guide.md",
+    ]))
+    .await;
+    // Simulate replacement refs present in an imported repository.
+    for (original, replacement) in [
+        (&f.head, &f.root_commit),
+        (&original_blob, &replacement_blob),
+    ] {
+        git_ok(git_cmd(&[
+            "--git-dir",
+            repo,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "replace",
+            original,
+            replacement,
+        ]))
+        .await;
+    }
+
+    for rev in ["main", f.head.as_str()] {
+        let (status, tree) = request(
+            &f.app,
+            "GET",
+            &format!("{}/tree/{rev}", f.base()),
+            Some(&f.token),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = tree["entries"].as_array().unwrap();
+        let readme = entries
+            .iter()
+            .find(|entry| entry["name"] == "README.md")
+            .unwrap();
+        assert!(entries.iter().all(|entry| entry["name"] != "renamed.md"));
+
+        let (status, blob) = request(
+            &f.app,
+            "GET",
+            &format!("{}/blob/{rev}?path=README.md", f.base()),
+            Some(&f.token),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(blob["id"], readme["id"]);
+        assert_eq!(blob["text"], "guide\n");
+    }
+
+    let tagged_url = format!("{}/blob/git%3Asha1%3A{}?path=renamed.md", f.base(), f.head);
+    let (status, blob) = request(&f.app, "GET", &tagged_url, Some(&f.token), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(blob["id"], original_blob);
+    assert_eq!(blob["text"], "hello\n");
+
+    let stranger = fixture_account(&f.pool, &tag("stranger")).await;
+    let stranger_token = fixture_session(&f.pool, stranger).await;
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(stranger_token.as_str()), StatusCode::NOT_FOUND),
+    ] {
+        let (status, _) = request(&f.app, "GET", &tagged_url, token, Value::Null).await;
+        assert_eq!(status, expected);
+    }
+    for (revision, expected) in [
+        ("git:sha1:main".to_owned(), StatusCode::BAD_REQUEST),
+        (
+            format!("git:sha1:{}", "b".repeat(40)),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, _) = request(
+            &f.app,
+            "GET",
+            &format!("{}/blob/{revision}?path=renamed.md", f.base()),
+            Some(&f.token),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
     finish(f).await;
 }
 
@@ -840,6 +943,25 @@ async fn sha256_repository_browses() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(by_commit, body);
+    let (status, tagged) = request(
+        &app,
+        "GET",
+        &format!("{base}/blob/git:sha256:{head}?path=f.txt"),
+        Some(&token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tagged, body);
+    let (status, _) = request(
+        &app,
+        "GET",
+        &format!("{base}/blob/git:sha1:{}?path=f.txt", &head[..40]),
+        Some(&token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     let _ = std::fs::remove_dir_all(&storage_root);
     pool.close().await;
