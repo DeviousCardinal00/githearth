@@ -17,7 +17,7 @@ use axum::{
 use githearth_authz::Action;
 use githearth_core::{ObjectId, RepositoryStatus, RevisionId};
 use githearth_git::{StorageError, browse};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use std::path::Path as FsPath;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -246,11 +246,15 @@ where
     let storage = state.storage.clone();
     let deadline =
         deadline.min(Instant::now() + Duration::from_secs(state.config.git_timeout_seconds));
+    let generation =
+        tokio::time::timeout_at(deadline.into(), storage.lock_browse_generation(repo_id))
+            .await
+            .map_err(|_| map_storage_error(repo_id, StorageError::Timeout))?
+            .map_err(|error| map_storage_error(repo_id, error))?;
     tokio::task::spawn_blocking(move || {
-        let path = storage.read_path(repo_id)?;
         let scratch = storage.scratch_dir()?;
         let result = (|| {
-            let local = storage.local_repository(&path, &scratch, deadline, scoped)?;
+            let local = storage.local_repository(&generation, &scratch, deadline, scoped)?;
             let result = work(&local, scratch.path());
             local.check_deadline()?;
             result
@@ -500,8 +504,38 @@ fn encode_base64(bytes: &[u8]) -> String {
 struct BatchReadRequest {
     commit: String,
     paths: Vec<String>,
-    max_bytes_per_file: Option<usize>,
+    #[serde(default = "batch_default_max_bytes")]
+    max_bytes_per_file: usize,
 }
+
+fn batch_default_max_bytes() -> usize {
+    browse::MAX_BLOB_BYTES
+}
+
+fn deserialize_batch_request<'de, D>(deserializer: D) -> Result<BatchReadRequest, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BatchRequestVisitor;
+
+    impl<'de> de::Visitor<'de> for BatchRequestVisitor {
+        type Value = BatchReadRequest;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a batch read request object")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            BatchReadRequest::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(BatchRequestVisitor)
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct BatchReadBody(#[serde(deserialize_with = "deserialize_batch_request")] BatchReadRequest);
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -537,9 +571,9 @@ async fn batch_read(
     Extension(ReadDeadline(deadline)): Extension<ReadDeadline>,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
-    input: Result<Json<BatchReadRequest>, JsonRejection>,
+    input: Result<Json<BatchReadBody>, JsonRejection>,
 ) -> Result<Json<BatchReadJson>, ApiError> {
-    let Json(input) = input.map_err(|error| match error {
+    let Json(BatchReadBody(input)) = input.map_err(|error| match error {
         JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => invalid(),
         _ => ApiError(error.status(), "invalid input"),
     })?;
@@ -553,7 +587,7 @@ async fn batch_read(
     if !input.paths.iter().all(|path| browse::valid_path(path)) {
         return Err(invalid());
     }
-    let max_bytes = input.max_bytes_per_file.unwrap_or(browse::MAX_BLOB_BYTES);
+    let max_bytes = input.max_bytes_per_file;
     if !(1..=browse::MAX_BLOB_BYTES).contains(&max_bytes) {
         return Err(invalid());
     }
@@ -841,40 +875,52 @@ async fn compare(
     };
     let (base, head) = (base.to_owned(), head.to_owned());
     let repo_id = loaded.repo.id;
-    let pins = if scoped {
-        Vec::new()
-    } else {
-        let candidates: Vec<_> = [&base, &head]
-            .into_iter()
-            .filter(|rev| is_commit_id(rev))
-            .map(|rev| rev.to_ascii_lowercase())
-            .collect();
-        crate::pulls::readable_compare_pins(&state, &loaded, &candidates).await?
-    };
+    let organization = loaded.org_id;
+    let runtime = tokio::runtime::Handle::current();
+    let compare_state = state.clone();
     let comparison = git_local_read(
         &state,
-        loaded.org_id,
+        organization,
         repo_id,
         deadline,
         scoped,
         move |local, scratch| {
-            let resolve = |rev: &str| {
-                if let Some(pin) = pins.iter().find(|oid| oid.eq_ignore_ascii_case(rev)) {
-                    let oid = pin
-                        .parse()
-                        .map_err(|_| StorageError::Invalid("invalid pin".into()))?;
-                    local.resolve_pinned(&oid)
-                } else {
-                    local.resolve(rev)
+            let (Some(base), Some(head)) =
+                (local.resolve_local(&base)?, local.resolve_local(&head)?)
+            else {
+                return Ok(Ok(None));
+            };
+            let mut unpublished = Vec::new();
+            for oid in [&base, &head] {
+                if !local.is_published(oid)? {
+                    if scoped {
+                        return Ok(Ok(None));
+                    }
+                    unpublished.push(oid.to_string());
                 }
-            };
-            let (Some(base), Some(head)) = (resolve(&base)?, resolve(&head)?) else {
-                return Ok(None);
-            };
-            local.compare(scratch, &base, &head).map(Some)
+            }
+            if !unpublished.is_empty() {
+                // Query exact resolved IDs while the same local view is leased.
+                let pins = runtime.block_on(async {
+                    tokio::time::timeout_at(
+                        local.deadline().into(),
+                        crate::pulls::readable_compare_pins(&compare_state, &loaded, &unpublished),
+                    )
+                    .await
+                });
+                match pins {
+                    Ok(Ok(pins)) if unpublished.iter().all(|oid| pins.contains(oid)) => {}
+                    Ok(Ok(_)) => return Ok(Ok(None)),
+                    Ok(Err(error)) => return Ok(Err(error)),
+                    Err(_) => return Err(StorageError::Timeout),
+                }
+            }
+            local
+                .compare(scratch, &base, &head)
+                .map(|comparison| Ok(Some(comparison)))
         },
     )
-    .await?
+    .await??
     .ok_or_else(revision_not_found)?;
 
     let (status, conflicts) = match comparison.mergeable {

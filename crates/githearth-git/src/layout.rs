@@ -94,6 +94,7 @@ impl Default for StorageOptions {
 /// request from dropping the lock while the directory operator is still
 /// running.
 pub struct RepositoryGuard {
+    repository: Uuid,
     /// In-process half: the same mutex [`Storage::repository_lock`] returns.
     _mutex: tokio::sync::OwnedMutexGuard<()>,
     /// Inter-process half. Closing the descriptor releases the `flock`; the
@@ -330,17 +331,25 @@ impl Storage {
         #[cfg(unix)]
         {
             let root = self.root.clone();
-            let file = tokio::task::spawn_blocking(move || lock_file(&root, repository))
-                .await
-                .map_err(|_| StorageError::Invalid("repository lock task panicked".to_owned()))??;
-            Ok(RepositoryGuard {
-                _mutex: mutex,
-                _file: file,
+            tokio::task::spawn_blocking(move || {
+                // Keep ownership in the worker if a deadline cancels the
+                // caller while the file lock is held by another process.
+                let file = lock_file(&root, repository)?;
+                Ok(RepositoryGuard {
+                    repository,
+                    _mutex: mutex,
+                    _file: file,
+                })
             })
+            .await
+            .map_err(|_| StorageError::Invalid("repository lock task panicked".to_owned()))?
         }
         #[cfg(not(unix))]
         {
-            Ok(RepositoryGuard { _mutex: mutex })
+            Ok(RepositoryGuard {
+                repository,
+                _mutex: mutex,
+            })
         }
     }
 
@@ -369,8 +378,50 @@ impl Storage {
         self.verified_dir(&self.repository_path(repository))
     }
 
-    /// Open a read-only view backed by verified repository-local objects.
+    /// Join an in-flight scan of the same stable generation, or queue for
+    /// the writer lock. Joining a scan lets a later request use the completed
+    /// view even if the original request has already reached its deadline.
+    pub async fn lock_browse_generation(
+        &self,
+        repository: Uuid,
+    ) -> Result<Arc<RepositoryGuard>, StorageError> {
+        if let Some(generation) = self
+            .local_objects
+            .building_generation(&self.repository_path(repository))
+        {
+            return Ok(generation);
+        }
+        self.lock_repository(repository).await.map(Arc::new)
+    }
+
+    /// Open a read-only view of the generation protected by the writer lock.
+    /// The scan keeps its own reference to the lock if the caller times out.
     pub fn local_repository<'a>(
+        &self,
+        generation: &Arc<RepositoryGuard>,
+        scratch: &'a ScratchDir,
+        deadline: std::time::Instant,
+        scoped: bool,
+    ) -> Result<crate::browse::LocalRepository<'a>, StorageError> {
+        let repo = self.read_path(generation.repository)?;
+        crate::browse::LocalRepository::open(
+            &repo,
+            scratch,
+            &self.root.join("tmp"),
+            &self.local_objects,
+            deadline,
+            scoped,
+            Some(Arc::clone(generation)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_object_cache(&self) -> &crate::browse::LocalObjectCache {
+        &self.local_objects
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_repository_at<'a>(
         &self,
         repo: &Path,
         scratch: &'a ScratchDir,
@@ -384,6 +435,7 @@ impl Storage {
             &self.local_objects,
             deadline,
             scoped,
+            None,
         )
     }
 

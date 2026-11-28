@@ -5,7 +5,7 @@
 //! killing the child on overrun. Output is parsed from NUL-separated formats;
 //! user-controlled paths and revisions are validated before Git sees them.
 
-use crate::{StorageError, git};
+use crate::{StorageError, git, layout::RepositoryGuard};
 use githearth_core::{ObjectId, RevisionId};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
@@ -19,7 +19,7 @@ use rustix::fs::{AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, link
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// Largest blob we will ever read into memory.
@@ -134,6 +134,7 @@ struct ObjectViews {
 
 #[derive(Default)]
 struct ObjectViewBuild {
+    generation: Option<Weak<RepositoryGuard>>,
     result: Mutex<Option<Result<(), StorageError>>>,
     ready: Condvar,
 }
@@ -219,16 +220,27 @@ impl ObjectStoreStamp {
 }
 
 impl LocalObjectCache {
+    pub(crate) fn building_generation(&self, repo: &Path) -> Option<Arc<RepositoryGuard>> {
+        self.state
+            .lock()
+            .unwrap()
+            .builds
+            .get(repo)?
+            .generation
+            .as_ref()?
+            .upgrade()
+    }
+
     fn view(
         &self,
         repo: &Path,
         scratch_root: &Path,
         deadline: Instant,
+        generation: Option<&Arc<RepositoryGuard>>,
     ) -> Result<(Arc<LocalObjectView>, fs::File), StorageError> {
-        let objects = repo.join("objects");
         loop {
             remaining(deadline)?;
-            let stamp = ObjectStoreStamp::read(&objects, Some(deadline))?;
+            let stamp = ObjectStoreStamp::read(&repo.join("objects"), Some(deadline))?;
             let build = {
                 let mut state = self.state.lock().unwrap();
                 if let Some(index) = state
@@ -246,7 +258,7 @@ impl LocalObjectCache {
                 if let Some(build) = state.builds.get(repo) {
                     Arc::clone(build)
                 } else {
-                    self.start_build(&mut state, repo, scratch_root, stamp)?
+                    self.start_build(&mut state, repo, scratch_root, stamp, generation.cloned())?
                 }
             };
             build.wait(deadline)?;
@@ -261,11 +273,15 @@ impl LocalObjectCache {
         repo: &Path,
         scratch_root: &Path,
         stamp: ObjectStoreStamp,
+        generation: Option<Arc<RepositoryGuard>>,
     ) -> Result<Arc<ObjectViewBuild>, StorageError> {
         if state.builds.len() >= MAX_CACHED_OBJECT_VIEWS {
             return Err(StorageError::Timeout);
         }
-        let build = Arc::new(ObjectViewBuild::default());
+        let build = Arc::new(ObjectViewBuild {
+            generation: generation.as_ref().map(Arc::downgrade),
+            ..ObjectViewBuild::default()
+        });
         let completion = Arc::clone(&build);
         let cache = Arc::clone(&self.state);
         let repo = repo.to_owned();
@@ -273,36 +289,30 @@ impl LocalObjectCache {
         let build_repo = repo.clone();
         std::thread::Builder::new().spawn(move || {
             let objects = build_repo.join("objects");
-            let result =
-                LocalObjectView::build(&objects, &scratch_root, stamp).and_then(|(view, lease)| {
-                    if view.stamp == ObjectStoreStamp::read(&objects, None)? {
-                        Ok(Some((view, lease)))
-                    } else {
-                        Ok(None)
-                    }
-                });
+            // Receive-pack and maintenance take this same lock. Hold it
+            // through publication even if the request waiting on us expires.
+            let result = LocalObjectView::build(&objects, &scratch_root, stamp);
             let mut state = cache.lock().unwrap();
             let mut discarded = None;
-            let result = result.map(|view| {
-                if let Some((view, _lease)) = view {
-                    if let Some(index) = state
-                        .entries
-                        .iter()
-                        .position(|(path, _)| path == &build_repo)
-                    {
-                        discarded = state.entries.remove(index);
-                    } else if state.entries.len() == MAX_CACHED_OBJECT_VIEWS {
-                        discarded = state.entries.pop_back();
-                    }
-                    state
-                        .entries
-                        .push_front((build_repo.clone(), Arc::new(view)));
+            let result = result.map(|(view, _lease)| {
+                if let Some(index) = state
+                    .entries
+                    .iter()
+                    .position(|(path, _)| path == &build_repo)
+                {
+                    discarded = state.entries.remove(index);
+                } else if state.entries.len() == MAX_CACHED_OBJECT_VIEWS {
+                    discarded = state.entries.pop_back();
                 }
+                state
+                    .entries
+                    .push_front((build_repo.clone(), Arc::new(view)));
             });
             *completion.result.lock().unwrap() = Some(result);
             state.builds.remove(&build_repo);
             completion.ready.notify_all();
             drop(state);
+            drop(generation);
             drop(discarded);
         })?;
         state.builds.insert(repo, Arc::clone(&build));
@@ -396,6 +406,7 @@ pub struct LocalRepository<'a> {
     objects: Arc<LocalObjectView>,
     _lease: fs::File,
     scoped: bool,
+    _generation: Option<Arc<RepositoryGuard>>,
 }
 
 impl<'a> LocalRepository<'a> {
@@ -406,10 +417,11 @@ impl<'a> LocalRepository<'a> {
         cache: &LocalObjectCache,
         deadline: Instant,
         scoped: bool,
+        generation: Option<Arc<RepositoryGuard>>,
     ) -> Result<Self, StorageError> {
         remaining(deadline)?;
         let repo = repo.canonicalize()?;
-        let (objects, lease) = cache.view(&repo, scratch_root, deadline)?;
+        let (objects, lease) = cache.view(&repo, scratch_root, deadline, generation.as_ref())?;
         let path = scratch.path().join("repository");
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let local = Self {
@@ -419,6 +431,7 @@ impl<'a> LocalRepository<'a> {
             objects,
             _lease: lease,
             scoped,
+            _generation: generation,
         };
         fs::copy(repo.join("HEAD"), local.path.join("HEAD"))?;
         for name in [
@@ -438,6 +451,10 @@ impl<'a> LocalRepository<'a> {
 
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     pub fn check_deadline(&self) -> Result<(), StorageError> {
@@ -505,12 +522,9 @@ impl<'a> LocalRepository<'a> {
         )
     }
 
-    /// Resolve a commit already authorized through a live pull request pin.
-    pub fn resolve_pinned(&self, oid: &ObjectId) -> Result<Option<ObjectId>, StorageError> {
-        Ok(self.resolve_local(oid.as_str())?.filter(|id| id == oid))
-    }
-
-    fn resolve_local(&self, rev: &str) -> Result<Option<ObjectId>, StorageError> {
+    /// Resolve a commit in the local object store. Callers must still check
+    /// publication or authorize access to a live pull request pin.
+    pub fn resolve_local(&self, rev: &str) -> Result<Option<ObjectId>, StorageError> {
         resolve_commit_until(bounded_immutable_cmd(self.path()), rev, self.deadline)
     }
 
@@ -520,6 +534,10 @@ impl<'a> LocalRepository<'a> {
         let Some(oid) = self.resolve_local(rev)? else {
             return Ok(None);
         };
+        Ok(self.is_published(&oid)?.then_some(oid))
+    }
+
+    pub fn is_published(&self, oid: &ObjectId) -> Result<bool, StorageError> {
         let mut command = bounded_immutable_cmd(self.path());
         command.args([
             "for-each-ref",
@@ -531,7 +549,7 @@ impl<'a> LocalRepository<'a> {
             "refs/tags",
         ]);
         let refs = run_until(command, None, MAX_OUTPUT_BYTES, self.deadline)?;
-        Ok((!refs.is_empty()).then_some(oid))
+        Ok(!refs.is_empty())
     }
 }
 
@@ -2279,7 +2297,7 @@ mod tests {
     ) -> Result<BatchRead, StorageError> {
         let storage = crate::layout::Storage::open(repo.parent().unwrap().join("storage"))?;
         let scratch = storage.scratch_dir()?;
-        let local = storage.local_repository(repo, &scratch, Instant::now() + timeout, true)?;
+        let local = storage.local_repository_at(repo, &scratch, Instant::now() + timeout, true)?;
         super::blobs_at_revision(&local, revision, paths, max_bytes, max_total)
     }
 
@@ -2497,7 +2515,7 @@ mod tests {
         let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
         let scratch = storage.scratch_dir().unwrap();
         let local = storage
-            .local_repository(&repo, &scratch, Instant::now() + timeout, true)
+            .local_repository_at(&repo, &scratch, Instant::now() + timeout, true)
             .unwrap();
         assert!(!local.path().join(&object).exists());
         assert!(local.resolve(&head).unwrap().is_some());
@@ -2521,7 +2539,7 @@ mod tests {
         let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
         let scratch = storage.scratch_dir().unwrap();
         let local = storage
-            .local_repository(
+            .local_repository_at(
                 &repo,
                 &scratch,
                 Instant::now() + Duration::from_secs(5),
@@ -2547,39 +2565,87 @@ mod tests {
     }
 
     #[test]
-    fn cold_object_view_build_survives_an_expired_request() {
-        let (dir, repo, head) = make_repo();
-        let storage_root = dir.join("storage");
-        let scratch_root = storage_root.join("tmp");
-        let storage = crate::layout::Storage::open(storage_root).unwrap();
-        let scratch = storage.scratch_dir().unwrap();
-        let cache = LocalObjectCache::default();
-        let repo = repo.canonicalize().unwrap();
-        let stamp = ObjectStoreStamp::read(&repo.join("objects"), None).unwrap();
-        // Hold the cache lock so the worker cannot publish before the first
-        // waiter times out, regardless of how quickly the scan finishes.
-        let mut state = cache.state.lock().unwrap();
-        let build = cache
-            .start_build(&mut state, &repo, &scratch_root, stamp)
+    fn cold_object_view_keeps_its_generation_after_a_request_expires() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
             .unwrap();
-        assert!(matches!(
-            build.wait(Instant::now() + Duration::from_millis(5)),
-            Err(StorageError::Timeout)
-        ));
-        drop(state);
+        runtime.block_on(async {
+            let (dir, repo, head) = make_repo();
+            let storage_root = dir.join("storage");
+            let scratch_root = storage_root.join("tmp");
+            let storage = crate::layout::Storage::open(storage_root).unwrap();
+            let id = uuid::Uuid::new_v4();
+            let stable_repo = storage.repository_path(id);
+            fs::create_dir_all(stable_repo.parent().unwrap()).unwrap();
+            fs::rename(repo, &stable_repo).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        build.wait(deadline).unwrap();
-        let cached = Arc::clone(&cache.state.lock().unwrap().entries.front().unwrap().1);
-        let local =
-            LocalRepository::open(&repo, &scratch, &scratch_root, &cache, deadline, true).unwrap();
-        assert!(Arc::ptr_eq(&cached, &local.objects));
-        let id = local.resolve(&head).unwrap().unwrap();
-        assert_eq!(
-            local.blob(&id, "a.txt", 5, false).unwrap().unwrap().content,
-            b"hello"
-        );
-        fs::remove_dir_all(dir).unwrap();
+            let generation = storage.lock_browse_generation(id).await.unwrap();
+            let cache = storage.local_object_cache();
+            let objects = stable_repo.join("objects");
+            let stamp = ObjectStoreStamp::read(&objects, None).unwrap();
+            // Block publication until the first request has timed out and a
+            // competing writer has had a chance to contend for the lock.
+            let build = {
+                let mut state = cache.state.lock().unwrap();
+                let build = cache
+                    .start_build(
+                        &mut state,
+                        &stable_repo,
+                        &scratch_root,
+                        stamp,
+                        Some(generation),
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    build.wait(Instant::now() + Duration::from_millis(5)),
+                    Err(StorageError::Timeout)
+                ));
+                assert!(storage.repository_lock(id).try_lock_owned().is_err());
+                build
+            };
+
+            // Keep the captured generation alive while a simulated push waits.
+            let retry = storage.lock_browse_generation(id).await.unwrap();
+            let writer = storage.lock_repository(id);
+            let mut writer = std::pin::pin!(writer);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(writer.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            build.wait(deadline).unwrap();
+            let cached = Arc::clone(&cache.state.lock().unwrap().entries.front().unwrap().1);
+            let scratch = storage.scratch_dir().unwrap();
+            let local = storage
+                .local_repository(&retry, &scratch, deadline, true)
+                .unwrap();
+            assert!(Arc::ptr_eq(&cached, &local.objects));
+            let head = local.resolve(&head).unwrap().unwrap();
+            assert_eq!(
+                local
+                    .blob(&head, "a.txt", 5, false)
+                    .unwrap()
+                    .unwrap()
+                    .content,
+                b"hello"
+            );
+            drop(local);
+            drop(retry);
+
+            let _writer = writer.await.unwrap();
+            let new_file = dir.join("incoming");
+            fs::write(&new_file, "new object").unwrap();
+            run_git(&[
+                "--git-dir",
+                stable_repo.to_str().unwrap(),
+                "hash-object",
+                "-w",
+                new_file.to_str().unwrap(),
+            ]);
+            assert!(cached.stamp != ObjectStoreStamp::read(&objects, None).unwrap());
+            fs::remove_dir_all(dir).unwrap();
+        });
     }
 
     #[test]
@@ -2589,11 +2655,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let scratch = storage.scratch_dir().unwrap();
         let first = storage
-            .local_repository(&repo, &scratch, deadline, true)
+            .local_repository_at(&repo, &scratch, deadline, true)
             .unwrap();
         let scratch2 = storage.scratch_dir().unwrap();
         let second = storage
-            .local_repository(&repo, &scratch2, deadline, true)
+            .local_repository_at(&repo, &scratch2, deadline, true)
             .unwrap();
         assert!(Arc::ptr_eq(&first.objects, &second.objects));
 
@@ -2628,7 +2694,7 @@ mod tests {
 
         let scratch3 = storage.scratch_dir().unwrap();
         let updated = storage
-            .local_repository(&repo, &scratch3, deadline, true)
+            .local_repository_at(&repo, &scratch3, deadline, true)
             .unwrap();
         assert!(!Arc::ptr_eq(&first.objects, &updated.objects));
         assert!(
@@ -2734,7 +2800,7 @@ mod tests {
         let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
         let scratch = storage.scratch_dir().unwrap();
         let local = storage
-            .local_repository(
+            .local_repository_at(
                 &repo,
                 &scratch,
                 Instant::now() + Duration::from_secs(10),
@@ -2764,7 +2830,7 @@ mod tests {
         let scratch = storage.scratch_dir().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let local = storage
-            .local_repository(&repo, &scratch, deadline, true)
+            .local_repository_at(&repo, &scratch, deadline, true)
             .unwrap();
         let base = local.resolve(&base).unwrap().unwrap();
         let head = local.resolve(&head).unwrap().unwrap();

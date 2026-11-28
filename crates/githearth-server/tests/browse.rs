@@ -1799,6 +1799,8 @@ async fn batch_read_rejects_bad_and_over_budget_requests() {
     assert_eq!(status, StatusCode::OK);
 
     for body in [
+        json!([f.root_commit, ["README.md"], 1]),
+        json!({"commit": f.root_commit, "paths": ["README.md"], "max_bytes_per_file": null}),
         json!({"commit": "main", "paths": ["README.md"]}),
         json!({"commit": &f.root_commit[..12], "paths": ["README.md"]}),
         json!({"commit": f.root_commit, "paths": []}),
@@ -2247,6 +2249,72 @@ async fn compare_bad_spec_and_rev_400_unknown_rev_404() {
         assert_eq!(body["error"], "revision not found");
     }
     finish_cmp(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn compare_resolves_abbreviated_live_pins_for_session_and_legacy_credentials() {
+    let f = build_fixture().await;
+    let repo = f.repo_path.to_str().unwrap();
+    let pinned = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-m",
+        "pinned head",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/pinned",
+        &pinned,
+    ]))
+    .await;
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!("{}/pulls", f.base()),
+        Some(&f.token),
+        json!({"title": "pin", "source_branch": "pinned", "target_branch": "main"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "-d",
+        "refs/heads/pinned",
+    ]))
+    .await;
+
+    let (_, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    for rev in [&pinned, &pinned[..12]] {
+        let url = format!("{}/compare/main...{rev}", f.base());
+        for token in [&f.token, &legacy] {
+            let (status, body) = request(&f.app, "GET", &url, Some(token), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["head_id"], pinned);
+        }
+        let (status, body) = request(&f.app, "GET", &url, Some(&scoped), Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    finish(f).await;
 }
 
 #[tokio::test]
