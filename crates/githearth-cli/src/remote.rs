@@ -316,18 +316,33 @@ impl Client {
         body: Option<String>,
     ) -> std::result::Result<Bytes, RequestError> {
         let target = format!("{}/api/v1/{path}", self.server.prefix);
-        let request = make_request(
-            method,
-            &target,
-            &self.server.host_header(),
-            &self.token,
-            body,
-        )?;
+        let host = self.server.host_header();
+        let body = body.map(Bytes::from);
+        let build_request = |allow_expect| {
+            make_request(
+                method,
+                &target,
+                &host,
+                &self.token,
+                body.clone(),
+                allow_expect,
+            )
+        };
+        let request = build_request(true)?;
+        let sent_expect = request.headers().contains_key(header::EXPECT);
         self.runtime.block_on(async {
-            // outbound-exempt: CLI request to the server explicitly selected on the command line
-            timeout(TIMEOUT, self.server.round_trip(request))
-                .await
-                .map_err(|_| RequestError::Transport("request timed out"))?
+            timeout(TIMEOUT, async {
+                // outbound-exempt: CLI request to the server explicitly selected on the command line
+                match self.server.round_trip(request).await {
+                    Err(RequestError::Status(417)) if sent_expect => {
+                        // outbound-exempt: retry to the same user-selected server without Expect
+                        self.server.round_trip(build_request(false)?).await
+                    }
+                    result => result,
+                }
+            })
+            .await
+            .map_err(|_| RequestError::Transport("request timed out"))?
         })
     }
 }
@@ -447,7 +462,8 @@ fn make_request(
     target: &str,
     host: &str,
     token: &str,
-    body: Option<String>,
+    body: Option<Bytes>,
+    allow_expect: bool,
 ) -> std::result::Result<Request<RequestBody>, RequestError> {
     let mut authorization = header::HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| RequestError::Transport("invalid GITHEARTH_TOKEN"))?;
@@ -469,9 +485,9 @@ fn make_request(
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONTENT_LENGTH, body.len());
     }
-    let body = Bytes::from(body.unwrap_or_default());
+    let body = body.unwrap_or_default();
     let invalid = |_| RequestError::Transport("cannot build HTTP request");
-    if body.len() < EXPECT_CONTINUE_THRESHOLD {
+    if !allow_expect || body.len() < EXPECT_CONTINUE_THRESHOLD {
         return request
             .body(Full::new(body).boxed_unsync())
             .map_err(invalid);

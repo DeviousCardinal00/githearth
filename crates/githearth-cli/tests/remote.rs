@@ -583,6 +583,79 @@ fn a_gateway_can_reject_a_large_batch_from_its_headers() {
 }
 
 #[test]
+fn a_proxy_rejecting_expect_gets_one_retry_without_it() {
+    for retry_status in [200, 413, 417] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let proxy = thread::spawn(move || {
+            let mut first = BufReader::new(listener.accept().unwrap().0);
+            let first_request = read_request_headers(&mut first);
+            assert_eq!(first_request.header("expect"), Some("100-continue"));
+            assert!(first.buffer().is_empty());
+            let response = response_with_length(417, "text/plain", "expectation failed");
+            first.get_mut().write_all(response.as_bytes()).unwrap();
+            drop(first);
+
+            let mut attempts = Vec::new();
+            let statuses: &[_] = if retry_status == 413 {
+                &[413, 200, 200]
+            } else {
+                std::slice::from_ref(&retry_status)
+            };
+            for &status in statuses {
+                let mut stream = BufReader::new(listener.accept().unwrap().0);
+                let mut request = read_request_headers(&mut stream);
+                assert_eq!(request.header("expect"), None);
+                assert_eq!(request.method, "POST");
+                assert_eq!(request.target, first_request.target);
+                assert_eq!(
+                    request.header("authorization"),
+                    first_request.header("authorization")
+                );
+                read_body(&mut stream, &mut request);
+                attempts.push(request.json());
+                let response = if status == 200 {
+                    response_with_length(status, "application/json", &batch(&request).1.to_string())
+                } else {
+                    response_with_length(status, "text/plain", "")
+                };
+                stream.get_mut().write_all(response.as_bytes()).unwrap();
+            }
+            attempts
+        });
+
+        let paths: Vec<_> = (0..24)
+            .map(|i| format!("f{i}-{}", "x".repeat(3000)))
+            .collect();
+        let mut args = vec!["read", &url, "acme/w", BASE];
+        args.extend(paths.iter().map(String::as_str));
+        let output = remote(&args);
+        if retry_status == 417 {
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(stderr(&output), "githearth: server answered HTTP 417\n");
+            assert!(output.stdout.is_empty());
+        } else {
+            assert!(output.status.success(), "{}", stderr(&output));
+            let order: Vec<_> = stdout(&output)
+                .lines()
+                .filter_map(|line| line.strip_prefix("### "))
+                .map(|line| line.split(' ').next().unwrap().trim_matches('"').to_owned())
+                .collect();
+            assert_eq!(order, paths);
+        }
+
+        let mut expected = vec![json!({"commit": BASE, "paths": paths})];
+        if retry_status == 413 {
+            expected.extend([
+                json!({"commit": BASE, "paths": paths[..12]}),
+                json!({"commit": BASE, "paths": paths[12..]}),
+            ]);
+        }
+        assert_eq!(proxy.join().unwrap(), expected);
+    }
+}
+
+#[test]
 fn http_response_framing_and_size_limits_are_enforced() {
     let body = json!({
         "base_id": BASE,
