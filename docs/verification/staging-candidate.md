@@ -29,7 +29,9 @@ and artifact identity for [live qualification before every merge](../plan/08-del
 
 ## Record and recheck the identity
 
-Run from the review checkout with Git and Python 3.9 or newer. The sample uses
+Run from the review checkout on Linux with Git 2.29 or newer and Python 3.9 or
+newer. The evidence directory must support hard links for the script to
+publish a complete record without replacing existing evidence. The sample uses
 Bash and example ref names, paths and observed versions. Use the candidate you
 will promote and the versions measured for its staging run.
 
@@ -56,8 +58,8 @@ schema version against the candidate's committed migrations. Use the recorded
 artifact hash to confirm the digest from the staging process.
 
 Before promotion, refresh the target and source refs from their upstreams,
-check the selected prospective commit, and supply the current artifact,
-configuration snapshot and observed versions again:
+check the selected prospective commit, and supply the retained executable,
+sanitized configuration snapshot and observed versions again:
 
 ```bash
 python3 scripts/verify-staging-candidate.py verify "${identity_args[@]}"
@@ -67,10 +69,17 @@ Verification resolves the refs in the checkout at the time of the command.
 Keep the same fully qualified refs from the record. The candidate selector
 also accepts a full commit ID. If using a full ID, confirm it is the commit
 currently proposed for promotion. A moved ref, different merge commit,
-changed file contents or different reported version fails the check. If the
-candidate or its staging inputs change, requalify and use a fresh evidence
-path. Promote the tested commit object with a target update conditional on the
-verified target tip. A changed target requires another candidate and another run.
+changed file contents or different reported version fails the check. Retain
+the verified executable and snapshot in a private location protected from
+rebuilds or edits, and promote the retained executable bytes. If the candidate
+or its staging inputs change, requalify and use a fresh evidence path.
+
+At delivery, condition the target update on both authoritative refs still
+pointing at the verified tips. For refs in the same authoritative Git
+repository, `git update-ref --stdin` can verify the source tip and update the
+target from its expected old tip in a single transaction. Where the delivery
+workflow cannot make both checks atomic with the update, hold promotion.
+A moved source or target requires another candidate and qualification run.
 
 ## Record the qualification decision
 

@@ -90,10 +90,11 @@ class Repository:
         return {"tree": tree_oid, "latest_version": str(max(versions))}
 
 
-def file_digest(path, label):
-    def revision(info):
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+def file_revision(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
+
+def file_digest(path, label):
     # A special file, including a FIFO, can never serve as a stable artifact or snapshot.
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -103,9 +104,10 @@ def file_digest(path, label):
         digest = hashlib.sha256()
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-        if revision(before) != revision(os.fstat(stream.fileno())) or revision(before) != revision(path.stat()):
+        revision = file_revision(before)
+        if revision != file_revision(os.fstat(stream.fileno())) or revision != file_revision(path.stat()):
             raise IdentityError(f"{label} changed while it was being read")
-    return digest.hexdigest()
+    return digest.hexdigest(), revision
 
 
 def identity(args):
@@ -117,15 +119,17 @@ def identity(args):
     migrations = repo.migrations(tips["candidate"])
     if args.migration_version != migrations["latest_version"]:
         raise IdentityError("reported staging schema version differs from the latest bundled migration")
+    artifact_digest, artifact_revision = file_digest(args.artifact, "artifact")
+    config_digest, config_revision = file_digest(args.config_snapshot, "configuration snapshot")
     record = {
         "schema": SCHEMA,
         "candidate": {"selector": args.candidate, "commit": tips["candidate"], "parents": parents},
         "target": {"ref": args.target_ref, "commit": tips["target"]},
         "source": {"ref": args.source_ref, "commit": tips["source"]},
-        "artifact_sha256": file_digest(args.artifact, "artifact"),
+        "artifact_sha256": artifact_digest,
         "configuration": {
             "version": args.config_version,
-            "sanitized_snapshot_sha256": file_digest(args.config_snapshot, "configuration snapshot"),
+            "sanitized_snapshot_sha256": config_digest,
         },
         "bundled_migrations": migrations,
         "reported_staging": {
@@ -133,16 +137,26 @@ def identity(args):
             "schema_version": args.migration_version,
         },
     }
-    if repo.tips(args) != tips:
-        raise IdentityError("candidate, target or source moved during the identity check")
-    return record
+
+    def check_current():
+        if repo.tips(args) != tips:
+            raise IdentityError("candidate, target or source moved during the identity check")
+        for path, revision, label in (
+            (args.artifact, artifact_revision, "artifact"),
+            (args.config_snapshot, config_revision, "configuration snapshot"),
+        ):
+            if file_revision(path.stat()) != revision:
+                raise IdentityError(f"{label} changed during the identity check")
+
+    return record, check_current
 
 
-def write_evidence(path, record):
+def write_evidence(path, record, check_current):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent) as stream:
         json.dump(record, stream, indent=2, sort_keys=True)
         stream.write("\n")
         stream.flush()
+        check_current()
         # Publish a complete record without replacing evidence from an earlier run.
         os.link(stream.name, path)
 
@@ -155,7 +169,11 @@ def read_evidence(path):
         return result
 
     try:
-        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise IdentityError("evidence must be a regular file")
+            return json.load(stream, object_pairs_hook=unique_keys)
     except (UnicodeError, ValueError) as error:
         raise IdentityError("evidence is not valid JSON") from error
 
@@ -187,9 +205,9 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True, help="identity JSON to create or compare")
     args = parser.parse_args()
     try:
-        current = identity(args)
+        current, check_current = identity(args)
         if args.action == "record":
-            write_evidence(args.evidence, current)
+            write_evidence(args.evidence, current, check_current)
             print("Recorded staging candidate identity.")
         else:
             recorded = read_evidence(args.evidence)
@@ -198,6 +216,7 @@ def main():
             changed = [key for key in current if current[key] != recorded[key]]
             if changed:
                 raise IdentityError(f"candidate identity differs in {', '.join(changed)}")
+            check_current()
             print("Staging candidate identity matches.")
     except FileExistsError:
         print("error: evidence already exists", file=sys.stderr)

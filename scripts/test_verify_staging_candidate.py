@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Exercise the offline candidate identity check with disposable files and refs."""
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("verify-staging-candidate.py").resolve()
@@ -50,22 +54,26 @@ class CandidateIdentityTests(unittest.TestCase):
         self.evidence = self.root / "record.json"
 
     def git(self, *args):
-        result = subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        result = subprocess.run(["git", *args], cwd=self.repo, env=env, check=True,
+                                capture_output=True, text=True, timeout=10)
         return result.stdout.strip()
 
     def commit(self, message, *parents):
         parent_args = [arg for parent in parents for arg in ("-p", parent)]
         return self.git("commit-tree", self.tree, *parent_args, "-m", message)
 
-    def check(self, action, *, failure=None, env=None, **overrides):
+    def arguments(self, **overrides):
         options = {
             "repo": self.repo, "candidate": CANDIDATE, "target-ref": TARGET, "source-ref": SOURCE,
             "artifact": self.artifact, "config-snapshot": self.config, "config-version": "staging-r3",
             "postgres-version": "170012", "migration-version": "10", "evidence": self.evidence,
         }
         options.update(overrides)
-        args = [arg for key, value in options.items() for arg in ("--" + key, str(value))]
-        result = subprocess.run([sys.executable, str(SCRIPT), action, *args],
+        return [arg for key, value in options.items() for arg in ("--" + key, str(value))]
+
+    def check(self, action, *, failure=None, env=None, **overrides):
+        result = subprocess.run([sys.executable, str(SCRIPT), action, *self.arguments(**overrides)],
                                 capture_output=True, text=True, timeout=10, env=env)
         if failure is None:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -103,6 +111,24 @@ class CandidateIdentityTests(unittest.TestCase):
         self.check("verify")
         self.check("record", failure="evidence already exists")
         self.assertEqual(record, self.record())
+
+    def test_fixture_git_leaves_the_callers_temporary_index_and_refs_unchanged(self):
+        (self.repo / "caller-staged").write_text("caller data\n", encoding="utf-8")
+        self.git("add", "caller-staged")
+        before = (self.repo / ".git/index").read_bytes()
+        refs = self.git("show-ref")
+        index = self.root / "caller index"
+        index.write_bytes(before)
+        for variables in ({"GIT_INDEX_FILE": str(index)}, {"GIT_DIR": str(self.repo / ".git")}):
+            with self.subTest(variables=variables):
+                nested = subprocess.run([
+                    sys.executable, str(Path(__file__).resolve()),
+                    "CandidateIdentityTests.test_records_exact_inputs_and_does_not_overwrite_previous_evidence",
+                ], env=dict(os.environ, **variables), capture_output=True, text=True, timeout=10)
+                self.assertEqual(nested.returncode, 0, nested.stderr)
+                self.assertEqual(index.read_bytes(), before)
+                self.assertEqual((self.repo / ".git/index").read_bytes(), before)
+                self.assertEqual(self.git("show-ref"), refs)
 
     def test_recreated_merge_and_replacement_artifact_need_new_evidence(self):
         self.check("record")
@@ -142,6 +168,42 @@ class CandidateIdentityTests(unittest.TestCase):
         self.config.write_text("effective setting = drifted\n", encoding="utf-8")
         self.check("verify", failure="configuration")
 
+    def test_inputs_must_stay_the_same_until_record_and_verify_finish(self):
+        spec = importlib.util.spec_from_file_location("candidate_verifier", SCRIPT)
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        digest = verifier.file_digest
+        read_evidence = verifier.read_evidence
+        replacement = self.root / "replacement artifact"
+        replacement.write_bytes(self.artifact.read_bytes())
+
+        def replace_artifact_after_config(path, label):
+            result = digest(path, label)
+            if path == self.config:
+                replacement.replace(self.artifact)
+            return result
+
+        def change_config_after_evidence(path):
+            result = read_evidence(path)
+            self.config.write_text("changed after JSON read\n", encoding="utf-8")
+            return result
+
+        for action, name, hook, label in (
+            ("record", "file_digest", replace_artifact_after_config, "artifact"),
+            ("verify", "read_evidence", change_config_after_evidence, "configuration snapshot"),
+        ):
+            with self.subTest(action=action):
+                if action == "verify":
+                    self.check("record")
+                stdout, stderr = io.StringIO(), io.StringIO()
+                argv = [str(SCRIPT), action, *self.arguments()]
+                with patch.object(verifier, name, hook), patch.object(sys, "argv", argv):
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        self.assertEqual(verifier.main(), 1)
+                self.assertIn(f"{label} changed during the identity check", stderr.getvalue())
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(self.evidence.exists(), action == "verify")
+
     def test_rejects_wrong_parentage_revision_expressions_and_non_commit_objects(self):
         wrong = self.commit("wrong parent order", self.source, self.target)
         self.git("replace", wrong, self.candidate)
@@ -156,6 +218,7 @@ class CandidateIdentityTests(unittest.TestCase):
         fifo = self.root / "not an artifact"
         os.mkfifo(fifo)
         self.check("record", artifact=fifo, failure="regular file")
+        self.check("verify", evidence=fifo, failure="evidence must be a regular file")
         self.evidence.write_text('{"schema": "a", "schema": "b"}', encoding="utf-8")
         self.check("verify", failure="duplicate fields")
         self.evidence.write_text("partial JSON", encoding="utf-8")
