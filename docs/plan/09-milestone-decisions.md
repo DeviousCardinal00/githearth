@@ -45,6 +45,8 @@ On November 27 the deployed Git service returned a private README by full commit
 
 The core already has a [repository reader](../../crates/githearth-core/src/lib.rs) for refs and bounded blob reads. Extend that boundary for the first concrete caller. The HTTP browse handlers already accept a revision and path. They currently authenticate through the account-oriented path, and the current CLI reads a local storage root. The new work is a remote client, authorization for scoped users and service principals, bounded batched reads, and comparison against the current endpoints.
 
+The [Git dependency inventory](10-git-dependency-inventory.md) records the runtime and persisted assumptions that a storage migration must address.
+
 The November 27 staging run exercised this boundary with a real private repository on the ARM app VM and PostgreSQL on the separate database VM. A session read the same 69 file bytes as fresh HTTP and SSH clones at one commit. An API token limited to that repository and `repo:read` received HTTP 200 for metadata and HTTP 401 for the file. Revoking the token made its next metadata read return HTTP 401. Phase 9 starts by making the scoped file read succeed, then proves that revocation blocks a repeat read, including a cached result. [Phase 9 tasks and acceptance checks](08-delivery-backlog.md#delivery-9)
 
 Use the existing setup command, browse handlers, Git journal and object store for the first implementation. This lets the team measure a remote file read before committing to a new on-disk format. [Setup](../../crates/githearth-server/src/setup.rs) · [Browse](../../crates/githearth-server/src/browse.rs) · [Git journal](../../crates/githearth-git/src/journal.rs) · [Object store](../../crates/githearth-git/src/object_store.rs)

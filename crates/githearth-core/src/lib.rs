@@ -7,6 +7,28 @@ pub struct RepositoryId(String);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectId(String);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GitObjectFormat {
+    Sha1,
+    Sha256,
+}
+
+impl GitObjectFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+}
+
+/// An immutable revision interpreted within a separately identified repository.
+/// The canonical Git form is `git:<algorithm>:<full lowercase object ID>`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RevisionId {
+    Git(ObjectId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidId(&'static str);
 
@@ -49,6 +71,36 @@ impl FromStr for ObjectId {
     }
 }
 
+impl ObjectId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn format(&self) -> GitObjectFormat {
+        if self.0.len() == 40 {
+            GitObjectFormat::Sha1
+        } else {
+            GitObjectFormat::Sha256
+        }
+    }
+}
+
+impl FromStr for RevisionId {
+    type Err = InvalidId;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (algorithm, oid) = value
+            .strip_prefix("git:")
+            .and_then(|rest| rest.split_once(':'))
+            .ok_or(InvalidId("expected a Git revision with an algorithm tag"))?;
+        let oid: ObjectId = oid.parse()?;
+        if oid.format().as_str() != algorithm {
+            return Err(InvalidId("Git revision algorithm does not match object ID"));
+        }
+        Ok(Self::Git(oid))
+    }
+}
+
 impl fmt::Display for RepositoryId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -57,6 +109,14 @@ impl fmt::Display for RepositoryId {
 impl fmt::Display for ObjectId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+impl fmt::Display for RevisionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Git(oid) => write!(f, "git:{}:{oid}", oid.format().as_str()),
+        }
     }
 }
 
@@ -148,6 +208,42 @@ mod tests {
         );
         assert!("a".repeat(40).parse::<ObjectId>().is_ok());
         assert!("b".repeat(64).parse::<ObjectId>().is_ok());
+    }
+
+    #[test]
+    fn git_revision_round_trips_with_its_algorithm_and_raw_oid() {
+        for (format, hex_len) in [(GitObjectFormat::Sha1, 40), (GitObjectFormat::Sha256, 64)] {
+            let raw = "a".repeat(hex_len);
+            let tagged = format!("git:{}:{raw}", format.as_str());
+            let oid: ObjectId = raw.parse().unwrap();
+
+            assert_eq!(oid.format(), format);
+            assert_eq!(oid.as_str(), raw);
+            assert_eq!(oid.to_string(), raw);
+            let revision: RevisionId = tagged.parse().unwrap();
+            assert_eq!(revision, RevisionId::Git(oid));
+            assert_eq!(revision.to_string(), tagged);
+        }
+    }
+
+    #[test]
+    fn rejects_untagged_malformed_and_mismatched_revisions() {
+        let sha1 = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        for input in [
+            sha1.clone(),
+            format!("git:{sha1}"),
+            format!("other:sha1:{sha1}"),
+            format!("git:other:{sha1}"),
+            format!("git:sha1:{sha256}"),
+            format!("git:sha256:{sha1}"),
+            format!("git:sha1:{}", sha1.to_ascii_uppercase()),
+            format!("git:sha1:{sha1}:extra"),
+            "git:sha1:main".to_owned(),
+            "git:sha256:abc".to_owned(),
+        ] {
+            assert!(input.parse::<RevisionId>().is_err(), "{input}");
+        }
     }
 
     #[test]

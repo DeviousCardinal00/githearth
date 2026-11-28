@@ -10,20 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ObjectFormat {
-    Sha1,
-    Sha256,
-}
-
-impl ObjectFormat {
-    fn arg(self) -> &'static str {
-        match self {
-            ObjectFormat::Sha1 => "sha1",
-            ObjectFormat::Sha256 => "sha256",
-        }
-    }
-}
+pub use githearth_core::GitObjectFormat as ObjectFormat;
 
 pub fn detect_object_format(repo: &Path) -> Result<ObjectFormat, StorageError> {
     let output = checked(
@@ -522,7 +509,7 @@ impl Storage {
                     "init",
                     "--bare",
                     "--object-format",
-                    format.arg(),
+                    format.as_str(),
                     "--",
                 ])
                 .arg(&tmp)
