@@ -64,7 +64,7 @@ mod tests {
     use serde_json::{Value, json};
     use sqlx::postgres::PgPoolOptions;
     use std::{sync::Arc, time::Duration};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpListener;
     use tower::ServiceExt;
 
     async fn test_state(config: Config) -> AppState {
@@ -142,12 +142,15 @@ ssh_enabled = false"#,
 
         drop(occupied);
         let (running, bound) = ssh::spawn(state, authenticate);
-        let connection = TcpStream::connect(bound.await.unwrap()).await.unwrap();
+        let address = bound.await.unwrap();
+        assert_eq!(
+            TcpListener::bind(address).await.unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
         assert_eq!(
             capabilities(app.clone()).await["transports"],
             json!(["git-smart-http", "git-ssh"])
         );
-        drop(connection);
         running.abort();
         assert!(running.await.unwrap_err().is_cancelled());
         assert_eq!(
