@@ -46,7 +46,7 @@ def main():
             run(['cargo', 'test', '-p', 'githearth-server', '--test', 'postgres', '--', '--ignored', '--nocapture'], env=env)
             run(['docker', 'exec', name, 'createdb', '-U', 'githearth', 'smoke'])
             run(['cargo', 'build', '-p', 'githearth-server'])
-            target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target'))
+            target = ROOT / os.environ.get('CARGO_TARGET_DIR', 'target')
             binary = str(target / 'debug/githearth-server')
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0))
