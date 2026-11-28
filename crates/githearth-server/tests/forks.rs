@@ -971,6 +971,85 @@ fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn oversized_fork_pull_is_refused_and_a_smaller_revision_can_be_submitted() {
+    use rand::{RngCore, SeedableRng, rngs::StdRng};
+    let f =
+        build_fixture_with(|config| config.housekeeping_fork_fetch_limit_bytes = 1024 * 1024).await;
+    let work = f.work.to_str().unwrap();
+    let fork = f.fork_path.to_str().unwrap();
+    let source = format!("{}/{}", f.contrib_org_slug, f.fork_name);
+    let path = repo_href(&f.parent_org_slug, &f.parent_repo_name);
+    let mut big = vec![0; 1_300_000];
+    StdRng::seed_from_u64(42).fill_bytes(&mut big);
+    for (branch, bytes, expected) in [
+        (
+            "large-change",
+            big.as_slice(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            "small-change",
+            b"short contribution".as_slice(),
+            StatusCode::CREATED,
+        ),
+    ] {
+        git_ok(git_cmd(&[
+            "-C", work, "checkout", "-q", "-b", branch, "feature",
+        ]))
+        .await;
+        std::fs::write(f.work.join("payload"), bytes).unwrap();
+        git_ok(git_cmd(&["-C", work, "add", "payload"])).await;
+        git_ok(git_cmd(&[
+            "-C",
+            work,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            branch,
+        ]))
+        .await;
+        let head = git_output(git_cmd(&["-C", work, "rev-parse", "HEAD"])).await;
+        git_ok(git_cmd(&[
+            "-C",
+            work,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "push",
+            "--",
+            fork,
+            branch,
+        ]))
+        .await;
+        assert!(!has_object(&f.parent_repo_path, &head).await);
+        let (status, body) = request(&f.app, "POST", &path, Some(&f.contributor_token),
+            json!({"title":branch,"target_branch":"main","source_branch":branch,"source_repository":source})).await;
+        assert_eq!(status, expected, "{body}");
+        let copied = has_object(&f.parent_repo_path, &head).await;
+        let pulls: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pull_requests WHERE repository_id=$1 AND source_branch=$2",
+        )
+        .bind(f.parent_repo_id)
+        .bind(branch)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if expected == StatusCode::PAYLOAD_TOO_LARGE {
+            assert!(body["error"].as_str().unwrap().contains("fetch cap"));
+            assert!(!copied);
+            assert_eq!(pulls, 0);
+        } else {
+            assert!(copied);
+            assert_eq!(pulls, 1);
+        }
+    }
+    finish(f).await;
+}
+
 /// The plan's cap: a fork pull request's head may add at most
 /// `housekeeping_fork_fetch_limit_bytes` to the target. The bound is measured
 /// **before** the copy runs, so a head too large for the cap writes nothing
@@ -1519,6 +1598,44 @@ async fn fork_listing_returns_parent_and_children() {
     assert_eq!(listing["count"], 0);
     assert!(listing["children"].as_array().unwrap().is_empty());
 
+    let path = format!(
+        "/organizations/{}/repositories/{}",
+        f.contrib_org_slug, f.fork_name
+    );
+    let parent = format!(
+        "/organizations/{}/repositories/{}",
+        f.parent_org_slug, f.parent_repo_name
+    );
+    let contributor = format!("githearth_session={}", f.contributor_token);
+    let (status, page) = get_body(&f.app, &path, Some(&contributor)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(&format!("Forked from <a href=\"{parent}\">")));
+    assert_eq!(
+        get(&f.app, &parent, Some(&contributor)).await,
+        StatusCode::OK
+    );
+
+    let reader: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE username = $1")
+        .bind(&f.stranger_username)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let fork_org: Uuid = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+        .bind(&f.contrib_org_slug)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    grant_read(&f.pool, reader, fork_org).await;
+    let reader = format!("githearth_session={}", f.stranger_token);
+    let (status, page) = get_body(&f.app, &path, Some(&reader)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!page.contains("Forked from"));
+    assert!(!page.contains(&parent));
+    assert_eq!(
+        get(&f.app, &parent, Some(&reader)).await,
+        StatusCode::NOT_FOUND
+    );
+
     finish(f).await;
 }
 
@@ -1736,6 +1853,63 @@ async fn insert_abandoned_fork_claim(
     .await
     .unwrap();
     fork_id
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_fork_recovers_with_the_same_id_after_parent_storage_returns() {
+    let f = build_fixture().await;
+    let name = tag("retry-fork");
+    let key = tag("fork-request");
+    let path = fork_href(&f.parent_org_slug, &f.parent_repo_name);
+    let body = json!({"organization": f.contrib_org_slug, "name": name});
+    let submit = || {
+        request_with_idempotency(
+            &f.app,
+            "POST",
+            &path,
+            Some(&f.contributor_token),
+            Some(&key),
+            body.clone(),
+        )
+    };
+    let parent_tip = main_tip(&f).await;
+    let offline = f.parent_repo_path.with_extension("offline");
+    std::fs::rename(&f.parent_repo_path, &offline).unwrap();
+    let (status, failed) = submit().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    assert_eq!(failed["error"], "repository storage unavailable");
+    let (id, state, operation): (Uuid, String, Uuid) = sqlx::query_as(
+        "SELECT id,status,operation_id FROM repositories WHERE name=$1 AND parent_repository_id=$2",
+    )
+    .bind(&name)
+    .bind(f.parent_repo_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "creating");
+    assert!(!state_repo_path(&f.storage_root, id).exists());
+
+    std::fs::rename(offline, &f.parent_repo_path).unwrap();
+    let expired = sqlx::query("UPDATE operations SET created_at=now()-interval '2 minutes' WHERE operation_id=$1 AND status='running'")
+        .bind(operation).execute(&f.pool).await.unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+    let (status, completed) = submit().await;
+    assert_eq!(status, StatusCode::CREATED, "{completed}");
+    assert_eq!(completed["id"], json!(id));
+    let copy = state_repo_path(&f.storage_root, id);
+    let actual = git_output(git_cmd(&[
+        "--git-dir",
+        copy.to_str().unwrap(),
+        "rev-parse",
+        "refs/heads/main",
+    ]))
+    .await;
+    assert_eq!(actual, parent_tip);
+    let (status, replay) = submit().await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(replay, completed);
+    finish(f).await;
 }
 
 #[tokio::test]

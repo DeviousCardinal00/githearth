@@ -5,26 +5,30 @@
 ### Docker Compose (recommended for a first install)
 
 Follow the repository [quick start](../../README.md#quick-start-docker-compose).
-It generates `.env`, starts PostgreSQL, migrates, generates the SSH host key,
+It generates `.env`, starts PostgreSQL, creates the installation key, migrates, generates the SSH host key,
 waits for `/health/ready`, and then bootstraps the first administrator. Data
 lives in Compose volumes; `docker compose down` keeps it and
-`docker compose down --volumes` deletes it.
+`docker compose down --volumes` deletes it. Keep an off-host copy of the
+`installation-keys` volume separate from your encrypted backup archives. Apply
+the [key custody rules](secrets-at-rest.md) to every retained copy.
 
 ### Direct binary on Linux
 
 Prerequisites: a Linux host, **Git ≥ 2.40**, `curl`, `openssl`, Python 3,
 `openssh-client` (for SSH-signed commit verification), and a local PostgreSQL 17
-(or a reachable server). The Docker image ships Git 2.47 and `openssh-client`.
+(or a reachable server). Install the PostgreSQL 17 client tools on the app
+host for backup and restore. The Docker image includes them alongside Git
+and `openssh-client`.
 
 #### One command: `setup`
 
 `githearth-server setup` takes a clean host with a reachable PostgreSQL to a
 `doctor`-clean installation. It performs the manual steps below in one run:
 
-1. writes the configuration file (mode `0600`) from its flags and safe defaults;
-   an existing file must be a regular file owned by the current user that group
-   or others cannot read, otherwise the run stops and prints the mode it
-   actually read;
+1. on a fresh installation, connects to PostgreSQL with the supplied URL,
+   then writes the configuration file (mode `0600`) from its flags and safe
+   defaults. An existing file must be a regular file owned by the current user,
+   with access restricted to the owner;
 2. generates the installation key (mode `0600`, default
    `<config dir>/installation.key`) when it is absent; every stored secret is
    wrapped by it, and it is kept outside `storage_root` so a storage backup
@@ -75,14 +79,15 @@ Re-running `setup` is safe and is the documented way to finish an interrupted
 run: every step detects completed work, prints `created`, `unchanged` or
 `skipped`, and leaves an existing configuration file, host key or administrator
 untouched. When `GITHEARTH_DATABASE_URL` is not set, a run with an existing
-configuration uses the URL recorded in it and reads nothing from stdin, so a
-resumed install needs only the password (and none once the administrator
-exists). A run that fails names the step that stopped it and lists the steps
-already completed. Fix the reported problem and run the same command again,
-except when the problem is the database URL itself: the URL recorded in the
-configuration file is authoritative, so correct `database_url` there (or remove
-the file and start again) before rerunning. Passing a corrected URL only in the
-environment cannot repair the run.
+configuration uses the recorded URL. Supply the password if the administrator
+still needs to be created. A run that fails names the step that stopped it and
+lists the steps already completed.
+
+On a fresh host, a database connection failure leaves the configuration, keys
+and storage uncreated. Restore database availability or supply a corrected URL
+and rerun `setup`. For a failure after the configuration has been written, fix
+the reported problem and rerun `setup`. If the recorded URL needs correcting,
+edit `database_url` in the file first.
 
 Once the configuration file exists it is the source of truth: its settings are
 used for the remaining steps, so an operator's later edits (`bind`,
@@ -115,7 +120,10 @@ and its database first, as in the manual path below.
 2. Create a dedicated database and role, and note the connection URL.
 3. Write `/etc/githearth/config.toml` from `githearth.example.toml`; set
    `database_url`, `storage_root`, `ssh_enabled = true` and
-   `ssh_host_key_path`, and keep the file mode `0600`.
+   `ssh_host_key_path`, and keep the file mode `0600`. Set
+   `installation_key_file = "/etc/githearth/installation.key"` and generate it
+   as the service user with
+   `githearth-server secrets keygen --output /etc/githearth/installation.key`.
 4. Preflight: `githearth-server doctor --config /etc/githearth/config.toml`.
    Before the first migrate, `schema` fails (and the dependent `lifecycle` and
    `jobs` checks fail or skip) as documented below; the remaining checks should
@@ -123,7 +131,7 @@ and its database first, as in the manual path below.
 5. `githearth-server migrate --config /etc/githearth/config.toml`, then re-run
    `doctor` — it must exit 0.
 6. Bootstrap the first administrator (password on stdin only, 12+ bytes):
-   `printf '%s' "$PASSWORD" | githearth-server bootstrap-admin --username admin`.
+   `printf '%s' "$PASSWORD" | githearth-server --config /etc/githearth/config.toml bootstrap-admin --username admin`.
    Repeating this command never changes an existing account. Sign in as that
    administrator and create every further account under **Accounts**
    (`/admin/accounts`); no SQL is needed. See [accounts.md](accounts.md) for

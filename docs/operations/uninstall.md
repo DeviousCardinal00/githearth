@@ -4,13 +4,10 @@
 
 ## Before you begin
 
-1. **Final backup** — stop the server, then run
-   `githearth-server --config <config> backup --output <archive> --key-file <key>`
-   as in [backup-restore.md](backup-restore.md). Keep the encrypted archive, its
-   key and this binary version together so you can restore later.
-2. **Repository mirror export** (optional) — export every repository as a bare
-   `git clone --mirror` if you want standalone clones outside GitHearth.
-   Loop over repositories listed by the API or read them from the storage root.
+While the server is running, optionally make standalone repository mirrors with
+`git clone --mirror` for each repository listed by the API. For HTTP mirrors,
+use a [short-lived Git token](tokens.md) with `repo:read` for those repositories.
+The same token can verify the remote refs after a keep-data reinstall.
 
 ## Stop the server
 
@@ -18,11 +15,22 @@
 # systemd
 systemctl stop githearth-server   # and disable the unit afterwards
 
-# or Compose
-cd /path/to/githearth && docker compose down
+# or Compose (keeps PostgreSQL available for the final backup)
+cd /path/to/githearth && docker compose stop app
 ```
 
 Wait for the process to exit before continuing.
+
+## Take a final backup
+
+Run `githearth-server --config <config> backup --output <archive> --key-file <key>`
+against the stopped installation. For Compose, run the backup in a one-off
+`app` container with `docker compose run --rm --no-deps -T app` followed by
+the backup arguments. Mount a writable directory outside the Compose data
+volumes for the archive and provide the archive key separately.
+
+Retain the archive, the matching binary version and separate protected copies
+of the archive key, installation key and current owner data keys. [Backup runbook](backup-restore.md) · [Key custody rules](secrets-at-rest.md)
 
 ## Remove the software
 
@@ -31,8 +39,8 @@ rm -f /usr/local/bin/githearth-server     # binary install
 rm -f /etc/githearth/config.toml          # or wherever your configuration is
 ```
 
-For Compose, `docker compose down` (above) already removed the containers;
-`docker image rm` the built image if you no longer need it.
+For Compose, run `docker compose down` after the final backup to remove the
+containers. You can then remove the built image with `docker image rm`.
 
 ### Delete the repositories
 
@@ -55,8 +63,7 @@ You must have a working backup before this step.**
 # Native PostgreSQL
 dropdb githearth
 
-# Compose: removes both named volumes, <project>_postgres-data and
-# <project>_repositories (the storage root)
+# Compose: deletes the postgres-data, repositories and installation-keys volumes.
 docker compose down --volumes
 ```
 
@@ -68,7 +75,9 @@ docker compose down --volumes
    rm -f /usr/local/bin/githearth-server
    rm -f /etc/githearth/config.toml
    ```
-3. Do **not** delete the storage root or drop the database.
+   For Compose, run `docker compose down` without `--volumes`.
+3. Retain the storage root, database, SSH host key, installation key and
+   owner data key directory. In Compose, keep all three named volumes.
 
 Reinstall later by placing a new (or the same) binary, rewriting your
 configuration, then:

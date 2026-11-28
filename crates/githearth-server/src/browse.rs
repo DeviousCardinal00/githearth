@@ -13,7 +13,7 @@ use axum::{
     routing::get,
 };
 use githearth_authz::Action;
-use githearth_core::RepositoryStatus;
+use githearth_core::{RepositoryStatus, RevisionId};
 use githearth_git::{StorageError, browse};
 use serde::{Deserialize, Serialize};
 use std::path::Path as FsPath;
@@ -346,19 +346,30 @@ async fn blob(
     Query(query): Query<BlobQuery>,
 ) -> Result<Json<BlobJson>, ApiError> {
     let loaded = load_readable(&state, &headers, &org, &repo).await?;
-    if !browse::valid_rev(&rev) {
+    let tagged: Option<RevisionId> = if rev.starts_with("git:") {
+        Some(rev.parse().map_err(|_| invalid())?)
+    } else if browse::valid_rev(&rev) {
+        None
+    } else {
         return Err(invalid());
-    }
+    };
     let path = query.path.ok_or_else(invalid)?;
     if !browse::valid_path(&path) {
         return Err(invalid());
     }
     let repo_id = loaded.repo.id;
-    let id = resolve(&state, loaded.org_id, repo_id, rev.clone()).await?;
-    let blob = git_read(&state, loaded.org_id, repo_id, move |fs_path, timeout| {
-        browse::blob(fs_path, &id, &path, browse::MAX_BLOB_BYTES, timeout)
-    })
-    .await?
+    let blob = if let Some(revision) = tagged {
+        git_read(&state, loaded.org_id, repo_id, move |fs_path, timeout| {
+            browse::blob_at_revision(fs_path, &revision, &path, browse::MAX_BLOB_BYTES, timeout)
+        })
+        .await?
+    } else {
+        let id = resolve(&state, loaded.org_id, repo_id, rev).await?;
+        git_read(&state, loaded.org_id, repo_id, move |fs_path, timeout| {
+            browse::blob(fs_path, &id, &path, browse::MAX_BLOB_BYTES, timeout)
+        })
+        .await?
+    }
     .ok_or_else(not_found)?;
 
     let (text, base64) = if blob.binary {

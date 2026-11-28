@@ -12,8 +12,8 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use githearth_server::{
-    AppState, MIGRATOR, audit_retention, backup, config::Config, connect, doctor, hash_password,
-    router, secrets, ssh,
+    AppState, MIGRATOR, audit_retention, backup, config::Config, connect, data_keys, doctor,
+    hash_password, router, secrets, ssh,
 };
 use http_body_util::BodyExt;
 use sqlx::PgPool;
@@ -33,6 +33,306 @@ const PASSWORD: &str = "a sufficiently long password for secrets";
 const SMTP_PASSWORD: &str = "smtp-credential-must-not-appear";
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn an_incomplete_legacy_audit_batch_fails_closed_and_recovers_with_original_material() {
+    let database = Database::new("legacy_audit_repair").await;
+    let pool = PgPool::connect(&database.url).await.unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let key_file = secrets::test_key_file(files.path(), "installation").unwrap();
+    let keys = secrets::InstallationKeySet::from_paths(&key_file, None, None)
+        .unwrap()
+        .unwrap();
+    let first = Uuid::from_u128(1);
+    let second = Uuid::from_u128(2);
+    let original = [0x42u8; 32];
+    let repaired = [0x35u8; 32];
+    sqlx::query("INSERT INTO audit_ip_keys (id, key) VALUES ($1, $2), ($3, NULL)")
+        .bind(first)
+        .bind(original.as_slice())
+        .bind(second)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let error = secrets::startup(&pool, Some(&keys), 2).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("neither a secret nor migration input")
+    );
+    sqlx::query("UPDATE audit_ip_keys SET key = $2 WHERE id = $1")
+        .bind(second)
+        .bind(&repaired[..31])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let error = secrets::startup(&pool, Some(&keys), 2).await.unwrap_err();
+    assert!(error.to_string().contains("is 31 bytes, not 32"));
+    let unaltered: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT id, octet_length(key) FROM audit_ip_keys WHERE secret_id IS NULL ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(unaltered, [(first, 32), (second, 31)]);
+    let sealed_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM secret_data_keys")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sealed_rows, 0, "the valid row was also rolled back");
+
+    sqlx::query("UPDATE audit_ip_keys SET key = $2 WHERE id = $1")
+        .bind(second)
+        .bind(repaired.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let report = secrets::startup(&pool, Some(&keys), 2).await.unwrap();
+    assert_eq!(report.backfilled, 2);
+    let sealed_id: Uuid = sqlx::query_scalar("SELECT secret_id FROM audit_ip_keys WHERE id = $1")
+        .bind(first)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE audit_ip_keys SET key = $2 WHERE id = $1")
+        .bind(first)
+        .bind(original.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = secrets::startup(&pool, Some(&keys), 2).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("both an encrypted secret and a plaintext column")
+    );
+    sqlx::query("UPDATE audit_ip_keys SET key = NULL WHERE id = $1")
+        .bind(first)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let report = secrets::startup(&pool, Some(&keys), 2).await.unwrap();
+    assert_eq!(report.backfilled, 0);
+    let same_envelope: bool =
+        sqlx::query_scalar("SELECT secret_id = $2 FROM audit_ip_keys WHERE id = $1")
+            .bind(first)
+            .bind(sealed_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(same_envelope);
+    for (id, expected) in [(first, original), (second, repaired)] {
+        assert!(secrets::load_audit_ip_key(&pool, id, &keys).await.unwrap() == expected);
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn owner_secret_custody_distinguishes_rotation_loss_and_deletion() {
+    let database = Database::new("owner_custody").await;
+    let pool = PgPool::connect(&database.url).await.unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let previous = secrets::test_key_file(files.path(), "previous").unwrap();
+    let current = secrets::test_key_file(files.path(), "current").unwrap();
+    let original = secrets::InstallationKeySet::from_paths(&previous, None, None)
+        .unwrap()
+        .unwrap();
+    let rotating = secrets::InstallationKeySet::from_paths(&current, Some(&previous), None)
+        .unwrap()
+        .unwrap();
+    let directory = files.path().join("custody");
+    let owner = Uuid::new_v4();
+    let secret = Uuid::new_v4();
+    let plaintext = b"owner secret fixture";
+
+    let error = secrets::startup(&pool, None, 16).await.unwrap_err();
+    assert!(error.to_string().contains("secrets schema is not applied"));
+    MIGRATOR.run(&pool).await.unwrap();
+    assert!(
+        secrets::status(&pool, None)
+            .await
+            .unwrap()
+            .rotation_complete
+    );
+
+    let sealed = secrets::seal_owned(
+        &original,
+        &directory,
+        secret,
+        plaintext,
+        data_keys::OwnerKind::Account,
+        owner,
+    )
+    .unwrap();
+    let owner_key = sealed.owner_key_id.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    secrets::insert_sealed(&mut tx, "owner-custody-test", &sealed)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let error = secrets::startup_with_data_keys(&pool, None, Some(&directory), 16)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("stored secrets need the installation key")
+    );
+    let error = secrets::startup(&pool, Some(&original), 16)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no data_key_directory"));
+    let error = secrets::load_secret(&pool, secret, &original)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no data-key directory"));
+
+    let report = secrets::startup_with_data_keys(&pool, Some(&rotating), Some(&directory), 16)
+        .await
+        .unwrap();
+    assert_eq!(report.retired_key_ids, [original.current().id()]);
+    assert_eq!(report.owner_data_keys, 1);
+    let status = secrets::status_with_data_keys(&pool, Some(&rotating), Some(&directory))
+        .await
+        .unwrap();
+    assert!(!status.rotation_complete);
+    assert_eq!(status.owner_keys.len(), 1);
+    assert_eq!(status.owner_keys[0].secrets, 1);
+    assert!(!status.owner_keys[0].shredded);
+    let report = secrets::rotate_with_data_keys(&pool, &rotating, Some(&directory), 16)
+        .await
+        .unwrap();
+    assert_eq!(report.owner_keys_rewrapped, 1);
+    assert_eq!(report.remaining, 0);
+    let keys = secrets::InstallationKeySet::from_paths(&current, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        secrets::load_secret_with_data_keys(&pool, secret, &keys, Some(&directory))
+            .await
+            .unwrap(),
+        plaintext
+    );
+    let status = secrets::status_with_data_keys(&pool, Some(&keys), Some(&directory))
+        .await
+        .unwrap();
+    assert!(status.rotation_complete);
+
+    let damaged = b"damaged envelope";
+    for (kek_id, wrapped, diagnostic) in [
+        (
+            Uuid::new_v4().to_string(),
+            sealed.wrapped_key.as_slice(),
+            "row names a different owner key",
+        ),
+        (
+            sealed.kek_id.clone(),
+            damaged.as_slice(),
+            "has an invalid length",
+        ),
+    ] {
+        sqlx::query("UPDATE secret_data_keys SET kek_id = $1, wrapped_key = $2 WHERE id = $3")
+            .bind(kek_id)
+            .bind(wrapped)
+            .bind(sealed.data_key_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = secrets::startup_with_data_keys(&pool, Some(&keys), Some(&directory), 16)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error:#}");
+        let status = secrets::status_with_data_keys(&pool, Some(&keys), Some(&directory))
+            .await
+            .unwrap();
+        assert!(!status.rotation_complete);
+        assert_eq!(status.unreadable_key_ids, [owner_key.to_string()]);
+    }
+    sqlx::query("UPDATE secret_data_keys SET wrapped_key = $1, owner_id = $2 WHERE id = $3")
+        .bind(&sealed.wrapped_key)
+        .bind(Uuid::new_v4())
+        .bind(sealed.data_key_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = secrets::startup_with_data_keys(&pool, Some(&keys), Some(&directory), 16)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("but stored secrets name"));
+    let error = secrets::load_secret_with_data_keys(&pool, secret, &keys, Some(&directory))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("but the secret row names"));
+    sqlx::query("UPDATE secret_data_keys SET owner_id = $1 WHERE id = $2")
+        .bind(owner)
+        .bind(sealed.data_key_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let path = directory.join(format!("{owner_key}.key"));
+    let moved = files.path().join("safe-copy");
+    fs::rename(&path, &moved).unwrap();
+    let error = secrets::startup_with_data_keys(&pool, Some(&keys), Some(&directory), 16)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("restore the operator-custody key")
+    );
+    let status = secrets::status_with_data_keys(&pool, Some(&keys), Some(&directory))
+        .await
+        .unwrap();
+    assert!(!status.rotation_complete);
+    assert_eq!(status.missing_owner_key_ids, [owner_key]);
+    let error = secrets::load_secret_with_data_keys(&pool, secret, &keys, Some(&directory))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot be read until the key is restored")
+    );
+
+    fs::rename(&moved, &path).unwrap();
+    data_keys::shred_account_data_key(&directory, owner).unwrap();
+    let report = secrets::startup_with_data_keys(&pool, Some(&keys), Some(&directory), 16)
+        .await
+        .unwrap();
+    assert_eq!(report.shredded_data_key_ids, [owner_key]);
+    assert_eq!(report.shredded_secrets, 1);
+    let status = secrets::status_with_data_keys(&pool, Some(&keys), Some(&directory))
+        .await
+        .unwrap();
+    assert!(status.rotation_complete);
+    assert_eq!(status.shredded_owner_keys, 1);
+    assert!(status.owner_keys[0].shredded);
+    let error = secrets::load_secret_with_data_keys(&pool, secret, &keys, Some(&directory))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("was shredded"));
+    assert!(
+        secrets::seal_owned(
+            &keys,
+            &directory,
+            Uuid::new_v4(),
+            plaintext,
+            data_keys::OwnerKind::Account,
+            owner
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("refusing to create a new key")
+    );
+    pool.close().await;
+}
 
 fn nonce() -> usize {
     COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -230,6 +530,26 @@ impl Installation {
         let pool = connect(&self.config).await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();
         pool
+    }
+
+    async fn status_command(&self) -> std::process::Output {
+        let file = self.path.join("status-config.toml");
+        fs::write(&file, toml::to_string(&self.config).unwrap()).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GITHEARTH_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .arg("--config")
+            .arg(&file)
+            .args(["secrets", "status"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .unwrap()
     }
 
     async fn state(&self) -> AppState {
@@ -573,6 +893,24 @@ async fn rotation_rewraps_data_keys_and_keeps_every_secret_readable() {
 
     let new_key_path = installation.path.join("installation-new.key");
     secrets::generate_raw_key_file(&new_key_path).unwrap();
+    let missing_previous = secrets::InstallationKeySet::from_paths(&new_key_path, None, None)
+        .unwrap()
+        .unwrap();
+    let refusal = secrets::rotate(&pool, &missing_previous, secrets::ROTATE_BATCH)
+        .await
+        .unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("installation_key_previous_file")
+    );
+    assert_eq!(
+        secrets::load_audit_ip_key(&pool, audit_key_id, &old_keys)
+            .await
+            .unwrap(),
+        before
+    );
+
     let new_keys =
         secrets::InstallationKeySet::from_paths(&new_key_path, Some(&installation.key_path), None)
             .unwrap()
@@ -1084,6 +1422,18 @@ async fn status_and_doctor_report_a_corrupt_wrapper() {
         status.unreadable_key_ids,
         vec![installation.keys().current().id().to_owned()]
     );
+    let output = installation.status_command().await;
+    assert_eq!(output.status.code(), Some(1));
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains(installation.keys().current().id()),
+        "{report}"
+    );
+    assert!(
+        report.contains("cannot be unwrapped (damaged wrapper or wrong key)"),
+        "{report}"
+    );
+    assert!(!report.contains(&installation.key_base64()));
 
     let checks = doctor::report(&installation.config).await;
     let check = checks
@@ -1269,6 +1619,16 @@ async fn rotation_rewraps_a_current_key_row_whose_wrap_method_is_older() {
         status.unreadable_key_ids.is_empty(),
         "the row opens with the method it records, so it is not a damaged wrapper"
     );
+    let output = installation.status_command().await;
+    assert_eq!(output.status.code(), Some(1));
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains("1 data key(s) use an older wrap method under a configured key"),
+        "{report}"
+    );
+    assert!(!report.contains("damaged wrapper or wrong key"), "{report}");
+    assert!(!report.contains(&installation.key_base64()));
+
     let checks = doctor::report(&installation.config).await;
     let check = checks
         .iter()

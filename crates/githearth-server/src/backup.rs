@@ -2694,6 +2694,90 @@ pub fn shown(address: SocketAddr) -> SocketAddr {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn an_existing_destination_database_is_not_claimed_or_replaced() {
+        let url = std::env::var("GITHEARTH_TEST_DATABASE_URL")
+            .expect("set GITHEARTH_TEST_DATABASE_URL to the disposable PostgreSQL fixture");
+        let name = format!("gh_backup_dest_{}", Uuid::new_v4().simple());
+        assert!(create_database(&url, &name).await.unwrap());
+
+        let verify = async {
+            let options = sqlx::postgres::PgConnectOptions::from_str(&url)?.database(&name);
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await?;
+            sqlx::query("CREATE TABLE recovery_marker (label text NOT NULL)")
+                .execute(&pool)
+                .await?;
+            sqlx::query("INSERT INTO recovery_marker VALUES ('existing destination data')")
+                .execute(&pool)
+                .await?;
+            let created_again = create_database(&url, &name).await?;
+            let marker: String = sqlx::query_scalar("SELECT label FROM recovery_marker")
+                .fetch_one(&pool)
+                .await?;
+            pool.close().await;
+            Ok::<_, anyhow::Error>((created_again, marker))
+        }
+        .await;
+        drop_database(&url, &name).await.unwrap();
+
+        let (created_again, marker) = verify.unwrap();
+        assert!(
+            !created_again,
+            "a duplicate claimant must not own the database"
+        );
+        assert_eq!(marker, "existing destination data");
+    }
+
+    #[test]
+    fn an_empty_key_or_invalid_encryption_parameters_never_publish_an_archive_or_plaintext() {
+        let directory = tempfile::tempdir().unwrap();
+        let payload = directory.path().join("payload");
+        let archive = directory.path().join("archive.ghbackup");
+        let plaintext = directory.path().join("plaintext");
+        fs::write(&payload, b"archive recovery data").unwrap();
+
+        for error in [
+            encrypt_file(&payload, &archive, b"").unwrap_err(),
+            encrypt_file_with_salt(&payload, &archive, b"", &[0; 16]).unwrap_err(),
+            decrypt_file(&archive, &plaintext, b"").unwrap_err(),
+        ] {
+            assert!(matches!(
+                error.downcast_ref::<ArchiveError>(),
+                Some(ArchiveError::MissingKey)
+            ));
+        }
+        assert!(!archive.exists());
+        assert!(!plaintext.exists());
+
+        let secret = b"test recovery key";
+        encrypt_file(&payload, &archive, secret).unwrap();
+        decrypt_file(&archive, &plaintext, secret).unwrap();
+        assert_eq!(fs::read(&plaintext).unwrap(), b"archive recovery data");
+
+        let bad = directory.path().join("bad.ghbackup");
+        let expect_bad = |expected: &str, edit: fn(&mut ArchiveHeader)| {
+            rewrite_header(&archive, &bad, edit);
+            let error = decrypt_file(&bad, &plaintext, secret)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(fs::read(&plaintext).unwrap(), b"archive recovery data");
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 4);
+        };
+        expect_bad("unrecognized archive magic", |header| {
+            header.magic = "other format".into()
+        });
+        expect_bad("invalid KDF salt", |header| header.salt = "?".into());
+        expect_bad("invalid nonce", |header| header.nonce = "?".into());
+        expect_bad("invalid nonce length", |header| {
+            header.nonce = BASE64.encode([0; 4])
+        });
+        expect_bad("invalid key check", |header| header.key_check = "?".into());
+    }
+
     /// Rewrites only the plaintext header of an archive, keeping its body.
     fn rewrite_header(archive: &Path, target: &Path, edit: impl FnOnce(&mut ArchiveHeader)) {
         let bytes = fs::read(archive).unwrap();
@@ -2802,6 +2886,312 @@ mod tests {
             error.contains("storage snapshot fails verification"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn decrypting_a_damaged_multichunk_archive_preserves_existing_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let payload = directory.path().join("payload");
+        let data: Vec<u8> = (0..CHUNK_BYTES + 17)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        fs::write(&payload, &data).unwrap();
+        let archive = directory.path().join("archive.ghbackup");
+        encrypt_file_with_salt(&payload, &archive, b"chunk-test", &[2; 16]).unwrap();
+        let out = directory.path().join("out");
+        let header = decrypt_file(&archive, &out, b"chunk-test").unwrap();
+        assert_eq!(header.plaintext_bytes, data.len() as u64);
+        assert_eq!(fs::read(&out).unwrap(), data);
+        assert_eq!(
+            fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let ciphertext = fs::read(&archive).unwrap();
+        let chunks = ciphertext
+            .iter()
+            .enumerate()
+            .filter(|&(_, byte)| *byte == b'\n')
+            .nth(1)
+            .unwrap()
+            .0
+            + 1;
+        let second = chunks + 4 + CHUNK_BYTES + 16;
+        let bad = directory.path().join("damaged.ghbackup");
+        fs::write(&out, b"previous result").unwrap();
+
+        let mut with_trailing_byte = ciphertext.clone();
+        with_trailing_byte.push(0);
+        let mut invalid_chunk = ciphertext.clone();
+        invalid_chunk[second..second + 4].fill(0);
+        for (bytes, expected) in [
+            (&with_trailing_byte[..], "trailing data"),
+            (&invalid_chunk[..], "invalid chunk length"),
+            (&ciphertext[..second + 2], "incomplete"),
+        ] {
+            fs::write(&bad, bytes).unwrap();
+            let error = decrypt_file(&bad, &out, b"chunk-test")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(fs::read(&out).unwrap(), b"previous result");
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 4);
+        }
+    }
+
+    #[test]
+    fn archive_header_errors_do_not_create_a_plaintext_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("input.ghbackup");
+        let output = directory.path().join("plain");
+        let too_long = vec![b'x'; (1 << 20) + 1];
+        let header_prefix = format!("{MAGIC}\n");
+        let invalid_utf8 = [header_prefix.as_bytes(), &[0xff, b'\n']].concat();
+        let invalid_json = format!("{MAGIC}\n{{\n");
+        for (bytes, expected) in [
+            (&[][..], "archive is incomplete"),
+            (&b"not-an-archive\n"[..], "unrecognized header"),
+            (&too_long, "header line is too long"),
+            (&invalid_utf8, "header is not UTF-8"),
+            (invalid_json.as_bytes(), "header is not valid JSON"),
+        ] {
+            fs::write(&input, bytes).unwrap();
+            let error = decrypt_file(&input, &output, b"test key")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!output.exists());
+        }
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn key_file_reading_keeps_whitespace_that_is_part_of_the_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("key");
+        let missing = read_key_file(&path).unwrap_err().to_string();
+        assert!(missing.contains("cannot read key file"), "{missing}");
+        fs::write(&path, b"\r\n\n").unwrap();
+        let empty = read_key_file(&path).unwrap_err().to_string();
+        assert!(empty.contains("is empty"), "{empty}");
+        fs::write(&path, b" sample key \r\n").unwrap();
+        assert_eq!(read_key_file(&path).unwrap(), b" sample key ");
+    }
+
+    #[test]
+    fn backup_credentials_and_tls_parameters_are_passed_to_postgres_outside_argv() {
+        let parsed = parse_pg_url("postgresql://backup%20operator:sample%40key@[::1]:5543/forge%2Dtest?sslmode=verify-full&sslcert=%2Fsecret%2Ftls.crt&sslkey=%2Fsecret%2Ftls.key&sslrootcert=%2Fsecret%2Fca.crt&application_name=restore&connect_timeout=2&options=-c%20statement_timeout%3D300&unused=").unwrap();
+        let command = pg_command(&parsed, "pg_restore");
+        assert_eq!(command.get_program(), "pg_restore");
+        assert_eq!(command.get_args().count(), 0);
+        let environment: HashMap<_, _> = command
+            .get_envs()
+            .map(|(name, value)| (name.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .collect();
+        for (name, expected) in [
+            ("PGDATABASE", "forge-test"),
+            ("PGUSER", "backup operator"),
+            ("PGPASSWORD", "sample@key"),
+            ("PGHOST", "::1"),
+            ("PGPORT", "5543"),
+            ("PGSSLMODE", "verify-full"),
+            ("PGSSLCERT", "/secret/tls.crt"),
+            ("PGSSLKEY", "/secret/tls.key"),
+            ("PGSSLROOTCERT", "/secret/ca.crt"),
+            ("PGAPPNAME", "restore"),
+            ("PGCONNECT_TIMEOUT", "2"),
+            ("PGOPTIONS", "-c statement_timeout=300"),
+        ] {
+            assert_eq!(environment[name], expected);
+        }
+        assert!(!environment.contains_key("unused"));
+
+        let socket = parse_pg_url("postgres:///forge").unwrap();
+        assert_eq!(socket.database, "forge");
+        assert!(socket.host.is_none());
+        assert!(socket.port.is_none());
+        let peer = parse_pg_url("postgres://operator@db/forge").unwrap();
+        assert_eq!(peer.user.as_deref(), Some("operator"));
+        assert!(peer.password.is_none());
+        assert_eq!(peer.host.as_deref(), Some("db"));
+        for (invalid, expected) in [
+            ("postgresql://localhost", "names no database"),
+            ("postgresql://[::1/forge", "invalid IPv6 host"),
+            ("sqlite:///forge", "must be a PostgreSQL URL"),
+        ] {
+            let error = parse_pg_url(invalid).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_requires_the_exact_inventory_of_committed_objects() {
+        use githearth_git::object_store::{ObjectKey, TenantId};
+
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path();
+        let tenant = TenantId::new(Uuid::new_v4());
+        let key = ObjectKey::parse("artifact").unwrap();
+        let store = FsObjectStore::open(storage.join("objects")).unwrap();
+        store.put(tenant, &key, b"committed").unwrap();
+        let actual = object_positions(storage).unwrap();
+        assert_eq!(actual.len(), 1);
+        let payload = store
+            .root()
+            .join("data")
+            .join(tenant.as_uuid().simple().to_string());
+        fs::write(payload.join("orphan"), b"no sidecar").unwrap();
+        verify_objects(storage, &actual).unwrap();
+        assert!(
+            verify_objects(storage, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("lists 0 object(s) but the snapshot holds 1")
+        );
+
+        let mut mismatched = actual.clone();
+        mismatched[0].sha256 = "different".into();
+        let error = verify_objects(storage, &mismatched)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("disagrees with the manifest at object artifact"),
+            "{error}"
+        );
+        let missing = storage.join("pre-object-store");
+        verify_objects(&missing, &[]).unwrap();
+        let error = verify_objects(&missing, &actual).unwrap_err().to_string();
+        assert!(error.contains("has no object store"), "{error}");
+    }
+
+    #[test]
+    fn snapshot_ref_replay_preserves_deletions_and_ignores_aborted_updates() {
+        use journal::{Journal, Kind, Update};
+
+        const BRANCH: &str = "refs/heads/removed";
+        const ABORTED: &str = "refs/heads/aborted";
+        const MARKER_LOST: &str = "refs/heads/completed";
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let repository = Uuid::new_v4();
+        let bare = storage
+            .create(
+                repository,
+                Uuid::new_v4(),
+                githearth_git::layout::ObjectFormat::Sha1,
+            )
+            .unwrap();
+        let mut journal = Journal::open(&bare).unwrap();
+        let absent = "0".repeat(40);
+        let commit = "1".repeat(40);
+        let mut record = |reference: &str, old: &str, new: &str, marker: Option<Kind>| {
+            let operation = Uuid::new_v4();
+            let prepared = journal
+                .append_prepared(
+                    operation,
+                    None,
+                    vec![Update {
+                        reference: reference.to_owned(),
+                        old: old.to_owned(),
+                        new: new.to_owned(),
+                    }],
+                    None,
+                )
+                .unwrap();
+            marker.map_or(prepared, |kind| {
+                journal.append_marker(operation, kind).unwrap()
+            })
+        };
+        record(BRANCH, &absent, &commit, Some(Kind::Committed));
+        record(BRANCH, &commit, &absent, Some(Kind::Committed));
+        record(ABORTED, &absent, &commit, Some(Kind::Aborted));
+        let tail = record(MARKER_LOST, &absent, &commit, None);
+
+        let position = RepositoryPosition {
+            id: repository,
+            status: "active".into(),
+            object_format: "sha1".into(),
+            journal_position: tail,
+            journal_applied: tail - 1,
+            refs_digest: None,
+        };
+        let refs = HashMap::from([(MARKER_LOST.to_owned(), commit.parse().unwrap())]);
+        verify_journaled_refs(&position, &bare, &refs).unwrap();
+
+        let mut extra = refs.clone();
+        extra.insert(BRANCH.to_owned(), commit.parse().unwrap());
+        let error = verify_journaled_refs(&position, &bare, &extra)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("was deleted by journal position"), "{error}");
+
+        let mut divergent = refs;
+        divergent.insert(MARKER_LOST.to_owned(), "2".repeat(40).parse().unwrap());
+        let error = verify_journaled_refs(&position, &bare, &divergent)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("journal diverged at sequence"), "{error}");
+    }
+
+    #[test]
+    fn backup_reaps_only_stale_scratch_snapshots() {
+        let storage = tempfile::tempdir().unwrap();
+        let current = SnapshotTree::create(storage.path()).unwrap();
+        let abandoned = storage.path().join(format!("{SNAPSHOT_PREFIX}abandoned"));
+        let normal = storage.path().join("repositories");
+        for path in [&abandoned, &normal] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("sentinel"), b"fixture").unwrap();
+            let old = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
+            fs::File::open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(old))
+                .unwrap();
+        }
+        sweep_stale_snapshots(storage.path());
+        assert!(!abandoned.exists());
+        assert!(current.path.is_dir());
+        assert_eq!(fs::read(normal.join("sentinel")).unwrap(), b"fixture");
+        drop(current);
+        assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publishing_verified_storage_across_filesystems_keeps_bytes_and_permissions() {
+        use std::os::unix::fs::MetadataExt;
+
+        let staged_parent = tempfile::tempdir_in("/tmp").unwrap();
+        let destination_parent = tempfile::tempdir_in("/dev/shm").unwrap();
+        assert_ne!(
+            fs::metadata(staged_parent.path()).unwrap().dev(),
+            fs::metadata(destination_parent.path()).unwrap().dev()
+        );
+        let staged = staged_parent.path().join("storage");
+        let destination = destination_parent.path().join("storage");
+        let relative = Path::new("repositories/nested/file");
+        let original = staged.join(relative);
+        fs::create_dir_all(original.parent().unwrap()).unwrap();
+        fs::write(&original, b"verified storage").unwrap();
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o640)).unwrap();
+
+        fs::create_dir(&destination).unwrap();
+        let sentinel = destination.join("created during restore");
+        fs::write(&sentinel, b"keep this file").unwrap();
+        let error = publish_storage(&staged, &destination)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("became non-empty during restore"), "{error}");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep this file");
+        assert!(original.is_file());
+        fs::remove_file(sentinel).unwrap();
+
+        publish_storage(&staged, &destination).unwrap();
+        assert!(!staged.exists());
+        let copied = destination.join(relative);
+        assert_eq!(fs::read(&copied).unwrap(), b"verified storage");
+        assert_eq!(fs::metadata(&copied).unwrap().mode() & 0o777, 0o640);
+        assert_eq!(fs::metadata(destination).unwrap().mode() & 0o777, 0o700);
     }
 
     #[test]

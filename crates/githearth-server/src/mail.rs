@@ -535,6 +535,248 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    fn fixture_message() -> EmailMessage {
+        EmailMessage {
+            to: "recipient@example.test".into(),
+            subject: "Fixture notification".into(),
+            body: "hello\r\n.one\n.\nend".into(),
+            id: Uuid::new_v4(),
+        }
+    }
+
+    fn relay_config(listener: &TcpListener) -> Config {
+        Config {
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: listener.local_addr().unwrap().port(),
+            smtp_tls: SmtpTls::None,
+            smtp_from: "forge@example.test".into(),
+            outbound_allow_private: true,
+            ..Config::default()
+        }
+    }
+
+    async fn relay(
+        listener: TcpListener,
+        config: &Config,
+        message: &EmailMessage,
+        responses: &[u8],
+    ) -> (Result<(), MailError>, String) {
+        let transport = transport_from_config(config).unwrap();
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(responses).await.unwrap();
+            let mut transcript = String::new();
+            socket.read_to_string(&mut transcript).await.unwrap();
+            transcript
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(transport.send(message), serve)
+        })
+        .await
+        .expect("local SMTP relay did not finish")
+    }
+
+    #[tokio::test]
+    async fn configured_smtp_delivers_to_the_forwarded_recipient_with_a_bounce_sender() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let password = files.path().join("smtp-password");
+        std::fs::write(&password, "fixture-password\r\n").unwrap();
+        let config = Config {
+            smtp_bounce_address: "bounces@example.test".into(),
+            smtp_username: Some("fixture-user".into()),
+            smtp_password_file: Some(password),
+            ..relay_config(&listener)
+        };
+        let message = fixture_message();
+        let replies = concat!(
+            "220 relay.example.test ready\r\n",
+            "250-relay.example.test\r\n250 AUTH LOGIN\r\n",
+            "504 authentication mechanism unavailable\r\n",
+            "334 VXNlcm5hbWU6\r\n334 UGFzc3dvcmQ6\r\n235 authenticated\r\n",
+            "250 sender ok\r\n251 forwarding recipient\r\n354 send message\r\n",
+            "250 queued\r\n221 goodbye\r\n",
+        );
+        let (result, transcript) = relay(listener, &config, &message, replies.as_bytes()).await;
+        assert_eq!(result, Ok(()));
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let authentication = format!(
+            "EHLO localhost\r\nAUTH PLAIN {}\r\nAUTH LOGIN\r\n{}\r\n{}\r\n",
+            base64.encode("\0fixture-user\0fixture-password"),
+            base64.encode("fixture-user"),
+            base64.encode("fixture-password"),
+        );
+        assert!(transcript.starts_with(&authentication));
+        assert!(transcript.contains(
+            "MAIL FROM:<bounces@example.test>\r\nRCPT TO:<recipient@example.test>\r\nDATA\r\n"
+        ));
+        assert!(transcript.contains("From: forge@example.test\r\nTo: recipient@example.test\r\n"));
+        assert!(transcript.contains(&format!("Message-ID: <{}@example.test>\r\n", message.id)));
+        assert!(transcript.ends_with("\r\n\r\nhello\r\n..one\r\n..\r\nend\r\n.\r\nQUIT\r\n"));
+        let debug = format!("{message:?}");
+        assert!(!debug.contains("recipient@example.test") && !debug.contains("hello"));
+    }
+
+    #[tokio::test]
+    async fn an_smtp_relay_rejecting_starttls_never_receives_a_message_or_credentials() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let password = files.path().join("smtp-password");
+        std::fs::write(&password, "fixture-password").unwrap();
+        let config = Config {
+            smtp_tls: SmtpTls::Starttls,
+            smtp_username: Some("fixture-user".into()),
+            smtp_password_file: Some(password),
+            ..relay_config(&listener)
+        };
+        let replies = b"220 relay ready\r\n250 relay ready\r\n454 TLS temporarily unavailable\r\n";
+        let (result, transcript) = relay(listener, &config, &fixture_message(), replies).await;
+        assert_eq!(result, Err(MailError::Rejected));
+        assert_eq!(transcript, "EHLO localhost\r\nSTARTTLS\r\n");
+    }
+
+    #[tokio::test]
+    async fn implicit_tls_and_starttls_never_send_smtp_data_when_negotiation_fails() {
+        let files = tempfile::tempdir().unwrap();
+        let password = files.path().join("smtp-password");
+        std::fs::write(&password, "fixture-password").unwrap();
+        for tls in [SmtpTls::Implicit, SmtpTls::Starttls] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let config = Config {
+                smtp_tls: tls,
+                smtp_username: Some("fixture-user".into()),
+                smtp_password_file: Some(password.clone()),
+                ..relay_config(&listener)
+            };
+            let transport = transport_from_config(&config).unwrap();
+            let serve = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut relay = tokio::io::BufReader::new(socket);
+                if matches!(tls, SmtpTls::Starttls) {
+                    relay.get_mut().write_all(b"220 ready\r\n").await.unwrap();
+                    let mut command = String::new();
+                    relay.read_line(&mut command).await.unwrap();
+                    assert_eq!(command, "EHLO localhost\r\n");
+                    relay
+                        .get_mut()
+                        .write_all(b"250 STARTTLS\r\n")
+                        .await
+                        .unwrap();
+                    command.clear();
+                    relay.read_line(&mut command).await.unwrap();
+                    assert_eq!(command, "STARTTLS\r\n");
+                    relay
+                        .get_mut()
+                        .write_all(b"220 start TLS\r\n")
+                        .await
+                        .unwrap();
+                }
+                let mut header = [0u8; 5];
+                relay.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[0], 22, "expected a TLS handshake record");
+                let length = u16::from_be_bytes([header[3], header[4]]);
+                let mut hello = vec![0; usize::from(length)];
+                relay.read_exact(&mut hello).await.unwrap();
+                assert_eq!(hello.first(), Some(&1), "expected a TLS ClientHello");
+                relay.get_mut().shutdown().await.unwrap();
+                let mut remainder = Vec::new();
+                relay.read_to_end(&mut remainder).await.unwrap();
+                assert!(remainder.is_empty(), "SMTP never falls back to plaintext");
+            };
+            let message = fixture_message();
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(transport.send(&message), serve)
+            })
+            .await
+            .expect("local SMTP relay did not finish");
+            assert_eq!(result, Err(MailError::Protocol));
+        }
+    }
+
+    #[tokio::test]
+    async fn smtp_relay_refusals_are_fixed_errors_and_end_the_conversation() {
+        let cases = [
+            ("421 temporarily unavailable\r\n", MailError::Protocol, ""),
+            (
+                "220 relay ready\r\n500 unsupported\r\n",
+                MailError::Protocol,
+                "EHLO localhost\r\n",
+            ),
+            (
+                "220 relay ready\r\n250 relaying\r\n550 sender refused\r\n",
+                MailError::Rejected,
+                "EHLO localhost\r\nMAIL FROM:<forge@example.test>\r\n",
+            ),
+        ];
+        for (replies, expected, expected_transcript) in cases {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let config = relay_config(&listener);
+            let (result, transcript) =
+                relay(listener, &config, &fixture_message(), replies.as_bytes()).await;
+            assert_eq!(result, Err(expected));
+            assert_eq!(transcript, expected_transcript);
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let config = Config {
+            outbound_allow_private: false,
+            ..relay_config(&listener)
+        };
+        let transport = transport_from_config(&config).unwrap();
+        assert_eq!(
+            transport.send(&fixture_message()).await,
+            Err(MailError::Connect)
+        );
+    }
+
+    #[tokio::test]
+    async fn smtp_auth_refusal_ends_the_session_and_data_refusal_is_not_delivery() {
+        let files = tempfile::tempdir().unwrap();
+        let password = files.path().join("smtp-password");
+        std::fs::write(&password, "fixture-password\n").unwrap();
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode("\0fixture-user\0fixture-password");
+        let auth_command = format!("EHLO localhost\r\nAUTH PLAIN {encoded}\r\n");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let config = Config {
+            smtp_username: Some("fixture-user".into()),
+            smtp_password_file: Some(password.clone()),
+            ..relay_config(&listener)
+        };
+        let auth_refused = b"220 relay ready\r\n250 AUTH PLAIN\r\n535 authentication refused\r\n";
+        let (result, transcript) = relay(listener, &config, &fixture_message(), auth_refused).await;
+        assert_eq!(result, Err(MailError::Auth));
+        assert_eq!(transcript, auth_command);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let config = Config {
+            smtp_username: Some("fixture-user".into()),
+            smtp_password_file: Some(password),
+            ..relay_config(&listener)
+        };
+        let data_refused = concat!(
+            "220 relay ready\r\n250 AUTH PLAIN\r\n235 authenticated\r\n",
+            "250 sender accepted\r\n250 recipient accepted\r\n354 send message\r\n",
+            "451 queue temporarily unavailable\r\n",
+        );
+        let (result, transcript) = relay(
+            listener,
+            &config,
+            &fixture_message(),
+            data_refused.as_bytes(),
+        )
+        .await;
+        assert_eq!(result, Err(MailError::Rejected));
+        assert!(transcript.starts_with(&format!(
+            "{auth_command}MAIL FROM:<forge@example.test>\r\nRCPT TO:<recipient@example.test>\r\nDATA\r\n"
+        )));
+        assert!(transcript.ends_with("\r\n\r\nhello\r\n..one\r\n..\r\nend\r\n.\r\n"));
+    }
 
     #[test]
     fn a_credential_is_not_in_a_transport_debug_or_an_error() {

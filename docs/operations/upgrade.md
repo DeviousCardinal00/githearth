@@ -5,7 +5,7 @@ Upgrades are forward-only; an older binary refuses a newer schema.
 
 ## Steps
 
-1. **Stop the server**
+1. **Fence writes for the backup**
    ```
    systemctl stop githearth-server   # or your process manager
    ```
@@ -16,11 +16,15 @@ Upgrades are forward-only; an older binary refuses a newer schema.
    those repositories when the server starts again.
 
 2. **Back up**
-   Follow [backup-restore.md](backup-restore.md). `backup` proves and prints
-   the `not-running` or `maintenance` fence itself. Keep the old binary
-   alongside the encrypted archive.
+   Follow the [backup runbook](backup-restore.md). For this planned
+   maintenance window, set `GITHEARTH_BACKUP_SNAPSHOT_MODE=fence` for the
+   backup command. It proves and prints the `not-running` or `maintenance`
+   fence. Keep the old binary alongside the encrypted archive.
 
-3. **Install the new binary** — replace the old binary file.
+3. **Stop any old process and install the new binary**
+   If you used maintenance mode for the backup, stop the server now and wait
+   for it to exit before replacing the binary. Keep the server stopped
+   through migration.
 
 4. **Preflight check**
    ```
@@ -38,8 +42,8 @@ Upgrades are forward-only; an older binary refuses a newer schema.
    The release that adds token subjects (migration 0055) must not be applied
    while any old `serve` process is still running: that process has no
    `subject_kind` predicate and would accept a new scoped account token as an
-   unconfined account credential. Step 1's stop or drain is the barrier; do not
-   run a mixed fleet across this migration.
+   unconfined account credential. Drained processes still serve reads and
+   Git fetches. Wait for every old process to exit before this migration.
 
 6. **Start and verify**
    ```

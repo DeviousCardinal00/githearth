@@ -282,6 +282,25 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_proxy_prefix_stops_at_the_first_outside_hop() {
+        let peer = p("2001:db8:1::1");
+        let hops = vec!["2001:db8:0:ffff::5, 2001:db8:1:7fff::2".into()];
+        let trusted = trusted_list(&["2001:db8:1::/49"]);
+        assert_eq!(
+            client_ip(peer, &hops, &trusted),
+            "2001:db8:0:ffff::5".parse::<IpAddr>().unwrap()
+        );
+
+        let all_v6 = trusted_list(&["::/0"]);
+        assert_eq!(client_ip(peer, &hops, &all_v6), peer.ip());
+        let mixed_family = vec!["192.0.2.10, 2001:db8:1:7fff::2".into()];
+        assert_eq!(
+            client_ip(peer, &mixed_family, &all_v6),
+            "192.0.2.10".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
     fn malformed_header_falls_back_to_peer() {
         let peer = p("10.0.0.1");
         let fwd = vec!["not-an-ip".into()];

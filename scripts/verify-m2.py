@@ -170,6 +170,12 @@ class Harness:
         return f"postgres://githearth:{self.db_password}@127.0.0.1:{self.db_port}/{db}"
 
     def server_env(self, db, storage_root):
+        installation_key = self.tmp / "installation.key"
+        if not installation_key.exists():
+            subprocess.run(
+                [self.binary, "secrets", "keygen", "--output", str(installation_key)],
+                check=True, capture_output=True,
+            )
         env = dict(os.environ)
         for key in list(env):
             if key.startswith("GITHEARTH_"):
@@ -177,6 +183,7 @@ class Harness:
         env.update(
             {
                 "GITHEARTH_DATABASE_URL": self.db_url(db),
+                "GITHEARTH_INSTALLATION_KEY_FILE": str(installation_key),
                 "GITHEARTH_STORAGE_ROOT": str(storage_root),
                 "GITHEARTH_SECURE_COOKIES": "false",
                 "GITHEARTH_RECONCILE_INTERVAL_SECONDS": "5",
@@ -881,8 +888,16 @@ class Harness:
             "push", self.repo_url, "archtest", cwd=str(self.clone),
             user=self.admin_username, password=self.admin_password, check=False,
         )
-        if out.returncode == 0 or "permission denied" not in out.stderr:
-            raise HarnessError("push to archived repository not refused")
+        if out.returncode == 0 or not any(
+            text in out.stderr for text in ("permission denied", "returned error: 403")
+        ):
+            raise HarnessError(f"unexpected archived push result: {out.stderr[:300]}")
+        ref = self.git(
+            "--git-dir", str(self.repo_storage_path()), "show-ref", "--verify",
+            "--quiet", "refs/heads/archtest", check=False,
+        )
+        if ref.returncode != 1:
+            raise HarnessError("archived push did not leave the destination ref absent")
 
         self.git(
             "clone", self.repo_url, str(self.tmp / "archive-clone"),

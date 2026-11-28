@@ -1819,6 +1819,96 @@ mod tests {
         calls: std::sync::atomic::AtomicUsize,
     }
 
+    #[tokio::test]
+    async fn configured_client_sends_post_framing_and_body_to_the_pinned_local_service() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let answers = SystemResolver.resolve("localhost", 0).await.unwrap();
+        let address = answers[0];
+        assert!(answers.iter().all(IpAddr::is_loopback));
+        let listener = tokio::net::TcpListener::bind(SocketAddr::new(address, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = Config {
+            outbound_allowlist: vec![format!("localhost:{port}")],
+            outbound_allow_private: true,
+            ..Config::default()
+        };
+        let client = OutboundClient::from_config(&config).unwrap();
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio::io::BufReader::new(stream);
+            let mut headers = String::new();
+            loop {
+                let offset = headers.len();
+                assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
+                if &headers[offset..] == "\r\n" {
+                    break;
+                }
+            }
+            assert!(headers.starts_with("POST /fixture HTTP/1.1\r\n"));
+            assert!(headers.contains(&format!("Host: localhost:{port}\r\n")));
+            assert!(headers.contains("content-type: text/plain\r\n"));
+            assert!(headers.ends_with("Content-Length: 4\r\n\r\n"));
+            let mut body = [0; 4];
+            socket.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"test");
+            socket
+                .get_mut()
+                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        };
+        let request = OutboundRequest::post(
+            format!("http://localhost:{port}/fixture"),
+            "text/plain",
+            b"test".to_vec(),
+        );
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client.send(request), serve)
+        })
+        .await
+        .unwrap();
+        let response = response.unwrap();
+        assert_eq!(
+            (response.status, response.body.as_slice()),
+            (201, b"ok".as_slice())
+        );
+        assert_eq!(client.records().last().unwrap().address, Some(address));
+    }
+
+    #[tokio::test]
+    async fn a_pinned_service_that_is_not_listening_reports_a_connect_failure() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        socket.bind(SocketAddr::new(address, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let resolver = Arc::new(SequenceResolver::new(vec![vec![address]]));
+        let client = OutboundClient::new(
+            EgressPolicy::new(&[format!("relay.example.test:{port}")], true, false).unwrap(),
+            Limits::default(),
+            Arc::new(TcpTransport),
+            resolver.clone(),
+        );
+        let outcome = client
+            .send(OutboundRequest::get(format!(
+                "http://relay.example.test:{port}/"
+            )))
+            .await;
+        assert_eq!(outcome.unwrap_err(), OutboundError::Transport);
+        assert_eq!(resolver.calls(), 1);
+        let records = client.records();
+        assert_eq!(records.len(), 2);
+        assert!(records[0].allowed);
+        assert!(!records[1].allowed);
+        assert_eq!(records[1].address, Some(address));
+        assert!(
+            records[1]
+                .reason
+                .contains("cannot connect to the checked address")
+        );
+    }
+
     impl SequenceResolver {
         fn new(answers: Vec<Vec<IpAddr>>) -> Self {
             Self {
@@ -1851,6 +1941,7 @@ mod tests {
         responses: Mutex<VecDeque<WireResponse>>,
         failure: Option<TransportError>,
         calls: Mutex<Vec<Connection>>,
+        requests: Mutex<Vec<WireRequest>>,
         delay: Duration,
     }
 
@@ -1860,6 +1951,7 @@ mod tests {
                 responses: Mutex::new(responses.into()),
                 failure: None,
                 calls: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
                 delay: Duration::ZERO,
             }
         }
@@ -1887,12 +1979,13 @@ mod tests {
         fn round_trip<'a>(
             &'a self,
             connection: &'a Connection,
-            _request: &'a WireRequest,
+            request: &'a WireRequest,
             _deadline: Instant,
             _max_response_bytes: usize,
         ) -> TransportFuture<'a> {
             Box::pin(async move {
                 self.calls.lock().unwrap().push(connection.clone());
+                self.requests.lock().unwrap().push(request.clone());
                 if !self.delay.is_zero() {
                     tokio::time::sleep(self.delay).await;
                 }
@@ -1953,6 +2046,268 @@ mod tests {
             transport,
             resolver,
         )
+    }
+
+    #[tokio::test]
+    async fn redirects_rewrite_or_preserve_the_post_according_to_status() {
+        for status in [301, 302, 303, 307, 308] {
+            let transport = Arc::new(FakeTransport::new(vec![
+                response(status, &[("Location", "/result")], b""),
+                ok(b"test response"),
+            ]));
+            let resolver = Arc::new(SequenceResolver::new(vec![vec![public()]; 2]));
+            let client = make_client(
+                &["service.example.test"],
+                false,
+                false,
+                transport.clone(),
+                resolver,
+            );
+            let mut request = OutboundRequest::post(
+                "https://service.example.test/submit",
+                "application/json",
+                b"{}".to_vec(),
+            );
+            request
+                .headers
+                .push(("X-Request-Id".into(), "fixture".into()));
+            let result = client.send(request).await.unwrap();
+            assert_eq!(result.hops, 2);
+            assert_eq!(result.final_url, "https://service.example.test/result");
+            assert_eq!(result.header("CONTENT-TYPE"), Some("application/json"));
+            assert_eq!(result.header("x-absent"), None);
+            assert!(!format!("{result:?}").contains("test response"));
+            assert!(!format!("{result:?}").contains("application/json"));
+
+            let requests = transport.requests.lock().unwrap();
+            let [initial, follow_up] = requests.as_slice() else {
+                panic!("expected two requests")
+            };
+            assert_eq!(initial.method, "POST");
+            assert_eq!(initial.target, "/submit");
+            assert_eq!(follow_up.target, "/result");
+            if matches!(status, 307 | 308) {
+                assert_eq!(follow_up.method, "POST");
+                assert_eq!(follow_up.body, initial.body);
+                assert_eq!(follow_up.headers, initial.headers);
+            } else {
+                assert_eq!(follow_up.method, "GET");
+                assert!(follow_up.body.is_empty());
+                assert_eq!(
+                    follow_up.headers,
+                    [("X-Request-Id".into(), "fixture".into())]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_stop_before_connecting_to_an_unlisted_port_or_repeated_path() {
+        let cases = [
+            (
+                &["service.example.test:443"][..],
+                &["https://service.example.test:8443/result"][..],
+                OutboundError::NotAllowlisted {
+                    host: "service.example.test".into(),
+                    port: 8443,
+                },
+                "destination service.example.test:8443 is not on the egress allowlist",
+            ),
+            (
+                &["service.example.test"],
+                &["/result", "/start"],
+                OutboundError::RedirectLoop,
+                "refused redirect loop",
+            ),
+            (
+                &["service.example.test"],
+                &["/next", "/last", "/more"],
+                OutboundError::TooManyRedirects { max: 2 },
+                "refused more than 2 outbound redirects",
+            ),
+        ];
+        for (allowlist, locations, expected, message) in cases {
+            let transport = Arc::new(FakeTransport::new(
+                locations
+                    .iter()
+                    .map(|location| redirect(location))
+                    .collect(),
+            ));
+            let resolver = Arc::new(SequenceResolver::new(vec![vec![public()]; locations.len()]));
+            let mut client =
+                make_client(allowlist, false, false, transport.clone(), resolver.clone());
+            client.limits.max_redirects = 2;
+            let error = client
+                .send(OutboundRequest::get("https://service.example.test/start"))
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(resolver.calls(), locations.len());
+            assert_eq!(transport.calls().len(), locations.len());
+            assert!(!client.records().last().unwrap().allowed);
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_requires_a_location_and_dns_requires_an_answer() {
+        let transport = Arc::new(FakeTransport::new(vec![
+            response(302, &[], b""),
+            redirect(" "),
+        ]));
+        let resolver = Arc::new(SequenceResolver::new(vec![
+            vec![public()],
+            vec![public()],
+            vec![],
+        ]));
+        let client = make_client(
+            &["service.example.test"],
+            false,
+            false,
+            transport.clone(),
+            resolver,
+        );
+        for reason in [
+            "redirect has no Location header",
+            "redirect has an empty Location",
+        ] {
+            let error = client
+                .send(OutboundRequest::get("https://service.example.test/start"))
+                .await
+                .unwrap_err();
+            assert_eq!(error, OutboundError::InvalidRequest(reason.into()));
+            assert!(client.records().last().unwrap().reason.contains("Location"));
+        }
+        let error = client
+            .send(OutboundRequest::get("https://service.example.test/start"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            OutboundError::ResolutionFailed {
+                host: "service.example.test".into()
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "cannot resolve outbound host service.example.test"
+        );
+        assert_eq!(transport.calls().len(), 2);
+        assert_eq!(client.records().last().unwrap().address, None);
+    }
+
+    #[tokio::test]
+    async fn invalid_requests_never_resolve_and_the_record_ring_respects_its_capacity() {
+        let transport = Arc::new(FakeTransport::new(Vec::new()));
+        let resolver = Arc::new(SequenceResolver::new(Vec::new()));
+        let mut client = make_client(
+            &["service.example.test"],
+            false,
+            false,
+            transport.clone(),
+            resolver.clone(),
+        );
+        client.limits.max_request_bytes = 4;
+        let mut invalid_method = OutboundRequest::get("https://service.example.test/start");
+        invalid_method.method = "GET EXTRA".into();
+        let mut invalid_header = OutboundRequest::get("https://service.example.test/start");
+        invalid_header
+            .headers
+            .push(("Invalid Header".into(), "value".into()));
+        for request in [
+            OutboundRequest::get("missing-scheme"),
+            invalid_method,
+            invalid_header,
+        ] {
+            assert!(matches!(
+                client.send(request).await,
+                Err(OutboundError::InvalidRequest(_))
+            ));
+        }
+        assert_eq!(client.records()[0].host, "<invalid>");
+        let error = client
+            .send(OutboundRequest::post(
+                "https://service.example.test/start",
+                "text/plain",
+                vec![0; 5],
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error, OutboundError::RequestTooLarge { limit: 4 });
+        assert_eq!(error.to_string(), "outbound request exceeded 4 bytes");
+        for _ in 0..RECORD_CAPACITY {
+            let error = client
+                .send(OutboundRequest::get("https://unlisted.example.test/"))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, OutboundError::NotAllowlisted { .. }));
+        }
+        let retained = client.records();
+        assert_eq!(retained.len(), RECORD_CAPACITY);
+        assert!(
+            retained
+                .iter()
+                .all(|record| record.host == "unlisted.example.test" && !record.allowed)
+        );
+        assert_eq!(resolver.calls(), 0);
+        assert!(transport.calls().is_empty());
+        client.clear_records();
+        assert!(client.records().is_empty());
+    }
+
+    #[test]
+    fn the_response_reader_handles_informational_and_bodyless_responses() {
+        let mut input = BufReader::new(&b"HTTP/1.1 103 Early Hints\r\nLink: </theme.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\ncontent-length: 2\r\n\r\nok"[..]);
+        let result = read_response(&mut input, "GET", 2).unwrap();
+        assert_eq!(result.status, 200);
+        assert_eq!(result.headers.len(), 2);
+        assert_eq!(result.body, b"ok");
+
+        for (method, status) in [("HEAD", 200), ("GET", 204), ("GET", 304)] {
+            let response = format!("HTTP/1.1 {status}\r\nContent-Length: 2048\r\n\r\n");
+            let result =
+                read_response(&mut BufReader::new(response.as_bytes()), method, 0).unwrap();
+            assert_eq!(result.status, status);
+            assert!(result.body.is_empty());
+        }
+        let excessive = b"HTTP/1.1 103 Early Hints\r\n\r\n".repeat(6);
+        assert_eq!(
+            read_response(&mut BufReader::new(excessive.as_slice()), "GET", 32).unwrap_err(),
+            TransportError::Protocol
+        );
+    }
+
+    #[test]
+    fn the_response_reader_checks_lengths_for_framed_and_close_delimited_bodies() {
+        let protocol_errors: &[&[u8]] = &[
+            b"HTTP/1.0 999 Invalid\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: unknown\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n",
+        ];
+        for input in protocol_errors {
+            assert_eq!(
+                read_response(&mut BufReader::new(*input), "GET", 8).unwrap_err(),
+                TransportError::Protocol
+            );
+        }
+        for input in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"[..],
+            &b"HTTP/1.0 200 OK\r\n\r\ntest"[..],
+        ] {
+            assert_eq!(
+                read_response(&mut BufReader::new(input), "GET", 3).unwrap_err(),
+                TransportError::TooLarge
+            );
+        }
+        let input = &b"HTTP/1.0 200 OK\r\n\r\ntest"[..];
+        assert_eq!(
+            read_response(&mut BufReader::new(input), "GET", 4)
+                .unwrap()
+                .body,
+            b"test"
+        );
     }
 
     #[test]
@@ -2290,6 +2645,66 @@ mod tests {
             config.alpn_protocols.is_empty(),
             "ALPN must be empty: HTTP/2 would let one connection carry several requests"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_tls_negotiation_never_sends_the_http_request_in_cleartext() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let resolver = Arc::new(SequenceResolver::new(vec![vec![IpAddr::V4(
+            Ipv4Addr::LOCALHOST,
+        )]]));
+        let client = OutboundClient::new(
+            EgressPolicy::new(&[format!("relay.example.test:{port}")], true, false).unwrap(),
+            Limits {
+                timeout: Duration::from_secs(3),
+                ..Limits::default()
+            },
+            Arc::new(TcpTransport),
+            resolver.clone(),
+        );
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 5];
+            socket.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[0], 22, "the first record must be a TLS handshake");
+            let length = u16::from_be_bytes([header[3], header[4]]);
+            let mut first_record = vec![0u8; usize::from(length)];
+            socket.read_exact(&mut first_record).await.unwrap();
+            assert_eq!(
+                first_record.first(),
+                Some(&1),
+                "the TLS record contains a ClientHello"
+            );
+            socket.shutdown().await.unwrap();
+            let mut remainder = Vec::new();
+            socket.read_to_end(&mut remainder).await.unwrap();
+            assert!(
+                remainder.is_empty(),
+                "the client must not send HTTP after the TLS failure"
+            );
+        };
+        let request = OutboundRequest::post(
+            format!("https://relay.example.test:{port}/submit"),
+            "text/plain",
+            b"test body".to_vec(),
+        );
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client.send(request), serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err(), OutboundError::Transport);
+        assert_eq!(resolver.calls(), 1);
+        let records = client.records();
+        assert_eq!(records.len(), 2);
+        assert!(records[0].allowed);
+        assert!(!records[1].allowed);
+        assert_eq!(records[1].address, records[0].address);
     }
 
     #[test]
@@ -3041,6 +3456,94 @@ mod tests {
         assert!(record.allowed);
         assert_eq!(record.address, Some("127.0.0.1".parse().unwrap()));
         assert!(record.reason.contains("pinned"), "{record:?}");
+    }
+
+    #[tokio::test]
+    async fn an_approved_upstream_can_recover_on_an_explicit_later_request() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = "upstream.example.test";
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let resolver = Arc::new(SequenceResolver::new(vec![
+            vec![],
+            vec![localhost],
+            vec![localhost],
+        ]));
+        let client = OutboundClient::new(
+            EgressPolicy::new(&[format!("{host}:{port}")], true, false).unwrap(),
+            Limits {
+                timeout: Duration::from_secs(5),
+                ..Limits::default()
+            },
+            Arc::new(TcpTransport),
+            resolver.clone(),
+        );
+        let request = || OutboundRequest::get(format!("http://{host}:{port}/status"));
+        assert_eq!(
+            client.send(request()).await.unwrap_err(),
+            OutboundError::ResolutionFailed { host: host.into() },
+        );
+        assert_eq!(resolver.calls(), 1);
+        let records = client.records();
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].allowed);
+        assert_eq!(records[0].address, None);
+        assert_eq!(
+            records[0].reason,
+            "DNS resolution returned no usable address"
+        );
+
+        for (reply, status, body) in [
+            (
+                "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 15\r\nContent-Length: 0\r\n\r\n",
+                503,
+                &b""[..],
+            ),
+            ("HTTP/1.0 200 OK\r\n\r\nready", 200, &b"ready"[..]),
+        ] {
+            let serve = async {
+                let (socket, peer) = listener.accept().await.unwrap();
+                assert_eq!(peer.ip(), localhost);
+                let mut socket = tokio::io::BufReader::new(socket);
+                let mut head = String::new();
+                loop {
+                    let offset = head.len();
+                    assert_ne!(socket.read_line(&mut head).await.unwrap(), 0);
+                    if &head[offset..] == "\r\n" {
+                        break;
+                    }
+                }
+                assert!(head.starts_with("GET /status HTTP/1.1\r\n"));
+                assert!(head.contains(&format!("Host: {host}:{port}\r\n")));
+                socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                socket.get_mut().shutdown().await.unwrap();
+            };
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(client.send(request()), serve)
+            })
+            .await
+            .unwrap();
+            let response = response.unwrap();
+            assert_eq!(response.status, status);
+            assert_eq!(response.body, body);
+            if status == 503 {
+                assert_eq!(resolver.calls(), 2, "the transport does not retry a 503");
+                assert_eq!(response.header("Retry-After"), Some("15"));
+            }
+        }
+        assert_eq!(resolver.calls(), 3);
+        assert_eq!(
+            client
+                .records()
+                .iter()
+                .filter(|record| record.allowed)
+                .count(),
+            2
+        );
     }
 
     /// A redirect is a new request and a new connection; the client never

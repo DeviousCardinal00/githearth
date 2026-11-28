@@ -2288,24 +2288,97 @@ async fn the_page_transfers_with_csrf_and_an_idempotency_key_and_masks_what_it_m
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(repo_row(&f.pool, f.repo_id).await.0, f.org_id);
 
-    // The real form moves it and lands on the repository page at the target.
+    // An incomplete form must tell the owner how to recover without moving the repository.
+    let submit = |key: &str, target: &str, policy: &str| {
+        [
+            ("csrf_token", csrf.clone()),
+            ("idempotency_key", key.to_owned()),
+            ("organization", target.to_owned()),
+            ("fork_pull_requests", policy.to_owned()),
+        ]
+    };
+    let cookie = f.owner.cookie();
+    let key = hidden(&html, "idempotency_key");
+    for fields in [
+        submit(&key, &f.other_slug, ""),
+        submit("", &f.other_slug, "close"),
+    ] {
+        let (status, body) = post_form(&f.app, &page_path, &cookie, &fields).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("Reload the page and submit the form again."));
+    }
     let (status, _) = post_form(
         &f.app,
         &page_path,
-        &f.owner.cookie(),
-        &[
-            ("csrf_token", csrf),
-            ("idempotency_key", Uuid::new_v4().simple().to_string()),
-            ("organization", f.other_slug.clone()),
-            ("fork_pull_requests", "close".to_owned()),
-        ],
+        &cookie,
+        &submit(&key, &f.foreign_slug, "close"),
     )
     .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(repo_row(&f.pool, f.repo_id).await.0, f.org_id);
+    assert!(
+        audit(&f.pool, f.org_id, "repository.transferred")
+            .await
+            .is_empty()
+    );
+
+    let (status, form) = get_page(&f.app, &page_path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let refreshed = submit(&hidden(&form, "idempotency_key"), &f.other_slug, "close");
+    let (status, _) = post_form(&f.app, &page_path, &cookie, &refreshed).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(repo_row(&f.pool, f.repo_id).await.0, f.other_id);
     let records = audit(&f.pool, f.org_id, "repository.transferred").await;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["fork_pull_requests"], json!("close"));
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browser_owner_can_retry_a_transfer_after_reviewing_open_fork_pulls() {
+    let f = fixture("retry").await;
+    let fork = add_repo(&f.pool, f.org_id, &tag("fork"), f.owner.id, Some(f.repo_id)).await;
+    let pull = add_pull(&f.pool, f.repo_id, fork, 1, f.member.id).await;
+    let path = format!(
+        "/organizations/{}/repositories/{}/transfer",
+        f.org_slug, f.repo_name
+    );
+    let cookie = f.owner.cookie();
+    let (status, page) = get_page(&f.app, &path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Open fork pull requests (1)"));
+    let submit = |page: &str, policy: &str| {
+        [
+            ("csrf_token", hidden(page, "csrf_token")),
+            ("idempotency_key", hidden(page, "idempotency_key")),
+            ("organization", f.other_slug.clone()),
+            ("fork_pull_requests", policy.to_owned()),
+        ]
+    };
+
+    let (status, refused) = post_form(&f.app, &path, &cookie, &submit(&page, "refuse")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(refused.contains("open fork pull requests; retry"));
+    assert!(refused.contains(&format!("value=\"{}\" selected", f.other_slug)));
+    assert!(refused.contains("value=\"refuse\" checked"));
+    assert_eq!(
+        hidden(&refused, "idempotency_key"),
+        hidden(&page, "idempotency_key")
+    );
+    assert_eq!(repo_row(&f.pool, f.repo_id).await.0, f.org_id);
+    assert_eq!(pull_state(&f.pool, pull).await.0, "open");
+
+    let (status, _) = post_form(&f.app, &path, &cookie, &submit(&refused, "close")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(repo_row(&f.pool, f.repo_id).await.0, f.other_id);
+    assert_eq!(pull_state(&f.pool, pull).await.0, "closed");
+    for visitor in [Some(cookie.as_str()), None] {
+        let (status, moved) = get_page(&f.app, &path, visitor).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert!(moved.contains("This repository has moved"));
+        assert!(!moved.contains(&f.other_slug));
+    }
     f.finish().await;
 }
 

@@ -1,6 +1,8 @@
 # Contributing
 
-Pull requests are reviewed by a maintainer other than their author. Run `./scripts/ci.sh` before asking for review; it must pass on the exact commit.
+Pull requests are reviewed by a maintainer other than their author. Run `./scripts/ci.sh` before asking for review; it must pass on the exact prospective merge commit. Before merging, record the candidate digest and staging results from the private application and PostgreSQL deployment. If the target changes the merge result, test the new candidate. [Live qualification before every merge](docs/plan/08-delivery-backlog.md#live-qualification-before-every-merge)
+
+For a two-parent merge candidate, follow the [private staging candidate verification runbook](docs/verification/staging-candidate.md) to record and recheck its commit, refs and artifact.
 
 ## License of contributions
 

@@ -19,7 +19,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # openssh-client provides ssh-keygen, which `git verify-commit` needs for the
 # signed-commit policy (gpg.format=ssh).
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home githearth && mkdir -p /var/lib/githearth && chown 10001:10001 /var/lib/githearth && chmod 0700 /var/lib/githearth
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client postgresql-client-17 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home githearth \
+    && install -d -m 0700 -o githearth -g githearth /var/lib/githearth /var/lib/githearth-keys
 COPY --from=build /usr/local/bin/githearth-server /usr/local/bin/githearth-server
 # The storage integrity checker used by the backup/restore and upgrade runbooks.
 COPY --from=build /usr/local/bin/githearth /usr/local/bin/githearth

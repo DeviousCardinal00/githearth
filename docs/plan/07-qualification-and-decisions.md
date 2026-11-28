@@ -1,6 +1,6 @@
 # Qualification, decisions and release gates
 
-Baseline: 2026-10-27; updated 2026-11-15. This document governs claims made by the [roadmap](04-forge-roadmap.md). Proposed targets become supported guarantees only after recorded tests pass on the named topology/version.
+The October 27 baseline and November 15 decisions define the workloads below. The November 27 release evidence records M4.2 results at the tested workload and topology. Larger deployment profiles still require their own tests. [Candidate evidence](../verification/m4-2-followup.md) · [Delivery gates](08-delivery-backlog.md#delivery-phases)
 
 ## Workload dimensions
 
@@ -45,27 +45,36 @@ At each profile measure idle/peak CPU, resident/cache memory, disk bytes and IOP
 | Tokens | Expiry, revocation, resource-set escape, legacy token, run end | Denied at the next admission on every transport |
 | Jobs/CI | Lease expiry, runner loss, duplicate events, stale completion | Fencing; no stale winning result; secrets/cleanup/quotas preserved |
 | Search | Index lag, rebuild, revoked permission, missing shard | No hidden snippets/counts; documented incomplete results |
-| Backup | Interrupted copy, missing key, wrong key, inconsistent watermark, write racing the backup, metadata newer than Git and Git newer than metadata, repository mid-move | Detected unusable backup; fresh restore verifies cross-store relationships; an acknowledged write is in the restore or was refused |
+| Backup | Interrupted copy, missing key, wrong key, inconsistent watermark, write racing the backup, metadata newer than Git and Git newer than metadata, repository mid-move | Unusable backups are detected. A fresh restore verifies cross-store relationships. For a single node, acknowledged writes through the recorded snapshot survive restore. The distributed case follows [U48](08-delivery-backlog.md#m5-acceptance-cases). |
 | Upgrade | Old/new binary overlap, failed migration, format mismatch, mixed-version voter | Declared skew only; no unsafe downgrade assumption; old voter applies and does not stall quorum; tested recovery |
 
 Local process kill tests establish only local process recovery. HA tests require independent failure domains and controlled network faults. Disk/power/region-loss tests have separate claims; three containers on one laptop are not three independent nodes.
 
-## Supported deployment profiles
+## Deployment profiles and qualification targets
 
-Single-node: one host is one failure domain, PostgreSQL is separate, objects local, CI isolated or remote. Durable local commit does not tolerate host/disk loss. Recovery uses external backup. Backup is a maintenance window until M4.2's snapshot path, and online after it.
+Single-node: one host is one failure domain, PostgreSQL is separate, objects local, CI isolated or remote. Durable local commit does not tolerate host/disk loss. Recovery uses external backup. The M4.2 online backup restores to its recorded snapshot. It drains admitted writers, captures the snapshot under a brief write gate and reopens the gate before encrypting the archive. A later backup covers writes admitted after the gate reopens. A filesystem without copy-on-write support requires a maintenance window. [Backup and restore](../operations/backup-restore.md)
 
-Single-region distributed: redundant gateways/workers; the Patroni topology and exact settings of [ADR 0011](../decisions/0011-postgresql-ha.md); replicated Git journal and durable objects per [ADR 0010](../decisions/0010-git-replication.md); the shared S3-compatible object store chosen in M5; independent failure domains; managed credentials/certificates and external backup.
+The planned distributed Hybrid profile requires redundant gateways and workers; the Patroni topology and exact settings of [ADR 0011](../decisions/0011-postgresql-ha.md); replicated Git journal and durable objects per [ADR 0010](../decisions/0010-git-replication.md); the shared S3-compatible object store chosen in M5; independent failure domains; managed credentials/certificates and external backup.
 
-The qualified failure model is stated, not implied: one machine loss, not simultaneous with another fault, with no operator action in the first 60 seconds; minimum six machines (three metadata with etcd, three storage); co-locating a metadata node and a storage member is unsupported. Gateways run on the storage machines or separately, at least two reachable, each with its own primary-discovery proxy; the object store is operator-provided and not one of the six. The target is no acknowledged-write loss for that model: metadata writes pause for the measured failover or synchronous-standby replacement and then continue, and are unavailable rather than lossy with two metadata nodes down. Quorum failure may make writes unavailable. Region loss, correlated disks and operator error require separate recovery guarantees.
+M5 must qualify the following failure model: one machine loss, not simultaneous with another fault, with no operator action in the first 60 seconds; minimum six machines (three metadata with etcd, three storage); co-locating a metadata node and a storage member is unsupported. Gateways run on the storage machines or separately, at least two reachable, each with its own primary-discovery proxy; the object store is operator-provided and not one of the six. The target is no acknowledged-write loss for that model: metadata writes pause for the measured failover or synchronous-standby replacement and then continue, and are unavailable rather than lossy with two metadata nodes down. Quorum failure may make writes unavailable. Region loss, correlated disks and operator error require separate recovery guarantees.
 
 Expansion gate: version/storage preflight, current backup, establish replicas, verify catch-up and object completeness, add limited traffic, migrate objects and repository placement through fenced resumable records, exercise failure, then publish profile status. Both new Git members are added as learners and promoted only after both catch up. Never copy a live data directory and call it supported migration.
 
+## Verification by installation mode
+
+For every merge, record the tested prospective commit, artifact digest and smoke-test result on the private ARM application VM and separate PostgreSQL VM using an isolated staging instance. Use separate credentials, data roots and resource budgets. Retest if the merge candidate changes. Faults that could exhaust the live hosts use bounded scratch filesystems or independent test machines. [Pre-merge procedure](08-delivery-backlog.md#live-qualification-before-every-merge)
+
+For Hybrid and Scion only, compare equivalent datasets and revision-pinned reads, concurrent edits and fresh restores. Record idle resources, bytes, p95 and backup/restore time with cold and warm caches. Cross-tenant admission, interrupted writes, recovery from the recorded snapshot and conversion fidelity must pass before advertising a mode. The two private VMs qualify this single-node application topology. M5 requires independent storage and metadata failure domains.
+
 ## Decision register
+
+The right-hand column records the evidence required for each decision. The M4.1 and M4.2 reports identify which of those checks have run. The release candidate still requires the two published dependency replacements and a clean strict audit before merge. [M4.1 sign-off](../verification/m4-1-signoff.md) · [Current release evidence](../verification/m4-2-followup.md)
 
 | Decision | Current position | Required evidence / deadline |
 | --- | --- | --- |
-| Product name/visibility | GitHearth, private repo during development | Branding/domain checks before public launch |
+| Product name/visibility | GitHearth, source-available under the project license | Branding/domain checks before public launch |
 | License | Business Source License 1.1, no Additional Use Grant, changing to Apache-2.0 after four years (replaces the MIT OR Apache-2.0 proposal) | Dependency notices before distributing binaries or images |
+| Source installation mode | Whole-site Hybrid (default) or Scion only | M4.3 and M4.4 live acceptance, migration and resource comparison |
 | Metadata | PostgreSQL provisional | Rust workload, restore, HA and sustained load before production |
 | Application | Rust, axum/Tokio, SQLx for M1 | Pinned compatible versions and tests; alternatives need evidence |
 | Authorization | Cedar PBAC engine ([ADR 0002](../decisions/0002-authorization.md)) | Grant/team/protection tables, anonymous principal and list-filter tests before M2 public access; principal kinds for service accounts and run tokens in M4.2; revocation/cache contract before any decision cache or M5 local checks |
@@ -83,7 +92,7 @@ Expansion gate: version/storage preflight, current backup, establish replicas, v
 | Identity and sign-up | OIDC configured per installation with per-organization policy; TOTP and passkeys; sign-up off by default; deletion by tombstone that keeps the UUID, with crypto-shredding limited to secrets and encrypted columns and retention the control for profile rows (identity slice) | M11a cases; IdP outage and deletion-in-backup evidence |
 | Login throttling | 5 failures per account per 15 minutes, 20 per address per 15 minutes, an exponential delay after the fifth, and token/SSH-key authentication exempt from the per-account ceiling (M4.1) | M4.1 case U18 asserts the configured values on the browser, the API and Git HTTP |
 | Namespaces | Organizations are the only namespace; no personal namespaces in the baseline | Reopen only with a separate decision |
-| Repository names | Reuse never redirects an old path to a new owner; the old path returns 410 | Case in the repository management rows |
+| Repository names | A same-organization rename redirects reads. A transfer or deletion never redirects to a different owner. Private repository responses preserve the visibility boundary | Case in the repository management rows |
 | Server-initiated requests | One outbound client with an egress allowlist, no cross-host redirects, no link-local or metadata addresses, built in M4.2 | M4.2 case U30c; each feature names its egress policy |
 | Sharding | Tenant ownership now; defer physical shards until measured | Global catalog/oversized tenant/migration design before claiming write scale |
 | Object store | One S3-shaped interface; M4.2 builds the filesystem backend, M5 the shared S3-compatible store, M7 consumes it for LFS and packages ([ADR 0014](../decisions/0014-platform-slice.md)) | M4.2 integrity and restore; M5 reference backend chosen by failure tests |
@@ -99,7 +108,7 @@ Expansion gate: version/storage preflight, current backup, establish replicas, v
 
 Directions chosen on 2026-11-15 for the remaining rows are listed in [milestone direction decisions](09-milestone-decisions.md); the evidence in the right-hand column is still required before each becomes a supported claim.
 
-No need to resolve every future dependency before M1. Resolve each before its irreversible data/protocol boundary. Record alternatives, measured reason, known costs, migration path and conditions for reopening in an ADR.
+Resolve each outstanding decision before committing to its durable format or protocol. Record the alternatives, measured reason, known costs, migration path and conditions for reopening in an ADR.
 
 ## Release evidence bundle
 

@@ -1078,6 +1078,12 @@ mod tests {
             ("[ab]c.txt", "ac.txt", true),
             ("[ab]c.txt", "bc.txt", true),
             ("[ab]c.txt", "cc.txt", false),
+            ("migrations/v[1-3]/*.sql", "migrations/v2/init.sql", true),
+            ("migrations/v[1-3]/*.sql", "migrations/v4/init.sql", false),
+            ("build-[!0-9].toml", "build-a.toml", true),
+            ("build-[!0-9].toml", "build-1.toml", false),
+            ("notes[old.md", "notes[old.md", true),
+            ("notes[old.md", "notes-old.md", false),
             ("?.rs", "a.rs", true),
             ("?.rs", "ab.rs", false),
         ];

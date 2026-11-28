@@ -147,6 +147,8 @@ fn git_in(repo: &Path, args: &[&str], input: Option<&str>) -> std::process::Outp
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
+        .args(["-c", "user.name=Maintenance Test"])
+        .args(["-c", "user.email=test@example.test"])
         .arg("--git-dir")
         .arg(repo)
         .args(args);
@@ -264,6 +266,28 @@ fn a_deleted_branch_frees_space_only_after_the_grace_period() {
         "clone after maintenance: {}",
         String::from_utf8_lossy(&clone.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pack_that_cannot_be_freshened_stops_pruning() {
+    let fx = Fixture::new();
+    fx.commit("refs/heads/main", None, "main");
+    let doomed = fx.dangling_commit("expired");
+    fx.age_objects(HOUR * 2);
+
+    let pack = fx.repo.join("objects/pack/missing.pack");
+    std::os::unix::fs::symlink("absent", &pack).unwrap();
+    assert!(matches!(
+        run(&fx.repo, &plan(HOUR)),
+        Err(StorageError::Io(_))
+    ));
+    assert!(fx.has_object(&doomed));
+
+    fs::remove_file(pack).unwrap();
+    let report = expect_ok(&fx.repo, &plan(HOUR));
+    assert!(report.pruned);
+    assert!(!fx.has_object(&doomed));
 }
 
 #[test]
@@ -517,6 +541,55 @@ fn a_real_quarantine_is_refused_and_a_stale_one_is_removed() {
     assert!(!quarantine.exists(), "the stale quarantine is removed");
     assert!(fx.has_object(&main));
     fx.fsck();
+}
+
+#[test]
+fn unreadable_alternates_stop_maintenance_without_discarding_objects() {
+    let fx = Fixture::new();
+    let main = fx.commit("refs/heads/main", None, "baseline");
+    let dangling = fx.dangling_commit("recoverable");
+    let alternates = fx.repo.join("objects/info/alternates");
+    fs::create_dir(&alternates).unwrap();
+
+    let error = run(&fx.repo, &plan(immediate())).unwrap_err();
+    assert!(matches!(error, StorageError::Io(_)), "{error}");
+    assert!(fx.has_object(&main));
+    assert!(fx.has_object(&dangling));
+
+    fs::remove_dir(alternates).unwrap();
+    let completed = expect_ok(&fx.repo, &plan(immediate()));
+    assert!(completed.repacked && completed.pruned);
+    assert!(fx.has_object(&main));
+    assert!(!fx.has_object(&dangling));
+    fx.fsck();
+}
+
+#[test]
+fn object_measurement_distinguishes_missing_storage_from_unreadable_storage() {
+    use githearth_git::maintenance::{objects_size, push_quarantines};
+
+    let fx = Fixture::new();
+    let missing = fx.dir.join("removed-repository");
+    assert_eq!(objects_size(&missing, HOUR).unwrap(), 0);
+    assert!(push_quarantines(&missing).unwrap().is_empty());
+    fs::create_dir(&missing).unwrap();
+    fs::write(missing.join("objects"), b"unreadable as a directory").unwrap();
+    assert!(matches!(
+        objects_size(&missing, HOUR),
+        Err(StorageError::Io(_))
+    ));
+    assert!(matches!(
+        push_quarantines(&missing),
+        Err(StorageError::Io(_))
+    ));
+
+    let main = fx.commit("refs/heads/main", None, "baseline");
+    assert!(matches!(
+        objects_size(&fx.repo, Duration::ZERO),
+        Err(StorageError::Timeout)
+    ));
+    assert!(objects_size(&fx.repo, HOUR).unwrap() > 0);
+    assert!(fx.has_object(&main));
 }
 
 #[test]

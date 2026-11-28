@@ -1314,6 +1314,272 @@ async fn the_accept_page_refuses_a_wrong_account_with_the_same_words() {
     finish(f).await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browser_invitee_can_accept_once_after_reviewing_the_offer() {
+    let f = fixture().await;
+    let invitee = user(&f.pool, "invitee").await;
+    let (_, token) = invite(&f, &invitee.email, true).await;
+    let path = format!("/invitations/{token}");
+    let cookie = invitee.cookie();
+    let (status, page) = get_page(&f.app, &path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Accept an invitation"));
+    assert!(page.contains(&f.org_slug));
+    let form = [
+        ("csrf_token", hidden(&page, "csrf_token")),
+        ("idempotency_key", hidden(&page, "idempotency_key")),
+    ];
+    assert_eq!(
+        post_form(&f.app, &path, &cookie, &[]).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_form(&f.app, &path, &cookie, &form).await.0,
+        StatusCode::SEE_OTHER
+    );
+    let (status, refused) = post_form(&f.app, &path, &cookie, &form).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(refused.contains("Invitation not available"));
+    assert!(!refused.contains(&f.org_slug));
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.invitation_accepted").await,
+        1
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn owner_invitation_promotes_an_existing_member_only_after_the_organization_resumes() {
+    let f = fixture().await;
+    let invitee = user(&f.pool, "member-promotion").await;
+    let member_path = format!("/api/v1/organizations/{}/members", f.org_slug);
+    let (status, _) = api(
+        &f.app,
+        "POST",
+        &member_path,
+        Some(&f.owner.token),
+        None,
+        Some(&json!({"username": invitee.username, "role": "member"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, offer) = api(
+        &f.app,
+        "POST",
+        &invitations_path(&f),
+        Some(&f.owner.token),
+        None,
+        Some(&json!({"email": invitee.email, "role": "owner"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let invite_id: Uuid = offer["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("/invitations/{}", offer["token"].as_str().unwrap());
+    let invitee_cookie = invitee.cookie();
+    let (status, page) = get_page(&f.app, &path, Some(&invitee_cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let accept = [
+        ("csrf_token", hidden(&page, "csrf_token")),
+        ("idempotency_key", hidden(&page, "idempotency_key")),
+    ];
+    let list = format!("/organizations/{}/invitations", f.org_slug);
+    let owner_cookie = f.owner.cookie();
+    let (status, list_page) = get_page(&f.app, &list, Some(&owner_cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let revoke = format!("{list}/{invite_id}/revoke");
+    assert!(list_page.contains(&revoke));
+    let revoke_fields = [
+        ("csrf_token", hidden(&list_page, "csrf_token")),
+        ("idempotency_key", uuid_hex()),
+    ];
+
+    let set_suspended = async |suspended| {
+        sqlx::query("UPDATE organizations SET suspended = $1 WHERE id = $2")
+            .bind(suspended)
+            .bind(f.org_id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    };
+    let membership_and_use = async || {
+        sqlx::query_as::<_, (String, Option<Uuid>)>("SELECT m.role, i.used_by FROM memberships m JOIN invitations i USING (organization_id) WHERE m.account_id = $1 AND i.id = $2")
+            .bind(invitee.id).bind(invite_id).fetch_one(&f.pool).await.unwrap()
+    };
+    set_suspended(true).await;
+    let (status, refusal) = post_form(&f.app, &path, &invitee_cookie, &accept).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(refusal.contains("Invitation not available"));
+    assert!(!refusal.contains(&f.org_slug));
+    assert_eq!(membership_and_use().await, ("member".into(), None));
+
+    set_suspended(false).await;
+    assert_eq!(
+        post_form(&f.app, &path, &invitee_cookie, &accept).await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        membership_and_use().await,
+        ("owner".into(), Some(invitee.id))
+    );
+    assert_eq!(
+        get_page(&f.app, &list, Some(&invitee_cookie)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_form(&f.app, &revoke, &owner_cookie, &revoke_fields)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.invitation_accepted").await,
+        1
+    );
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.invitation_revoked").await,
+        0
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn accepting_an_older_member_offer_cannot_demote_a_new_owner() {
+    let f = fixture().await;
+    let owner = user(&f.pool, "promoted-after-offer").await;
+    let (invitation_id, token) = invite(&f, &owner.email, false).await;
+    let members = format!("/api/v1/organizations/{}/members", f.org_slug);
+    let (status, _) = api(
+        &f.app,
+        "POST",
+        &members,
+        Some(&f.owner.token),
+        None,
+        Some(&json!({"username": owner.username, "role": "owner"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let path = format!("/invitations/{token}");
+    let cookie = owner.cookie();
+    let (status, page) = get_page(&f.app, &path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let form = [
+        ("csrf_token", hidden(&page, "csrf_token")),
+        ("idempotency_key", hidden(&page, "idempotency_key")),
+    ];
+    let (status, masked) = post_form(&f.app, &path, &cookie, &form).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(masked.contains("Invitation not available"));
+    assert!(!masked.contains(&f.org_slug));
+    let (role, unused): (String, bool) = sqlx::query_as(
+        "SELECT m.role, i.used_at IS NULL FROM invitations i JOIN memberships m USING (organization_id) \
+         WHERE i.id = $1 AND m.account_id = $2",
+    )
+    .bind(invitation_id)
+    .bind(owner.id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(role, "owner");
+    assert!(unused);
+    let list = format!("/organizations/{}/invitations", f.org_slug);
+    assert_eq!(
+        get_page(&f.app, &list, Some(&cookie)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.invitation_accepted").await,
+        0
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browser_owner_can_correct_an_invalid_invitation_and_revoke_the_right_offer() {
+    let f = fixture().await;
+    let cookie = f.owner.cookie();
+    let list = format!("/organizations/{}/invitations", f.org_slug);
+    let (_, page) = get_page(&f.app, &list, Some(&cookie)).await;
+    let csrf = hidden(&page, "csrf_token");
+    let invitee = user(&f.pool, "invitee").await;
+    let create = |days: &str| {
+        [
+            ("csrf_token", csrf.clone()),
+            ("idempotency_key", uuid_hex()),
+            ("email", invitee.email.clone()),
+            ("role", "member".to_owned()),
+            ("days", days.to_owned()),
+        ]
+    };
+    let (status, page) = post_form(&f.app, &list, &cookie, &create("31")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("role=\"alert\""));
+    assert!(!page.contains("Invitation created"));
+    sqlx::query("UPDATE sessions SET authenticated_at = clock_timestamp() - interval '1 day' WHERE account_id = $1")
+        .bind(f.owner.id).execute(&f.pool).await.unwrap();
+    let pending_create = create("3");
+    let (status, prompt) = post_form(&f.app, &list, &cookie, &pending_create).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(prompt.contains("Confirm your password"));
+    assert_eq!(hidden(&prompt, "return_to"), list);
+    assert_eq!(
+        audit_kinds(&f.pool, f.org_id, "organization.invitation_created").await,
+        0
+    );
+    let (status, _) = post_form(
+        &f.app,
+        "/settings/reauthenticate",
+        &cookie,
+        &[
+            ("csrf_token", hidden(&prompt, "csrf_token")),
+            ("return_to", hidden(&prompt, "return_to")),
+            ("password", "correct-horse-battery".into()),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (status, page) = post_form(&f.app, &list, &cookie, &pending_create).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Invitation created"));
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM invitations WHERE organization_id=$1")
+        .bind(f.org_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let revoke = format!("{list}/{id}/revoke");
+    let form = [
+        ("csrf_token", csrf.clone()),
+        ("idempotency_key", uuid_hex()),
+    ];
+    assert_eq!(
+        post_form(&f.app, &revoke, &cookie, &[("csrf_token", csrf)])
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    for (id, expected) in [
+        ("invalid".to_owned(), StatusCode::BAD_REQUEST),
+        (Uuid::new_v4().to_string(), StatusCode::NOT_FOUND),
+    ] {
+        let path = format!("{list}/{id}/revoke");
+        assert_eq!(post_form(&f.app, &path, &cookie, &form).await.0, expected);
+    }
+    let (_, pending) = get_page(&f.app, &list, Some(&cookie)).await;
+    assert!(pending.contains(&revoke));
+    assert_eq!(
+        post_form(&f.app, &revoke, &cookie, &form).await.0,
+        StatusCode::SEE_OTHER
+    );
+    let (_, revoked) = get_page(&f.app, &list, Some(&cookie)).await;
+    assert!(revoked.contains("revoked"));
+    assert!(!revoked.contains(&revoke));
+    finish(f).await;
+}
+
 /// Every public-schema text or JSON column that contains `needle`, as
 /// `table.column`. Used to prove the token is not persisted anywhere, including
 /// the idempotency store's `operations.response_body`.

@@ -1,5 +1,4 @@
-//! SSH keys: API lifecycle, parsing rules, and authentication (ADR 0005,
-//! Person A).
+//! SSH keys: API lifecycle, parsing rules, and authentication (ADR 0005).
 use axum::{
     Router,
     body::Body,

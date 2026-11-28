@@ -370,6 +370,338 @@ async fn json_call(
     (response.status, value, text)
 }
 
+async fn browser_request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    user: Option<&User>,
+    form: &str,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(user) = user {
+        request = request.header(
+            header::COOKIE,
+            format!("githearth_session={}", user.session),
+        );
+    }
+    app.clone()
+        .oneshot(request.body(Body::from(form.to_owned())).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browser_email_change_requires_the_same_account_and_single_use_confirmation() {
+    let db = Db::new().await;
+    let f = fixture(&db.url).await;
+    let owner = user(&f.pool, "change-owner").await;
+    let other = user(&f.pool, "change-other").await;
+    let destination = format!("{}@example.com", tag("browser-change"));
+    let token = request_change_token(&f, &owner, &destination).await;
+    let path = format!("/change-email/{token}");
+
+    let response = browser_request(&f.app, "GET", "/change-email/invalid", None, "").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = browser_request(&f.app, "GET", &path, None, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let page = std::str::from_utf8(&body).unwrap();
+    assert!(page.contains("Sign in, then open this link again"));
+    assert!(!page.contains(&owner.username));
+    for browser_user in [None, Some(&other)] {
+        let response = browser_request(&f.app, "POST", &path, browser_user, "").await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let response = browser_request(&f.app, "GET", &path, Some(&owner), "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let page = std::str::from_utf8(&body).unwrap();
+    assert!(page.contains(&format!("Signed in as {}.", owner.username)));
+    assert!(page.contains("Confirm this address"));
+    let response = browser_request(&f.app, "POST", &path, Some(&owner), "").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/settings");
+    let response = browser_request(&f.app, "POST", &path, Some(&owner), "").await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let (email, verified): (String, bool) =
+        sqlx::query_as("SELECT email, email_verified_at IS NOT NULL FROM accounts WHERE id = $1")
+            .bind(owner.id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!((email, verified), (destination, true));
+
+    finish(f).await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browser_recovery_revokes_the_previous_session_and_consumes_the_link() {
+    let db = Db::new().await;
+    let f = fixture(&db.url).await;
+    let owner = user(&f.pool, "browser-recovery").await;
+    f.mail.fail_next(1);
+    let token = request_recovery_token(&f, &owner.email).await;
+    assert_eq!(f.mail.attempts(), 2);
+    let path = format!("/reset-password/{token}");
+    let valid_form = format!(
+        "email={}&new_password=fixture-password-for-browser-reset",
+        owner.email
+    );
+
+    let response = browser_request(&f.app, "GET", "/reset-password/invalid", None, "").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = browser_request(&f.app, "GET", &path, None, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let page = std::str::from_utf8(&body).unwrap();
+    assert!(page.contains("autocomplete=\"new-password\""));
+    assert!(!page.contains(&owner.email));
+
+    let wrong_form = "email=other%40example.test&new_password=fixture-password-for-browser-reset";
+    let response = browser_request(&f.app, "POST", &path, None, wrong_form).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = browser_request(&f.app, "POST", &path, None, &valid_form).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/login?reset=1");
+    let response = browser_request(&f.app, "POST", &path, None, &valid_form).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE account_id = $1")
+        .bind(owner.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+
+    finish(f).await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn competing_email_changes_keep_the_losers_address_and_retry_only_the_notice() {
+    let db = Db::new().await;
+    let f = fixture(&db.url).await;
+    let first = user(&f.pool, "claim-first").await;
+    let second = user(&f.pool, "claim-second").await;
+    let destination = format!("{}@example.com", tag("racing-address"));
+    let mut pending = Vec::new();
+    for account in [&first, &second] {
+        let (status, _, _) = request_change(&f, &account.session, &destination).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM email_changes WHERE account_id = $1")
+            .bind(account.id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        pending.push(id);
+    }
+
+    f.mail.fail_next(1);
+    drain(&f.state).await;
+    let delivered = mails_to(&f.mail, &destination);
+    assert_eq!(delivered.len(), 2);
+    assert_eq!(f.mail.attempts(), 3);
+    let tokens = pending
+        .iter()
+        .map(|id| {
+            let message = delivered.iter().find(|message| message.id == *id).unwrap();
+            token_from(message, "/change-email/")
+        })
+        .collect::<Vec<_>>();
+    let (a, b) = tokio::join!(
+        confirm_change(&f, &first.session, &tokens[0]),
+        confirm_change(&f, &second.session, &tokens[1]),
+    );
+    let (winner, loser, refusal) = if a.status == StatusCode::NO_CONTENT {
+        (&first, &second, b)
+    } else {
+        assert_eq!(b.status, StatusCode::NO_CONTENT);
+        (&second, &first, a)
+    };
+    assert_eq!(refusal.status, StatusCode::CONFLICT);
+    let body: Value = serde_json::from_slice(&refusal.body).unwrap();
+    assert_eq!(body["error"], "email address is already in use");
+
+    let state = async |id| {
+        sqlx::query_as::<_, (String, bool, bool)>(
+            "SELECT a.email, a.email_verified_at IS NOT NULL, ec.used_at IS NOT NULL \
+             FROM accounts a JOIN email_changes ec ON a.id = ec.account_id WHERE a.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(state(winner.id).await, (destination.clone(), true, true));
+    assert_eq!(state(loser.id).await, (loser.email.clone(), true, false));
+
+    f.mail.fail_next(1);
+    drain(&f.state).await;
+    assert_eq!(f.mail.attempts(), 5);
+    assert_eq!(mails_to(&f.mail, &winner.email).len(), 1);
+    assert!(mails_to(&f.mail, &loser.email).is_empty());
+    assert_eq!(mails_to(&f.mail, &destination).len(), 2);
+    finish(f).await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn queued_security_mail_is_discarded_when_the_account_is_suspended_before_delivery() {
+    let db = Db::new().await;
+    let f = fixture(&db.url).await;
+    let owner = user(&f.pool, "suspended-mail").await;
+    let next = format!("{}@example.com", tag("new-address"));
+    assert_eq!(
+        request_change(&f, &owner.session, &next).await.0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        request_recovery(&f, &owner.email).await.0,
+        StatusCode::ACCEPTED
+    );
+    let suspend = async |suspended: bool| {
+        sqlx::query("UPDATE accounts SET suspended = $2 WHERE id = $1")
+            .bind(owner.id)
+            .bind(suspended)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    };
+    suspend(true).await;
+    drain(&f.state).await;
+    let jobs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'notification.outbox' AND state = 'done'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(jobs, 2);
+    assert_eq!(f.mail.attempts(), 0);
+    for statement in [
+        "SELECT token_hash IS NULL AND sent_at IS NULL FROM email_changes WHERE account_id = $1",
+        "SELECT token_hash IS NULL AND sent_at IS NULL FROM password_reset_tokens WHERE account_id = $1",
+    ] {
+        let untouched: bool = sqlx::query_scalar(statement)
+            .bind(owner.id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert!(untouched);
+    }
+
+    suspend(false).await;
+    request_recovery_token(&f, &owner.email).await;
+    assert_eq!(f.mail.attempts(), 1, "only the fresh request sends mail");
+    assert!(mails_to(&f.mail, &next).is_empty());
+    assert_eq!(mails_to(&f.mail, &owner.email).len(), 1);
+    finish(f).await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn email_change_keeps_confirmation_and_old_address_notice_retriable_across_rate_limits() {
+    let db = Db::new().await;
+    let budget = |config: &mut Config| config.email_security_per_address = 1;
+    let mut f = fixture_with(&db.url, budget).await;
+    let owner = user(&f.pool, "address-budget").await;
+    let next = format!("{}@example.com", tag("new-address"));
+
+    // Anonymous recovery charges the address budget even before the
+    // destination address belongs to an account.
+    assert_eq!(request_recovery(&f, &next).await.0, StatusCode::ACCEPTED);
+    assert_eq!(
+        request_change(&f, &owner.session, &next).await.0,
+        StatusCode::ACCEPTED
+    );
+    wait_for_security_mail_deferral(&f.state, "account.email_change_requested").await;
+    assert_eq!(f.mail.attempts(), 0);
+
+    let mut config = Config::default();
+    budget(&mut config);
+    f.state.limits = Arc::new(githearth_server::limits::Limits::from_config(&config));
+    f.app = router(f.state.clone());
+    githearth_server::jobs::mark_due_outbox_jobs(&f.pool, &["notification.outbox".into()]).await;
+    drain(&f.state).await;
+    let sent = mails_to(&f.mail, &next);
+    assert_eq!(sent.len(), 1);
+    let token = token_from(&sent[0], "/change-email/");
+
+    // Recovery now fills the old address's budget while the address remains
+    // verified. Completing the change is independent of sending its notice.
+    request_recovery_token(&f, &owner.email).await;
+    assert_eq!(
+        confirm_change(&f, &owner.session, &token).await.status,
+        StatusCode::NO_CONTENT
+    );
+    wait_for_security_mail_deferral(&f.state, "account.email_changed").await;
+    assert_eq!(f.mail.attempts(), 2);
+    let (notice_id, verified_address): (Uuid, String) = sqlx::query_as(
+        "SELECT c.notice_id, a.email FROM email_changes c JOIN accounts a ON a.id = c.account_id \
+         WHERE c.account_id = $1 AND c.used_at IS NOT NULL AND a.email_verified_at IS NOT NULL",
+    )
+    .bind(owner.id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(verified_address, next);
+
+    f.state.limits = Arc::new(githearth_server::limits::Limits::from_config(&config));
+    githearth_server::jobs::mark_due_outbox_jobs(&f.pool, &["notification.outbox".into()]).await;
+    drain(&f.state).await;
+    assert_eq!(f.mail.attempts(), 3);
+    let old_mail = mails_to(&f.mail, &owner.email);
+    assert_eq!(old_mail.len(), 2);
+    assert_eq!(old_mail[1].id, notice_id);
+    assert!(old_mail[1].body.contains(&next));
+    assert!(!old_mail[1].body.contains(&token));
+    finish(f).await;
+    db.drop_db().await;
+}
+
+async fn wait_for_security_mail_deferral(state: &AppState, event_kind: &str) {
+    githearth_server::outbox::register_builtin(state)
+        .await
+        .unwrap();
+    githearth_server::outbox::fan_out_batch(state, 10_000)
+        .await
+        .unwrap();
+    let mut registry = githearth_server::jobs::Registry::new();
+    githearth_server::notifications::register(&mut registry);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let runner = githearth_server::jobs::spawn(state.clone(), registry, shutdown.clone());
+    let deferred = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM jobs j JOIN outbox_deliveries d ON d.job_id = j.id \
+                 JOIN outbox_events e ON e.id = d.event_id WHERE e.kind = $1 \
+                 AND j.state = 'pending' AND j.last_error = 'security email rate limit' \
+                 AND j.not_before > clock_timestamp())",
+            )
+            .bind(event_kind)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+            if pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    runner.await.unwrap();
+    deferred.expect("the security mail did not record a pending rate-limit retry");
+}
+
 /// Runs the outbox fan-out and the job runner until no notification job is
 /// pending. Mail goes to the in-memory transport, never a socket.
 async fn drain(state: &AppState) {

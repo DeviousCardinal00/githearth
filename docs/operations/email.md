@@ -155,13 +155,14 @@ before an address change cannot verify the new address.
 ## Preferences and deduplication
 
 `GET|PUT /api/v1/user/notification-preferences` controls which notification
-kinds are delivered by email. A missing row means enabled; a muted kind writes
-no email intent at all. Every change is audited. Preferences do not mute the
-verification message.
+kinds are delivered by email. A missing row means enabled. An already muted
+kind queues no email. Muting a kind while an email is queued closes the intent
+on its next delivery attempt. Every change is audited. Verification messages
+use their own transactional delivery rules.
 
 Each in-app notification gets at most one `email_intents` row, unique on the
 notification. The same event delivered twice, or two events naming the same
-source row, produce one email. A failed send retries the same durable
+source row, produce at most one email. A failed send retries the same durable
 `notification.outbox` delivery from that intent; once `sent_at` is set, a later
 duplicate sends nothing. A delivery that exhausts its budget is `dead` and
 `githearth-server jobs requeue` recovers it.
@@ -188,11 +189,11 @@ against the server, the certificate chain, SPF/DKIM/DMARC, or that the relay
 will accept a message; only a real send proves those. See the check list in
 [install.md](install.md).
 
-## Things this slice deliberately does not do
+## Relay responsibilities and future sign-up
 
-- **No SPF/DKIM/DMARC or bounce handling.** M4.2's abuse baseline owns those and
-  M11a requires them before sign-up. This slice sends through the operator's
-  relay with the configured envelope sender.
-- **No sign-up mail.** Public sign-up is M11a. An unverified address receives
-  no notification, no reset link (administrator resets return a one-time code
-  to the administrator) and no sign-up mail.
+- The operator publishes SPF, DKIM and DMARC records, configures the SMTP
+  relay to sign outgoing mail, and monitors the bounce mailbox. GitHearth
+  checks the DNS prerequisites and uses the configured envelope sender.
+- Public sign-up and sign-up mail remain planned for M11a. Verified addresses
+  can receive notifications and self-service recovery links. Administrator
+  resets return a one-time code to the administrator. [Account operations](accounts.md#password-change-and-reset)

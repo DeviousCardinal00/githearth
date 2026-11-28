@@ -46,11 +46,21 @@ def main():
             run(['cargo', 'test', '-p', 'githearth-server', '--test', 'postgres', '--', '--ignored', '--nocapture'], env=env)
             run(['docker', 'exec', name, 'createdb', '-U', 'githearth', 'smoke'])
             run(['cargo', 'build', '-p', 'githearth-server'])
-            binary = str(ROOT / 'target/debug/githearth-server')
+            target = ROOT / os.environ.get('CARGO_TARGET_DIR', 'target')
+            binary = str(target / 'debug/githearth-server')
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0))
                 http_port = sock.getsockname()[1]
-            env = dict(os.environ, GITHEARTH_DATABASE_URL=database + 'smoke', GITHEARTH_BIND=f'127.0.0.1:{http_port}', GITHEARTH_DATABASE_TIMEOUT_SECONDS='1')
+            key = Path(folder) / 'installation.key'
+            run([binary, 'secrets', 'keygen', '--output', str(key)], stdout=subprocess.DEVNULL)
+            env = dict(
+                os.environ,
+                GITHEARTH_DATABASE_URL=database + 'smoke',
+                GITHEARTH_BIND=f'127.0.0.1:{http_port}',
+                GITHEARTH_DATABASE_TIMEOUT_SECONDS='1',
+                GITHEARTH_INSTALLATION_KEY_FILE=str(key),
+                GITHEARTH_STORAGE_ROOT=str(Path(folder) / 'repos'),
+            )
             run([binary, 'migrate'], env=env, stdout=subprocess.DEVNULL)
             admin_password = secrets.token_urlsafe(32)
             run([binary, 'bootstrap-admin', '--username', 'review-admin'], input=admin_password, text=True, env=env, stdout=subprocess.DEVNULL)

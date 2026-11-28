@@ -95,6 +95,13 @@ password, clears the flag and retires every outstanding code. A used,
 superseded or expired code is refused with the same fixed message, and the code
 is never logged or stored in plaintext.
 
+With [SMTP configured](email.md), an account owner can request a recovery link
+at `POST /api/v1/password-recovery/request` with `{"email":…}`. The request
+returns the same `202` for unknown, unverified and disabled accounts, and
+only a verified address on an enabled account receives mail. The link is
+single-use, lasts 60 minutes and opens the password reset form. A successful
+reset revokes the account's previous sessions, access tokens and SSH keys.
+
 If an administrator has lost their password and no other administrator can
 sign in, restore them from the host. The command takes no password: it issues
 the same single-use, expiring code the reset API issues, prints it once on

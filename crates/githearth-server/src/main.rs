@@ -929,7 +929,7 @@ fn read_password_from_stdin() -> Result<String> {
     io::stdin()
         .take(1026)
         .read_to_string(&mut password)
-        .context("cannot read password from stdin")?;
+        .map_err(|_| anyhow::anyhow!("cannot read password from stdin"))?;
     if password.len() > 1025 {
         bail!("password input exceeds limit");
     }

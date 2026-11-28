@@ -2,8 +2,8 @@
 //!
 //! Each fixture is a real repository on disk with `main` and a feature branch,
 //! an owner, and a merge intent created through the API. The intent is moved
-//! to `executing` with SQL (A's worker does that) before `execute_intent` runs
-//! Person B's side of ADR 0004.
+//! to `executing` with SQL to model the worker claim before `execute_intent`
+//! performs the journaled ref update in ADR 0004.
 
 use axum::{
     Router,
@@ -1037,18 +1037,27 @@ async fn ff_only_on_diverged_branches_is_refused_up_front() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_merge_that_crosses_the_tenant_total_is_refused_and_the_ref_stays() {
-    // The per-repository quota is unlimited, so only the organization total can
-    // refuse. All but 8 bytes of the tenant budget is already on disk; the
-    // merge commit the candidate just wrote must take it over and refuse.
-    const ORG_QUOTA: u64 = 8 * 1024 * 1024;
-    let f = build_fixture_with(false, 0, ORG_QUOTA).await;
+    assert_merge_quota_refusal(0, MERGE_TEST_QUOTA, "organization").await;
+}
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_merge_that_crosses_the_repository_limit_is_refused_and_the_ref_stays() {
+    assert_merge_quota_refusal(MERGE_TEST_QUOTA, 0, "repository").await;
+}
+
+const MERGE_TEST_QUOTA: u64 = 8 * 1024 * 1024;
+
+async fn assert_merge_quota_refusal(repository_limit: u64, organization_limit: u64, scope: &str) {
+    let f = build_fixture_with(false, repository_limit, organization_limit).await;
+    // Leave eight bytes free. Creating the merge commit must exceed the
+    // active quota even though both source and target already fit.
     let objects = f.repo_path.join("objects");
     let used = githearth_git::layout::dir_size(&objects, None).unwrap();
     std::fs::create_dir_all(objects.join("pack")).unwrap();
     std::fs::write(
         objects.join("pack/ballast.pack"),
-        vec![0u8; (ORG_QUOTA - used - 8) as usize],
+        vec![0u8; (MERGE_TEST_QUOTA - used - 8) as usize],
     )
     .unwrap();
 
@@ -1056,22 +1065,15 @@ async fn a_merge_that_crosses_the_tenant_total_is_refused_and_the_ref_stays() {
     assert_eq!(status, StatusCode::CREATED, "{intent}");
     let op: Uuid = intent["operation_id"].as_str().unwrap().parse().unwrap();
     set_intent_executing(&f.pool, op).await;
-
     let before = main_tip(&f).await;
-    let outcome = execute_intent(&f.state, op).await.unwrap();
-    match outcome {
+    match execute_intent(&f.state, op).await.unwrap() {
         MergeOutcome::Failed { reason } => assert!(
-            reason.contains("organization storage quota exceeded"),
-            "the refusal must name the organization quota: {reason}"
+            reason.contains(&format!("{scope} storage quota exceeded")),
+            "{reason}"
         ),
-        other => panic!("a merge over the tenant total must be refused, got {other:?}"),
+        other => panic!("expected {scope} storage quota refusal, got {other:?}"),
     }
-    assert_eq!(
-        main_tip(&f).await,
-        before,
-        "the target ref must not move when the merge is refused"
-    );
-
+    assert_eq!(main_tip(&f).await, before);
     finish(f).await;
 }
 

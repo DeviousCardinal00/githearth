@@ -1,4 +1,4 @@
-//! Merge worker (ADR 0004 "Execution", Person A side).
+//! Merge worker (ADR 0004, merge intent execution).
 //!
 //! Claims queued merge intents and drives them through `merge::execute_intent`.
 //! A lease (holder, attempt, expiry) fences the claim so only one process runs

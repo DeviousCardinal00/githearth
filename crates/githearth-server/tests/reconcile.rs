@@ -1,4 +1,5 @@
 use githearth_core::RepositoryStatus;
+use githearth_git::object_store::{ObjectKey, ObjectStoreError, TenantId};
 use githearth_server::config::Config;
 use githearth_server::reconcile::{self, Summary};
 use githearth_server::{AppState, MIGRATOR, repositories};
@@ -228,6 +229,48 @@ fn repo_path(storage_root: &Path, id: Uuid) -> PathBuf {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn periodic_reconciliation_reclaims_an_abandoned_upload() {
+    let env = setup(30).await;
+    let config = Config {
+        object_upload_deadline_seconds: 60,
+        reconcile_interval_seconds: 5,
+        ..test_config_with_pool(&env.db.url, &env.storage_root, 30, 4)
+    };
+    let state = AppState::new(env.pool.clone(), config).await.unwrap();
+    let tenant = TenantId::new(env.org);
+    let key = ObjectKey::parse("ci/unfinished").unwrap();
+    let created_at = std::time::Instant::now();
+    let upload = state.objects.create_multipart(tenant, &key).unwrap();
+    state
+        .objects
+        .upload_part(tenant, &key, &upload, 1, b"unfinished")
+        .unwrap();
+    assert_eq!(state.objects.usage(tenant).unwrap().upload_bytes, 10);
+    let handle = reconcile::spawn(state.clone());
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while state.objects.usage(tenant).unwrap().upload_bytes != 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the running reconciler must release the abandoned part's quota");
+    assert!(
+        created_at.elapsed() >= Duration::from_secs(60),
+        "a live upload was reclaimed early"
+    );
+    assert!(matches!(
+        state.objects.list_parts(tenant, &key, &upload),
+        Err(ObjectStoreError::InvalidUpload(_))
+    ));
+    handle.abort();
+    let _ = handle.await;
+    drop(state);
+    teardown(env).await;
+}
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
@@ -636,6 +679,18 @@ async fn directory_with_no_row_moved_to_orphans() {
     assert!(repo_path(&env.storage_root, orphan_id).is_dir());
 
     let mut attempts = HashMap::new();
+    let orphans_dir = env.storage_root.join("orphans");
+    std::fs::remove_dir(&orphans_dir).unwrap();
+    std::fs::write(&orphans_dir, "blocked orphan destination").unwrap();
+    let unavailable = reconcile::reconcile_once(&env.state, &mut attempts)
+        .await
+        .unwrap();
+    assert_eq!(unavailable.errors, 1);
+    assert_eq!(unavailable.orphaned, 0);
+    assert!(repo_path(&env.storage_root, orphan_id).is_dir());
+
+    std::fs::remove_file(&orphans_dir).unwrap();
+    std::fs::create_dir(&orphans_dir).unwrap();
     let summary = reconcile::reconcile_once(&env.state, &mut attempts)
         .await
         .unwrap();
@@ -643,7 +698,6 @@ async fn directory_with_no_row_moved_to_orphans() {
 
     assert!(!repo_path(&env.storage_root, orphan_id).exists());
 
-    let orphans_dir = env.storage_root.join("orphans");
     let mut found = false;
     for entry in std::fs::read_dir(&orphans_dir).unwrap() {
         let name = entry.unwrap().file_name();
@@ -716,6 +770,18 @@ async fn directory_for_deleted_row_is_orphaned() {
     assert!(repo_path(&env.storage_root, row.id).is_dir());
 
     let mut attempts = HashMap::new();
+    let orphans_dir = env.storage_root.join("orphans");
+    std::fs::remove_dir(&orphans_dir).unwrap();
+    std::fs::write(&orphans_dir, "blocked orphan destination").unwrap();
+    let unavailable = reconcile::reconcile_once(&env.state, &mut attempts)
+        .await
+        .unwrap();
+    assert_eq!(unavailable.errors, 1);
+    assert_eq!(unavailable.orphaned, 0);
+    assert!(repo_path(&env.storage_root, row.id).is_dir());
+
+    std::fs::remove_file(&orphans_dir).unwrap();
+    std::fs::create_dir(&orphans_dir).unwrap();
     let summary = reconcile::reconcile_once(&env.state, &mut attempts)
         .await
         .unwrap();
@@ -723,6 +789,94 @@ async fn directory_for_deleted_row_is_orphaned() {
 
     assert!(!repo_path(&env.storage_root, row.id).exists());
 
+    teardown(env).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn expired_trash_is_preserved_for_a_restore_already_in_progress() {
+    let env = setup(30).await;
+    let mut conn = env.pool.acquire().await.unwrap();
+    let op_id = Uuid::new_v4();
+    let row = repositories::insert_creating(
+        &mut conn,
+        env.org,
+        "restoring-from-trash",
+        env.owner,
+        op_id,
+        "private",
+        "",
+    )
+    .await
+    .unwrap();
+    for (from, to) in [
+        (RepositoryStatus::Creating, RepositoryStatus::Active),
+        (RepositoryStatus::Active, RepositoryStatus::Deleting),
+        (RepositoryStatus::Deleting, RepositoryStatus::Deleted),
+        (RepositoryStatus::Deleted, RepositoryStatus::Restoring),
+    ] {
+        assert!(
+            repositories::set_status(&mut conn, row.id, from, to)
+                .await
+                .unwrap()
+        );
+    }
+    drop(conn);
+
+    let storage = &env.state.storage;
+    storage
+        .create(row.id, op_id, githearth_git::layout::ObjectFormat::Sha1)
+        .unwrap();
+    let trashed = storage.trash(row.id).unwrap();
+    let expired_trash = trashed.with_file_name(format!("{}.1.git", row.id.simple()));
+    std::fs::rename(trashed, &expired_trash).unwrap();
+
+    let mut attempts = HashMap::new();
+    let pass = reconcile::reconcile_once(&env.state, &mut attempts)
+        .await
+        .unwrap();
+    assert_eq!(pass.trash_purged, 0);
+    assert_eq!(
+        pass.restored, 0,
+        "the live restore is still inside the grace period"
+    );
+    assert!(expired_trash.is_dir());
+
+    backdate(&env.pool, row.id).await;
+    let destination = repo_path(&env.storage_root, row.id);
+    std::fs::write(&destination, b"occupied restore target").unwrap();
+    let blocked = reconcile::reconcile_once(&env.state, &mut attempts)
+        .await
+        .unwrap();
+    assert_eq!(blocked.errors, 1);
+    assert_eq!(blocked.restored, 0);
+    assert_eq!(blocked.trash_purged, 0);
+    assert!(expired_trash.is_dir());
+    assert_eq!(
+        std::fs::read(&destination).unwrap(),
+        b"occupied restore target"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM repositories WHERE id = $1")
+        .bind(row.id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "restoring");
+
+    std::fs::remove_file(&destination).unwrap();
+    let pass = reconcile::reconcile_once(&env.state, &mut attempts)
+        .await
+        .unwrap();
+    assert_eq!(pass.restored, 1);
+    assert_eq!(pass.errors, 0);
+    assert!(repo_path(&env.storage_root, row.id).is_dir());
+    assert!(!expired_trash.exists());
+    assert_eq!(
+        reconcile::recover_restore(&env.state, row.id)
+            .await
+            .unwrap(),
+        reconcile::RestoreOutcome::Skipped
+    );
     teardown(env).await;
 }
 
@@ -1311,7 +1465,7 @@ async fn single_connection_pool_no_lock_order_deadlock() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn spawn_runs_initial_pass_and_logs_changes() {
+async fn periodic_reconciliation_waits_for_the_maintenance_fence_to_lift() {
     let env = setup(30).await;
     let mut conn = env.pool.acquire().await.unwrap();
     let row = repositories::insert_creating(
@@ -1328,27 +1482,42 @@ async fn spawn_runs_initial_pass_and_logs_changes() {
     backdate(&env.pool, row.id).await;
     drop(conn);
 
-    let handle = reconcile::spawn(env.state.clone());
-    // The initial pass activates the row; the interval tick then parks the loop.
-    let activated = tokio::time::timeout(Duration::from_secs(10), async {
+    let config = Config {
+        reconcile_interval_seconds: 5,
+        ..test_config_with_pool(&env.db.url, &env.storage_root, 30, 4)
+    };
+    let state = AppState::new(env.pool.clone(), config).await.unwrap();
+    assert!(state.maintenance.start().fenced);
+    let handle = reconcile::spawn(state.clone());
+    let wait_for_activation = || async {
         loop {
-            let mut conn = env.pool.acquire().await.unwrap();
             let status: String = sqlx::query_scalar("SELECT status FROM repositories WHERE id=$1")
                 .bind(row.id)
-                .fetch_one(&mut *conn)
+                .fetch_one(&env.pool)
                 .await
                 .unwrap();
-            drop(conn);
             if status == "active" {
                 return;
             }
+            assert_eq!(status, "creating");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    })
-    .await;
+    };
+    let activated_while_fenced =
+        tokio::time::timeout(Duration::from_millis(1250), wait_for_activation()).await;
+    assert!(activated_while_fenced.is_err());
+    assert!(!repo_path(&env.storage_root, row.id).exists());
+
+    assert!(!state.maintenance.stop().fenced);
+    let activated = tokio::time::timeout(Duration::from_secs(10), wait_for_activation()).await;
     handle.abort();
     let _ = handle.await;
-    assert!(activated.is_ok(), "reconciler did not activate the row");
+    assert!(
+        activated.is_ok(),
+        "reconciler did not resume after maintenance"
+    );
+    assert!(repo_path(&env.storage_root, row.id).is_dir());
+    drop(state);
     teardown(env).await;
 }
 

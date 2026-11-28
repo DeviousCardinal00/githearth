@@ -769,6 +769,62 @@ async fn restore_keeps_id_history_issues_and_pull_requests() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_reclaimed_restore_returns_the_repository_already_restored_by_a_peer() {
+    let env = setup_with(false).await;
+    let name = tag("retry");
+    let id = create_repo(&env, &name).await;
+    let (expected, _) = seed_history(&env, id).await;
+    delete_repo(&env, &name).await;
+
+    let key = tag("restore");
+    let lock = env.state.storage.lock_repository(id).await.unwrap();
+    let interrupted = tokio::spawn({
+        let app = env.app.clone();
+        let path = env.api_path(&format!("/{name}/restore"));
+        let token = env.owner_token.clone();
+        let key = key.clone();
+        async move { api(&app, "POST", &path, Some(&token), Some(&key), None).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while row_status(&env, id).await != "restoring" {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    interrupted.abort();
+    assert!(interrupted.await.unwrap_err().is_cancelled());
+    drop(lock);
+
+    let (status, completed) = restore_repo(&env, &name, &env.owner_token, None).await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["id"], json!(id));
+    let released = sqlx::query(
+        "UPDATE operations SET created_at = now() - interval '2 minutes'
+         WHERE actor_id = $1 AND key = $2 AND status = 'running' AND operation_id IS NOT NULL",
+    )
+    .bind(env.owner)
+    .bind(&key)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(released.rows_affected(), 1);
+    let (status, replay) = restore_repo(&env, &name, &env.owner_token, Some(&key)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, completed);
+    assert_eq!(clone_head(&env, &name).await, expected);
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE organization_id=$1 AND kind='repository.restored'",
+    )
+    .bind(env.org_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn revoked_grant_stays_revoked_and_active_grant_still_works() {
     let env = setup_with(false).await;
     let name = tag("grants");
@@ -1053,6 +1109,13 @@ async fn restore_onto_taken_name_is_refused_and_row_stays_deleted() {
     let original = create_repo(&env, &name).await;
     delete_repo(&env, &name).await;
 
+    let repository = env.web_path(&name);
+    let cookie = format!("githearth_session={}", env.owner_token);
+    let (status, page_html) = page(&env.app, &repository, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::GONE);
+    let csrf = hidden(&page_html, "csrf_token");
+    let form_id = hidden(&page_html, "idempotency_key");
+
     let replacement = create_repo(&env, &name).await;
     assert_ne!(replacement, original);
     // A live replacement that reused the name must win the path for everyone,
@@ -1068,6 +1131,26 @@ async fn restore_onto_taken_name_is_refused_and_row_stays_deleted() {
     let (status, body) = restore_repo(&env, &name, &env.owner_token, None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "repository name already taken");
+
+    let response = env
+        .app
+        .clone()
+        .oneshot(
+            Request::post(format!("{repository}/restore"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", cookie.as_str())
+                .body(Body::from(format!(
+                    "csrf_token={csrf}&idempotency_key={form_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let html = std::str::from_utf8(&body).unwrap();
+    assert!(html.contains("repository name already taken"));
+    assert!(html.contains(&format!("href=\"{repository}\">Back to repository")));
 
     // The path still belongs to the replacement.
     let (_, live) = api(
@@ -1137,6 +1220,25 @@ async fn old_path_is_410_on_api_web_and_git_http_then_resolves() {
     assert!(html.contains("Repository gone"), "{html}");
     assert!(html.contains("Restore repository"), "{html}");
 
+    let org_path = format!("/organizations/{}", env.org_slug);
+    let action = format!("action=\"{}/restore\"", env.web_path(&name));
+    let (status, listing) = page(&env.app, &org_path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(listing.contains("Deleted repositories"));
+    assert!(listing.contains(&action));
+
+    let reader = fixture_account(&env.pool, &tag("trash-reader"), false).await;
+    fixture_membership(&env.pool, env.org_id, reader).await;
+    fixture_org_grant(&env.pool, env.org_id, reader, "read").await;
+    let reader_cookie = format!(
+        "githearth_session={}",
+        fixture_session(&env.pool, reader).await
+    );
+    let (status, listing) = page(&env.app, &org_path, Some(&reader_cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!listing.contains("Deleted repositories"));
+    assert!(!listing.contains(&name));
+
     // Git over HTTP: the info/refs response is 410.
     let stderr = git_fail(git_cmd(&["ls-remote", &env.git_url(&name)])).await;
     assert!(stderr.contains("410"), "{stderr}");
@@ -1153,6 +1255,11 @@ async fn old_path_is_410_on_api_web_and_git_http_then_resolves() {
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{location:?}");
     assert_eq!(location.as_deref(), Some(env.web_path(&name).as_str()));
+
+    let (status, listing) = page(&env.app, &org_path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!listing.contains("Deleted repositories"));
+    assert!(!listing.contains(&action));
 
     let (status, body) = api(
         &env.app,
@@ -1177,6 +1284,88 @@ async fn old_path_is_410_on_api_web_and_git_http_then_resolves() {
     let refs = git_ok(git_cmd(&["ls-remote", &env.git_url(&name)])).await;
     assert!(refs.contains(&main), "{refs}");
     assert_eq!(clone_head(&env, &name).await, main);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_restore_form_that_ages_out_requires_browser_reauthentication() {
+    let env = setup_with(false).await;
+    let name = tag("restore-auth");
+    let id = create_repo(&env, &name).await;
+    delete_repo(&env, &name).await;
+    let cookie = format!("githearth_session={}", env.owner_token);
+    let repository = env.web_path(&name);
+    let restore = format!("{repository}/restore");
+    let (status, page_html) = page(&env.app, &repository, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::GONE);
+    let csrf = hidden(&page_html, "csrf_token");
+    let key = hidden(&page_html, "idempotency_key");
+    for (sent_csrf, sent_key, expected) in [
+        ("wrong token", key.as_str(), StatusCode::FORBIDDEN),
+        (csrf.as_str(), "wrong key", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, _) = post_form(
+            &env.app,
+            &restore,
+            &cookie,
+            &[("csrf_token", sent_csrf), ("idempotency_key", sent_key)],
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
+    assert_eq!(row_status(&env, id).await, "deleted");
+
+    sqlx::query("UPDATE sessions SET authenticated_at = clock_timestamp() - interval '1 day' WHERE token_hash = sha256($1::bytea)")
+        .bind(&env.owner_token).execute(&env.pool).await.unwrap();
+    let response = env
+        .app
+        .clone()
+        .oneshot(
+            Request::post(restore.as_str())
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", cookie.as_str())
+                .body(Body::from(format!(
+                    "csrf_token={csrf}&idempotency_key={key}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let prompt = std::str::from_utf8(&body).unwrap();
+    assert!(prompt.contains("Confirm your password"));
+    let return_to = hidden(prompt, "return_to");
+    assert_eq!(return_to, repository);
+    assert_eq!(row_status(&env, id).await, "deleted");
+
+    let fields = [
+        ("csrf_token", csrf.as_str()),
+        ("return_to", return_to.as_str()),
+        ("password", "testpass"),
+    ];
+    let (status, location) =
+        post_form(&env.app, "/settings/reauthenticate", &cookie, &fields).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some(repository.as_str()));
+
+    let (status, page_html) = page(&env.app, &repository, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::GONE);
+    let key = hidden(&page_html, "idempotency_key");
+    let (status, location) = post_form(
+        &env.app,
+        &restore,
+        &cookie,
+        &[("csrf_token", &csrf), ("idempotency_key", &key)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some(repository.as_str()));
+    assert_eq!(row_status(&env, id).await, "active");
+    let (status, _) = page(&env.app, &repository, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    env.pool.close().await;
+    std::fs::remove_dir_all(&env.storage_root).unwrap();
 }
 
 #[tokio::test]

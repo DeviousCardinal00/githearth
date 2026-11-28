@@ -1,6 +1,6 @@
 # Baseline capability inventory
 
-Baseline: 2026-10-27; updated 2026-11-15. All rows below are required unless marked optional. A milestone allocation is a scope commitment, not implementation status. M1–M4 are verified experimental as of 2026-11-14; [the status section](#status-of-m1m4-allocations-2026-11-14) records which parts of rows allocated to them are delivered and which moved to M4.1. No future row is implicitly complete.
+The table allocates required capabilities by milestone. The M1–M4 table below preserves the November 14 snapshot. For current outcomes through M4.2, the release hold and the planned installation modes, see the [roadmap status](04-forge-roadmap.md#sequence-and-dependencies) and [candidate evidence](../verification/m4-2-followup.md).
 
 A row closes when UI/API, permission boundaries, error/pagination behavior, data/export/restore, diagnostics and appropriate tests exist. Integrations may satisfy scanner/protocol outcomes if openly usable, documented and tested. Every compatibility target receives a source-version/feature fixture matrix.
 
@@ -10,11 +10,14 @@ A row closes when UI/API, permission boundaries, error/pagination behavior, data
 | Local identity | Bootstrap, login/logout, expiry, provisioning, recovery, credential lifecycle, re-authentication | M1, M4.1, M11a | No default secrets; revocation and recovery; a sensitive action fails closed |
 | Tenancy | Organizations, memberships, teams, invitations, roles, one role authority | M1–M4.1, M11a | Tenant isolation, nested policy, last-owner rules, demotion takes effect |
 | Repository management | Namespaces, visibility, lifecycle, transfers, archive/delete/restore | M2, M4.1 | IDs survive rename/transfer; old paths never resolve to a new owner; resumable lifecycle |
-| Git protocols | HTTP/SSH clone/fetch/push, tags, branches, multi-ref updates | M2, M4.1 | Standard clients; permissions; durable acknowledgement |
+| Installation modes | Whole-site Hybrid or Scion only, stored format/version, upgrade of old Git installations, capability discovery | M4.3, M4.4 | Setup is idempotent. Clean restore verifies mode and refuses incompatible data before writing |
+| Shared source API | Revision-pinned sparse reads, comparison, scoped edits, optimistic ref updates, operation outcomes | M4.3, M4.4 | Git and API clients agree in Hybrid. Scion only resolves its own typed revisions under the same authorization |
+| Scion only history | Immutable changesets, content integrity, rebuildable indexes, pin/GC/quota and whole-site conversion | M4.4, M5 | Lost acknowledgements, orphan cleanup, cross-repo PRs, signed Git conversion fidelity and off-host recovery |
+| Git protocols (Hybrid) | HTTP/SSH clone/fetch/push, tags, branches, multi-ref updates | M2, M4.1 | Standard clients; permissions; durable acknowledgement |
 | Git browsing | Files/trees, commits, diffs, blame, history, compare, archives | M2, M9 | Giant/binary files, object formats, path bounds |
 | Git operations | Forks, protected refs, signing policy, housekeeping; mirrors and imports in M12 | M3–M5, M12 | Mirror credentials; GC; race/crash behavior |
 | Review | Requests/drafts, threaded reviews, suggestions, approvals, reviewers/code owners | M3 | Exact revision binding; stale approval policy |
-| Merge | Methods, conflicts, checks, queue, auto-merge, candidate-tested queue | M3, M6 | Expected target, policy version, duplicate workers, the merged candidate |
+| Merge | Methods, conflicts, checks, queue, auto-merge, candidate-tested queue | M3, M4.3, M6 | Expected target, policy version, duplicate workers, Hybrid candidate binding and isolated CI on the merged candidate |
 | Issues | CRUD, comments, templates/forms, labels, assignments, milestones, dependencies | M2, M8 | Atomic comments/events; privacy and pagination |
 | Planning | Boards/tables, fields, iterations, roadmaps, time tracking, saved views | M8 | Large boards and cross-repo access |
 | Community | Discussions/Q&A, wiki/docs, reactions, mentions, moderation | M8 | Rich content, privacy, export |
@@ -81,10 +84,10 @@ Checked against the code on `main` at `747c65c`. "Delivered" means implemented w
 
 Rows added on 2026-11-15 and allocated in the table above: secrets at rest and key rotation, scoped short-lived tokens, per-organization rate limits and fairness (M4.2); self-service sign-up, email verification and recovery, and account and organization deletion (M11a); rolling upgrade with adjacent-version skew (M5).
 
-Repository restore and mirrors were the two required rows without a build list or a case. Both are now scheduled: repository restore in M4.1 (case U23c) and mirrors in M12, each with a build item and exit criteria in the [roadmap](04-forge-roadmap.md). The per-repository storage quota does not count merge-created objects or fork copies; M4.1's housekeeping work makes it count total repository bytes.
+The November 14 inventory identified two missing acceptance cases. Repository restore subsequently shipped in M4.1 with U23c, and M4.1 housekeeping now accounts for total repository bytes. Scheduled Git mirrors remain a Hybrid M12 deliverable. [M4.1 sign-off](../verification/m4-1-signoff.md) · [Portability tasks](08-delivery-backlog.md#delivery-18)
 
 ## Cross-cutting completion contract
 
 A required capability is incomplete if it has only a UI, only a mock endpoint, no authorization, no migration/recovery path, or no test for its important failure mode. Durable records have stable identities and schema versions. Mutations specify rejection/commit/unknown/unavailable outcomes. External effects use retries and stable deduplication identifiers; exactly-once delivery is never assumed.
 
-Large objects and Git history use native export formats alongside versioned product metadata. The export contract is defined in M4.2 and every later milestone round-trips the data it adds. Customer freedom includes usable restoration and identity mapping, not just source-code availability. This inventory adopts no license silently: the product license is the recorded BSL 1.1 decision, changing to Apache-2.0 after four years.
+Large objects and the installation’s authoritative history use versioned exports alongside product metadata. Hybrid preserves Git history and Scion only preserves changesets, ordered parents, refs and contents. The export contract is defined in M4.2 and every later milestone round-trips the data it adds. Customer freedom includes usable restoration and identity mapping, not just source-code availability. This inventory adopts no license silently: the product license is the recorded BSL 1.1 decision, changing to Apache-2.0 after four years.

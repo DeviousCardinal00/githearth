@@ -311,16 +311,15 @@ async fn create_submit(
             Ok(Redirect::to(&format!("{}/settings/tags", repo_href(&slug, &name))).into_response())
         }
         Err(e) => {
-            let (status, message) = match e.status_code() {
-                StatusCode::BAD_REQUEST => (
-                    StatusCode::BAD_REQUEST,
-                    "Choose a valid pattern and create role.",
-                ),
-                StatusCode::CONFLICT => (
-                    StatusCode::CONFLICT,
-                    "A rule with this pattern already exists.",
-                ),
-                _ => return Err(api_error(&s, &slug, &name, e)),
+            let status = e.status_code();
+            let message = if let Some(notice) = ui::idempotency_notice(&e) {
+                notice
+            } else {
+                match status {
+                    StatusCode::BAD_REQUEST => "Choose a valid pattern and create role.",
+                    StatusCode::CONFLICT => e.message(),
+                    _ => return Err(api_error(&s, &slug, &name, e)),
+                }
             };
             render_settings(&state, &s, &slug, &name, status, Some(message), &draft).await
         }

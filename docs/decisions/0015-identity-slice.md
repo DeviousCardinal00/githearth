@@ -2,11 +2,11 @@
 
 Date: 2026-11-15.
 
-Status: **decision accepted for M11a.** The application half of increment 8A is
-implemented (see "As built" below); the remaining open items are listed there.
-This is the ADR the milestone rule requires before the identity slice starts; it
-depends on [ADR 0014](0014-platform-slice.md) for secrets, tokens and
-principals.
+Accepted for M11a. The identity schema and owner-key infrastructure described
+below are implemented. The original labels 8A, 8B and 8C refer to increments
+within identity. In the current plan M11a runs alongside phases 8–12. Task I.1
+covers sign-in and recovery, and I.2 covers service identities and deletion.
+Their U31–U38c acceptance and the M11a sign-off remain open. [Parallel identity work](../plan/08-delivery-backlog.md#delivery-i) · [Platform prerequisites](0014-platform-slice.md)
 
 ## Context
 
@@ -228,10 +228,9 @@ completed shred that restore **refuses by default** and accepts only with
 
 ## As built — M11a 8A, the identity-schema (application) half
 
-This subsection records what the identity-schema lane built, so the open items
-it settles are not only in migration comments. The crypto-shredding lane owns
-the key material and edits the same file; whichever merges second reconciles
-the two "as built" notes into one.
+The identity schema stores references to the operator-held owner keys described
+above. Schema and custody together give recovery and deletion code the
+following guarantees.
 
 - **The data-key reference.** `accounts.data_key_id` and
   `organizations.data_key_id` name the subject's key — the deterministic id the

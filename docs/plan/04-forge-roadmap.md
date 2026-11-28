@@ -1,6 +1,6 @@
 # Full forge implementation roadmap
 
-Baseline: 2026-10-27. This plan covers one self-hostable forge, from personal hosting to a qualified single-region deployment with a 100,000-account workload profile. It describes intended work, not delivered capability or a calendar promise.
+Updated November 27, 2026. This plan covers one self-hostable forge, from personal hosting to a qualified single-region deployment with a 100,000-account workload profile. It describes intended work, not delivered capability or a calendar promise.
 
 ## Product endpoint and architecture
 
@@ -13,10 +13,10 @@ Architectural rules:
 - PostgreSQL is provisionally selected; FoundationDB remains experimental. Support one primary engine until evidence warrants reopening ADR 0001.
 - Stable tenant, account, repository and operation IDs survive renames, restarts and placement changes.
 - Domain changes, audit records, idempotency outcomes and outbox records share a metadata transaction where appropriate. External delivery is at least once; consumers deduplicate.
-- Git owns objects and authoritative refs. Metadata and Git use durable intents and reconciliation, with no implied cross-system atomic commit.
+- Each installation selects **Hybrid** (default) or **Scion only**. All repositories inherit that choice. Hybrid uses Git objects, refs and the existing journal as its sole write authority. Scion only uses immutable changesets and transactional named refs. Both expose a shared versioned source API and share forge permissions, reviews and issues.
 - New admission checks permissions. Caches, search hits, replicas and content digests do not confer access.
 - Single-node and distributed modes share domain code, APIs, formats, configuration schema, features and release train. Placement and durability profiles differ.
-- Native Git is the initial wire-protocol baseline. Replace operations with gitoxide only after conformance, correctness and throughput evidence.
+- The released Git build and the planned Hybrid mode serve the Git wire protocol. Scion only serves the GitHearth CLI and source API, with explicit Git import/export for supported migration cases. Replace operations with gitoxide only after conformance, correctness and throughput evidence.
 - Stable features include UI/API behavior, permissions, export/restore, diagnostics, operator documentation and appropriate tests.
 - Optimize measured bottlenecks. Rust, custom scheduling, avoiding subprocesses and io_uring establish no performance advantage by themselves.
 
@@ -29,54 +29,46 @@ Architectural rules:
 | M2 | Usable Git and issues workflow | M1 | Verified experimental; accepted 2026-10-29 ([report](../verification/m2-workflow.md)) |
 | M3 | Reviews and safe merge coordination | M2 | Verified experimental; signed off 2026-11-13 ([sign-off](../verification/m3-signoff.md)), with the candidate-binding correction of 2026-11-15 |
 | M4 | Recoverable single-node alpha | M2, M3 | Exit criteria verified; signed off 2026-11-14 ([sign-off](../verification/m4-signoff.md)). Build-list remainder moved to M4.1 |
-| M4.1 | Usable team alpha: accounts, membership, housekeeping and operator tooling | M4 | In progress |
-| M4.2 | Platform slice: object storage, scoped short-lived tokens, secrets at rest, per-organization limits, single-node online backup | M4.1 | Planned |
-| M11a | Identity slice: sign-up, verified email and recovery, MFA, OIDC, service accounts, deletion | M4.1, M4.2 | Planned |
-| M6 | Isolated CI and workflow compatibility | M4.2, M11a. Exits on a single node; its cluster cases are part of M5's exit | Planned |
-| M5 | Single-region distributed foundation | M4.2, M6 | Planned |
-| M7 | Packages, releases, sites and delivery | M6 | Planned |
-| M8 | Planning, documentation and community | M3, M4; attachments need the M4.2 object store | Planned |
-| M9 | Search and navigation | M2; cluster indexing uses M5 | Planned |
-| M10 | Application/supply-chain security | M6, M7, M9 | Planned |
-| M11 | Enterprise operations beyond the identity slice | M11a; cluster operations need M5; integrates M6–M12, including M12 export | Planned |
-| M12 | Portability and integration ecosystem | M4; qualification covers M5–M9, with M10 and the rest of M11 after it | Planned |
-| M13 | Complete baseline qualification/stable release | M5–M12 | Planned |
-| M14 | Optional extensions and regional evolution | Separate module decisions | Deferred |
+| M4.1 | Usable team alpha: accounts, membership, housekeeping and operator tooling | M4 | Signed on 2026-11-16 with a retention qualification. The later case audit also found a U09 setup discrepancy. [Sign-off](../verification/m4-1-signoff.md), [follow-up](../verification/m4-2-followup.md) |
+| M4.2 | Platform slice: object storage, scoped short-lived tokens, secrets at rest, per-organization limits, single-node online backup | M4.1 | The four M4.2 conditions were closed on 2026-11-27 for the recorded backup point and tested workloads. [Original sign-off](../verification/m4-2-signoff.md), [follow-up measurements](../verification/m4-2-followup.md) |
+| M4.3 | Phases 8–10. Hybrid setup, scoped reads, protected edits and candidate verification | M4.2. Phase 8 gates apply before merge | Planned |
+| M4.4 | Phases 11–12. Scion only, recovery and whole-installation conversion | M4.3 | Planned |
+| M11a | Identity, recovery, MFA, service accounts and deletion | M4.1, M4.2. Runs alongside phases 8–12 | Implementation present in part. Case audit and qualification required |
+| M6 | Phase 13. Isolated CI on a single node | M11a and M4.3. Scion only CI also requires M4.4 | Planned |
+| M5 | Phase 14. Single-region distributed operation | M6 plus the source mode being qualified | Planned |
+| M7 | Phase 15. Packages, releases, sites and delivery in three increments | M6, relevant object-store backend | Planned |
+| M9 | Phase 16. Search and navigation | Shared source reads. Cluster indexing also requires M5 | Planned |
+| M8 | Phase 17. Planning, wikis and community | M3, M4, M4.2 object storage | Planned |
+| M12 | Phase 18. Portability and integrations | M4.2 export and supported M5–M9 features | Planned |
+| M10 | Phase 19. Application and supply-chain security | M6, M7, M9 | Planned |
+| M11 | Phase 20. Enterprise operations beyond identity | M11a, M12 and M5 for cluster operations | Planned |
+| M13 | Phase 21. Stable qualification | M4.3, M4.4 and all required M5–M12 outcomes | Planned |
+| M14 | Phase 22. Optional extensions | Separate selection and prerequisites for each module | Deferred |
 
-The chosen build order after M4.1 is M4.2, the identity slice of M11 (M11a), M6, M5, M7 in three parts, M9, M8, M12, M10, the rest of M11, then M13. The direction chosen for each milestone's main decisions is in [milestone direction decisions](09-milestone-decisions.md).
+The November 27 private staging run exercised the Git baseline. Candidate `e34105d` passed the 95% coverage gate. The November 28 release decision records the M4.2 advisory exception. Phase 8 still tracks the published Cedar and SSH replacements, a clean audit and staging on the exact replacement candidate. [Release evidence](../verification/m4-2-followup.md) · [Release decision](../verification/m4-2-followup.md#release-decision)
 
-Dependencies are release gates. Independent work may proceed after its contracts stabilize. Reestimate the next two milestones after each gate using actual engineering time. Full-forge calendar dates are intentionally uncommitted.
+The setup selector, Hybrid source edits and Scion only engine are future deliverables. The [delivery backlog](08-delivery-backlog.md#delivery-phases) defines tasks, subtasks and completion evidence for phases 0–22 and the parallel identity work. The [installation design](09-milestone-decisions.md#installation-modes-and-delivery-order) specifies both interfaces and their write authorities.
 
 ```mermaid
 flowchart TD
-    M0[Contracts and screening] --> M1[Application foundation]
-    M1 --> M2[Git and issues workflow]
-    M2 --> M3[Review and merges]
-    M3 --> M4[Recoverable single node]
-    M4 --> M41[Usable team alpha]
-    M41 --> M42[Platform slice]
-    M42 --> M11a[Identity slice]
-    M42 --> M5[Single region distributed]
-    M11a --> M6[Isolated CI]
-    M6 --> M5
-    M6 --> M7[Packages and delivery]
-    M3 --> M8[Planning and community]
-    M2 --> M9[Search and navigation]
-    M7 --> M10[Security workflows]
-    M9 --> M10
-    M5 --> M11[Enterprise operations]
-    M11a --> M11
-    M4 --> M12[Portability and ecosystem]
-    M5 --> M13[Complete baseline qualification]
-    M7 --> M13
-    M8 --> M13
-    M10 --> M13
-    M11 --> M13
-    M12 --> M13
-    M13 --> M14[Optional extensions]
+    M42["M4.2 platform services"] --> P8["8 · Installation and live gates"]
+    P8 --> P9["9 · Hybrid reads"]
+    P9 --> P10["10 · Hybrid edits and review"]
+    P10 --> P11["11 · Scion only preview"]
+    P11 --> P12["12 · Recovery and conversion"]
+    M42 --> ID["M11a · Identity in parallel"]
+    ID --> CI["13 · Isolated CI"]
+    P10 --> CI
+    P12 --> SC["Scion only CI qualification"]
+    CI --> SC
+    CI --> HA["14 · Distributed qualification per mode"]
+    SC --> HA
+    HA --> L["15–20 · Delivery, search, planning, portability, security, enterprise"]
+    L --> REL["21 · Stable qualification"]
+    REL --> EXT["22 · Optional extensions"]
 ```
 
-The table is the authoritative dependency list; arrows summarize major work streams. M5 depends on M6 because M5's exit includes M6's cluster cases; M6 does not depend on M5.
+The phase numbers express delivery order. The table lists prerequisites for starting independent work. A limited experimental mode can ship once its own single-node gate passes. Distributed and stable claims each require their own evidence.
 
 ## M0 — Contracts and evidence
 
@@ -108,7 +100,7 @@ Merge intents bind source/target OIDs, candidate result, checks/approvals, polic
 
 Exit: concurrent merges cannot overwrite accepted history; stale checks cannot authorize different code; lost metadata response after a Git commit reconciles; duplicate delivery cannot merge twice; revocation races obey documented admission semantics. UI/API exercise supported merge methods, conflict handling and queue cancellation.
 
-Known gap, corrected 2026-11-15: the shipped queue binds checks to the source head and re-targets the merge, so it does not yet test the candidate it merges. That work is M6's "tested merge candidates" item; the M3 sign-off records the correction.
+The M3 sign-off records that the shipped queue binds checks to the source head and can retarget the merge. Phase 10 must bind Hybrid edits to the exact candidate before updating a protected target. Phase 13 qualifies that behavior with isolated CI, including U39. [Hybrid review](08-delivery-backlog.md#task-10-2) · [CI checks](08-delivery-backlog.md#task-13-2)
 
 ## M4 — Recoverable single-node alpha
 
@@ -128,7 +120,7 @@ Build:
 
 - **Accounts:** administrator-created accounts, disable/re-enable, own password change, administrator password reset, and bounded failed-login throttling. The account table gains `email` with a uniqueness constraint, `email_verifications` and `password_resets` (hashed, single-use, expiring tokens) and `must_change_password`, so this milestone is self-contained: it owns the schema its verification and reset flows use. Accounts gain a verified email address; it is the only destination email a notification or a recovery link may use, and verification uses the same durable notification path as other email. A disabled account's sessions, tokens and SSH keys are all denied. Credential changes revoke every credential class that could otherwise survive: password change and reset revoke sessions, access tokens and SSH keys. Throttling covers password attempts on the browser login, the API and Git HTTP basic authentication, per account and per address, because Git HTTP accepts the account password as a Basic credential. The defaults are configuration with published values: 5 failures per account per 15 minutes, 20 per address per 15 minutes, an exponential delay after the fifth failure, and an exemption for token and SSH-key authentication so an attacker cannot lock a victim out through the per-account ceiling.
 - **Account recovery:** an administrator reset never hands over a usable password. It issues a single-use, hashed, expiring reset token delivered to the verified address, or a one-time code shown to the administrator for local delivery; the account is in a `must_change_password` state and cannot use Git, the API or the browser until it sets a new password. No administrator-chosen temporary password is permitted. The reset is audited. Disabling the last site administrator is refused, and a `reset-admin` break-glass command restores administration from the host. The same last-administrator guard applies to disabling the last owner of an organization.
-- **Fresh authentication:** `POST /api/v1/me/reauthenticate` (password now, a second factor once M11a ships) refreshes `sessions.authenticated_at` for the current session. A `sensitive` denial returns a machine-readable reason. The browser prompts for re-authentication on the site-administration paths that render it, instead of telling the user to log out; an API-only action has no prompt and is retried after the endpoint refreshes the session. Sessions, the API, both Git transports and the browser use the same window.
+- **Fresh authentication:** `POST /api/v1/me/reauthenticate` (password now, a second factor once M11a ships) refreshes `sessions.authenticated_at` for the current session. A `sensitive` denial returns a machine-readable reason. The browser prompts for re-authentication on site-administration paths and repository restore; an API-only action has no prompt and is retried after the endpoint refreshes the session. Sessions, the API, both Git transports and the browser use the same window.
 - **Membership:** organization member add/remove/role change with a last-owner rule, teams with repository grants, and invitations with expiry; API and UI. Grants are the only authorization input. Organization roles are stored once, in `grants`, with `memberships.role` a derived cache maintained in the same transaction; a role change revokes the previous grant and inserts the new one, because grants cannot be edited. Removing a member revokes their team memberships and direct grants in that organization in the same transaction, and they are revoked, never deleted, because the grant trigger forbids deletion outside organization removal. Organization owner grants created for a team count towards the last-owner rule. The team and grant tables from migration `0002` are reused, not redefined.
 - **Repository transfer:** move a repository between organizations the actor administers at the source and may create in at the target. The repository keeps its ID, history, storage path and its non-fork open pull requests; fork pull requests are closed under the audited policy or the move is refused. A real transfer is always cross-organization, so it revokes every grant with an audit record, because a grant's subject must belong to the owning organization. A rename inside one organization is not a transfer and changes no grant. Before the move, forks of the repository and in-flight (`executing`) merge intents must be resolved: forks stay in the source organization with their existing visibility and their pull requests into the moved repository are closed with a stated reason, or the move is refused; the operator chooses the policy per move and it is audited. Queued merge intents are cancelled, a name collision is refused, and the old path of a private repository reveals nothing and never resolves to another tenant's repository. The lifecycle rule is [ADR 0003](../decisions/0003-git-push-and-repository-lifecycle.md)'s: after a transfer or delete the old path returns `410` and never redirects, while a same-organization rename redirects reads to the new name; a transfer is not a metadata-only change.
 - **Notifications by email:** SMTP delivery from durable intents with retry and deduplication, per-account preferences, no content in job payloads, and delivery only to a verified address. SMTP credentials come only from configuration until M4.2 moves them under the secrets-at-rest scheme. Outbound mail carries the configured envelope sender; SPF/DKIM/DMARC and bounce handling are M4.2's abuse baseline and gate M11a's sign-up, not M4.1 work.
@@ -141,16 +133,18 @@ Build:
 
 Exit: starting from a clean install, an administrator creates a second and third account, adds them to an organization and a team, and they push, review and merge without any direct database access. Removing a member or disabling an account denies new admission on HTTP, SSH, API and UI. The last owner cannot be removed or demoted, and the last site administrator cannot be disabled; when the only site administrator cannot sign in and no other administrator can act, `reset-admin` from the host restores administration. Repeated failed logins are throttled without locking out the administrator permanently, and a password reset leaves no working session, access token or SSH key. A `sensitive` action on a session older than the window is refused and succeeds after re-authentication. A transferred repository keeps its ID, history and its non-fork open pull requests; a fork pull request is closed under the audited policy or the move is refused; it leaves no grant in force across organizations, and its old URL returns `410` and does not resolve to another tenant's repository. A verification link works once, an expired or reused token and a duplicate address are refused, and an unverified address receives no notification or reset link. Housekeeping interrupted at any step loses no object referenced by a ref, pull request, review comment, status or merge intent within the configured retention; a merged or closed pull request whose branch was deleted still shows its diff for the configured retention; and a push or merge racing it succeeds or is cleanly refused. Every outbox event committed after the cutover is delivered to every consumer at least once after a crash, one failing consumer does not block the others, and upgrading an installation with an old backlog sends nothing from before the cutover. Email failure retries from the durable intent and never blocks the originating request. `setup` run twice on the same host changes no recorded setting and starts cleanly; `setup` → `backup` → `restore` on a fresh host reproduces repositories, metadata, keys and relationships; `backup` refuses while the server can accept a write; and a push racing `backup` is either in the restore or was refused before acknowledgement. Metrics expose only the published metric and label list. Runbooks in `docs/operations/` are updated, and the `verify-m4.py` backup drill is re-pointed at the `backup`/`restore` commands. A repository deleted and restored within the retention window keeps its ID, history, issues and pull requests, and a restore after the purge or onto a taken name is refused. Cases U01–U22, U23, U23a, U23b and U23c.
 
+The U09 audit found that candidate `e34105d` wrote its configuration and SSH host key before checking the PostgreSQL connection. Fresh setup now connects before writing installation files. If the connection succeeds and a later migration fails, setup keeps the existing configuration and keys for the retry. U22's browser evidence now includes repository restore as well as site administration. [M4.1 cases](08-delivery-backlog.md#m41-acceptance-cases) · [Qualification follow-up](../verification/m4-2-followup.md)
+
 ## M4.2 — Platform slice
 
-Three later milestones need the same foundations before they can start: the identity slice stores authenticator seeds and OIDC client secrets, M6 stores logs, artifacts, caches and CI secrets and issues job tokens, and any installation serving more than one organization needs fairness between them. M4.2 builds those foundations once, and it removes the last maintenance-window-only operation from a single node.
+M4.2 provides local object storage, scoped credentials, secret management, single-node backup and tenant limits. M11a uses these for identity, M4.4 plans to store file contents behind the object interface, and M6 will use the interface for CI logs and artifacts. Online backup requires a filesystem that supports the snapshot operation. Other filesystems use the maintenance fence.
 
 Build:
 
-- **Local object storage:** the filesystem backend behind an S3-shaped interface with put, ranged get, delete, checksum, prefix listing, multipart or resumable upload, append for live CI logs, and tenant-scoped prefixes, with integrity verification, cleanup of abandoned uploads, quota accounting, and inclusion in `backup`/`restore`. Its first consumers are M6 logs and artifacts; M7 adds LFS and packages on the same interface. The distributed backend is chosen in M5, not here, and no feature may depend on a node-local path once it is in a cluster.
-- **Scoped short-lived tokens:** a token model with a subject, a resource set, scopes, an audience, an expiry and revocation. Subjects are a user access token, a service account, and a CI run token; every subject that is not an account is a principal type in the authorization model with its own audit actor, because `access_tokens.account_id` is `NOT NULL` today and `audit_events.actor_id` references an account. A resource set, not one repository, because a job clones more than one. Issuance, delivery (a file plus a masked environment variable) and immediate revocation are specified and tested. Existing two-scope `repo:read`/`repo:write` tokens keep working under a stated deprecation. M6 job tokens and M7 registry credentials are instances of this model. "A token cannot act outside its scope" is tested on the API and Git HTTP for every subject; SSH is tested with a service account's SSH key, because SSH does not carry a token.
-- **Secrets at rest:** envelope encryption of stored secrets under an installation key, with key rotation and a wrapped key set that includes every secret column the schema stores — SMTP credentials, authenticator seeds, OIDC client secrets, CI secrets, deployment credentials, and the `audit_ip_keys` HMAC key, which is a plaintext secret in PostgreSQL today and makes every stored IP digest brute-forceable. The installation key is operator-supplied (a file with restrictive permissions, a KMS, or a passphrase-derived key) and is never stored in the database or in a backup; the backup manifest carries only a key id, algorithm and wrap method. Secrets are decrypted at use, never returned by an API. Environment variables remain an operator alternative for bootstrap. The audit IP key is either wrapped by the same scheme or moved out of the database.
-- **Single-node online backup:** encryption and the write fence ship in M4.1; M4.2 makes encryption mandatory for every archive and removes the maintenance window for one node. `backup` takes a metadata transaction at a recorded PostgreSQL position, records one journal position per repository, and snapshots the storage root by filesystem snapshot or copy-on-write while writers continue, then verifies that every repository's client-visible refs at the recorded position are in the snapshot. A write racing the backup is in the restore or was refused before acknowledgement; the maintenance window remains the fallback when the filesystem offers no snapshot. This closes the M4 limitation for one node; the cluster backup is M5.
+- **Local object storage:** the filesystem backend behind an S3-shaped interface with put, ranged get, delete, checksum, prefix listing, multipart or resumable upload, append for live CI logs, and tenant-scoped prefixes, with integrity verification, cleanup of abandoned uploads, quota accounting, and inclusion in `backup`/`restore`. M4.4 plans to use it for Scion only file contents, M6 for logs and artifacts, and M7 for LFS and packages. The distributed backend is chosen in M5, not here, and no feature may depend on a node-local path once it is in a cluster.
+- **Scoped short-lived tokens:** a token model with a subject, a resource set, scopes, an audience, an expiry and revocation. Subjects are a user access token, a service account, and a CI run token; every subject that is not an account is a principal type in the authorization model with its own audit actor. A resource set, not one repository, because a job clones more than one. Issuance, delivery (a file plus a masked environment variable) and immediate revocation are specified and tested. Existing two-scope `repo:read`/`repo:write` tokens keep working under a stated deprecation. M6 job tokens and M7 registry credentials are instances of this model. "A token cannot act outside its scope" is tested on the API and Git HTTP for every subject; SSH is tested with a service account's SSH key, because SSH does not carry a token.
+- **Secrets at rest.** M4.2 wraps the audit IP key and supports data-key rotation. The operator supplies a protected key file or passphrase. The installation key stays outside the database and archive, and the manifest identifies the key, algorithm and wrap method. SMTP credentials are operator-managed files. The KMS adapter interface has no bundled provider. M11a and later features use the envelope for the secrets they introduce. [Platform decision](../decisions/0014-platform-slice.md)
+- **Single-node online backup:** encryption and the write fence ship in M4.1; M4.2 makes encryption mandatory for every archive and removes the maintenance window for one node. `backup` takes a metadata transaction at a recorded PostgreSQL position, records one journal position per repository, and snapshots the storage root by filesystem snapshot or copy-on-write under a brief write gate, then verifies that every repository's client-visible refs at the recorded position are in the snapshot. The recorded snapshot is the recovery point. The gate drains admitted writes and refuses new writes while capturing the point. After the gate reopens, writes can succeed during encryption and archive verification and enter a subsequent backup. A filesystem without snapshot support uses the maintenance-window fallback. This closes the M4 limitation for one node; the cluster backup is M5.
 - **Per-organization limits and fairness:** per-organization and per-account request rates, Git concurrency shares and storage quota, replacing the single global Git semaphore. Anonymous traffic is limited per client address and globally, because public clones and login are not authenticated. Organization creation is capped per account and per installation, because each new organization otherwise earns a fresh share. Background jobs and email get per-organization shares of the global queues, so one tenant cannot occupy every worker. Limits and the resulting bound are configuration with safe defaults and are published: for example a global Git concurrency of 8 with a per-organization floor of 1, 300 requests/minute per organization, 60/minute per account, 120/minute per anonymous address for clone/fetch and 20/minute for login (M9's search route spends that same 20/minute budget when it ships, rather than publishing a second number), 3 organization creations per account per 24 hours, and a per-organization job share of half the global workers. The bound the exit tests is relative, not absolute: with the configured shares, an organization at its share must see its p95 within twice its measured single-organization p95 at the same total load. Trusted-proxy handling must be configured for the per-address limits to be meaningful behind a reverse proxy.
 - **Abuse baseline for a public host:** an abuse contact, a takedown runbook, a sign-up and organization-creation velocity limit, email rate limits, and the SPF/DKIM/DMARC and bounce requirements that M11a's sign-up and recovery depend on. This milestone owns the baseline; M11a requires it as a prerequisite for enabling sign-up rather than rebuilding it. The public multi-organization profile is not claimed as supported before M11a ships sign-up and deletion, and the roadmap says so rather than implying it.
 - **Outbound request client:** every request the server itself makes goes through one client with an egress allowlist, no redirect to a different host, no link-local, loopback, private-range or cloud-metadata address unless the operator allows it, resolution pinned for the connection so a DNS change cannot redirect it, bounded size and time, and a recorded reason. M4.2 builds it because the abuse baseline needs it and its first users follow immediately: OIDC discovery in M11a, external action sources in M6, and webhooks, mirrors and importers in M12. No later feature opens its own outbound connection.
@@ -158,7 +152,19 @@ Build:
 
 Increments: 7A object store and export contract; 7B tokens and principals; 7C secrets and backup encryption; 7D fairness, abuse baseline and the outbound client. Exit cases are U24–U30c. The run-token subject is tested here against a stub run record, because runs themselves arrive in M6.
 
-Exit: an object written through the interface survives restart and `backup` → `restore`, a corrupted object is detected, an abandoned upload is cleaned up, and a ranged read and an appended log are correct after a restart. A token of every subject type cannot act outside its resource set, scope or lifetime on the API or Git HTTP; a run token is denied after the run ends; a service account authenticates over SSH with its key and cannot exceed its grants. A database dump contains no plaintext secret, including the audit IP key; the encrypted archive contains no plaintext secret, and after decryption the only private material present is the database and SMTP values in the configuration file and the SSH host key, all operator-owned, while every stored secret column is encrypted under the installation key, which is not in the archive; rotating the installation key keeps every secret readable; restoring without the key, or with the wrong key, fails with a clear error and does not silently start with unreadable secrets. One organization saturating Git, API or job capacity does not push another organization's requests past the stated bound, and anonymous traffic cannot exhaust either. A write racing an online backup is in the restore or was refused. Exporting the installation, importing it into a fresh installation and comparing counts, checksums and sampled content succeeds, and the harness is part of the gate. The abuse contact and takedown runbook are published, `doctor` reports a missing SPF/DKIM/DMARC record or bounce configuration, the configured email rate limit is enforced, and the sign-up velocity limiter refuses a request above the configured per-address velocity (tested at its interface; the endpoint is M11a's). A server-initiated request to a link-local, loopback, private or metadata address, or one redirected to a different host, is refused and recorded. Cases U24–U30, U30a, U30b and U30c.
+Exit: an object written through the interface survives restart and `backup` → `restore`, a corrupted object is detected, an abandoned upload is cleaned up, and a ranged read and an appended log are correct after a restart. A token of every subject type cannot act outside its resource set, scope or lifetime on the API or Git HTTP; a run token is denied after the run ends; a service account authenticates over SSH with its key and cannot exceed its grants. A database dump contains no plaintext secret, including the audit IP key; the encrypted archive contains no plaintext secret, and after decryption the only private material present is the database and SMTP values in the configuration file and the SSH host key, all operator-owned, while every stored secret column is encrypted under the installation key, which is not in the archive; rotating the installation key keeps every secret readable; restoring without the key, or with the wrong key, fails with a clear error and does not silently start with unreadable secrets. One organization saturating Git, API or job capacity does not push another organization's requests past the stated bound, and anonymous traffic cannot exhaust either. An online restore includes writes acknowledged before the recorded snapshot. A write arriving while the snapshot gate is closed is refused before acknowledgement. A write acknowledged after the gate reopens remains available on the live installation and is outside this archive. Exporting the installation, importing it into a fresh installation and comparing counts, checksums and sampled content succeeds, and the harness is part of the gate. The abuse contact and takedown runbook are published, `doctor` reports a missing SPF/DKIM/DMARC record or bounce configuration, the configured email rate limit is enforced, and the sign-up velocity limiter refuses a request above the configured per-address velocity (tested at its interface; the endpoint is M11a's). A server-initiated request to a link-local, loopback, private or metadata address, or one redirected to a different host, is refused and recorded. Cases U24–U30, U30a, U30b and U30c.
+
+## M4.3 — Hybrid on the existing Git store
+
+Phase 8 defines the installation setting and capability discovery, tests an M4.2 upgrade and establishes a candidate instance on the private app and database VMs. Phase 9 extends the existing revision-addressed reads to a scoped remote client. Phase 10 adds edits based on an explicit base and expected target, idempotent retries, and a protected merge bound to the exact tested candidate. Git is the only history authority throughout these increments. [Phase 8](08-delivery-backlog.md#delivery-8) · [Phase 9](08-delivery-backlog.md#delivery-9) · [Phase 10](08-delivery-backlog.md#delivery-10)
+
+Exit requires a normal Git user and a source API client to read and review each other's work, a stale target to fail safely, and restore to reproduce the shared history and its review identities. Preserve standard Git HTTPS/SSH and existing repository URLs. Record the cold and warm workload comparisons.
+
+## M4.4 — Scion only and conversion
+
+Phase 11 implements server-created changesets, durable content, named refs updated against an expected old value, sparse reads and rebuildable indexes. Phase 12 qualifies whole-installation migration and point-in-time recovery before exposing Scion only in setup. [Phase 11](08-delivery-backlog.md#delivery-11) · [Phase 12](08-delivery-backlog.md#delivery-12)
+
+Exit requires a clean setup and restore with Scion only, correct quotas and retention, comparison with Hybrid on equivalent workloads, and a conversion rehearsal preserving stable product identities and cross-repository reviews. Record any Git history or signature fidelity limits before switching writers.
 
 ## M11a — Identity slice
 
@@ -176,6 +182,8 @@ Build:
 Exit: a new user signs up, verifies an address, signs in with OIDC, adds a second factor, and recovers a lost password and a lost factor without operator SQL; a reset request above the configured per-address velocity is refused. An unverified address receives no notification and no reset link; an expired or reused token is refused; an OIDC login with an unverified email never takes over an existing account. Disabling a user or deleting an organization denies the API, Git HTTP, Git SSH, the browser and CI tokens at the next admission, and an organization deletion leaves no repository, fork, trash entry or stored object behind in the live installation and releases its quota. Deleting an account tombstones the row in place, keeps its UUID and clears its profile and credentials, and the audit chain still verifies afterwards; deleting the last owner of an organization is refused until ownership is transferred. A deleted account's secrets and encrypted columns are unreadable in an older backup once its data key is destroyed; the pseudonymous row remains in a backup taken before deletion until that backup's retention expires, and a pre-key backup cannot be shredded at all. A service account can be created, rotated and deleted with its own audit identity and is denied at the next admission once revoked. An IdP outage leaves local administrators able to sign in. Cases U31–U38 and U38a, U38b, U38c.
 
 ## M6 — Isolated CI
+
+For Hybrid, checkout may use Git or the shared source API. For Scion only, runners request an immutable changeset through that API. The full U39 pipeline verifies the same candidate that Phase 10 admits to merge.
 
 M6 exits on a single node; its cluster cases belong to M5's exit. It needs its ADR — the supported workflow subset, the untrusted-run contract and the runner protocol — before implementation, and its isolation cases need a Linux host with KVM: they cannot be run on a development machine without it.
 
@@ -196,9 +204,11 @@ Exit: compatibility fixtures pass and an unsupported syntax or event is refused 
 
 ## M5 — Single-region distributed foundation
 
+The Git replication protocol below applies to Hybrid. Scion only requires separately demonstrated changeset, ref and blob durability, replay, placement and backup on independent hosts before claiming the same failure tolerance.
+
 M5 turns the single-node design into a qualified cluster without changing repository IDs, client URLs or features. Its directions are [ADR 0010](../decisions/0010-git-replication.md) (Raft-replicated journal per repository group), [ADR 0011](../decisions/0011-postgresql-ha.md) (Patroni with etcd) and [ADR 0012](../decisions/0012-placement-routing-and-expansion.md) (placement, reads, moves and expansion). The three ADRs were rewritten on 2026-11-15 and carry the commit, lifecycle, object, move and PostgreSQL rules; their remaining open items are implementation choices, not missing protocol.
 
-The commit point is a rewrite of the one path both modes share, not a layer over it: the reference-transaction hook, the journal's recovery classification and the create/fork/delete commands change for single node as well. M2–M4.1's drills are the regression suite, and that rewrite is part of M5's budget.
+The commit point is a rewrite of the Hybrid path shared by the single-node and distributed deployments, not a layer over it: the reference-transaction hook, the journal's recovery classification and the create/fork/delete commands change for single node as well. M2–M4.1's drills are the regression suite, and that rewrite is part of M5's budget.
 
 The failure model this milestone qualifies:
 
@@ -236,17 +246,23 @@ Exit: on the failure model above, one supported node loss loses no acknowledged 
 
 ## M7 — Delivery
 
+Bind releases, attestations and deployments to a format-tagged revision in either installation. Record which integrations require Git transport, including LFS. The shared package and artifact services operate in both modes.
+
 Build releases/tags/assets, LFS, OCI registry, Cargo/npm/PyPI/Maven/NuGet/generic packages, digest verification, immutable publication, provenance/signatures, retention/GC, sites/custom domains, environments, deployment approvals/records/credentials and rollback workflows. Large objects use the object-store interface: the M4.2 local backend on one node, the M5 shared store in a cluster. M7 builds no new storage backend.
 
 Exit: standard clients interoperate; unauthorized digest/LFS access denied; interrupted uploads resume or clean up; a published version cannot be overwritten or deleted while retained; GC preserves referenced content; export/restore covers retained assets through the M4.2 export contract. Deployment approval binds exact artifacts and identities. Rollback restores a named prior version. A tenant's registry credential cannot push to another tenant's registry. External deployment success is distinct from CI job completion.
 
 ## M8 — Planning and community
 
+Each wiki uses the installation’s source backend. Hybrid supports Git editing and browser edits. Scion only uses versioned changesets through the browser or source API.
+
 Build templates/forms, labels, milestones, assignment, reactions/mentions, subscriptions, attachments, saved filters, boards/tables, custom fields, iterations/roadmaps, dependencies, time tracking, cross-repository planning, discussions/Q&A, wiki/docs, email/in-app notifications and moderation.
 
 Exit: permissions, bounded queries/pagination, accessibility, audit/retention, sanitization and moderation pass, and the planning data round-trips through the M4.2 export contract. Cross-tenant views leak no hidden resources. Rich content/attachment handling passes review. Notification failures retry from durable intents; large boards update incrementally.
 
 ## M9 — Search and navigation
+
+Feed the index from Git journal positions in Hybrid and changeset positions in Scion only. Rebuild, revocation and lag checks apply to both.
 
 Build repo/org/global code and metadata search, incremental indexes, branch/ref indexing policy, syntax highlighting, symbols, blame/history, archives, dashboards and language-specific navigation.
 
@@ -258,6 +274,8 @@ Exit: revocation respected at query admission and result materialization; snippe
 
 ## M10 — Security workflows
 
+In Hybrid, protected checks can inspect a Git push or source API edit. In Scion only they inspect the proposed changeset. Both bind findings to the tested immutable revision.
+
 Build private vulnerability reporting/advisories, dependency graph, SBOM import/export, vulnerability matching, dependency-update automation, secret scanning, SAST/SCA/license/container/IaC/DAST integrations, triage/suppression history and dashboards.
 
 Use SARIF, SPDX/CycloneDX and provenance standards where appropriate. Review scanner/feed licenses, freshness and false positives. Allow self-hosted tools; external paid intelligence is optional and labeled.
@@ -265,6 +283,8 @@ Use SARIF, SPDX/CycloneDX and provenance standards where appropriate. Review sca
 Exit: findings bind exact revisions/artifacts; untrusted reports cannot forge required checks; private findings stay isolated; changed policy triggers explicit re-evaluation; feed staleness/outage visible; findings and suppression history round-trip through the M4.2 export contract. Seeded positive/negative fixtures establish supported integration behavior.
 
 ## M11 — Enterprise operations
+
+Audit and legal holds must identify the revision format, operator policy and applicable source backend. Test enterprise deprovisioning through the client interfaces offered by each mode.
 
 Build SAML/SCIM, directory mapping, enterprise grouping, inherited policy/custom roles, network rules, delegation, access reviews, audit export, retention/legal hold, quotas, usage and abuse controls.
 
@@ -274,15 +294,19 @@ Exit: deprovisioning/revocation meets stated bounds across API/Git/search/regist
 
 ## M12 — Portability and ecosystem
 
+Full exports identify the installation mode. Hybrid preserves Git history alongside forge metadata. Scion only preserves its changesets, contents, refs and product metadata. Git interchange documents exact ID and signature fidelity. Online Git mirrors belong to Hybrid.
+
 Build REST/OpenAPI, CLI/SDKs, pagination/error/idempotency standards, signed/retried webhooks, scoped integrations, GitHub/GitLab/Gitea/Forgejo importers, repository mirrors, full GitHearth export/import, mapping reports, badges and extension contracts.
 
-Mirrors: a pull mirror fetches an external repository on a schedule into a read-only repository, and a push mirror sends a repository's refs to an external remote after each accepted update. Both run as durable jobs through the M4.2 outbound client, store their credentials under the M4.2 secrets scheme, never follow a redirect to another host, and in a cluster write refs only through the group log like any other ref writer.
+Hybrid Git mirrors: a pull mirror fetches an external repository on a schedule into a read-only repository, and a push mirror sends a repository's refs to an external remote after each accepted update. Both run as durable jobs through the M4.2 outbound client, store their credentials under the M4.2 secrets scheme, never follow a redirect to another host, and in a cluster write refs only through the group log like any other ref writer.
 
-Export Git plus product metadata, reviews/policy, retained attachments/artifacts/packages, audit retention rules and identity mapping, using the export contract M4.2 defines. Git clone alone is not full portability. Importers document source versions/unsupported fields and strip active privileged credentials.
+Export each installation’s authoritative history plus product metadata, reviews/policy, retained attachments/artifacts/packages, audit retention rules and identity mapping, using the export contract M4.2 defines. Git clone alone is not full portability. Importers document source versions/unsupported fields and strip active privileged credentials.
 
 Exit: interrupted imports resume without duplication; a fresh installation restores full export; counts/checksums/sample content agree; receivers deduplicate webhook event IDs; replay creates no new domain mutation; API compatibility/deprecation policy is tested. A pull mirror converges on the source's refs after an interrupted fetch, a diverged or force-pushed source is handled by the stated policy, a push mirror retries from its durable job without blocking the push that triggered it, and mirror credentials appear in no log, API response or export.
 
 ## M13 — Complete baseline stable release
+
+Publish separate evidence for Hybrid and Scion only in each supported deployment topology. A passing test for one backend cannot qualify the other.
 
 Every required inventory row is implemented with evidence. Qualify both deployment modes for sustained operation, failures, upgrades, fresh restore, export/import and accessibility. Resolve stable-release blockers; placeholder endpoints never count.
 
@@ -302,7 +326,7 @@ Exit: reproducible builds, license/notices/SBOM, reviewed dependencies, signed a
 
 ## Work management and evidence
 
-Each task has an owner, dependencies, acceptance scenario, check command and recovery impact. Implementers record evidence; supervisor reviews behavior and runs checks. Required DB tests that skip do not count as passed.
+Each task lists dependencies, observable subtask outcomes and its integrated completion check. Record the exact candidate, test result, deployment profile and recovery impact. The [live pre-merge procedure](08-delivery-backlog.md#live-qualification-before-every-merge) applies on the private staging topology. Required DB tests that skip do not count as passed.
 
 Track work as planned/in progress/implemented/verified/released and maturity as experimental/beta/stable. Passing M1 does not complete M2. Record source revision, versions, commands, failures, unmet criteria, limitations and next tasks. Keep secrets out of source/evidence. Calendar estimates cover the next two milestones and are revised from actual delivery time.
 

@@ -2,10 +2,11 @@
 
 Date: 2026-11-15.
 
-Status: **decision accepted for M4.2; the object-store half is implemented in
-increment 7A, and the secrets-at-rest and single-node online-backup halves in
-increment 7C, and their detailed designs are recorded below.** The token,
-fairness and export halves remain open decisions.
+Accepted for M4.2. Increments 7A–7D implemented local object storage and the
+export contract, scoped tokens, secrets and backup, and tenant fairness. The
+November 27 follow-up closed the four M4.2 acceptance conditions for the tested
+workloads and recorded backup point. The release candidate remains held for
+published dependency replacements. [Item resolutions](#open-items) · [Candidate evidence](../verification/m4-2-followup.md)
 
 ## Context
 
@@ -1251,6 +1252,14 @@ charged after the repository is known to exist, so a scanner cannot spend the
 installation budget with 404s.
 
 ## Limitations recorded at the M4.2 exit
+
+The list below preserves the November 16 findings. Subsequent tests exercised
+multipart reclamation through the periodic reconciler (U25) and legacy token
+writes (U27). The owner accepted the recorded recovery point for online backup
+(U29). Paired ARM measurements covered API, Git and job p95 and their control
+under the reported database CPU allocation (U30). The November 27 follow-up
+also records the Rust 1.89 Clippy, coverage, image and strict audit results that
+supersede the increment 7C test snapshot above. [Follow-up evidence](../verification/m4-2-followup.md)
 
 The exit verification added on 2026-11-16 found three published claims the code
 did not enforce and five limits on what the evidence proves. Two of the three

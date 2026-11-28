@@ -43,7 +43,7 @@ Repros below assume `TOKEN` is the t06 bearer from `POST /api/v1/login` and `COO
 | B04 | binary blob | 200; binary true; base64 x\0y\0z\0; no text | 200 binary=True size=6 decoded=b'x\x00y\x00z\x00' | Pass |
 | B05 | large text blob truncated at 1 MiB | 200; size 1100000; truncated true; 1 MiB content | 200 size=1100000 truncated=True textlen=1048576 | Pass |
 | B06 | invalid UTF-8 text is base64, not binary | 200; binary false; no text; base64 preserves bytes | 200 binary=False text=None b64bytes=b'\xff\xfe latin1 \xe9\n' | Pass |
-| B07 | HTML file content is returned as JSON data | 200; raw markup in JSON text (inert) | 200 text='<img src=x onerror=alert(1)>\n<script>alert(2)</script>\n' | Pass |
+| B07 | HTML file content is returned as JSON data | 200; raw markup in JSON text (inert) | `200 text='<img src=x onerror=alert(1)>\n<script>alert(2)</script>\n'` | Pass |
 | B08 | symlink blobs return the target path, never file contents | text is target path; no /etc/passwd contents | guide='docs/guide.md' passwd='/etc/passwd' | Pass |
 | B09 | directory and missing blob path | 404 for both | dir=404; missing=404 | Pass |
 | B10 | missing query, invalid revision, unknown revision | 400; 400; 404 | {'/blob/main': 400, '/blob/a..b?path=x': 400, '/blob/nope?path=x': 404} | Pass |
@@ -110,7 +110,7 @@ Repros below assume `TOKEN` is the t06 bearer from `POST /api/v1/login` and `COO
 | F03 | tables have captions (accessibility review claims all do) | <caption> present on tree and compare tables | {'/tree/main': (False, 1), '/compare/main...feature': (False, 1)} | **Fail** |
 | F04 | drill-down pages carry breadcrumb navigation | blob/commits/commit/compare have nav aria-label Breadcrumb | {'/blob/main/renamed.md': False, '/commits/main': False, '/commit/7a2e1929b3896d0c8c53df72cbd2b33fb5d8e50d': False, '/compare/main...feature': False} | **Fail** |
 | F05 | browse pages carry no-store, CSP, frame and sniffing headers | no-store; CSP; DENY; nosniff | {'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'no... | Pass |
-| F06 | no raw script or img tags survive in browse HTML | 0 raw <script>, 0 <img> across tree/blob/commit/compare | {'/tree/main': (0, 0), '/blob/main/xss.html': (0, 0), '/commit/7a2e1929b3896d0c8c53df': (0, 0), '/compare/x%3Csvg%2Fonload%3Dal': (0, 0)} | Pass |
+| F06 | no raw script or img tags survive in browse HTML | 0 raw `<script>`, 0 `<img>` across tree/blob/commit/compare | {'/tree/main': (0, 0), '/blob/main/xss.html': (0, 0), '/commit/7a2e1929b3896d0c8c53df': (0, 0), '/compare/x%3Csvg%2Fonload%3Dal': (0, 0)} | Pass |
 | F07 | compare form inputs labelled | label for base and head | labels=(True, True) | Pass |
 | F08 | repository page links to commit history | a /commits/{rev} link on the repository page | commitsLink=False links=[] | **Fail** |
 | F09 | empty repository clone command is usable | host-qualified clone URL | clone command='/lab06/t06-empty.git' | **Fail** |

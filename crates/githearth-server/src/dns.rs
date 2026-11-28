@@ -24,24 +24,27 @@ pub struct SystemResolver;
 
 impl TxtResolver for SystemResolver {
     fn txt(&self, name: &str) -> Result<Vec<String>, String> {
-        let servers = nameservers();
-        let mut last = "no nameserver answered".to_owned();
-        for server in servers {
-            match query_udp(server, name) {
-                Ok((answers, truncated)) => {
-                    if !truncated {
-                        return Ok(answers);
-                    }
-                    match query_tcp(server, name) {
-                        Ok(answers) => return Ok(answers),
-                        Err(error) => last = error,
-                    }
-                }
-                Err(error) => last = error,
-            }
-        }
-        Err(last)
+        lookup_txt(name, &nameservers())
     }
+}
+
+fn lookup_txt(name: &str, servers: &[SocketAddr]) -> Result<Vec<String>, String> {
+    let mut last = "no nameserver answered".to_owned();
+    for &server in servers {
+        match query_udp(server, name) {
+            Ok((answers, truncated)) => {
+                if !truncated {
+                    return Ok(answers);
+                }
+                match query_tcp(server, name) {
+                    Ok(answers) => return Ok(answers),
+                    Err(error) => last = error,
+                }
+            }
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
 }
 
 fn nameservers() -> Vec<SocketAddr> {
@@ -83,9 +86,14 @@ fn build_query(name: &str) -> Result<Vec<u8>, String> {
 
 fn query_udp(server: SocketAddr, name: &str) -> Result<(Vec<String>, bool), String> {
     let query = build_query(name)?;
+    let local = if server.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
     let socket =
         // outbound-exempt: the DNS resolver owns its UDP/TCP queries; it never speaks HTTP
-        UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("cannot open a DNS socket: {e}"))?;
+        UdpSocket::bind(local).map_err(|e| format!("cannot open a DNS socket: {e}"))?;
     socket
         .set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| format!("cannot set the DNS timeout: {e}"))?;
@@ -213,6 +221,10 @@ fn parse_response(bytes: &[u8]) -> Result<(Vec<String>, bool), String> {
     }
     Ok((records, truncated))
 }
+
+#[cfg(test)]
+#[path = "../tests/support/dns_transport.rs"]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {

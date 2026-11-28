@@ -18,6 +18,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "support/shutdown.rs"]
+mod shutdown;
+
 /// The test database; never printed, because it carries the server's password.
 fn base_url() -> String {
     std::env::var("GITHEARTH_TEST_DATABASE_URL").expect(
@@ -598,6 +601,37 @@ fn setup_with_a_non_postgres_url_is_rejected_without_echoing_it() {
 }
 
 #[test]
+fn fresh_setup_checks_the_postgres_connection_before_writing_files() {
+    let installation = Installation::new();
+    // Hold a local port without speaking PostgreSQL. TCP can connect, but
+    // setup must time out while establishing a PostgreSQL session.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let unreachable = format!("postgres://fixture:fixture-db-password@{address}/fresh_setup");
+    let malformed = "postgres://fixture:fixture-db-password@127.0.0.1:bad/fresh_setup";
+    let host_key = installation.join("ssh/ssh_host_key");
+
+    for (url, expected) in [
+        (unreachable.as_str(), "cannot connect to PostgreSQL"),
+        (malformed, "invalid PostgreSQL connection URL"),
+    ] {
+        let mut command = setup(&installation, url);
+        command.args(["--ssh-host-key-path", host_key.to_str().unwrap()]);
+        let output = run_with_stdin(command, PASSWORD.as_bytes());
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+        assert!(
+            err.contains("database connection step (no step completed)"),
+            "{err}"
+        );
+        assert!(err.contains(expected), "{err}");
+        assert_no_secrets(&output, url);
+        assert!(!both(&output).contains("fixture-db-password"));
+        assert_eq!(fs::read_dir(&installation.path).unwrap().count(), 0);
+    }
+}
+
+#[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn clean_host_reaches_a_doctor_clean_running_installation() {
     let installation = Installation::new();
@@ -674,9 +708,7 @@ fn clean_host_reaches_a_doctor_clean_running_installation() {
         .parse()
         .unwrap();
     let banner = ssh_banner(ssh_address);
-    let running = child.try_wait().unwrap().is_none();
-    let _ = child.kill();
-    let _ = child.wait();
+    let stopped = shutdown::terminate(&mut child).unwrap();
     assert!(ready, "GET /health/ready never returned 200 on {port}");
     assert!(
         banner
@@ -685,10 +717,7 @@ fn clean_host_reaches_a_doctor_clean_running_installation() {
         "the SSH listener never sent a banner on {}: {banner:?}",
         installation.ssh_port
     );
-    assert!(
-        running,
-        "the serve child exited after both listeners accepted"
-    );
+    assert!(stopped.success(), "serve shut down with {stopped}");
 }
 
 #[test]
@@ -710,6 +739,8 @@ fn relative_paths_are_recorded_absolute_and_work_from_another_directory() {
         "conf/config.toml",
         "--storage-root",
         "data/repositories",
+        "--ssh-host-key-path",
+        "keys/host/ssh_host_key",
         "--http-port",
         &installation.http_port.to_string(),
         "--ssh-port",
@@ -726,9 +757,10 @@ fn relative_paths_are_recorded_absolute_and_work_from_another_directory() {
 
     let config_path = installation.join("conf/config.toml");
     let storage = installation.join("data/repositories");
-    let key = installation.join("conf/ssh_host_key");
+    let key = installation.join("keys/host/ssh_host_key");
     assert_eq!(mode(&config_path), 0o600);
     assert_eq!(mode(&storage), 0o700);
+    assert_eq!(mode(key.parent().unwrap()), 0o700);
     assert_eq!(mode(&key), 0o600);
     // getcwd resolves the temp-directory symlink, so compare with the resolved
     // base; the product deliberately does not resolve symlinks itself.
@@ -744,7 +776,7 @@ fn relative_paths_are_recorded_absolute_and_work_from_another_directory() {
     assert!(
         text.contains(&format!(
             "ssh_host_key_path = {:?}",
-            base.join("conf/ssh_host_key").to_str().unwrap()
+            base.join("keys/host/ssh_host_key").to_str().unwrap()
         )),
         "the host key path is recorded as an absolute path: {text}"
     );
@@ -779,9 +811,7 @@ fn relative_paths_are_recorded_absolute_and_work_from_another_directory() {
         .parse()
         .unwrap();
     let banner = ssh_banner(ssh_address);
-    let running = child.try_wait().unwrap().is_none();
-    let _ = child.kill();
-    let _ = child.wait();
+    let stopped = shutdown::terminate(&mut child).unwrap();
     assert!(
         ready,
         "GET /health/ready never returned 200 on {}",
@@ -794,10 +824,7 @@ fn relative_paths_are_recorded_absolute_and_work_from_another_directory() {
         "the SSH listener never sent a banner on {}: {banner:?}",
         installation.ssh_port
     );
-    assert!(
-        running,
-        "the serve child exited after both listeners accepted"
-    );
+    assert!(stopped.success(), "serve shut down with {stopped}");
     assert_eq!(admin_count(&database), 1);
 }
 
@@ -815,8 +842,8 @@ fn the_doctor_count_is_fourteen_clean_and_fifteen_with_a_base_backfill_warning()
     );
 
     // The state an upgrade leaves behind: a closed request whose target branch
-    // was deleted before its base was pinned. The repository has a completed
-    // housekeeping run, so the base backfill is the only warning.
+    // was deleted before its base was pinned. The completed housekeeping run
+    // keeps unrelated repository maintenance out of the report.
     let url = database.url.clone();
     runtime().block_on(async move {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
@@ -884,8 +911,13 @@ fn the_doctor_count_is_fourteen_clean_and_fifteen_with_a_base_backfill_warning()
     ]);
     let doctor = run(command);
     let text = both(&doctor);
+    assert!(doctor.status.success(), "{text}");
+    let disk_warnings = usize::from(text.lines().any(|line| line.starts_with("warn disk:")));
     assert!(
-        text.contains("15 checks, 0 failed, 1 warnings"),
+        text.contains(&format!(
+            "15 checks, 0 failed, {} warnings",
+            1 + disk_warnings
+        )),
         "the base-backfill warning is the fifteenth check: {text}"
     );
     assert!(text.contains("warn base backfill:"), "{text}");
@@ -1045,75 +1077,40 @@ fn second_run_changes_nothing_and_asks_for_nothing() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-fn interrupted_run_resumes_and_finishes_only_the_missing_steps() {
+fn fresh_setup_can_retry_after_the_database_becomes_available() {
     let installation = Installation::new();
     let mut database = Database::reserve();
 
-    // First run stops at the database: everything before it is done, and the
-    // configuration already records the URL the operator will use.
-    let mut command = setup(&installation, &database.url);
-    command.env("GITHEARTH_DATABASE_TIMEOUT_SECONDS", "1");
-    let failed = run_with_stdin(command, PASSWORD.as_bytes());
-    assert_eq!(failed.status.code(), Some(1));
+    let failed = setup_with_password(&installation, &database.url);
+    assert_eq!(failed.status.code(), Some(1), "{}", both(&failed));
     let err = stderr(&failed);
-    assert!(err.contains("stopped during the schema step"), "{err}");
     assert!(
-        err.contains("completed: configuration, installation key, storage directory, SSH host key"),
+        err.contains("database connection step (no step completed)"),
         "{err}"
     );
     assert!(err.contains("run it again to resume"), "{err}");
     assert!(err.contains("cannot connect to PostgreSQL"), "{err}");
-    // The URL came through the environment; it is never echoed.
-    assert!(!both(&failed).contains(&database.url), "{}", both(&failed));
-    assert!(installation.config().exists());
-    assert!(installation.host_key().exists());
-    assert!(
-        installation
-            .path
-            .join("githearth/installation.key")
-            .exists(),
-        "the interrupted run creates the installation key before the schema"
-    );
-    assert_eq!(
-        fs::read_to_string(installation.config())
-            .unwrap()
-            .matches(&database.url)
-            .count(),
-        1
-    );
-
-    // The same failure again: the configuration, storage and host key are
-    // already present, so the resumed failure must name them instead of
-    // claiming that no step completed.
-    let mut again = setup(&installation, &database.url);
-    again.env("GITHEARTH_DATABASE_TIMEOUT_SECONDS", "1");
-    let failed_again = run_with_stdin(again, PASSWORD.as_bytes());
-    assert_eq!(failed_again.status.code(), Some(1));
-    let err = stderr(&failed_again);
-    assert!(err.contains("stopped during the schema step"), "{err}");
-    assert!(
-        err.contains("completed: configuration, installation key, storage directory, SSH host key"),
-        "{err}"
-    );
-    assert!(!err.contains("no step completed"), "{err}");
+    assert_no_secrets(&failed, &database.url);
+    assert_eq!(fs::read_dir(&installation.path).unwrap().count(), 0);
 
     // The operator fixes the database and runs the same command again.
     database.create();
-    let config_before = fs::read(installation.config()).unwrap();
-    let key_before = fs::read(installation.host_key()).unwrap();
-    let resumed = setup_with_password(&installation, &database.url);
+    let retried = setup_with_password(&installation, &database.url);
     assert!(
-        resumed.status.success(),
+        retried.status.success(),
         "stdout: {}\nstderr: {}",
-        stdout(&resumed),
-        stderr(&resumed)
+        stdout(&retried),
+        stderr(&retried)
     );
-    let out = stdout(&resumed);
-    assert!(out.contains("unchanged    "), "{out}");
+    let out = stdout(&retried);
     assert!(out.contains("created      migrated to v"), "{out}");
     assert!(out.contains("first administrator"), "{out}");
-    assert_eq!(fs::read(installation.config()).unwrap(), config_before);
-    assert_eq!(fs::read(installation.host_key()).unwrap(), key_before);
+    assert_eq!(mode(&installation.config()), 0o600);
+    assert_eq!(mode(&installation.host_key()), 0o600);
+    assert_eq!(
+        mode(&installation.join("githearth/installation.key")),
+        0o600
+    );
     assert_eq!(admin_count(&database), 1);
 }
 
@@ -1138,11 +1135,94 @@ fn run_that_stopped_before_the_administrator_resumes_it() {
     );
     assert_eq!(admin_count(&database), 0);
 
-    // The operator notices and pipes a password: setup completes.
+    for (input, expected) in [
+        (
+            &[0xff, 0xfe][..],
+            "cannot read the administrator password from stdin",
+        ),
+        (&[b'x'; 1026][..], "password input exceeds limit"),
+        (&b"short"[..], "password must"),
+    ] {
+        let rejected = run_with_stdin(setup(&installation, &database.url), input);
+        assert_eq!(rejected.status.code(), Some(1));
+        let error = stderr(&rejected);
+        assert!(
+            error.contains("stopped during the administrator step"),
+            "{error}"
+        );
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(admin_count(&database), 0);
+        assert_no_secrets(&rejected, &database.url);
+    }
+
+    // The operator pipes a valid password and setup completes.
     let resumed = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
     assert!(resumed.status.success(), "{}", both(&resumed));
     assert_eq!(admin_count(&database), 1);
     assert_no_secrets(&resumed, &database.url);
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn setup_never_replaces_an_existing_non_administrator_account() {
+    let installation = Installation::new();
+    let database = Database::new();
+    let _one = exclusive();
+    let first = run(setup(&installation, &database.url));
+    assert_eq!(first.status.code(), Some(1));
+    assert!(stderr(&first).contains("no administrator exists and no password was read"));
+
+    let id = Uuid::new_v4();
+    let original_hash = "fixture-existing-password-hash";
+    let runtime = runtime();
+    let pool = runtime
+        .block_on(sqlx::PgPool::connect(&database.url))
+        .unwrap();
+    runtime.block_on(async {
+        sqlx::query("INSERT INTO accounts (id, username, password_hash) VALUES ($1, 'admin', $2)")
+            .bind(id)
+            .bind(original_hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+
+    let refused = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
+    assert_eq!(refused.status.code(), Some(1));
+    let report = stderr(&refused);
+    assert!(
+        report.contains("stopped during the administrator step"),
+        "{report}"
+    );
+    assert!(
+        report.contains("bootstrap failed; check schema, database, and username availability"),
+        "{report}"
+    );
+    assert_no_secrets(&refused, &database.url);
+    let existing: (String, bool) = runtime.block_on(async {
+        sqlx::query_as("SELECT password_hash, is_admin FROM accounts WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    assert!(
+        existing.0 == original_hash,
+        "setup did not replace the existing password"
+    );
+    assert!(!existing.1);
+
+    runtime.block_on(async {
+        sqlx::query("DELETE FROM accounts WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    });
+    let resumed = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
+    assert!(resumed.status.success(), "{}", both(&resumed));
+    assert_eq!(admin_count(&database), 1);
 }
 
 #[test]
@@ -1206,43 +1286,21 @@ fn a_missing_database_reports_a_sanitized_error_and_the_url_can_be_corrected() {
     let database = Database::new();
     let missing = with_database(&database.url, "githearth_setup_missing_database");
     let _one = exclusive();
-    let mut command = setup(&installation, &missing);
-    command.env("GITHEARTH_DATABASE_TIMEOUT_SECONDS", "1");
-    let output = run_with_stdin(command, PASSWORD.as_bytes());
+    let output = run_with_stdin(setup(&installation, &missing), PASSWORD.as_bytes());
     assert_eq!(output.status.code(), Some(1));
     let err = stderr(&output);
     assert!(
         err.contains("cannot connect to PostgreSQL; check database availability and credentials"),
         "{err}"
     );
-    assert!(err.contains("stopped during the schema step"), "{err}");
-    assert_no_secrets(&output, &missing);
-    assert!(!err.contains("githearth_setup_missing_database"), "{err}");
-    assert!(installation.config().exists());
-    assert!(installation.host_key().exists());
-    assert_eq!(
-        fs::read_to_string(installation.config())
-            .unwrap()
-            .matches(&missing)
-            .count(),
-        1
+    assert!(
+        err.contains("database connection step (no step completed)"),
+        "{err}"
     );
+    assert_no_secrets(&output, &missing);
+    assert_eq!(fs::read_dir(&installation.path).unwrap().count(), 0);
 
-    // A corrected URL in the environment alone cannot repair the run: the
-    // recorded value is authoritative, and the error says to edit the file.
-    let refused = run(setup(&installation, &database.url));
-    assert_eq!(refused.status.code(), Some(1));
-    let err = stderr(&refused);
-    assert!(err.contains("records a different database URL"), "{err}");
-    assert!(err.contains("correct `database_url` in the file"), "{err}");
-
-    // The documented recovery: correct `database_url` in the configuration
-    // file, then run the same command again.
-    let text = fs::read_to_string(installation.config()).unwrap();
-    let corrected = text.replace(&missing, &database.url);
-    assert_ne!(corrected, text, "the recorded URL was replaced");
-    fs::write(installation.config(), corrected).unwrap();
-    fs::set_permissions(installation.config(), fs::Permissions::from_mode(0o600)).unwrap();
+    // Nothing recorded the rejected value, so retry with a corrected URL.
     let resumed = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
     assert!(
         resumed.status.success(),
@@ -1252,6 +1310,8 @@ fn a_missing_database_reports_a_sanitized_error_and_the_url_can_be_corrected() {
     );
     assert_eq!(admin_count(&database), 1);
     assert_no_secrets(&resumed, &database.url);
+    let config = fs::read_to_string(installation.config()).unwrap();
+    assert!(config.contains(&database.url) && !config.contains(&missing));
 }
 
 #[test]
@@ -1514,6 +1574,233 @@ fn an_empty_stdin_without_the_environment_reports_what_is_missing() {
         stderr(&output)
     );
     assert!(!installation.config().exists());
+}
+
+#[test]
+fn malformed_or_oversized_stdin_url_is_rejected_before_setup_writes() {
+    let installation = Installation::new();
+    let _one = exclusive();
+    for (input, expected) in [
+        (
+            &[0xff, 0xfe, b'\n'][..],
+            "cannot read the database URL from stdin",
+        ),
+        (&[b'x'; 1024][..], "database URL input exceeds limit"),
+    ] {
+        let mut command = setup(&installation, "");
+        command.env_remove("GITHEARTH_DATABASE_URL");
+        let output = run_with_stdin(command, input);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains(expected), "{}", stderr(&output));
+        assert!(!installation.config().exists());
+        assert!(!installation.storage().exists());
+        assert!(!installation.host_key().exists());
+    }
+}
+
+#[test]
+fn setup_leaves_an_installation_unchanged_until_its_key_path_is_safe() {
+    let installation = Installation::new();
+    let _one = exclusive();
+    let config = installation.config();
+    let key = installation.join("existing-key");
+    githearth_server::secrets::generate_raw_key_file(&key).unwrap();
+    let linked = installation.join("linked-key");
+    std::os::unix::fs::symlink(&key, &linked).unwrap();
+    let inaccessible = installation.join("loose-key");
+    fs::copy(&key, &inaccessible).unwrap();
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o644)).unwrap();
+    let database_url = "postgres://fixture@127.0.0.1:1/setup";
+    let key_before = fs::read(&key).unwrap();
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    for (path, expected) in [
+        ("", "the configuration does not name installation_key_file"),
+        (
+            linked.to_str().unwrap(),
+            "is a symbolic link; refusing to use it",
+        ),
+        (inaccessible.to_str().unwrap(), "group or others could read"),
+    ] {
+        let body = format!(
+            "database_url = {database_url:?}\nstorage_root = {:?}\ninstallation_key_file = {path:?}\nssh_enabled = false\n",
+            installation.storage().to_str().unwrap(),
+        );
+        fs::write(&config, &body).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let output = run(setup(&installation, database_url));
+        assert_eq!(output.status.code(), Some(1));
+        let report = stderr(&output);
+        assert!(
+            report.contains("setup stopped during the installation key step"),
+            "{report}"
+        );
+        assert!(report.contains(expected), "{report}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), body);
+        assert!(!installation.storage().exists());
+        assert!(!installation.host_key().exists());
+    }
+    assert!(
+        fs::read(&key).unwrap() == key_before,
+        "setup did not change the original key"
+    );
+    assert!(fs::symlink_metadata(linked).unwrap().is_symlink());
+    assert_eq!(mode(&inaccessible), 0o644);
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn setup_preserves_private_files_when_migrations_stop_and_resume() {
+    let installation = Installation::new();
+    let database = Database::new();
+    let _one = exclusive();
+    let execute = |statement: &str| {
+        runtime().block_on(async {
+            let pool = sqlx::PgPool::connect(&database.url).await.unwrap();
+            sqlx::raw_sql(statement).execute(&pool).await.unwrap();
+            pool.close().await;
+        });
+    };
+    execute(
+        "CREATE TABLE accounts (previous_data text); \
+         INSERT INTO accounts VALUES ('preserve this imported row');",
+    );
+
+    let refused = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
+    assert_eq!(refused.status.code(), Some(1), "{}", both(&refused));
+    assert_no_secrets(&refused, &database.url);
+    let error = stderr(&refused);
+    assert!(
+        error.contains("setup stopped during the schema step"),
+        "{error}"
+    );
+    assert!(
+        error.contains("migration failed; inspect database availability and migration history"),
+        "{error}"
+    );
+    assert_eq!(database.count("accounts", "true"), 1);
+    let configuration = fs::read(installation.config()).unwrap();
+    let host_key = fs::read(installation.host_key()).unwrap();
+
+    execute("ALTER TABLE accounts RENAME TO imported_accounts");
+    let resumed = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
+    assert!(resumed.status.success(), "{}", both(&resumed));
+    assert_no_secrets(&resumed, &database.url);
+    assert_eq!(
+        database.count(
+            "imported_accounts",
+            "previous_data='preserve this imported row'"
+        ),
+        1
+    );
+    assert_eq!(admin_count(&database), 1);
+    assert_eq!(audit_count(&database), 1);
+    assert!(fs::read(installation.config()).unwrap() == configuration);
+    assert!(fs::read(installation.host_key()).unwrap() == host_key);
+}
+
+fn terminal_stdin(input: &[u8]) -> (fs::File, Stdio) {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let device = ptsname(&master, Vec::new()).unwrap();
+    let mut master = fs::File::from(master);
+    let terminal = fs::File::open(OsStr::from_bytes(device.as_bytes())).unwrap();
+    master.write_all(input).unwrap();
+    (master, Stdio::from(terminal))
+}
+
+#[test]
+fn setup_refuses_to_read_a_database_url_from_a_terminal() {
+    // If the guard regresses, setup can reject the piped line immediately.
+    let (_master, terminal) = terminal_stdin(b"invalid-url\n");
+    let installation = Installation::new();
+    let mut command = setup(&installation, "");
+    command.env_remove("GITHEARTH_DATABASE_URL").stdin(terminal);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("stdin is a terminal"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!installation.config().exists());
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn setup_refuses_to_read_an_administrator_password_from_a_terminal() {
+    let installation = Installation::new();
+    let database = Database::new();
+    let _one = exclusive();
+    // A short password and EOF let a missing terminal guard fail promptly.
+    let (_master, terminal) = terminal_stdin(b"short\n\x04");
+    let mut command = setup(&installation, &database.url);
+    let output = command.stdin(terminal).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let message = stderr(&output);
+    assert!(
+        message.contains("stdin is a terminal, and an interactive password would be echoed"),
+        "{message}"
+    );
+    assert_eq!(admin_count(&database), 0);
+
+    let output = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
+    assert!(output.status.success(), "{}", both(&output));
+    assert_eq!(admin_count(&database), 1);
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn setup_reports_post_installation_doctor_failure_and_resumes_after_a_repair() {
+    let installation = Installation::new();
+    let database = Database::new();
+    let config = installation.config();
+    let smtp_password = installation.join("smtp-password");
+    let key = installation.join("installation.key");
+    let body = format!(
+        "database_url = {:?}\nstorage_root = {:?}\ninstallation_key_file = {:?}\n\
+         ssh_enabled = false\nsmtp_host = \"localhost\"\nsmtp_from = \"ops@example.test\"\n\
+         smtp_port = 587\nsmtp_tls = \"starttls\"\nsmtp_username = \"operator\"\n\
+         smtp_password_file = {:?}\nemail_dns_check_enabled = false\n",
+        database.url,
+        installation.storage().to_str().unwrap(),
+        key.to_str().unwrap(),
+        smtp_password.to_str().unwrap(),
+    );
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, &body).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let failed = setup_with_password(&installation, &database.url);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(
+        stdout(&failed).contains("fail email: credential file"),
+        "{}",
+        both(&failed)
+    );
+    assert!(
+        stderr(&failed).contains("doctor reported failures; fix them and run the command again")
+    );
+    assert!(!stdout(&failed).contains("setup complete:"));
+    assert_eq!(admin_count(&database), 1);
+    let key_before = fs::read(&key).unwrap();
+
+    let secret = "fixture SMTP password";
+    fs::write(&smtp_password, secret).unwrap();
+    fs::set_permissions(&smtp_password, fs::Permissions::from_mode(0o600)).unwrap();
+    let repaired = setup_again(&installation, &database.url);
+    assert!(repaired.status.success(), "{}", both(&repaired));
+    assert!(stdout(&repaired).contains("setup complete:"));
+    assert!(!both(&repaired).contains(secret));
+    assert_eq!(admin_count(&database), 1);
+    assert_eq!(fs::read_to_string(config).unwrap(), body);
+    assert!(
+        fs::read(key).unwrap() == key_before,
+        "repair reused the installation key"
+    );
 }
 
 #[test]

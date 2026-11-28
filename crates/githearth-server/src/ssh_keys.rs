@@ -1,4 +1,4 @@
-//! SSH public keys for Git transport (ADR 0005, Person A).
+//! SSH public keys for Git transport (ADR 0005).
 //!
 //! Session-authenticated only: a personal access token authenticates its
 //! account but can never create, list or revoke SSH keys. The server is built

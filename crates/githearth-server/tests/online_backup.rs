@@ -26,7 +26,15 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "support/shutdown.rs"]
+mod shutdown;
+
 const PASSWORD: &str = "correct horse battery staple for online backup";
+const REFLINK_TMPDIR: &str = "GITHEARTH_TEST_REFLINK_TMPDIR";
+
+fn installation_root() -> PathBuf {
+    std::env::var_os(REFLINK_TMPDIR).map_or_else(std::env::temp_dir, PathBuf::from)
+}
 
 fn base_url() -> String {
     std::env::var("GITHEARTH_TEST_DATABASE_URL").expect(
@@ -211,7 +219,7 @@ struct Installation {
 impl Installation {
     fn new(label: &str) -> Self {
         let path =
-            std::env::temp_dir().join(format!("ghob-{}-{}-{label}", std::process::id(), nonce()));
+            installation_root().join(format!("ghob-{}-{}-{label}", std::process::id(), nonce()));
         fs::create_dir(&path).unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -225,7 +233,7 @@ impl Installation {
     }
 
     fn reserve(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
+        let path = installation_root().join(format!(
             "ghob-{}-{}-{label}-restore",
             std::process::id(),
             nonce()
@@ -310,8 +318,8 @@ impl Installation {
 
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let status = shutdown::terminate(&mut child).unwrap();
+            assert!(status.success(), "serve shut down with {status}");
         }
         wait_refused(self.http_port, self.ssh_port);
     }
@@ -408,8 +416,7 @@ impl Installation {
 impl Drop for Installation {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = shutdown::terminate(&mut child);
         }
         let _ = fs::remove_dir_all(&self.path);
     }
@@ -624,6 +631,36 @@ impl OpenedArchive {
     fn manifest(&self) -> githearth_server::backup::Manifest {
         githearth_server::backup::read_manifest(&self.root).unwrap()
     }
+
+    fn repack(&self, manifest: &githearth_server::backup::Manifest, archive: &Path, secret: &str) {
+        fs::write(
+            self.root.join("manifest.json"),
+            serde_json::to_vec(manifest).unwrap(),
+        )
+        .unwrap();
+        let payload = self.work.join("rebuilt.tar");
+        let status = Command::new("tar")
+            .arg("-cf")
+            .arg(&payload)
+            .arg("-C")
+            .arg(&self.root)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(status.success(), "cannot rebuild the archive payload");
+        let salt: [u8; 16] = BASE64
+            .decode(&self.header.salt)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        githearth_server::backup::encrypt_file_with_salt(
+            &payload,
+            archive,
+            secret.as_bytes(),
+            &salt,
+        )
+        .unwrap();
+    }
 }
 
 impl Drop for OpenedArchive {
@@ -742,6 +779,11 @@ fn delete_ref(bare: &Path, name: &str) {
 fn copy_on_write(installation: &Installation, case: &str) -> bool {
     let supported =
         githearth_server::backup::copy_on_write_supported(&installation.storage()).unwrap_or(false);
+    assert!(
+        supported || std::env::var_os(REFLINK_TMPDIR).is_none(),
+        "{REFLINK_TMPDIR} was set but {} does not support copy-on-write cloning",
+        installation.storage().display()
+    );
     if !supported {
         eprintln!(
             "skipping {case}: {} does not support copy-on-write cloning, so `auto` selects the \
@@ -1260,6 +1302,38 @@ fn sha256_file(path: &Path) -> String {
     hex::encode(digest.finalize())
 }
 
+fn record_part(root: &Path, manifest: &mut githearth_server::backup::Manifest, name: &str) {
+    let path = root.join(name);
+    let part = manifest
+        .parts
+        .iter_mut()
+        .find(|part| part.name == name)
+        .unwrap();
+    part.bytes = fs::metadata(&path).unwrap().len();
+    part.sha256 = sha256_file(&path);
+}
+
+fn dump_fixture_database(database: &Database, path: &Path) {
+    let output = Command::new("pg_dump")
+        .args([
+            "--format=custom",
+            "--no-owner",
+            "--no-acl",
+            "--no-password",
+            "--file",
+        ])
+        .arg(path)
+        .arg("--dbname")
+        .arg(&database.url)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "fixture pg_dump: {}",
+        both(&output)
+    );
+}
+
 /// An archive the current `backup` refuses to write: it wraps one data key
 /// wrongly, which can only happen to an archive written by an older binary or
 /// edited by hand. `restore` must refuse it end to end — after `pg_restore`,
@@ -1316,53 +1390,13 @@ fn a_damaged_wrapper_archive_is_refused_end_to_end_and_published_nowhere() {
         .unwrap();
         pool.close().await;
     });
-    let dump = opened.root.join("database.dump");
-    let status = Command::new("pg_dump")
-        .args(["--format=custom", "--no-owner", "--no-acl", "--file"])
-        .arg(&dump)
-        .arg(&installation.database.url)
-        .status()
-        .unwrap();
-    assert!(status.success(), "pg_dump of the damaged database failed");
-    let part = manifest
-        .parts
-        .iter_mut()
-        .find(|part| part.name == "database.dump")
-        .expect("the archive carries database.dump");
-    part.bytes = fs::metadata(&dump).unwrap().len();
-    part.sha256 = sha256_file(&dump);
-    fs::write(
-        opened.root.join("manifest.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
-
-    let payload = opened.work.join("rebuilt.tar");
-    let status = Command::new("tar")
-        .args(["-cf"])
-        .arg(&payload)
-        .arg("-C")
-        .arg(&opened.root)
-        .arg(".")
-        .status()
-        .unwrap();
-    assert!(status.success(), "cannot rebuild the archive payload");
+    dump_fixture_database(&installation.database, &opened.root.join("database.dump"));
+    record_part(&opened.root, &mut manifest, "database.dump");
     let damaged = installation.path.join("damaged-wrapper.ghbackup");
-    let salt: [u8; 16] = BASE64
-        .decode(&opened.header.salt)
-        .unwrap()
-        .try_into()
-        .unwrap();
     // Same passphrase and KDF salt, so the archive key id (and therefore
     // `manifest.encryption.key_id`) still matches the header; only the GCM
     // nonce is fresh.
-    githearth_server::backup::encrypt_file_with_salt(
-        &payload,
-        &damaged,
-        b"damaged-archive-passphrase",
-        &salt,
-    )
-    .unwrap();
+    opened.repack(&manifest, &damaged, "damaged-archive-passphrase");
 
     let destination = restore_destination("damaged-archive-dest");
     let output = restore_into(
@@ -1716,4 +1750,412 @@ fn a_gate_that_cannot_drain_is_released_and_the_server_keeps_writing() {
         "the server still refuses writes after the failed gate: {}",
         String::from_utf8_lossy(&pushed.stderr)
     );
+}
+
+#[test]
+fn interrupting_an_online_snapshot_reopens_writes_and_removes_the_clone() {
+    use githearth_server::maintenance::{Phase, STATUS_PATH};
+
+    let mut installation = Installation::new("interrupted-online");
+    installation.setup();
+    if !copy_on_write(
+        &installation,
+        "interrupting_an_online_snapshot_reopens_writes_and_removes_the_clone",
+    ) {
+        return;
+    }
+    installation.start();
+    let repository = installation.create_org_and_repo();
+    let repository_id = repository["id"].as_str().unwrap().parse().unwrap();
+    let work = installation.path.join("work");
+    prepare_work(&work);
+    commit(&work, "baseline");
+    assert!(push(&work, &installation.url()).status.success());
+
+    let archive = installation.path.join("interrupted.ghbackup");
+    let key = key_file(
+        &installation.path,
+        "backup.key",
+        "test interrupted online key",
+    );
+    let marker = installation.path.join("snapshot.marker");
+    let mut backup = installation
+        .backup_held_at(&archive, &key, "BACKUP_AFTER_SNAPSHOT", &marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_marker(&marker);
+
+    let snapshot_count = || {
+        fs::read_dir(installation.storage())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".githearth-backup-snapshot-")
+            })
+            .count()
+    };
+    let clones_during_backup = snapshot_count();
+    let status_during_backup = installation.maintenance("GET", STATUS_PATH);
+    let pending = commit(&work, "write gated during snapshot");
+    let refused = push(&work, &installation.url());
+
+    let status = shutdown::terminate(&mut backup).unwrap();
+    assert!(status.code().is_some_and(|code| code != 0), "{status}");
+    let output = backup.wait_with_output().unwrap();
+    assert!(
+        both(&output).contains("backup was interrupted"),
+        "{}",
+        both(&output)
+    );
+    assert_eq!(clones_during_backup, 1);
+    assert_eq!(status_during_backup.phase, Phase::Drained);
+    assert!(
+        !refused.status.success(),
+        "the snapshot gate admitted a write"
+    );
+    assert!(both(&refused).contains("503"), "{}", both(&refused));
+    assert!(!archive.exists());
+    assert_eq!(snapshot_count(), 0);
+    assert_eq!(
+        installation.maintenance("GET", STATUS_PATH).phase,
+        Phase::Active
+    );
+
+    let retried = push(&work, &installation.url());
+    assert!(retried.status.success(), "{}", both(&retried));
+    let bare = repo_path(&installation.storage(), repository_id);
+    assert!(cat_file(&bare, &pending));
+}
+
+#[test]
+fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
+    let mut source = Installation::new("restore-checks");
+    source.setup();
+    source.start();
+    let repository = source.create_org_and_repo();
+    let id: Uuid = repository["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    let commit_id = commit(&work, "recoverable repository");
+    assert!(push(&work, &source.url()).status.success());
+    source.stop();
+
+    let secret = "test repository manifest key";
+    let key = key_file(&source.path, "backup.key", secret);
+    let archive = source.path.join("original.ghbackup");
+    let output = source.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+    let opened = open_archive(&archive, secret);
+    let original = opened.manifest();
+    assert_eq!(original.repositories.len(), 1);
+    assert_eq!(original.repositories[0].id, id);
+
+    let destination = restore_destination("verify-retry");
+    let reject = |manifest: &githearth_server::backup::Manifest, expected: &str| {
+        let inconsistent = source.path.join("inconsistent.ghbackup");
+        opened.repack(manifest, &inconsistent, secret);
+        let output = restore_into(
+            &destination,
+            &inconsistent,
+            secret,
+            &source.installation_key(),
+        );
+        assert!(!output.status.success(), "restore accepted {expected}");
+        assert!(both(&output).contains(expected), "{}", both(&output));
+        assert!(!destination.database.exists());
+        for name in [
+            "restored-storage",
+            "restored-config.toml",
+            "restored-ssh-host-key",
+        ] {
+            assert!(
+                !destination.path.join(name).exists(),
+                "published {name} for {expected}"
+            );
+        }
+    };
+
+    let mut manifest = original.clone();
+    manifest.encryption.key_id.push_str("-different");
+    reject(
+        &manifest,
+        "manifest key id does not match the archive header",
+    );
+    let mut manifest = original.clone();
+    manifest.ssh_host_key = None;
+    reject(&manifest, "enables SSH but the archive has no SSH host key");
+    let mut manifest = original.clone();
+    manifest.repositories.clear();
+    reject(&manifest, "manifest has no journal position for it");
+    let mut manifest = original.clone();
+    let unexpected = manifest.repositories[0].journal_position + 1;
+    manifest.repositories[0].journal_position = unexpected;
+    reject(
+        &manifest,
+        &format!("but the manifest recorded {unexpected}"),
+    );
+
+    let staged = tempfile::tempdir().unwrap();
+    let storage_tar = opened.root.join("storage.tar");
+    assert!(
+        Command::new("tar")
+            .arg("-xf")
+            .arg(&storage_tar)
+            .arg("-C")
+            .arg(staged.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let restage_storage = || {
+        assert!(
+            Command::new("tar")
+                .arg("-cf")
+                .arg(&storage_tar)
+                .arg("-C")
+                .arg(staged.path())
+                .arg(".")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut manifest = original.clone();
+        record_part(&opened.root, &mut manifest, "storage.tar");
+        manifest
+    };
+
+    let storage = githearth_git::layout::Storage::open(staged.path()).unwrap();
+    let unknown = Uuid::new_v4();
+    let unmanaged = storage
+        .create(
+            unknown,
+            Uuid::new_v4(),
+            githearth_git::layout::ObjectFormat::Sha1,
+        )
+        .unwrap();
+    let mut mixed_storage = restage_storage();
+    mixed_storage
+        .repositories
+        .push(githearth_server::backup::RepositoryPosition {
+            id: unknown,
+            status: "active".into(),
+            object_format: "sha1".into(),
+            journal_position: 0,
+            journal_applied: 0,
+            refs_digest: None,
+        });
+    reject(
+        &mixed_storage,
+        &format!("manifest repository {unknown} has storage but no metadata row"),
+    );
+    fs::remove_dir_all(unmanaged).unwrap();
+
+    let unexpected_layout = staged.path().join("repositories/unknown-layout");
+    fs::create_dir(&unexpected_layout).unwrap();
+    reject(&restage_storage(), "restored storage failed verification");
+    fs::remove_dir(unexpected_layout).unwrap();
+
+    let staged_repository = repo_path(staged.path(), id);
+    let journal = staged_repository.join("githearth/journal");
+    let mut bytes = fs::read(&journal).unwrap();
+    assert!(bytes.pop().is_some());
+    fs::write(journal, bytes).unwrap();
+    reject(&restage_storage(), "journal does not verify");
+
+    fs::remove_dir_all(staged_repository).unwrap();
+    let mut manifest = restage_storage();
+    reject(&manifest, "but its storage is missing");
+
+    fs::write(
+        opened.root.join("database.dump"),
+        b"incomplete PostgreSQL dump",
+    )
+    .unwrap();
+    record_part(&opened.root, &mut manifest, "database.dump");
+    reject(&manifest, "pg_restore failed");
+
+    fs::write(opened.root.join("config.toml"), b"database_url = [").unwrap();
+    record_part(&opened.root, &mut manifest, "config.toml");
+    reject(&manifest, "archived configuration is not valid TOML");
+
+    fs::create_dir(destination.path.join("restored-storage")).unwrap();
+    for (name, expected) in [
+        ("restored-config.toml", "refuses to overwrite it"),
+        ("restored-ssh-host-key", "refuses to overwrite it"),
+        (
+            "restored-storage/existing",
+            "is not empty; restore needs a fresh host",
+        ),
+    ] {
+        let existing = destination.path.join(name);
+        fs::write(&existing, b"preserve existing contents").unwrap();
+        let output = restore_into(&destination, &archive, secret, &source.installation_key());
+        assert!(!output.status.success(), "restore overwrote {name}");
+        assert!(both(&output).contains(expected), "{}", both(&output));
+        assert_eq!(fs::read(&existing).unwrap(), b"preserve existing contents");
+        assert!(!destination.database.exists());
+        fs::remove_file(existing).unwrap();
+    }
+
+    let mut occupied_database = restore_destination("existing-db");
+    occupied_database.database.create();
+    let output = restore_into(
+        &occupied_database,
+        &archive,
+        secret,
+        &source.installation_key(),
+    );
+    assert!(
+        !output.status.success(),
+        "restore accepted an occupied database"
+    );
+    assert!(both(&output).contains("already exists; restore needs a fresh database"));
+    assert!(occupied_database.database.exists());
+    assert!(!occupied_database.path.join("restored-storage").exists());
+
+    let output = restore_into(&destination, &archive, secret, &source.installation_key());
+    assert!(output.status.success(), "restore retry: {}", both(&output));
+    let restored = repo_path(&destination.path.join("restored-storage"), id);
+    assert!(cat_file(&restored, &commit_id));
+}
+
+#[test]
+fn restore_rejects_a_newer_postgres_dump_than_the_storage_snapshot() {
+    let mut source = Installation::new("ahead-of-snap");
+    source.setup();
+    source.start();
+    let repository = source.create_org_and_repo();
+    let repo_id: Uuid = repository["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    let recorded = commit(&work, "commit present in the snapshot");
+    let pushed = push(&work, &source.url());
+    assert!(
+        pushed.status.success(),
+        "initial push: {}\n{}",
+        both(&pushed),
+        fs::read_to_string(source.path.join("serve.log")).unwrap_or_default()
+    );
+    wait_for_metadata_push(&source.database, repo_id, 0);
+    source.stop();
+
+    let secret = "disposable snapshot recovery key";
+    let key = key_file(&source.path, "copy.key", secret);
+    let original = source.path.join("at-snapshot.ghbackup");
+    let output = source.backup(&original, &key);
+    assert!(output.status.success(), "{}", both(&output));
+    let opened = open_archive(&original, secret);
+    let manifest = opened.manifest();
+    let position = &manifest.repositories[0];
+    assert_eq!(position.id, repo_id);
+
+    source.start();
+    let later = commit(&work, "commit after the snapshot");
+    let pushed = push(&work, &source.url());
+    assert!(
+        pushed.status.success(),
+        "push after snapshot: {}\n{}",
+        both(&pushed),
+        fs::read_to_string(source.path.join("serve.log")).unwrap_or_default()
+    );
+    let later_push = wait_for_metadata_push(&source.database, repo_id, position.journal_position);
+    source.stop();
+    let current_storage = repo_path(&source.storage(), repo_id);
+    let current_journal = githearth_git::journal::verify(&current_storage).unwrap();
+    assert!(current_journal > position.journal_position);
+
+    let destination = restore_destination("ahead-retry");
+    for (journal_applied, refusal) in [
+        (
+            current_journal,
+            format!("metadata is applied through {current_journal}"),
+        ),
+        (
+            position.journal_applied,
+            format!("metadata push at sequence {later_push}"),
+        ),
+    ] {
+        runtime().block_on(async {
+            let pool = sqlx::PgPool::connect(&source.database.url).await.unwrap();
+            let result = sqlx::query("UPDATE repositories SET journal_applied = $2 WHERE id = $1")
+                .bind(repo_id)
+                .bind(i64::try_from(journal_applied).unwrap())
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(result.rows_affected(), 1);
+            pool.close().await;
+        });
+        dump_fixture_database(&source.database, &opened.root.join("database.dump"));
+        let mut combined = manifest.clone();
+        record_part(&opened.root, &mut combined, "database.dump");
+        let incompatible = source.path.join("newer-dump.ghbackup");
+        opened.repack(&combined, &incompatible, secret);
+        let output = restore_into(
+            &destination,
+            &incompatible,
+            secret,
+            &source.installation_key(),
+        );
+        assert!(
+            !output.status.success(),
+            "restore accepted a later database dump"
+        );
+        let diagnostic = both(&output);
+        assert!(
+            diagnostic.contains(&refusal) && diagnostic.contains("past the manifest position"),
+            "{diagnostic}"
+        );
+        assert!(!destination.database.exists());
+        for path in [
+            "restored-config.toml",
+            "restored-storage",
+            "restored-ssh-host-key",
+        ] {
+            assert!(
+                !destination.path.join(path).exists(),
+                "partial restore published {path}"
+            );
+        }
+    }
+
+    let output = restore_into(&destination, &original, secret, &source.installation_key());
+    assert!(output.status.success(), "{}", both(&output));
+    let restored = repo_path(&destination.path.join("restored-storage"), repo_id);
+    assert!(cat_file(&restored, &recorded));
+    assert!(!cat_file(&restored, &later));
+    assert!(cat_file(&current_storage, &later));
+}
+
+fn wait_for_metadata_push(database: &Database, repository: Uuid, after: u64) -> i64 {
+    let after = i64::try_from(after).unwrap();
+    runtime().block_on(async {
+        let pool = sqlx::PgPool::connect(&database.url).await.unwrap();
+        let sequence = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let latest = sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT max(journal_sequence) FROM repository_pushes WHERE repository_id = $1",
+                )
+                .bind(repository)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if let Some(sequence) = latest.filter(|sequence| *sequence > after) {
+                    return sequence;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("push never reached PostgreSQL");
+        pool.close().await;
+        sequence
+    })
 }

@@ -3,7 +3,8 @@ use axum::{
     extract::{Path, Query, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, SET_COOKIE, X_FRAME_OPTIONS},
+        header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, HOST, SET_COOKIE, X_FRAME_OPTIONS},
+        uri::Authority,
     },
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
@@ -1078,11 +1079,11 @@ fn ssh_clone_url(state: &AppState, headers: &HeaderMap, slug: &str, name: &str) 
     if !state.config.ssh_enabled {
         return None;
     }
-    let host = headers
-        .get("host")
+    let authority = headers
+        .get(HOST)
         .and_then(|v| v.to_str().ok())
-        .map(|h| h.rsplit_once(':').map_or(h, |(h, _)| h))
-        .unwrap_or("127.0.0.1");
+        .and_then(|value| value.parse::<Authority>().ok());
+    let host = authority.as_ref().map_or("127.0.0.1", Authority::host);
     Some(format!(
         "ssh://git@{host}:{}/{}/{}.git",
         state.config.ssh_bind.port(),

@@ -2,14 +2,9 @@
 
 Date: 2026-11-07.
 
-Status: **accepted** for phase 5, after Person A's review on 2026-11-07 (PR #63). The M4.1 outbox relay supersedes two statements in the Constraints below and changes the attempt budget, both recorded at the end of this document; the rest of the jobs design is unchanged.
+**Accepted for phase 5** in PR #63 on 2026-11-07. The M4.1 outbox relay supersedes two statements in the Constraints below and changes the attempt budget, both recorded at the end of this document; the rest of the jobs design is unchanged.
 
-The [two-person roadmap](../plan/08-two-person-roadmap.md) phase 5 splits the work:
-
-- **Person A:** transactional job records and domain handlers.
-- **Person B:** claiming, retry and recovery execution.
-
-The roadmap requires the interface between them to be agreed before parallel implementation, and this ADR does that.
+Domain handlers enqueue work in the application transaction. The runner claims jobs, retries failures and recovers expired leases. The [phase 5 delivery backlog](../plan/08-delivery-backlog.md#delivery-5) records the acceptance checks.
 
 ## Constraints
 
@@ -52,20 +47,20 @@ The indexes:
 - **Recovery:** `jobs_running_expiry` on `(lease_expires_at) WHERE state = 'running'`.
 - **Dedupe:** a unique index on `(kind, dedupe_key) WHERE state IN ('pending','running')`.
 
-## Ownership split
+## Component responsibilities
 
-| Person A — application | Person B — infrastructure |
+| Domain handlers | Job runner |
 | --- | --- |
 | `jobs::enqueue` calls in domain transactions | `jobs` migration (columns and indexes above) and `jobs::enqueue` |
 | Real handlers per `kind`, idempotent (below) | Runner: claim loop, leases, fencing, recovery, backoff, dead jobs |
 | Choosing which domain events get jobs | Handler registry, concurrency, per-job timeout, shutdown |
 | | `doctor` `jobs` check; retention sweep of `done`; test handlers |
 
-B owns every statement against `jobs`, so B ships the table with them. A's handler PRs then depend only on B's merged runner.
+The jobs module defines the table, runs its queries and exposes the interface used by domain handlers.
 
 ## Narrow interface
 
-A writes jobs only inside the domain transaction, so a job exists exactly when its domain change committed:
+The domain handler enqueues the job inside the domain transaction. The job and the domain change commit together.
 
 ```rust
 jobs::enqueue(tx: &mut PgConnection, kind: &str, payload: serde_json::Value,
@@ -73,22 +68,21 @@ jobs::enqueue(tx: &mut PgConnection, kind: &str, payload: serde_json::Value,
 ```
 
 - **Duplicates:** a duplicate `(kind, dedupe_key)` that is still active is a no-op (`ON CONFLICT DO NOTHING`), not an error.
-- **Ownership:** B implements `enqueue`, because it owns the table's write semantics. A calls it.
 - **Scheduling:** `delay` sets `not_before = now() + delay`; `None` means now. The server has no time crate, so delays stay intervals in SQL.
 
-A registers one handler per `kind` at startup:
+The application registers one handler per `kind` at startup.
 
 ```rust
 type Handler = fn(&AppState, &Job) -> BoxFuture<'_, JobOutcome>;
 enum JobOutcome { Done, Retry { after: Duration, reason: String }, Failed { reason: String } }
 ```
 
-**What each outcome does (B):**
+**Runner outcomes**
 - **`Done`:** the job is finished.
 - **`Retry`:** the job runs again after at least `after`.
 - **`Failed`:** a permanent failure. The job goes straight to `dead`, without more attempts.
 
-**Errors without an outcome:** B treats a handler panic or a per-job timeout as `Retry` with B's backoff and a recorded reason. There are no other error types.
+**Errors without an outcome:** the runner treats a handler panic or a per-job timeout as `Retry` with its configured backoff and a recorded reason. There are no other error types.
 
 ## Claim, lease and fencing
 
@@ -147,7 +141,7 @@ RETURNING *
 - **Warns** when the oldest due `pending` job is more than a minute late.
 - **Fails** when a `running` job's lease expired more than `2 × job_timeout_seconds` ago. Recovery should have returned it to `pending`, so the runner isn't running.
 
-**Retention:** B's runner deletes `done` jobs older than `job_retention_days` (default 7) in a periodic sweep. `doctor` never writes.
+**Retention:** the runner deletes `done` jobs older than `job_retention_days` (default 7) in a periodic sweep. `doctor` never writes.
 
 ## Tests (the phase 5 gate)
 
@@ -234,9 +228,9 @@ parameter that does not exist, so the fenced update failed and a retry stayed
 retry path must have a test that observes the next attempt time, not only the
 job's final state.
 
-## Settled with Person A
+## Notification handlers and payloads
 
-1. **First jobs:** `pull_request.merged` and review-requested notifications. A adds an in-app `notifications` table as the handler's idempotent target, keyed on (event ID, recipient).
+1. **First jobs:** `pull_request.merged` and review-requested notifications. The handler writes an in-app notification keyed on (event ID, recipient).
 2. **`max_attempts`:** 5 for every kind was the phase-5 position and is no
    longer true. It is a per-`enqueue` parameter; the outbox delivery kinds use
    30 attempts with a 10-minute backoff cap, which is the hours-long budget the

@@ -24,6 +24,11 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "support/recovery_login.rs"]
+mod recovery_login;
+#[path = "support/shutdown.rs"]
+mod shutdown;
+
 const PASSWORD: &str = "correct horse battery staple for backup";
 
 fn base_url() -> String {
@@ -330,8 +335,8 @@ impl Installation {
 
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let status = shutdown::terminate(&mut child).unwrap();
+            assert!(status.success(), "serve shut down with {status}");
         }
         wait_refused(self.http_port, self.ssh_port);
     }
@@ -472,8 +477,7 @@ impl Installation {
 impl Drop for Installation {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = shutdown::terminate(&mut child);
         }
         let _ = fs::remove_dir_all(&self.path);
     }
@@ -1160,6 +1164,550 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     );
 }
 
+#[test]
+fn restore_can_recreate_the_filesystem_paths_recorded_in_the_archive() {
+    let mut source = Installation::new("recorded-paths");
+    source.setup();
+    source.start();
+    let repository = source.create_org_and_repo();
+    let repo_id: Uuid = repository["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    let commit = commit_push(&work, "recreate archived filesystem paths", &source.url());
+    wait_push_count(&source, 1);
+    source.stop();
+
+    let archive = source.path.join("recorded-paths.ghbackup");
+    let key = key_file(
+        &source.path,
+        "recorded-paths.key",
+        "recorded paths test key",
+    );
+    let output = source.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+    let former_storage = source.path.join("former-storage");
+    let former_key = source.path.join("former-host-key");
+    fs::rename(source.storage(), &former_storage).unwrap();
+    fs::rename(source.host_key(), &former_key).unwrap();
+
+    let mut destination = Installation::reserve("record-paths-dest");
+    destination.database.created = true;
+    let restored_config = destination.path.join("restored.toml");
+    let mut restore = server();
+    restore.env("GITHEARTH_DATABASE_URL", &destination.database.url);
+    restore
+        .arg("--config")
+        .arg(&restored_config)
+        .args(["restore", "--archive"])
+        .arg(archive)
+        .arg("--key-file")
+        .arg(key);
+    let output = run(restore);
+    assert!(output.status.success(), "{}", both(&output));
+
+    let config: githearth_server::config::Config =
+        toml::from_str(&fs::read_to_string(restored_config).unwrap()).unwrap();
+    assert_eq!(config.storage_root, source.storage());
+    assert_eq!(config.ssh_host_key_path, source.host_key());
+    assert!(
+        config.database_url == destination.database.url,
+        "the restored configuration must name the new database"
+    );
+    assert!(destination.database.exists());
+    assert_eq!(
+        fs::read(source.host_key()).unwrap(),
+        fs::read(former_key).unwrap()
+    );
+    assert!(cat_file(&repo_path(&source.storage(), repo_id), &commit));
+    assert!(cat_file(&repo_path(&former_storage, repo_id), &commit));
+}
+
+#[test]
+fn limited_postgres_login_exports_read_only_and_recovers_after_createdb_is_granted() {
+    let login = recovery_login::RecoveryLogin::create(&base_url());
+    let mut source = Installation::new("limited-login");
+    source.setup();
+    source.start();
+    let row = source.create_org_and_repo();
+    let repository: Uuid = row["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    let commit_id = commit_push(&work, "limited PostgreSQL recovery", &source.url());
+    wait_push_count(&source, 1);
+    source.stop();
+
+    let export_dir = source.path.join("export");
+    let source_url = login.url_for(&source.database.url);
+    let export = || {
+        let mut command = server();
+        command.env("GITHEARTH_DATABASE_URL", &source_url);
+        command
+            .args(["export", "--archive"])
+            .arg(&export_dir)
+            .arg("--storage-root")
+            .arg(source.storage());
+        command
+    };
+    let refused = run(export());
+    assert!(
+        !refused.status.success(),
+        "export accepted a login with no source table access"
+    );
+    assert!(
+        both(&refused).contains("permission denied"),
+        "{}",
+        both(&refused)
+    );
+    assert!(!export_dir.exists());
+    login.allow_export_reads(&source.database.url);
+    let exported = run(export());
+    assert!(
+        exported.status.success(),
+        "read-only export: {}",
+        both(&exported)
+    );
+    runtime().block_on(async {
+        let pool = sqlx::PgPool::connect(&source_url).await.unwrap();
+        let error = sqlx::query("UPDATE repositories SET name = name WHERE id = $1")
+            .bind(repository)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("42501")
+        );
+        pool.close().await;
+    });
+
+    let archive = source.path.join("physical.ghbackup");
+    let key = key_file(
+        &source.path,
+        "physical.key",
+        "disposable physical recovery key",
+    );
+    let backup = source.backup(&archive, &key);
+    assert!(backup.status.success(), "{}", both(&backup));
+
+    let mut imported = Installation::reserve("limited-import");
+    imported.database.created = true;
+    let import_path = imported.path.join("imported-storage");
+    let import = || {
+        let mut command = server();
+        command.env(
+            "GITHEARTH_DATABASE_URL",
+            login.url_for(&imported.database.url),
+        );
+        command
+            .args(["import", "--archive"])
+            .arg(&export_dir)
+            .arg("--storage-root")
+            .arg(&import_path);
+        command
+    };
+    let mut restored = Installation::reserve("limited-restore");
+    restored.database.created = true;
+    let restore_path = restored.path.join("restored-storage");
+    let config = restored.path.join("restored-config.toml");
+    let host_key = restored.path.join("restored-host-key");
+    let restore = || {
+        restore_command(
+            &config,
+            &archive,
+            &login.url_for(&restored.database.url),
+            &restore_path,
+            &host_key,
+            Some(&key),
+        )
+    };
+
+    login.set_login_available(false);
+    let unreachable = run(import());
+    assert!(!unreachable.status.success());
+    let diagnostic = both(&unreachable);
+    login.assert_redacts_password(&diagnostic);
+    assert!(
+        diagnostic.contains("cannot connect to PostgreSQL; check database availability"),
+        "{diagnostic}"
+    );
+    assert!(!imported.database.exists());
+    assert!(!import_path.exists());
+    login.set_login_available(true);
+
+    for (label, output) in [("import", run(import())), ("restore", run(restore()))] {
+        assert!(
+            !output.status.success(),
+            "{label} accepted a login without CREATEDB"
+        );
+        assert!(
+            both(&output).contains("cannot create the destination database"),
+            "{label}: {}",
+            both(&output)
+        );
+    }
+    assert!(!imported.database.exists());
+    assert!(!restored.database.exists());
+    for path in [&import_path, &restore_path, &config, &host_key] {
+        assert!(!path.exists(), "failed recovery published {path:?}");
+    }
+
+    login.allow_database_creation();
+    let imported_output = run(import());
+    assert!(
+        imported_output.status.success(),
+        "import retry: {}",
+        both(&imported_output)
+    );
+    let restored_output = run(restore());
+    assert!(
+        restored_output.status.success(),
+        "restore retry: {}",
+        both(&restored_output)
+    );
+    assert_eq!(
+        fs::read(host_key).unwrap(),
+        fs::read(source.host_key()).unwrap()
+    );
+    for (database, root) in [
+        (&imported.database, import_path),
+        (&restored.database, restore_path),
+    ] {
+        assert!(cat_file(&repo_path(&root, repository), &commit_id));
+        runtime().block_on(async {
+            let pool = sqlx::PgPool::connect(&database.url).await.unwrap();
+            let persisted: String =
+                sqlx::query_scalar("SELECT name FROM repositories WHERE id = $1")
+                    .bind(repository)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(persisted, "widget");
+            pool.close().await;
+        });
+    }
+}
+
+#[test]
+fn restore_rolls_back_published_state_when_the_host_key_cannot_be_written() {
+    let mut source = Installation::new("late-restore");
+    source.setup();
+    source.start();
+    source.create_org_and_repo();
+    source.stop();
+    let passphrase = "configured backup passphrase with trailing space ";
+    let key_file_contents = format!("{passphrase}\r\n");
+    let key = key_file(&source.path, "configured.key", &key_file_contents);
+    let backup_dir = source.path.join("default-backup-directory");
+    source.append_config(&format!(
+        "\nbackup_key_file = {:?}\nbackup_directory = {:?}\n",
+        key, backup_dir
+    ));
+    let mut backup = server();
+    backup.args(["--config", source.config().to_str().unwrap(), "backup"]);
+    let output = run(backup);
+    assert!(output.status.success(), "backup: {}", both(&output));
+    let archives: Vec<_> = fs::read_dir(&backup_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(archives.len(), 1);
+    let archive = &archives[0];
+    assert_eq!(archive.extension().unwrap(), "ghbackup");
+    assert!(
+        archive
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("githearth-")
+    );
+    assert!(!both(&output).contains(passphrase));
+
+    let mut destination = Installation::reserve("late-restore-dest");
+    destination.database.created = true;
+    let storage = destination.path.join("restored-storage");
+    let config = destination.path.join("restored-config.toml");
+    let blocked = destination.path.join("host-key-parent");
+    fs::write(&blocked, b"keep this file").unwrap();
+    let host_key = blocked.join("host-key");
+    let restore = || {
+        let mut command = restore_command(
+            &config,
+            archive,
+            &destination.database.url,
+            &storage,
+            &host_key,
+            None,
+        );
+        command.arg("--key-stdin");
+        command
+    };
+
+    let empty = run_with_stdin(restore(), b"\r\n");
+    assert!(!empty.status.success());
+    assert!(
+        both(&empty).contains("no key was read from stdin"),
+        "{}",
+        both(&empty)
+    );
+
+    let failed = run_with_stdin(restore(), key_file_contents.as_bytes());
+    assert!(!failed.status.success(), "restore unexpectedly succeeded");
+    assert!(both(&failed).contains("File exists"), "{}", both(&failed));
+    assert!(!destination.database.exists());
+    assert!(!storage.exists());
+    assert!(!config.exists());
+    assert!(!host_key.exists());
+    assert_eq!(fs::read(&blocked).unwrap(), b"keep this file");
+
+    fs::remove_file(blocked).unwrap();
+    let succeeded = run_with_stdin(restore(), key_file_contents.as_bytes());
+    assert!(
+        succeeded.status.success(),
+        "restoring to the same destination: {}",
+        both(&succeeded)
+    );
+    assert!(destination.database.exists());
+    assert!(storage.is_dir());
+    assert!(config.is_file());
+    assert_eq!(
+        fs::read(host_key).unwrap(),
+        fs::read(source.host_key()).unwrap()
+    );
+}
+
+#[test]
+fn an_http_only_installation_can_restore_without_an_ssh_host_key() {
+    let mut source = Installation::new("http-only");
+    source.setup();
+    source.start();
+    source.create_org_and_repo();
+    source.stop();
+
+    fs::remove_file(source.host_key()).unwrap();
+    let key = key_file(&source.path, "backup.key", "test HTTP-only backup key");
+    let archive = source.path.join("backup.ghbackup");
+    let failure = source.backup(&archive, &key);
+    assert!(
+        !failure.status.success(),
+        "backup accepted a missing SSH key"
+    );
+    assert!(
+        both(&failure).contains("cannot read the SSH host key"),
+        "{}",
+        both(&failure)
+    );
+    assert!(!archive.exists());
+
+    let source_config = source.config();
+    let mut config: toml::Value =
+        toml::from_str(&fs::read_to_string(&source_config).unwrap()).unwrap();
+    config["ssh_enabled"] = toml::Value::Boolean(false);
+    fs::write(&source_config, toml::to_string(&config).unwrap()).unwrap();
+
+    fs::create_dir(&archive).unwrap();
+    let existing = archive.join("existing-backup-data");
+    fs::write(&existing, b"keep the existing directory").unwrap();
+    let failure = source.backup(&archive, &key);
+    assert!(!failure.status.success());
+    assert!(
+        both(&failure).contains("cannot publish the verified backup"),
+        "{}",
+        both(&failure)
+    );
+    assert_eq!(fs::read(&existing).unwrap(), b"keep the existing directory");
+    assert!(fs::read_dir(&source.path).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".githearth-backup")
+    }));
+    fs::remove_file(existing).unwrap();
+    fs::remove_dir(&archive).unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+
+    let mut destination = Installation::reserve("http-only-dest");
+    destination.database.created = true;
+    let storage = destination.path.join("storage");
+    fs::create_dir(&storage).unwrap();
+    let config = destination.path.join("restored.toml");
+    let host_key = destination.path.join("unused-host-key");
+    let output = run(restore_command(
+        &config,
+        &archive,
+        &destination.database.url,
+        &storage,
+        &host_key,
+        Some(&key),
+    ));
+    assert!(output.status.success(), "{}", both(&output));
+    assert!(destination.database.exists());
+    assert!(!host_key.exists());
+    assert!(storage.join("repositories").is_dir());
+    let restored: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(restored["ssh_enabled"].as_bool(), Some(false));
+}
+
+#[test]
+fn backup_refuses_a_database_and_repository_tree_that_disagree() {
+    use githearth_git::layout::{ObjectFormat, Storage};
+
+    let mut source = Installation::new("repo-mismatch");
+    source.setup();
+    source.start();
+    let created = source.create_org_and_repo();
+    let repository = created["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    commit_push(&work, "journaled before the backup", &source.url());
+    wait_push_count(&source, 1);
+    source.stop();
+
+    let storage = Storage::open_existing(source.storage()).unwrap();
+    let repo = storage.repository_path(repository);
+    let removed = source.path.join("removed-repository");
+    let archive = source.path.join("backup.ghbackup");
+    let key = key_file(
+        &source.path,
+        "backup.key",
+        "test repository consistency key",
+    );
+
+    fs::rename(&repo, &removed).unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(!output.status.success());
+    assert!(
+        both(&output).contains("is active but has no storage directory"),
+        "{}",
+        both(&output)
+    );
+    assert!(!archive.exists());
+    fs::rename(removed, &repo).unwrap();
+
+    let journal = repo.join("githearth/journal");
+    let original = fs::read(&journal).unwrap();
+    let mut corrupt = original.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&journal, corrupt).unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(!output.status.success());
+    assert!(
+        both(&output).contains("has an unreadable journal"),
+        "{}",
+        both(&output)
+    );
+    assert!(!archive.exists());
+
+    fs::write(&journal, []).unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(!output.status.success());
+    assert!(
+        both(&output).contains("past the storage journal position 0"),
+        "{}",
+        both(&output)
+    );
+    assert!(!archive.exists());
+    fs::write(journal, original).unwrap();
+
+    let unknown = Uuid::new_v4();
+    let unknown_repository = storage
+        .create(unknown, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(!output.status.success());
+    assert!(
+        both(&output).contains(&format!(
+            "repository {unknown} exists on disk but has no metadata row"
+        )),
+        "{}",
+        both(&output)
+    );
+    assert!(!archive.exists());
+
+    fs::remove_dir_all(unknown_repository).unwrap();
+    let unknown_layout = source.storage().join("repositories/legacy-layout");
+    fs::create_dir(&unknown_layout).unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(!output.status.success());
+    let diagnostic = both(&output);
+    assert!(
+        diagnostic.contains("storage snapshot fails verification"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("legacy-layout"), "{diagnostic}");
+    assert!(unknown_layout.is_dir());
+    assert!(!archive.exists());
+    assert!(fs::read_dir(&source.path).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".githearth-backup")
+    }));
+}
+
+#[test]
+fn an_interrupted_backup_removes_its_staging_and_publishes_no_archive() {
+    let mut source = Installation::new("interrupted");
+    source.setup();
+    source.append_config("backup_snapshot_mode = \"fence\"");
+    source.start();
+    source.create_org_and_repo();
+    source.stop();
+
+    let archive = source.path.join("backup.ghbackup");
+    let key = key_file(&source.path, "backup.key", "test interrupted backup key");
+    let marker = source.path.join("dump-done");
+    let mut child = source
+        .backup_held_at_dump(&archive, &key, &marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !marker.exists() {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            let _ = shutdown::terminate(&mut child);
+            let output = child.wait_with_output().unwrap();
+            panic!("backup never reached the post-dump hold: {}", both(&output));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let status = shutdown::terminate(&mut child).unwrap();
+    assert!(
+        status.code().is_some(),
+        "backup exited from a signal: {status}"
+    );
+    assert!(
+        !status.success(),
+        "backup must report that it was interrupted"
+    );
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        both(&output).contains("backup was interrupted"),
+        "{}",
+        both(&output)
+    );
+    assert!(!archive.exists());
+    assert!(fs::read_dir(&source.path).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".githearth-backup")
+    }));
+
+    let output = source.backup(&archive, &key);
+    assert!(output.status.success(), "backup retry: {}", both(&output));
+    assert!(archive.is_file());
+}
+
 /// U24: an object written through the interface survives restart and
 /// `backup` → `restore` into a fresh installation; a ranged read and an
 /// appended log are correct after the restart; a corrupted object is refused.
@@ -1223,6 +1771,13 @@ fn objects_survive_restart_and_backup_restore_and_corruption_is_refused() {
         .join("ci/artifacts/orphan.bin.json");
     fs::remove_file(&orphan_meta).unwrap();
 
+    let pending = ObjectKey::parse("ci/artifacts/pending.bin").unwrap();
+    let source_store = FsObjectStore::open(&object_root).unwrap();
+    let upload = source_store.create_multipart(tenant, &pending).unwrap();
+    source_store
+        .upload_part(tenant, &pending, &upload, 1, b"pending part")
+        .unwrap();
+
     let key = key_file(&installation.path, "objects.key", "objects-passphrase");
     let archive = installation.path.join("objects.ghbackup");
     let output = installation.backup(&archive, &key);
@@ -1277,6 +1832,18 @@ fn objects_survive_restart_and_backup_restore_and_corruption_is_refused() {
     // The orphan's bytes travelled in the archive but it is not part of the
     // manifest or the inventory; verification reports it without failing.
     assert_eq!(restored.inventory().unwrap().len(), 2);
+    assert_eq!(
+        source_store
+            .list_parts(tenant, &pending, &upload)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(restored.usage(tenant).unwrap().uploads, 0);
+    assert!(matches!(
+        restored.list_parts(tenant, &pending, &upload),
+        Err(ObjectStoreError::InvalidUpload(_))
+    ));
     let problems = restored.verify_all().unwrap();
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_eq!(
@@ -1543,6 +2110,33 @@ fn manifest_checksums_catch_a_flipped_byte_in_every_part_and_never_hold_the_key(
             "the restored part should verify again"
         );
     }
+
+    let storage = root.join("storage.tar");
+    let saved = root.join("storage.saved");
+    fs::rename(&storage, &saved).unwrap();
+    let error = githearth_server::backup::verify_parts(&root, &manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("manifest part storage.tar is missing"),
+        "{error}"
+    );
+
+    let bytes = fs::read(&saved).unwrap();
+    let truncated = bytes.len() - 1;
+    fs::write(&storage, &bytes[..truncated]).unwrap();
+    let error = githearth_server::backup::verify_parts(&root, &manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "storage.tar is {truncated} bytes, expected {}",
+            bytes.len()
+        )),
+        "{error}"
+    );
+    fs::rename(saved, storage).unwrap();
+    githearth_server::backup::verify_parts(&root, &manifest).unwrap();
 
     // Every configured part is covered: database, storage, configuration and
     // (because SSH is enabled) the host key.

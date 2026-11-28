@@ -297,6 +297,58 @@ async fn an_accessible_notification_shows_actor_target_and_escaped_title() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_review_request_remains_markable_after_its_repository_becomes_unavailable() {
+    let f = fixture().await;
+    let (status, empty) = get(&f.app, "/notifications", Some(&f.cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(empty.contains("No notifications."));
+    assert!(!empty.contains("Mark all read"));
+
+    let (actor, name, _) = account(&f.pool).await;
+    let (pull, _) = pull_request(&f, "Review request for a release", 1).await;
+    let notice = notification(
+        &f,
+        f.account_id,
+        "pull_request.review_requested",
+        pull,
+        Some(actor),
+    )
+    .await;
+    let (_, page) = get(&f.app, "/notifications", Some(&f.cookie)).await;
+    assert!(page.contains(&format!("<strong>{name}</strong> requested your review on")));
+    assert!(page.contains("Review request for a release"));
+    let path = format!("/notifications/{notice}/read");
+    assert!(page.contains(&path));
+
+    sqlx::query("UPDATE repositories SET status = 'deleting' WHERE id = $1")
+        .bind(f.repo_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (_, unavailable) = get(&f.app, "/notifications", Some(&f.cookie)).await;
+    assert!(unavailable.contains("A pull request you can no longer access"));
+    assert!(!unavailable.contains("Review request for a release"));
+    assert!(unavailable.contains(&path));
+    let (status, target, _) =
+        post_form(&f.app, &path, &f.cookie, &[("csrf_token", &csrf(&page))]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(target.as_deref(), Some("/notifications"));
+    let (_, read) = get(&f.app, "/notifications", Some(&f.cookie)).await;
+    assert!(!read.contains("Mark all read"));
+    assert!(!read.contains(&path));
+    assert!(read.contains("0 unread"));
+    let marked: bool =
+        sqlx::query_scalar("SELECT read_at IS NOT NULL FROM notifications WHERE id = $1")
+            .bind(notice)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(marked);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_notification_on_an_unreadable_repository_shows_no_details() {
     let f = fixture().await;
     let (pr_id, _number) = pull_request(&f, "secret title", 1).await;

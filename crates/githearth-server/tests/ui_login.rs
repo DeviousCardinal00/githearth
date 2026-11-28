@@ -383,12 +383,51 @@ async fn database_failure_returns_unavailable() {
     let cookie = login(&app, "alice", "password123456").await;
     let (status, _) = get_page(&app, "/login", Some(&cookie)).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
+    let (status, page) = get_page(&app, "/", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let csrf = page
+        .split_once("name=\"csrf_token\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
     pool.close().await;
-    let (status, _) = get_page(&app, "/login", Some(&cookie)).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    let (status, _) = get_page(&app, "/", Some(&cookie)).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    // pool already closed
+    for path in [
+        "/login",
+        "/",
+        "/organizations/acme",
+        "/organizations/new",
+        "/organizations/acme/repositories/new",
+        "/organizations/acme/repositories/repo1",
+        "/settings",
+    ] {
+        let (status, page) = get_page(&app, path, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert!(page.contains("<h1>Unavailable</h1>"), "{path}");
+    }
+    for (path, fields) in [
+        ("/organizations/new", "slug=fixture&name=Fixture"),
+        (
+            "/organizations/acme/repositories/new",
+            "name=fixture&visibility=private",
+        ),
+        (
+            "/organizations/acme/repositories/repo1/fork",
+            "organization=acme&name=fixture",
+        ),
+        ("/organizations/acme/repositories/repo1/restore", ""),
+        ("/logout", ""),
+    ] {
+        let body = format!("csrf_token={csrf}&idempotency_key=fixture&{fields}");
+        let (status, page, set_cookie) = post_form(&app, path, Some(&cookie), &body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert!(page.contains("<h1>Unavailable</h1>"), "{path}");
+        assert!(
+            set_cookie.is_none(),
+            "a temporary outage must not discard the session for {path}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -64,56 +64,31 @@ struct Database {
     admin_url: String,
     name: String,
     url: String,
-    created: bool,
 }
 
 impl Database {
     async fn new(label: &str) -> Self {
-        let admin_url = base_url();
-        let name = format!(
-            "githearth_shred_{}_{}_{}",
-            label,
-            std::process::id(),
-            nonce()
-        );
-        let url = with_database(&admin_url, &name);
-        let mut db = Self {
-            admin_url,
-            name,
-            url,
-            created: false,
-        };
-        db.create().await;
+        let db = Self::reserve(label);
+        let pool = PgPool::connect(&db.admin_url).await.unwrap();
+        sqlx::query(&format!("CREATE DATABASE \"{}\"", db.name))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
         db
     }
 
     fn reserve(label: &str) -> Self {
         let admin_url = base_url();
-        let name = format!(
-            "githearth_shred_{}_{}_{}",
-            label,
-            std::process::id(),
-            nonce()
-        );
+        // Repeated test containers can have the same PID. Each source and
+        // restore destination owns its name, including a DB created by restore.
+        let name = format!("gth_shred_{label}_{}", Uuid::new_v4().simple());
         let url = with_database(&admin_url, &name);
         Self {
             admin_url,
             name,
             url,
-            created: false,
         }
-    }
-
-    async fn create(&mut self) {
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let pool = PgPool::connect(&admin_url).await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
-        self.created = true;
     }
 
     async fn exists(&self) -> bool {
@@ -133,22 +108,12 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
-        if !self.created {
-            return;
-        }
         let admin_url = self.admin_url.clone();
         let name = self.name.clone();
         let _ = std::thread::spawn(move || {
             runtime().block_on(async move {
                 let pool = PgPool::connect(&admin_url).await?;
-                let _ = sqlx::query(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                     WHERE datname = $1 AND pid <> pg_backend_pid()",
-                )
-                .bind(&name)
-                .execute(&pool)
-                .await;
-                sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\""))
+                sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
                     .execute(&pool)
                     .await?;
                 pool.close().await;
@@ -166,6 +131,17 @@ struct Installation {
     key_path: PathBuf,
     data_key_directory: PathBuf,
     backup_key: Vec<u8>,
+}
+
+fn server_command() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GITHEARTH_") {
+            command.env_remove(name);
+        }
+    }
+    command.stdin(std::process::Stdio::null());
+    command
 }
 
 impl Installation {
@@ -218,6 +194,45 @@ impl Installation {
         let pool = connect(&self.config).await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();
         pool
+    }
+
+    async fn command(&self, config: &Config, args: &[&str]) -> std::process::Output {
+        let path = self.path.join("operator.toml");
+        fs::write(&path, toml::to_string(config).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        server_command()
+            .arg("--config")
+            .arg(&path)
+            .args(args)
+            .output()
+            .await
+            .unwrap()
+    }
+
+    async fn restore_command(&self, options: &RestoreOptions) -> std::process::Output {
+        let key = self.path.join("archive.passphrase");
+        fs::write(&key, &options.passphrase).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut command = server_command();
+        command
+            .env("GITHEARTH_DATABASE_URL", &options.database_url)
+            .env("GITHEARTH_INSTALLATION_KEY_FILE", &self.key_path)
+            .env("GITHEARTH_DATA_KEY_DIRECTORY", &self.data_key_directory)
+            .arg("--config")
+            .arg(&options.config_path)
+            .arg("restore")
+            .arg("--archive")
+            .arg(&options.archive)
+            .arg("--key-file")
+            .arg(&key)
+            .arg("--storage-root")
+            .arg(options.storage_root.as_ref().unwrap())
+            .arg("--ssh-host-key-path")
+            .arg(options.ssh_host_key_path.as_ref().unwrap());
+        if options.accept_shredded {
+            command.arg("--accept-shredded");
+        }
+        command.output().await.unwrap()
     }
 
     async fn backup(&self) -> PathBuf {
@@ -896,6 +911,20 @@ async fn status_reports_a_shredded_owner_key_as_complete_not_damaged() {
         b"a secret status must not call damaged",
     )
     .await;
+    let key_id = data_keys::account_data_key_id(account);
+    let healthy = installation
+        .command(&installation.config, &["secrets", "status"])
+        .await;
+    assert!(
+        healthy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&healthy.stderr)
+    );
+    let healthy = String::from_utf8(healthy.stdout).unwrap();
+    assert!(healthy.contains(&format!(
+        "owner key {key_id} (account {account}): 1 secret(s)"
+    )));
+    assert!(healthy.ends_with("rotation complete\n"), "{healthy}");
     data_keys::shred(
         &installation.data_key_directory,
         data_keys::OwnerKind::Account,
@@ -915,6 +944,17 @@ async fn status_reports_a_shredded_owner_key_as_complete_not_damaged() {
         "a completed shred is not an incomplete rotation"
     );
     assert!(report.owner_keys.iter().any(|key| key.shredded));
+    let shredded = installation
+        .command(&installation.config, &["secrets", "status"])
+        .await;
+    assert!(
+        shredded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shredded.stderr)
+    );
+    let shredded = String::from_utf8(shredded.stdout).unwrap();
+    assert!(shredded.contains(&format!("owner key {key_id} (account {account}): 1 secret(s) unreadable by design; the key was shredded")));
+    assert!(shredded.ends_with("rotation complete\n"), "{shredded}");
     pool.close().await;
 }
 
@@ -941,7 +981,6 @@ async fn restore_refuses_a_shredded_key_unless_accept_shredded_is_given() {
     )
     .await;
     let key_id = data_keys::account_data_key_id(account);
-    let archive = installation.backup().await;
     pool.close().await;
     data_keys::shred(
         &installation.data_key_directory,
@@ -949,26 +988,47 @@ async fn restore_refuses_a_shredded_key_unless_accept_shredded_is_given() {
         account,
     )
     .unwrap();
+    let archive = installation.backup().await;
 
     let refused = Database::reserve("accept-refused");
     let options = installation.restore_options_with(&archive, &refused, "refused", false);
-    let error = match backup::run_restore(&options).await {
-        Ok(_) => panic!("restore must refuse a shredded key unless the operator accepts it"),
-        Err(error) => format!("{error:#}"),
-    };
+    let output = installation.restore_command(&options).await;
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
     assert!(
-        error.contains("shredded") && error.contains(&key_id.to_string()),
+        error.contains("--accept-shredded") && error.contains(&key_id.to_string()),
         "the refusal names the shredded key: {error}"
     );
     assert!(
         !refused.exists().await,
         "a refused restore publishes no database"
     );
+    assert!(!options.config_path.exists());
+    assert!(!options.storage_root.unwrap().exists());
 
     let accepted = Database::reserve("accept-accepted");
     let options = installation.restore_options_with(&archive, &accepted, "accepted", true);
-    let report = backup::run_restore(&options).await.unwrap();
-    assert_eq!(report.shredded_data_keys, 1);
+    let output = installation.restore_command(&options).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains("1 per-account/organization data key(s) were shredded"),
+        "{report}"
+    );
+    assert!(
+        report.contains("the secrets they protected are unreadable by design"),
+        "{report}"
+    );
+    assert!(
+        report.contains("remain until this backup's retention expires"),
+        "{report}"
+    );
+    assert!(accepted.exists().await);
+    assert!(options.config_path.is_file());
 }
 
 // ---------------------------------------------------------------------------
@@ -1267,29 +1327,9 @@ async fn doctor_fails_on_a_missing_owner_key() {
     )
     .unwrap();
 
-    let config_path = installation.path.join("doctor.toml");
-    fs::write(
-        &config_path,
-        format!(
-            "database_url = \"{}\"\nstorage_root = \"{}\"\ninstallation_key_file = \"{}\"\n\
-             data_key_directory = \"{}\"\nssh_enabled = false\ndatabase_timeout_seconds = 5\n",
-            installation.database.url,
-            installation.path.join("data/repositories").display(),
-            installation.key_path.display(),
-            installation.data_key_directory.display()
-        ),
-    )
-    .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_githearth-server"));
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("GITHEARTH_") {
-            command.env_remove(name);
-        }
-    }
-    let output = command
-        .args(["--config", config_path.to_str().unwrap(), "doctor"])
-        .output()
-        .unwrap();
+    let output = installation
+        .command(&installation.config, &["doctor"])
+        .await;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -1301,6 +1341,21 @@ async fn doctor_fails_on_a_missing_owner_key() {
         "doctor names the missing owner key: {text}"
     );
     assert!(text.contains("missing"), "{text}");
+    let status = installation
+        .command(&installation.config, &["secrets", "status"])
+        .await;
+    assert_eq!(status.status.code(), Some(1));
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        text.contains(&format!(
+            "owner key(s) missing from the custody directory: {key_id};"
+        )),
+        "{text}"
+    );
+    assert!(
+        !text.contains("unreadable by design; the key was shredded"),
+        "{text}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1533,16 +1588,25 @@ async fn rotation_rewraps_the_owner_key_through_the_shipped_path() {
 
     let new_path = installation.path.join("installation.new.key");
     secrets::generate_raw_key_file(&new_path).unwrap();
-    let new =
-        secrets::InstallationKeySet::from_paths(&new_path, Some(&installation.key_path), None)
-            .unwrap()
-            .unwrap();
-    let report =
-        secrets::rotate_with_data_keys(&pool, &new, Some(&installation.data_key_directory), 256)
-            .await
-            .unwrap();
-    assert_eq!(report.owner_keys_rewrapped, 1);
-    assert_eq!(report.remaining, 0);
+    let rotation = Config {
+        installation_key_file: new_path.clone(),
+        installation_key_previous_file: installation.key_path.clone(),
+        ..installation.config.clone()
+    };
+    let report = installation
+        .command(&rotation, &["secrets", "rotate", "--batch", "256"])
+        .await;
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report = String::from_utf8(report.stdout).unwrap();
+    assert!(
+        report.contains("re-wrapped 1 owner data key(s) in operator custody"),
+        "{report}"
+    );
+    assert!(report.ends_with("rotation complete\n"), "{report}");
 
     let only_new = secrets::InstallationKeySet::from_paths(&new_path, None, None)
         .unwrap()

@@ -20,7 +20,7 @@ use githearth_server::{
 use http_body_util::BodyExt;
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -894,7 +894,7 @@ async fn side_branch(fx: &Fixture) -> (PathBuf, String) {
 }
 
 /// A pull request and a merge intent already in `executing`, exactly the state
-/// A's worker hands to `execute_intent`. The digest is the one the API would
+/// the merge worker hands to `execute_intent`. The digest is the one the API would
 /// compute with no approvals and no required checks.
 async fn insert_executing_intent(fx: &Fixture, source: &str) -> Uuid {
     let pull = Uuid::new_v4();
@@ -1148,6 +1148,113 @@ async fn a_fork_and_its_parent_both_clone_after_maintenance() {
 // ---------------------------------------------------------------------------
 // Tests: pull-request head pins
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn fork_housekeeping_pins_a_new_head_in_the_target_after_it_has_a_copy() {
+    let fx = setup("fork-pin", |_| {}).await;
+    let name = tag("source");
+    let fork = create_active_repo(&fx.pool, fx.org_id, &name, fx.owner).await;
+    sqlx::query("UPDATE repositories SET parent_repository_id = $1 WHERE id = $2")
+        .bind(fx.repo_id)
+        .bind(fork)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let storage = &fx.state.storage;
+    let fork_path = storage
+        .create(fork, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    storage.fetch_refs(fork, fx.repo_id).unwrap();
+
+    let fork_git = ["--git-dir", fork_path.to_str().unwrap()];
+    let tree = git_ok(
+        &fork_git,
+        &["rev-parse", &format!("{}^{{tree}}", fx.base_commit)],
+    );
+    let set_head = |parent: &str, message: &str| {
+        let head = git_ok(
+            &fork_git,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit-tree",
+                &tree,
+                "-p",
+                parent,
+                "-m",
+                message,
+            ],
+        );
+        git_ok(
+            &fork_git,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "update-ref",
+                "refs/heads/feature",
+                &head,
+            ],
+        );
+        head
+    };
+    let first = set_head(&fx.base_commit, "first contribution");
+    let (status, opened) = call(
+        &fx,
+        "POST",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{}/pulls",
+            fx.org_slug, fx.repo_name
+        ),
+        Some(serde_json::json!({
+            "title": "fork only",
+            "source_repository": format!("{}/{name}", fx.org_slug),
+            "source_branch": "feature",
+            "target_branch": "main",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    let pull: Uuid = opened["id"].as_str().unwrap().parse().unwrap();
+    let new_head = set_head(&first, "second contribution");
+    assert!(
+        !storage
+            .repository_has_object(fx.repo_id, &new_head)
+            .unwrap()
+    );
+
+    let pins = || async {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT repository_id FROM pinned_commits
+             WHERE pull_request_id = $1 AND commit_oid = $2 AND reason = 'pull_request_head'",
+        )
+        .bind(pull)
+        .bind(&new_head)
+        .fetch_all(&fx.pool)
+        .await
+        .unwrap()
+    };
+    let outcome = housekeeping::run_repository(&fx.state, fork).await.unwrap();
+    assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+    assert_eq!(pins().await, vec![fork]);
+
+    storage
+        .fetch_ref(fx.repo_id, fork, "refs/heads/feature")
+        .unwrap();
+    assert!(
+        storage
+            .repository_has_object(fx.repo_id, &new_head)
+            .unwrap()
+    );
+    let outcome = housekeeping::run_repository(&fx.state, fork).await.unwrap();
+    assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+    let copies = pins().await;
+    assert_eq!(copies.len(), 2);
+    assert!(copies.contains(&fx.repo_id) && copies.contains(&fork));
+    teardown(fx).await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
@@ -2383,6 +2490,133 @@ async fn repeated_and_concurrent_runs_are_harmless() {
     teardown(fx).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_defers_for_a_corrupt_push_journal_and_resumes_after_repair() {
+    use githearth_git::maintenance::Deferred;
+
+    let fx = setup("journal-repair", |config| {
+        config.housekeeping_grace_seconds = 0;
+    })
+    .await;
+    let clone = fx.clone().await;
+    let output = commit_and_push(&clone, "preserved.txt", "normal tracked push\n").await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let live = branch_tip_of(&fx, "main");
+    let dangling = commit_without_ref(&fx, "gc-control", "unreachable but recoverable");
+    let journal = fx.repo_path.join("githearth/journal");
+    let original = std::fs::read(&journal).unwrap();
+    let mut damaged = original.clone();
+    let first_frame_bytes = u32::from_le_bytes(original[..4].try_into().unwrap()) as usize + 8;
+    assert!(
+        first_frame_bytes < original.len(),
+        "the real push has a following frame"
+    );
+    // An incomplete final frame is recoverable during replay. Damage an
+    // earlier frame's checksum so replay cannot trust later records.
+    damaged[4] ^= 1;
+    std::fs::write(&journal, damaged).unwrap();
+
+    let deferred = fx.run().await;
+    assert!(
+        matches!(deferred, Outcome::Deferred(Deferred::JournalNotReplayed { ref reason }) if reason.contains("journal corrupt")),
+        "{deferred:?}"
+    );
+    assert_eq!(fx.housekeeping_row().await.3, "deferred");
+    assert!(fx.has_object(&live));
+    assert!(fx.has_object(&dangling));
+
+    std::fs::write(journal, original).unwrap();
+    assert!(matches!(fx.run().await, Outcome::Completed(_)));
+    assert_eq!(fx.housekeeping_row().await.3, "completed");
+    assert_eq!(branch_tip_of(&fx, "main"), live);
+    assert!(fx.has_object(&live));
+    assert!(!fx.has_object(&dangling));
+    fx.fsck();
+    let _ = std::fs::remove_dir_all(clone);
+    teardown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_gc_skips_removed_repositories_and_records_invalid_jobs() {
+    let fx = setup("stale-gc-job", |_| {}).await;
+    let removed = Uuid::new_v4();
+    let mut conn = fx.pool.acquire().await.unwrap();
+    let mut queued = Vec::new();
+    for (key, payload, expected) in [
+        (
+            "removed-repository",
+            serde_json::json!({ "repository_id": removed }),
+            "done",
+        ),
+        (
+            "malformed-job",
+            serde_json::json!({ "repository_id": "unrecognized" }),
+            "dead",
+        ),
+        (
+            "existing-repository",
+            serde_json::json!({ "repository_id": fx.repo_id }),
+            "done",
+        ),
+    ] {
+        githearth_server::jobs::enqueue(
+            &mut conn,
+            Some(fx.org_id),
+            housekeeping::JOB_KIND,
+            payload,
+            key,
+            None,
+        )
+        .await
+        .unwrap();
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE dedupe_key = $1")
+            .bind(key)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        queued.push((id, expected));
+    }
+    drop(conn);
+
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let mut registry = githearth_server::jobs::Registry::new();
+    housekeeping::register(&mut registry, &fx.config);
+    let runner = githearth_server::jobs::spawn(fx.state.clone(), registry, shutdown.clone());
+    for &(job, expected) in &queued {
+        wait_for_job_state(&fx.pool, job, expected).await;
+    }
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), runner)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let outcome: (i32, Option<String>) =
+        sqlx::query_as("SELECT attempt, last_error FROM jobs WHERE id = $1")
+            .bind(queued[1].0)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(outcome.0, 1);
+    assert_eq!(
+        outcome.1.as_deref(),
+        Some("missing or invalid `repository_id` in payload")
+    );
+    let affected: Vec<Uuid> =
+        sqlx::query_scalar("SELECT repository_id FROM repository_housekeeping")
+            .fetch_all(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(affected, vec![fx.repo_id]);
+    assert_eq!(fx.housekeeping_row().await.3, "completed");
+    fx.fsck();
+    teardown(fx).await;
+}
+
 // ---------------------------------------------------------------------------
 // Tests: eligibility, the durable job and configuration
 // ---------------------------------------------------------------------------
@@ -2451,6 +2685,129 @@ async fn archived_inactive_and_disabled_repositories_are_skipped() {
     teardown(fx).await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn the_operator_command_reports_skipped_deferred_and_completed_housekeeping() {
+    let fx = setup("operator", |config| {
+        config.housekeeping_enabled = false;
+    })
+    .await;
+    let control_token = githearth_server::maintenance::control_token(&fx.config).unwrap();
+    let config_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(config_file.path(), toml::to_string(&fx.config).unwrap()).unwrap();
+
+    let config_path = config_file.path();
+    let run = |id: Uuid| async move {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GITHEARTH_") {
+                command.env_remove(name);
+            }
+        }
+        let output = command
+            .arg("--config")
+            .arg(config_path)
+            .args(["housekeeping", "--repository", &id.to_string()])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let missing = Uuid::new_v4();
+    let skipped = run(missing).await;
+    assert_eq!(
+        skipped,
+        format!("housekeeping skipped for {missing}: repository not found\n")
+    );
+
+    // A live receive-pack quarantine blocks pruning even for an explicit run.
+    let quarantine = fx.repo_path.join("objects/tmp_objdir-incoming-test01");
+    std::fs::create_dir(&quarantine).unwrap();
+    let reported = run(fx.repo_id).await;
+    assert!(
+        reported.contains(&format!(
+            "housekeeping deferred for {}: a push quarantine is present",
+            fx.repo_id
+        )),
+        "{reported}"
+    );
+    assert!(quarantine.is_dir());
+    let recorded: String = sqlx::query_scalar(
+        "SELECT last_outcome FROM repository_housekeeping WHERE repository_id = $1",
+    )
+    .bind(fx.repo_id)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, "deferred");
+
+    std::fs::remove_dir(&quarantine).unwrap();
+    let completed = run(fx.repo_id).await;
+    assert!(
+        completed.contains(&format!("housekeeping completed for {}:", fx.repo_id)),
+        "{completed}"
+    );
+    assert!(completed.contains("scan/deletion complete"), "{completed}");
+    assert!(fx.has_object(&fx.base_commit));
+    assert!(
+        githearth_server::maintenance::control_token(&fx.config).unwrap() == control_token,
+        "a one-off command changed the running server's maintenance token"
+    );
+    fx.fsck();
+    teardown(fx).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn a_corrupt_push_journal_defers_pruning_until_it_is_repaired() {
+    let fx = setup("journal", |config| config.housekeeping_grace_seconds = 0).await;
+    let unreachable = commit_without_ref(&fx, "orphan.txt", "unreachable contents");
+    age_tree(
+        &fx.repo_path.join("objects"),
+        std::time::SystemTime::now() - Duration::from_secs(86_400),
+    );
+    assert!(fx.has_object(&unreachable));
+    let journal = fx.repo_path.join("githearth/journal");
+    let invalid_frame = u32::MAX.to_le_bytes();
+    std::fs::write(&journal, invalid_frame).unwrap();
+
+    let deferred = housekeeping::run_repository(&fx.state, fx.repo_id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            deferred,
+            Outcome::Deferred(githearth_git::maintenance::Deferred::JournalNotReplayed { ref reason })
+                if reason.contains("journal corrupt at byte offset 0")
+        ),
+        "{deferred:?}"
+    );
+    assert!(fx.has_object(&unreachable));
+    assert_eq!(std::fs::read(&journal).unwrap(), invalid_frame);
+    let (_, _, _, outcome) = fx.housekeeping_row().await;
+    assert_eq!(outcome, "deferred");
+
+    std::fs::write(&journal, []).unwrap();
+    let retried = housekeeping::run_repository(&fx.state, fx.repo_id)
+        .await
+        .unwrap();
+    assert!(matches!(retried, Outcome::Completed(_)), "{retried:?}");
+    assert!(
+        !fx.has_object(&unreachable),
+        "pruning resumes after journal repair"
+    );
+    assert!(fx.has_object(&fx.base_commit));
+    fx.fsck();
+    teardown(fx).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn the_durable_job_runs_once_per_repository_and_records_its_result() {
@@ -2474,11 +2831,46 @@ async fn the_durable_job_runs_once_per_repository_and_records_its_result() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].1, housekeeping::JOB_KIND);
 
-    // The real runner claims it and the handler maintains the repository.
+    // A fenced runner relinquishes the claim without spending an attempt.
+    fx.state.maintenance.start();
     let shutdown = tokio_util::sync::CancellationToken::new();
     let mut registry = githearth_server::jobs::Registry::new();
     housekeeping::register(&mut registry, &fx.config);
     let runner = githearth_server::jobs::spawn(fx.state.clone(), registry, shutdown.clone());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let deferred: bool = sqlx::query_scalar(
+                "SELECT state = 'pending' AND attempt = 0
+                    AND last_error IS NOT DISTINCT FROM 'maintenance fence is up'
+                 FROM jobs WHERE id = $1",
+            )
+            .bind(jobs[0].0)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+            if deferred {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the fenced housekeeping claim was not deferred");
+    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM repository_housekeeping")
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        records, 0,
+        "a deferred job did not touch repository storage"
+    );
+
+    fx.state.maintenance.stop();
+    sqlx::query("UPDATE jobs SET not_before = now() WHERE id = $1")
+        .bind(jobs[0].0)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
     wait_for_job_state(&fx.pool, jobs[0].0, "done").await;
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), runner).await;

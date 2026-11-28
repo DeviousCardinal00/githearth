@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Local equivalent of .github/workflows/ci.yml. Run before every merge.
 # Starts a disposable PostgreSQL container unless GITHEARTH_TEST_DATABASE_URL is set.
+# Set GITHEARTH_TEST_REFLINK_TMPDIR to a writable directory on a reflink-capable
+# filesystem to exercise online snapshots on the same coverage run as CI.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,6 +32,8 @@ step fmt
 cargo fmt --all -- --check
 step clippy
 cargo clippy --workspace --all-targets --locked -- -D warnings
+step "staging candidate identity"
+python3 scripts/test_verify_staging_candidate.py
 step deny
 cargo deny check advisories bans licenses sources
 step "fetch locked dependencies (all targets)"

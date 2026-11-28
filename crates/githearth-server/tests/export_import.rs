@@ -42,6 +42,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "support/shutdown.rs"]
+mod shutdown;
+
 const PASSWORD: &str = "correct horse battery staple for export";
 
 fn base_url() -> String {
@@ -305,8 +308,8 @@ impl Installation {
 
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let status = shutdown::terminate(&mut child).unwrap();
+            assert!(status.success(), "serve shut down with {status}");
         }
         wait_refused(self.http_port, self.ssh_port);
     }
@@ -371,8 +374,7 @@ fn import_export(archive: &Path, database_url: &str, storage: &Path) -> Output {
 impl Drop for Installation {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = shutdown::terminate(&mut child);
         }
         let _ = fs::remove_dir_all(&self.path);
     }
@@ -675,7 +677,8 @@ fn copy_tree(from: &Path, to: &Path) {
 /// Import a damaged export and require the refusal, the diagnostic, and that
 /// nothing was created. Returns the diagnostic line for the report.
 fn refused(archive: &Path, label: &str, expected: &str) -> String {
-    let destination = Installation::reserve_destination(label);
+    let mut destination = Installation::reserve_destination(label);
+    destination.database.created = true;
     let storage = destination.path.join("imported-storage");
     let output = import_export(archive, &destination.database.url, &storage);
     let message = both(&output);
@@ -694,6 +697,16 @@ fn refused(archive: &Path, label: &str, expected: &str) -> String {
     assert!(
         !storage.exists(),
         "{label}: a refused import must not publish storage"
+    );
+    assert!(
+        fs::read_dir(&destination.path).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".imported-storage.import-")
+        }),
+        "{label}: a refused import must remove its staging tree"
     );
     message
         .lines()
@@ -974,6 +987,387 @@ fn rewrite_metadata(archive: &Path, mutate: impl FnOnce(&mut Vec<Value>)) {
     write_manifest(archive, &changed);
 }
 
+#[test]
+fn inconsistent_export_relationships_are_rejected_before_import() {
+    let mut source = Installation::new("relationships");
+    seed_installation(&mut source);
+    let pristine = source.path.join("pristine-export");
+    source.export(&pristine);
+
+    let missing = Value::from(Uuid::new_v4().to_string());
+    let cases = [
+        (
+            "membership",
+            "organization_id",
+            "membership names organization",
+        ),
+        ("membership", "account_id", "membership names account"),
+        ("team", "organization_id", "names organization"),
+        ("team", "parent_id", "names parent"),
+        ("team_member", "team_id", "team member names team"),
+        ("team_member", "account_id", "team member names account"),
+        ("repository", "organization_id", "names organization"),
+        ("repository", "created_by", "names creator"),
+        ("repository", "parent_repository_id", "names parent"),
+        ("grant", "scope_id", "names scope"),
+        ("grant", "granted_by", "names grantor"),
+        (
+            "grant",
+            "subject_id",
+            "names a team outside the scope organization",
+        ),
+        (
+            "grant",
+            "repository_id",
+            "names a repository outside the scope organization",
+        ),
+        ("issue", "author_id", "names author"),
+        ("pull_request", "source_repository_id", "names a repository"),
+        ("pull_request", "author_id", "names author"),
+        ("pull_request", "merged_by", "names merger"),
+        (
+            "pull_request_review",
+            "pull_request_id",
+            "names pull request",
+        ),
+        ("pull_request_review", "reviewer_id", "names reviewer"),
+    ];
+    for (index, (kind, field, expected)) in cases.into_iter().enumerate() {
+        let label = format!("{kind}-{field}");
+        let archive = source.path.join(&label);
+        copy_tree(&pristine, &archive);
+        rewrite_metadata(&archive, |records| {
+            let record = records
+                .iter_mut()
+                .find(|record| {
+                    record["kind"] == kind && (kind != "grant" || record["subject_kind"] == "team")
+                })
+                .unwrap();
+            assert_ne!(record[field], missing);
+            record[field] = missing.clone();
+        });
+        let diagnostic = refused(&archive, &format!("relationship-{index}"), expected);
+        assert!(
+            diagnostic.contains("export metadata is invalid:"),
+            "{diagnostic}"
+        );
+    }
+
+    for (kind, field) in [
+        ("team", "parent_id"),
+        ("repository", "parent_repository_id"),
+    ] {
+        let archive = source.path.join(format!("{kind}-parent-cycle"));
+        copy_tree(&pristine, &archive);
+        rewrite_metadata(&archive, |records| {
+            let record = records
+                .iter_mut()
+                .find(|record| record["kind"] == kind)
+                .unwrap();
+            record[field] = record["id"].clone();
+        });
+        refused(&archive, kind, &format!("contains a {kind} parent cycle"));
+    }
+
+    for (index, (kind, expected)) in [
+        ("account", "duplicate account"),
+        ("organization", "duplicate organization"),
+        ("membership", "duplicate membership"),
+        ("team", "duplicate team"),
+        ("repository", "duplicate repository"),
+        ("grant", "duplicate grant"),
+        ("issue", "duplicate issue number"),
+        ("pull_request", "duplicate pull request number"),
+        ("pull_request_review", "duplicate review"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let archive = source.path.join(format!("duplicate-{kind}"));
+        copy_tree(&pristine, &archive);
+        rewrite_metadata(&archive, |records| {
+            let mut duplicate = records
+                .iter()
+                .find(|record| record["kind"] == kind)
+                .unwrap()
+                .clone();
+            if matches!(kind, "issue" | "pull_request") {
+                duplicate["id"] = Value::from(Uuid::new_v4().to_string());
+            }
+            records.push(duplicate);
+        });
+        let mut changed = manifest(&archive);
+        changed["counts"][kind] = Value::from(changed["counts"][kind].as_u64().unwrap() + 1);
+        write_manifest(&archive, &changed);
+        refused(&archive, &format!("duplicate-{index}"), expected);
+    }
+
+    let archive = source.path.join("unusable-timestamp");
+    copy_tree(&pristine, &archive);
+    rewrite_metadata(&archive, |records| {
+        let account = records
+            .iter_mut()
+            .find(|record| record["kind"] == "account")
+            .unwrap();
+        account["created_at"] = Value::from("invalid timestamp");
+    });
+    refused(
+        &archive,
+        "bad-timestamp",
+        "invalid input syntax for type timestamp",
+    );
+
+    let verify_relationship = |label: &str, expected: &str, change: fn(&mut Vec<Value>)| {
+        let archive = source.path.join(label);
+        copy_tree(&pristine, &archive);
+        let mut counts = BTreeMap::new();
+        rewrite_metadata(&archive, |records| {
+            change(records);
+            for record in records {
+                *counts
+                    .entry(record["kind"].as_str().unwrap().to_owned())
+                    .or_insert(0u64) += 1;
+            }
+        });
+        let mut updated = manifest(&archive);
+        updated["counts"] = serde_json::to_value(counts).unwrap();
+        write_manifest(&archive, &updated);
+        refused(&archive, label, expected);
+    };
+    verify_relationship("no-member", "is not an organization member", |records| {
+        records.retain(|record| record["kind"] != "membership");
+    });
+    verify_relationship(
+        "cross-org-team",
+        "its parent belong to different organizations",
+        |records| {
+            let mut organization = records
+                .iter()
+                .find(|record| record["kind"] == "organization")
+                .unwrap()
+                .clone();
+            organization["id"] = Value::from(Uuid::new_v4().to_string());
+            organization["slug"] = Value::from("another-org");
+            let team = records
+                .iter_mut()
+                .find(|record| record["kind"] == "team")
+                .unwrap();
+            let mut parent = team.clone();
+            parent["id"] = Value::from(Uuid::new_v4().to_string());
+            parent["organization_id"] = organization["id"].clone();
+            team["parent_id"] = parent["id"].clone();
+            records.extend([organization, parent]);
+        },
+    );
+    verify_relationship("missing-subject", "names account", |records| {
+        let grant = records
+            .iter_mut()
+            .find(|record| record["kind"] == "grant")
+            .unwrap();
+        grant["subject_kind"] = Value::from("account");
+        grant["subject_id"] = Value::from(Uuid::new_v4().to_string());
+    });
+    verify_relationship(
+        "missing-scope",
+        "subject is not a member of the organization",
+        |records| {
+            let mut account = records
+                .iter()
+                .find(|record| record["kind"] == "account")
+                .unwrap()
+                .clone();
+            account["id"] = Value::from(Uuid::new_v4().to_string());
+            account["username"] = Value::from("other-account");
+            let grant = records
+                .iter_mut()
+                .find(|record| record["kind"] == "grant")
+                .unwrap();
+            grant["subject_kind"] = Value::from("account");
+            grant["subject_id"] = account["id"].clone();
+            records.push(account);
+        },
+    );
+    verify_relationship("unknown-subject", "has subject kind", |records| {
+        let grant = records
+            .iter_mut()
+            .find(|record| record["kind"] == "grant")
+            .unwrap();
+        grant["subject_kind"] = Value::from("obsolete-group");
+    });
+    verify_relationship(
+        "scope-no-repo",
+        "has an inconsistent scope and repository",
+        |records| {
+            let grant = records
+                .iter_mut()
+                .find(|record| record["kind"] == "grant")
+                .unwrap();
+            grant["scope_kind"] = Value::from("repository");
+            grant["repository_id"] = Value::Null;
+        },
+    );
+}
+
+#[test]
+fn import_preserves_appendable_logs_and_an_empty_sha256_repository() {
+    let mut source = Installation::new("logs-and-sha256");
+    source.setup();
+    source.start();
+    let token = source.login();
+    let (status, body) = source.http(
+        "POST",
+        "/api/v1/organizations",
+        Some(&token),
+        Some(r#"{"slug":"acme","name":"Acme"}"#),
+    );
+    assert_eq!(status, 201, "{body}");
+    let tenant = TenantId::new(
+        serde_json::from_str::<Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    let (status, body) = source.http(
+        "POST",
+        "/api/v1/organizations/acme/repositories",
+        Some(&token),
+        Some(r#"{"name":"empty","visibility":"private","object_format":"sha256"}"#),
+    );
+    assert_eq!(status, 201, "{body}");
+    let repository = serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    source.stop();
+
+    let object_store = FsObjectStore::open(source.storage().join("objects")).unwrap();
+    let running = ObjectKey::parse("logs/running").unwrap();
+    let pending = ObjectKey::parse("logs/pending").unwrap();
+    object_store.create_appendable(tenant, &running).unwrap();
+    object_store
+        .append(tenant, &running, b"first line\n")
+        .unwrap();
+    object_store.create_appendable(tenant, &pending).unwrap();
+
+    let archive = source.path.join("export");
+    fs::create_dir(&archive).unwrap();
+    let exported = export_from_parts(&source.database.url, &source.storage(), &archive);
+    assert!(exported.status.success(), "{}", both(&exported));
+    let archived = manifest(&archive);
+    assert_eq!(archived["git"][0]["refs"], 0);
+    assert_eq!(archived["objects"]["records"], 2);
+
+    let mut destination = Installation::reserve_destination("relative-logs");
+    destination.database.created = true;
+    let storage = destination.path.join("imported-storage");
+    fs::create_dir(&storage).unwrap();
+    let mut command = server();
+    command
+        .current_dir(&destination.path)
+        .env("GITHEARTH_DATABASE_URL", &destination.database.url);
+    command
+        .args(["import", "--archive"])
+        .arg(&archive)
+        .args(["--storage-root", "imported-storage"]);
+    let output = run(command);
+    assert!(output.status.success(), "{}", both(&output));
+    let bare = githearth_git::layout::Storage::open_existing(&storage)
+        .unwrap()
+        .repository_path(repository);
+    assert_eq!(
+        git(&["rev-parse", "--show-object-format"], &bare).trim(),
+        "sha256"
+    );
+    assert!(git(&["for-each-ref"], &bare).is_empty());
+
+    let imported = FsObjectStore::open_existing(storage.join("objects")).unwrap();
+    for (key, previous) in [(&running, &b"first line\n"[..]), (&pending, &b""[..])] {
+        assert!(imported.stat(tenant, key).unwrap().appendable);
+        assert_eq!(imported.get(tenant, key, None).unwrap(), previous);
+        imported.append(tenant, key, b"after import\n").unwrap();
+        assert_eq!(
+            imported.get(tenant, key, None).unwrap(),
+            [previous, b"after import\n"].concat()
+        );
+    }
+}
+
+#[test]
+fn export_cleans_up_a_failed_snapshot_and_preserves_an_occupied_destination() {
+    let mut source = Installation::new("export-refusal");
+    let tenant = seed_installation(&mut source);
+    add_object(&source, tenant);
+    let storage_root = source.storage();
+    let archive = source.path.join("export");
+    fs::create_dir(&archive).unwrap();
+    let sentinel = archive.join("existing.txt");
+    fs::write(&sentinel, b"existing archive contents").unwrap();
+    let output = export_from_parts(&source.database.url, &storage_root, &archive);
+    assert!(!output.status.success());
+    assert!(both(&output).contains("is not empty; export needs a new directory"));
+    assert_eq!(fs::read(&sentinel).unwrap(), b"existing archive contents");
+    fs::remove_file(&sentinel).unwrap();
+
+    let refused = |expected: &str| {
+        let output = export_from_parts(&source.database.url, &storage_root, &archive);
+        assert!(!output.status.success(), "export succeeded with {expected}");
+        assert!(both(&output).contains(expected), "{}", both(&output));
+        assert!(!archive.exists());
+        assert!(
+            fs::read_dir(&source.path).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".export.export-")
+            }),
+            "export left a partial snapshot"
+        );
+    };
+
+    let objects = storage_root.join("objects");
+    let moved = source.path.join("moved-objects");
+    fs::rename(&objects, &moved).unwrap();
+    refused("is missing; an installation has one after first start");
+    fs::rename(moved, &objects).unwrap();
+
+    let store = FsObjectStore::open_existing(objects).unwrap();
+    let object = ObjectKey::parse("ci/artifacts/release.bin").unwrap();
+    let payload = store.data_path(TenantId::new(tenant), &object);
+    let original = fs::read(&payload).unwrap();
+    let mut damaged = original.clone();
+    damaged[0] ^= 1;
+    fs::write(&payload, damaged).unwrap();
+    refused("failed integrity verification");
+    fs::write(payload, original).unwrap();
+
+    let storage = githearth_git::layout::Storage::open_existing(&storage_root).unwrap();
+    let scan = storage.scan().unwrap();
+    assert_eq!(scan.repositories.len(), 1);
+    let bare = storage.repository_path(scan.repositories[0]);
+    let moved = source.path.join("moved-repository");
+    fs::rename(&bare, &moved).unwrap();
+    refused("is active but its Git directory");
+    fs::create_dir(&bare).unwrap();
+    refused("cannot export repository");
+    fs::remove_dir(&bare).unwrap();
+    fs::rename(moved, bare).unwrap();
+
+    let mut retry = server();
+    retry
+        .current_dir(&source.path)
+        .env("GITHEARTH_DATABASE_URL", &source.database.url);
+    retry
+        .args(["export", "--archive", "export", "--storage-root"])
+        .arg(storage_root);
+    let output = run(retry);
+    assert!(output.status.success(), "export retry: {}", both(&output));
+    assert_eq!(manifest(&archive)["objects"]["records"], 1);
+    assert_eq!(manifest(&archive)["git"].as_array().unwrap().len(), 1);
+}
+
 /// U30a: export, import into a fresh installation, export again, and compare
 /// counts, checksums, every metadata field against the source database, and
 /// sampled bytes and Git content.
@@ -1231,6 +1625,111 @@ fn deliberate_failures_are_refused_before_writing() {
     write_manifest(&archive, &changed);
     let failure = refused(&archive, "case-field-dest", "names repository");
     println!("case field: {failure}");
+
+    let git_manifest_case = |label: &str, expected: &str, edit: fn(&mut Value)| {
+        let archive = source.path.join(label);
+        copy_tree(&pristine, &archive);
+        let mut changed = manifest(&archive);
+        edit(&mut changed);
+        write_manifest(&archive, &changed);
+        refused(&archive, label, expected);
+    };
+    git_manifest_case("duplicate-git", "repeats Git history", |manifest| {
+        let history = manifest["git"][0].clone();
+        manifest["git"].as_array_mut().unwrap().push(history);
+    });
+    git_manifest_case("unlisted-repo", "but no repository record", |manifest| {
+        manifest["git"][0]["repository"] = Value::from(Uuid::new_v4().to_string());
+    });
+    git_manifest_case(
+        "missing-git",
+        "has no Git history in the export",
+        |manifest| {
+            manifest["git"].as_array_mut().unwrap().clear();
+        },
+    );
+    git_manifest_case(
+        "ref-count",
+        "does not match the manifest's refs checksum",
+        |manifest| {
+            let refs = manifest["git"][0]["refs"].as_u64().unwrap();
+            manifest["git"][0]["refs"] = Value::from(refs + 1);
+        },
+    );
+    git_manifest_case(
+        "wrong-head",
+        "does not match the manifest's refs checksum",
+        |manifest| {
+            manifest["git"][0]["head"] = Value::from("refs/heads/unexpected");
+        },
+    );
+    git_manifest_case(
+        "renamed-git",
+        "names \"git/renamed-repository.git\", expected",
+        |manifest| {
+            manifest["git"][0]["path"] = Value::from("git/renamed-repository.git");
+        },
+    );
+
+    let archive = source.path.join("lost-git-part");
+    copy_tree(&pristine, &archive);
+    let history_path = manifest(&archive)["git"][0]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::remove_dir_all(archive.join(&history_path)).unwrap();
+    refused(
+        &archive,
+        "lost-git-part",
+        &format!("{history_path} but it is missing"),
+    );
+
+    let archive = source.path.join("extra-git");
+    copy_tree(&pristine, &archive);
+    fs::create_dir(archive.join("git/unlisted.git")).unwrap();
+    refused(
+        &archive,
+        "extra-git",
+        "Git directories are not exactly the manifest",
+    );
+
+    let archive = source.path.join("short-object");
+    copy_tree(&pristine, &archive);
+    let text = fs::read_to_string(archive.join("objects.jsonl")).unwrap();
+    let first: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+    let payload = archive.join(first["path"].as_str().unwrap());
+    fs::write(&payload, b"truncated").unwrap();
+    refused(
+        &archive,
+        "short-object",
+        "bytes in the export, the manifest says",
+    );
+
+    let archive = source.path.join("renamed-object");
+    copy_tree(&pristine, &archive);
+    let original_path = first["path"].as_str().unwrap();
+    let renamed_path = Path::new(original_path).with_file_name("renamed.bin");
+    fs::rename(archive.join(original_path), archive.join(&renamed_path)).unwrap();
+    let mut renamed = first.clone();
+    renamed["path"] = Value::from(renamed_path.to_str().unwrap());
+    let rewritten = format!("{}\n{}\n", text.lines().next().unwrap(), renamed);
+    fs::write(archive.join("objects.jsonl"), &rewritten).unwrap();
+    let mut changed = manifest(&archive);
+    changed["objects"]["sha256"] = Value::from(sha256_hex(rewritten.as_bytes()));
+    changed["objects"]["bytes"] = Value::from(rewritten.len() as u64);
+    write_manifest(&archive, &changed);
+    let error = refused(&archive, "renamed-object", "names path");
+    assert!(error.contains(original_path), "{error}");
+
+    let archive = source.path.join("duplicate-object");
+    copy_tree(&pristine, &archive);
+    let duplicate = format!("{text}{}\n", serde_json::to_string(&first).unwrap());
+    fs::write(archive.join("objects.jsonl"), &duplicate).unwrap();
+    let mut changed = manifest(&archive);
+    changed["objects"]["sha256"] = Value::from(sha256_hex(duplicate.as_bytes()));
+    changed["objects"]["bytes"] = Value::from(duplicate.len() as u64);
+    write_manifest(&archive, &changed);
+    refused(&archive, "duplicate-object", "object manifest repeats");
 }
 
 /// The review's two injections: a wrong team name and two swapped grant ids,

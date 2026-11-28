@@ -6,6 +6,9 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+#[path = "support/database.rs"]
+mod database;
+
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn nonce() -> usize {
@@ -97,46 +100,25 @@ fn doctor_with_missing_storage_root_warns_but_fails_from_unreachable_db() {
     let _ = fs::remove_file(&path);
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-fn doctor_with_fresh_database_reports_all_ok() {
-    let base =
-        std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-
+async fn doctor_with_fresh_database_reports_all_ok() {
+    let db = database::TestDb::new().await;
     let root = self_storage_root();
     fs::create_dir_all(&root).unwrap();
     let config_path = temp_file("doctor-fresh.toml");
     let config_content = format!(
-        "database_url = \"{base}\"\nstorage_root = \"{}\"\ndatabase_timeout_seconds = 5\n",
+        "database_url = \"{}\"\nstorage_root = \"{}\"\ndatabase_timeout_seconds = 5\n",
+        db.url,
         root.to_str().unwrap()
     );
     std::fs::write(&config_path, config_content).unwrap();
 
-    // The shared test database may still hold secrets from an earlier test run.
-    // Clear them before migrate: a migration with no installation key refuses
-    // to run while encrypted secrets exist (which is what `serve` should do),
-    // and this test is about a clean doctor, not about another suite's key.
-    let _ = Command::new("psql")
-        .arg(&base)
-        .args(["-v", "ON_ERROR_STOP=1", "-c"])
-        .arg(
-            "DO $$ BEGIN                IF to_regclass('secret_data_keys') IS NOT NULL THEN                  TRUNCATE audit_ip_keys, stored_secrets, secret_data_keys CASCADE;                END IF;              END $$",
-        )
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
-    // Migrate first: the shared test database's state depends on test order.
-    let mut command = server();
-    command.args(["--config", config_path.to_str().unwrap(), "migrate"]);
-    command.env_remove("GITHEARTH_DATABASE_URL");
-    command.env_remove("GITHEARTH_STORAGE_ROOT");
-    let output = run(command);
-    assert!(output.status.success(), "migrate: {}", stderr(&output));
     let mut command = server();
     command.args(["--config", config_path.to_str().unwrap(), "doctor"]);
     command.env_remove("GITHEARTH_DATABASE_URL");
     command.env_remove("GITHEARTH_STORAGE_ROOT");
+    command.env("GITHEARTH_TRUSTED_PROXIES", " 127.0.0.1/32, , ::1 ");
     let output = run(command);
     let out = stdout(&output);
     assert!(
@@ -148,14 +130,295 @@ fn doctor_with_fresh_database_reports_all_ok() {
     assert!(out.contains("ok   storage:"), "{out}");
     assert!(out.contains("ok   database:"), "{out}");
     assert!(out.contains("ok   schema:"), "{out}");
-    // Other tests may leave stuck repositories in the shared database: ok or warn.
     assert!(
-        out.contains(" lifecycle:") && !out.contains("fail lifecycle"),
+        out.contains("ok   limits: per-address budgets trust 2 proxy address(es)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("ok   lifecycle: no stuck repositories"),
         "{out}"
     );
     assert!(out.contains("0 failed"), "{out}");
     let _ = fs::remove_file(&config_path);
     let _ = fs::remove_dir_all(&root);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn doctor_reports_an_untraversable_storage_path_without_writing() {
+    let db = database::TestDb::new().await;
+    let directory = tempfile::tempdir().unwrap();
+    let blocker = directory.path().join("existing-file");
+    let storage = blocker.join("storage");
+    fs::write(&blocker, b"keep this file").unwrap();
+    let mut command = server();
+    command
+        .env("GITHEARTH_DATABASE_URL", &db.url)
+        .env("GITHEARTH_STORAGE_ROOT", &storage)
+        .arg("doctor");
+    let output = run(command);
+    assert_eq!(output.status.code(), Some(1));
+    let report = stdout(&output);
+    for component in ["", "repositories", "tmp", "trash", "orphans"] {
+        let path = if component.is_empty() {
+            storage.clone()
+        } else {
+            storage.join(component)
+        };
+        assert!(
+            report.contains(&format!(
+                "fail storage: {}: Not a directory",
+                path.display()
+            )),
+            "{report}"
+        );
+    }
+    assert!(report.contains("ok   database: connected"), "{report}");
+    assert_eq!(fs::read(&blocker).unwrap(), b"keep this file");
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn doctor_reports_specific_checks_when_database_tables_are_unavailable() {
+    let db = database::TestDb::new().await;
+    let root = tempfile::tempdir().unwrap();
+    sqlx::raw_sql(
+        "ALTER TABLE jobs RENAME TO unavailable_jobs;
+         ALTER TABLE outbox_deliveries RENAME TO unavailable_deliveries;
+         ALTER TABLE repository_housekeeping RENAME TO unavailable_housekeeping;
+         ALTER TABLE stored_secrets RENAME TO unavailable_secrets;
+         ALTER TABLE repositories RENAME TO unavailable_repositories;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let mut command = server();
+    command
+        .env("GITHEARTH_DATABASE_URL", &db.url)
+        .env("GITHEARTH_STORAGE_ROOT", root.path())
+        .arg("doctor");
+    let output = run(command);
+    assert_eq!(output.status.code(), Some(1));
+    let report = stdout(&output);
+    assert!(report.contains("ok   database: connected"), "{report}");
+    for diagnostic in [
+        "fail lifecycle: cannot query repositories",
+        "fail jobs: cannot query jobs",
+        "fail outbox: cannot query outbox deliveries",
+        "fail housekeeping: cannot query housekeeping results",
+        "fail installation key: cannot count wrapped data keys",
+    ] {
+        assert!(report.contains(diagnostic), "{report}");
+    }
+    assert_eq!(
+        stderr(&output),
+        "doctor reported failures; see output above\n"
+    );
+
+    let tables_unavailable: (bool, bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('jobs') IS NULL, to_regclass('outbox_deliveries') IS NULL,
+                to_regclass('repository_housekeeping') IS NULL, to_regclass('repositories') IS NULL,
+                to_regclass('stored_secrets') IS NULL",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(tables_unavailable, (true, true, true, true, true));
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn doctor_names_a_missing_installation_key_and_misplaced_storage_file() {
+    let db = database::TestDb::new().await;
+    let root = tempfile::tempdir().unwrap();
+    let storage = root.path().join("forge");
+    fs::create_dir(&storage).unwrap();
+    let occupied = storage.join("repositories");
+    fs::write(&occupied, b"unrelated file").unwrap();
+    let missing_key = root.path().join("installation.key");
+    let mut command = server();
+    command
+        .env("GITHEARTH_DATABASE_URL", &db.url)
+        .env("GITHEARTH_STORAGE_ROOT", &storage)
+        .env("GITHEARTH_INSTALLATION_KEY_FILE", &missing_key)
+        .env("GITHEARTH_SMTP_FROM", "stray@example.test")
+        .arg("doctor");
+    let output = run(command);
+    assert_eq!(output.status.code(), Some(1));
+    let report = stdout(&output);
+    assert!(report.contains("fail installation key:"), "{report}");
+    assert!(
+        report.contains(&missing_key.display().to_string()),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!(
+            "fail storage: {} is not a directory",
+            occupied.display()
+        )),
+        "{report}"
+    );
+    assert!(
+        report.contains("warn email: smtp_host is empty, so delivery is disabled"),
+        "{report}"
+    );
+    assert_eq!(fs::read(occupied).unwrap(), b"unrelated file");
+    assert!(!missing_key.exists());
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn doctor_distinguishes_expired_legacy_tokens_from_a_database_without_them() {
+    let db = database::TestDb::new().await;
+    let root = tempfile::tempdir().unwrap();
+    sqlx::raw_sql(
+        "WITH operator AS (
+             INSERT INTO accounts (id, username, password_hash)
+             VALUES (gen_random_uuid(), 'legacy-owner', 'unused') RETURNING id
+         )
+         INSERT INTO access_tokens
+             (id, account_id, subject_kind, name, token_hash, scopes, expires_at, legacy, legacy_deadline)
+         SELECT gen_random_uuid(), id, 'account', 'legacy-token', decode(repeat('01',32),'hex'),
+             ARRAY['repo:read'], clock_timestamp() + interval '1 hour', true, '2020-01-01T00:00:00Z'
+         FROM operator;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let doctor = || {
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", &db.url)
+            .env("GITHEARTH_STORAGE_ROOT", root.path())
+            .arg("doctor");
+        let output = run(command);
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output)
+    };
+    let report = doctor();
+    assert!(report.contains("ok   tokens: no legacy tokens remain; the last enforced cutoff was 2020-01-01T00:00:00Z"), "{report}");
+    sqlx::query("UPDATE access_tokens SET revoked_at = clock_timestamp() WHERE legacy")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let report = doctor();
+    assert!(
+        report.contains("ok   tokens: no legacy tokens;"),
+        "{report}"
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn doctor_checks_smtp_modes_without_consuming_its_stdin_credential() {
+    let db = database::TestDb::new().await;
+    let root = tempfile::tempdir().unwrap();
+    let run_doctor = |tls: &str, port: &str, credential: Option<&str>| {
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", &db.url)
+            .env("GITHEARTH_STORAGE_ROOT", root.path())
+            .env("GITHEARTH_SMTP_HOST", "relay.invalid")
+            .env("GITHEARTH_SMTP_FROM", "ops@example.test")
+            .env("GITHEARTH_SMTP_TLS", tls)
+            .env("GITHEARTH_SMTP_PORT", port)
+            .env("GITHEARTH_EMAIL_DNS_CHECK_ENABLED", "false")
+            .arg("doctor");
+        if let Some(path) = credential {
+            command.env("GITHEARTH_SMTP_PASSWORD_FILE", path);
+        }
+        run(command)
+    };
+
+    for (tls, port, expected) in [
+        ("none", "25", "ok   email: relay.invalid:25 none"),
+        ("implicit", "465", "ok   email: relay.invalid:465 implicit"),
+        (
+            "starttls",
+            "465",
+            "warn email: smtp_tls = \"starttls\" is configured on port 465",
+        ),
+    ] {
+        let output = run_doctor(tls, port, None);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(stdout(&output).contains(expected), "{}", stdout(&output));
+    }
+    let stdin = run_doctor("starttls", "587", Some("-"));
+    assert!(stdin.status.success(), "{}", stderr(&stdin));
+    let report = stdout(&stdin);
+    assert!(
+        report.contains("warn email: the credential is read from stdin at start-up"),
+        "{report}"
+    );
+    assert!(
+        report.contains("doctor cannot verify it without consuming it"),
+        "{report}"
+    );
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let empty = run_doctor("starttls", "587", Some(file.path().to_str().unwrap()));
+    assert_eq!(empty.status.code(), Some(1));
+    let report = stdout(&empty);
+    assert!(
+        report.contains(&format!(
+            "fail email: credential file {} is empty",
+            file.path().display()
+        )),
+        "{report}"
+    );
+    let credentials = tempfile::tempdir().unwrap();
+    let unreadable = run_doctor(
+        "starttls",
+        "587",
+        Some(credentials.path().to_str().unwrap()),
+    );
+    assert_eq!(unreadable.status.code(), Some(1));
+    let report = stdout(&unreadable);
+    assert!(
+        report.contains(&format!(
+            "fail email: credential file {} is not readable",
+            credentials.path().display()
+        )),
+        "{report}"
+    );
+
+    let file_config = root.path().join("relay.toml");
+    fs::write(
+        &file_config,
+        "smtp_host = \"relay.invalid\"\nsmtp_from = \"ops@example.test\"\nsmtp_username = \"relay-operator\"\nsmtp_password_file = \"/unused\"\nemail_dns_check_enabled = false\n",
+    )
+    .unwrap();
+    let mut command = server();
+    command
+        .arg("--config")
+        .arg(file_config)
+        .env("GITHEARTH_DATABASE_URL", &db.url)
+        .env("GITHEARTH_STORAGE_ROOT", root.path())
+        .env("GITHEARTH_SMTP_USERNAME", "")
+        .env("GITHEARTH_SMTP_PASSWORD_FILE", "")
+        .arg("doctor");
+    let unconfigured_auth = run(command);
+    assert!(
+        unconfigured_auth.status.success(),
+        "{}",
+        stderr(&unconfigured_auth)
+    );
+    let report = stdout(&unconfigured_auth);
+    assert!(
+        report.contains("no credential configured (unauthenticated relay)"),
+        "{report}"
+    );
+    assert!(!report.contains("relay-operator"), "{report}");
+
+    let invalid = run_doctor("unknown", "587", None);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(stderr(&invalid), "invalid GITHEARTH_SMTP_TLS\n");
+    db.drop_db().await;
 }
 
 #[test]

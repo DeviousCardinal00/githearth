@@ -828,6 +828,206 @@ pub fn write_control_token(path: &Path) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn control_peer(exchanges: &[(&str, &str)]) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let exchanges: Vec<_> = exchanges
+            .iter()
+            .map(|(request, response)| (request.to_string(), response.to_string()))
+            .collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for (expected, response) in exchanges {
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .expect("maintenance connection was never received")
+                        .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if expected.is_empty() {
+                    assert!(line.is_empty(), "liveness probe sent {line:?}");
+                    continue;
+                }
+                assert_eq!(line.trim_end(), expected);
+                let mut token_present = false;
+                loop {
+                    line.clear();
+                    let size = reader.read_line(&mut line).await.unwrap();
+                    assert!(size > 0, "control request ended before its headers");
+                    if line == "\r\n" {
+                        break;
+                    }
+                    token_present |= line == "Authorization: Bearer operator-token\r\n";
+                }
+                assert!(token_present, "missing maintenance control token");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (address, handle)
+    }
+
+    fn control_config(address: SocketAddr, storage: &Path) -> crate::config::Config {
+        let config = crate::config::Config {
+            bind: address,
+            storage_root: storage.to_owned(),
+            ..crate::config::Config::default()
+        };
+        fs::create_dir_all(storage.join("run")).unwrap();
+        fs::write(control_token_path(&config), "operator-token\n").unwrap();
+        config
+    }
+
+    const STATUS: &str = "GET /api/v1/maintenance/status HTTP/1.1";
+    const START: &str = "POST /api/v1/maintenance/start HTTP/1.1";
+    const STOP: &str = "POST /api/v1/maintenance/stop HTTP/1.1";
+    const ACTIVE: &str =
+        "HTTP/1.1 200 OK\r\n\r\n{\"phase\":\"active\",\"fenced\":false,\"in_flight\":0}";
+    const DRAINING: &str =
+        "HTTP/1.1 200 OK\r\n\r\n{\"phase\":\"draining\",\"fenced\":true,\"in_flight\":1}";
+    const DRAINED: &str =
+        "HTTP/1.1 200 OK\r\n\r\n{\"phase\":\"drained\",\"fenced\":true,\"in_flight\":0}";
+
+    #[tokio::test]
+    async fn an_invalid_control_response_never_proves_a_fence() {
+        for (response, expected) in [
+            ("garbled", "malformed response"),
+            ("HTTP/1.1 bad\r\n\r\n", "malformed status line"),
+            ("HTTP/1.1 401 Unauthorized\r\n\r\n", "answered 401"),
+            (
+                "HTTP/1.1 200 OK\r\n\r\n{\"phase\":\"unexpected\"}",
+                "invalid maintenance status",
+            ),
+        ] {
+            let (address, peer) = control_peer(&[(STATUS, response)]).await;
+            let error = request_status(address, "operator-token").await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn online_gate_addresses_lost_start_responses_and_release_failures() {
+        for (start, stop, expected) in [
+            ("garbled", ACTIVE, "the online snapshot gate was released"),
+            (
+                ACTIVE,
+                "HTTP/1.1 503 Unavailable\r\n\r\n",
+                "may still be refusing writes",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (address, peer) =
+                control_peer(&[("", ""), (STATUS, ACTIVE), (START, start), (STOP, stop)]).await;
+            let config = control_config(address, root.path());
+            let error = match begin_online(&config).await {
+                Ok(_) => panic!("an unconfirmed start cannot authorize an online snapshot"),
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(error.contains(expected), "{error}");
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_online_gate_releases_only_the_window_it_started() {
+        let root = tempfile::tempdir().unwrap();
+        let (address, peer) = control_peer(&[
+            ("", ""),
+            (STATUS, ACTIVE),
+            (START, DRAINED),
+            (STATUS, DRAINED),
+            (STOP, ACTIVE),
+        ])
+        .await;
+        let config = control_config(address, root.path());
+        let (fence, gate) = begin_online(&config).await.unwrap();
+        assert_eq!(fence.kind(), "online-snapshot");
+        tokio::task::spawn_blocking(move || drop(gate.unwrap()))
+            .await
+            .unwrap();
+        peer.await.unwrap();
+
+        let (address, peer) = control_peer(&[("", ""), (STATUS, DRAINING), (STATUS, ACTIVE)]).await;
+        let config = control_config(address, root.path());
+        let error = match begin_online(&config).await {
+            Ok(_) => panic!("a maintenance window that ended cannot authorize a snapshot"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains("left the snapshot gate before draining"),
+            "{error}"
+        );
+        peer.await.unwrap();
+
+        let (address, peer) = control_peer(&[("", ""), (STATUS, DRAINED), (STATUS, DRAINED)]).await;
+        let config = control_config(address, root.path());
+        let (_, gate) = begin_online(&config).await.unwrap();
+        gate.unwrap().release().await.unwrap();
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_http_control_does_not_prove_a_live_ssh_listener_is_stopped() {
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut config = control_config(http.local_addr().unwrap(), root.path());
+        config.ssh_enabled = true;
+        config.ssh_bind = ssh.local_addr().unwrap();
+        drop(http);
+
+        let denied = prove(&config).await.unwrap_err().to_string();
+        assert!(
+            denied.contains("SSH listener") && denied.contains("still accepts"),
+            "{denied}"
+        );
+        let denied = match begin_online(&config).await {
+            Ok(_) => panic!("a running SSH listener could still acknowledge a push"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            denied.contains("online snapshot gate cannot reach the server"),
+            "{denied}"
+        );
+        drop(ssh);
+
+        let stopped = prove(&config).await.unwrap();
+        assert_eq!(stopped.kind(), "not-running");
+        assert!(stopped.detail().contains("both refused connections"));
+        let (stopped, gate) = begin_online(&config).await.unwrap();
+        assert_eq!(stopped.kind(), "not-running");
+        assert!(gate.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_listening_server_has_to_report_drained_before_the_fence_is_proven() {
+        let root = tempfile::tempdir().unwrap();
+        for (reply, expected) in [
+            (DRAINING, "1 write(s) still in flight"),
+            (ACTIVE, "running and accepting writes"),
+            (
+                "HTTP/1.1 401 Unauthorized\r\n\r\n",
+                "maintenance state could not be read",
+            ),
+        ] {
+            let (address, peer) = control_peer(&[("", ""), (STATUS, reply)]).await;
+            let config = control_config(address, root.path());
+            let refused = prove(&config).await.unwrap_err().to_string();
+            assert!(refused.contains(expected), "{refused}");
+            peer.await.unwrap();
+        }
+
+        let (address, peer) = control_peer(&[("", ""), (STATUS, DRAINED)]).await;
+        let wildcard = SocketAddr::from(([0, 0, 0, 0], address.port()));
+        let config = control_config(wildcard, root.path());
+        let proven = prove(&config).await.unwrap();
+        assert_eq!(proven.kind(), "maintenance");
+        assert!(proven.detail().contains("0 writes in flight"));
+        peer.await.unwrap();
+    }
 
     fn maintenance() -> (Maintenance, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();

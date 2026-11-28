@@ -11,8 +11,9 @@ deleted, the digest alone cannot be reversed to the original IP.
 
 IPv4 has only 2^32 addresses.  Anyone who possesses the HMAC key can brute-force
 the digest by HMAC-ing every possible IPv4 address and comparing the result.
-**Unlinkability starts only when the key is dropped.**  Before that, the IP is
-still discoverable by anyone with access to the key rows (`audit_ip_keys`).
+**Unlinkability starts only when the key is dropped.** While a key exists, a
+party who can decrypt its stored copy can still recover an IPv4 address from
+the digest.
 
 ## Backups still contain raw IPs and old keys
 
@@ -23,9 +24,9 @@ database still exists:
 
 If your backup retention is longer than your IP retention window, prune and
 drop on the live database will not remove the IPs or keys from the backups.
-The M4.1 archive is encrypted, so an attacker also needs its key, but the
-values are still present inside every retained archive. Set backup retention to
-match your IP retention requirements.
+The archive key protects the entire archive. Starting in M4.2, the
+installation key also protects the stored HMAC key envelopes. Set backup
+retention to match your IP retention requirements. [Backup key custody](backup-restore.md#off-host-copy)
 
 ## Suggested order
 
@@ -56,8 +57,8 @@ because the trigger refuses to change them.
 
 ### `githearth-server audit rotate-ip-key [--dry-run]`
 
-Inserts a new key row with 32 random bytes.  New events will use this key
-because `current_or_new_ip_key` picks the most recent `audit_ip_keys` row.
+Creates a 32-byte random key encrypted under the installation key. New
+events use the most recent `audit_ip_keys` row.
 
 - Prints the new key id, never the key bytes.
 - `--dry-run` prints the id it would create without writing.

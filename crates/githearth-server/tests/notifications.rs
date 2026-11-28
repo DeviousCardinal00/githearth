@@ -6,6 +6,10 @@
 //! receives exactly the right number of notifications. The API tests exercise
 //! listing, filtering, mark-read, isolation and token rejection.
 
+#[path = "support/database.rs"]
+mod database;
+use database::TestDb;
+
 use axum::{
     Router,
     body::Body,
@@ -17,14 +21,9 @@ use githearth_server::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::ConnectOptions;
-use sqlx::{
-    Connection, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
@@ -428,7 +427,8 @@ async fn run_jobs(state: &AppState, org_id: Option<Uuid>) {
     loop {
         let pending: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM jobs WHERE state IN ('pending','running') \
-             AND kind = 'notification.outbox'",
+             AND kind IN ('notification.outbox', 'notification.pull_request_merged', \
+                         'notification.pull_request_reviewed', 'notification.pull_request_review_requested')",
         )
         .fetch_one(&state.pool)
         .await
@@ -558,66 +558,6 @@ async fn await_deliveries(state: &AppState, events: &[Uuid]) {
             panic!("{unfinished} of the test's events never reached a finished delivery");
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-}
-
-fn replace_db_name(url: &str, new_db: &str) -> String {
-    if let Some(pos) = url.rfind('/') {
-        let (base, _) = url.split_at(pos);
-        format!("{base}/{new_db}")
-    } else {
-        format!("{url}/{new_db}")
-    }
-}
-
-struct TestDb {
-    db_name: String,
-    url: String,
-    pool: PgPool,
-    admin_opts: PgConnectOptions,
-}
-
-impl TestDb {
-    async fn new() -> Self {
-        let base_url =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let db_name = format!("githearth_notif_{}", Uuid::new_v4().simple());
-        let admin_opts = PgConnectOptions::from_str(&base_url)
-            .unwrap()
-            .disable_statement_logging();
-        let mut admin_conn = admin_opts.clone().connect().await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-            .execute(&mut admin_conn)
-            .await
-            .unwrap();
-        admin_conn.close().await.unwrap();
-
-        let url = replace_db_name(&base_url, &db_name);
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect_with(
-                PgConnectOptions::from_str(&url)
-                    .unwrap()
-                    .disable_statement_logging(),
-            )
-            .await
-            .unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-
-        Self {
-            db_name,
-            url,
-            pool,
-            admin_opts,
-        }
-    }
-
-    async fn drop_db(self) {
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.pool.close()).await;
-        let mut admin_conn = self.admin_opts.connect().await.unwrap();
-        let _ = sqlx::query(&format!("DROP DATABASE \"{}\" WITH (FORCE)", self.db_name))
-            .execute(&mut admin_conn)
-            .await;
     }
 }
 
@@ -1189,8 +1129,7 @@ async fn malformed_payload_fails_the_job() {
     let db = TestDb::new().await;
     let state = sql_state(&db.pool).await;
 
-    // Three jobs, each with a payload missing a required id, must fail (go
-    // `dead`) rather than retry or silently insert.
+    // Each malformed legacy payload must reach the terminal `dead` state.
     let cases: Vec<(&str, &str, Value)> = vec![
         (
             "notification.pull_request_merged",
@@ -1217,6 +1156,11 @@ async fn malformed_payload_fails_the_job() {
             "reviewed-invalid-review",
             json!({"review_id": "not-a-uuid"}),
         ),
+        (
+            "notification.pull_request_review_requested",
+            "legacy-review-request-missing-identifier",
+            json!({}),
+        ),
     ];
 
     let mut tx = db.pool.begin().await.unwrap();
@@ -1241,6 +1185,79 @@ async fn malformed_payload_fails_the_job() {
         );
     }
 
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn an_upgrade_drains_existing_review_request_jobs_without_reviving_removed_requests() {
+    let db = TestDb::new().await;
+    let mail = Arc::new(MemoryTransport::new());
+    let state = sql_state_with_mailer(&db.pool, mail.clone()).await;
+    let (requester, reviewer, pull, _) = insert_reviewed_rows(&db.pool).await;
+    let address = set_email(&db.pool, reviewer, true).await;
+    let org: Uuid = sqlx::query_scalar("SELECT organization_id FROM repositories")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let insert_request = "INSERT INTO pull_request_review_requests \
+                          (pull_request_id, reviewer_id, requested_by) VALUES ($1, $2, $3) RETURNING id";
+    let withdrawn: Uuid = sqlx::query_scalar(insert_request)
+        .bind(pull)
+        .bind(reviewer)
+        .bind(requester)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM pull_request_review_requests WHERE id = $1")
+        .bind(withdrawn)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let current: Uuid = sqlx::query_scalar(insert_request)
+        .bind(pull)
+        .bind(reviewer)
+        .bind(requester)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    for (id, job_key) in [
+        (withdrawn, "withdrawn-before-upgrade"),
+        (current, "pending-at-upgrade"),
+    ] {
+        jobs::enqueue(
+            &mut tx,
+            Some(org),
+            "notification.pull_request_review_requested",
+            json!({ "request_id": id }),
+            job_key,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    run_jobs(&state, Some(org)).await;
+    let job_states: Vec<String> = sqlx::query_scalar("SELECT state FROM jobs ORDER BY dedupe_key")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(job_states, ["done", "done"]);
+    let notifications: Vec<(Uuid, Uuid, String)> =
+        sqlx::query_as("SELECT event_id, account_id, kind FROM notifications")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        notifications,
+        [(current, reviewer, "pull_request.review_requested".into())]
+    );
+    let delivered = mail.delivered();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].to, address);
+    assert!(delivered[0].body.contains("review"));
     db.drop_db().await;
 }
 
@@ -1416,12 +1433,73 @@ async fn a_muted_preference_queues_no_email_at_all() {
     let mail = Arc::new(MemoryTransport::new());
     let f = build_fixture_with(&db.url, mail.clone()).await;
     let email = set_email(&f.pool, f.author_id, true).await;
+    let preferences = "/api/v1/user/notification-preferences";
+    let (status, defaults) = request(
+        &f.app,
+        "GET",
+        preferences,
+        Some(&f.author_token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = defaults.as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row["email"] == true));
+    let (status, unchanged) =
+        request(&f.app, "PUT", preferences, Some(&f.author_token), json!({})).await;
+    assert_eq!((status, unchanged), (StatusCode::OK, defaults));
+    assert_eq!(
+        request(
+            &f.app,
+            "PUT",
+            preferences,
+            Some(&f.author_token),
+            json!({"unknown": false})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let (status, issued) = request(
+        &f.app,
+        "POST",
+        "/api/v1/user/tokens",
+        Some(&f.author_token),
+        json!({
+            "name": "notification reader",
+            "scopes": ["repo:read"],
+            "resource_set": [{"type": "organization", "id": f.org_id}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let token = issued["token"].as_str().unwrap();
+    assert_eq!(
+        request(&f.app, "GET", preferences, Some(token), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            &f.app,
+            "PUT",
+            preferences,
+            Some(token),
+            json!({"pull_request.merged": true})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
 
     // Mute one kind through the API; the default for the others stays on.
     let (status, body) = request(
         &f.app,
         "PUT",
-        "/api/v1/user/notification-preferences",
+        preferences,
         Some(&f.author_token),
         json!({"pull_request.merged": false}),
     )
@@ -1592,6 +1670,458 @@ async fn a_failed_send_retries_from_the_intent_and_a_late_duplicate_does_not_res
 
     // Revert: clear `sent_at` before retrying (or key the intent on the event
     // id); the count becomes two.
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn notification_mail_waits_for_its_organization_budget_without_blocking_another() {
+    let db = TestDb::new().await;
+    let mail = Arc::new(MemoryTransport::new());
+    let mut state = sql_state_with_mailer(&db.pool, mail.clone()).await;
+    let budget_config = Config {
+        email_per_organization: 1,
+        ..Config::default()
+    };
+    state.limits = Arc::new(githearth_server::limits::Limits::from_config(
+        &budget_config,
+    ));
+    let (author, actor, pull, review) = insert_reviewed_rows(&db.pool).await;
+    let address = set_email(&db.pool, author, true).await;
+    let org: Uuid = sqlx::query_scalar("SELECT organization_id FROM repositories")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let first = write_event(
+        &db.pool,
+        Some(org),
+        actor,
+        "pull_request.approved",
+        json!({ "review_id": review, "pull_request_id": pull }),
+    )
+    .await;
+    run_jobs(&state, Some(org)).await;
+    await_deliveries(&state, &[first]).await;
+    assert_eq!(mail.delivered()[0].to, address);
+
+    let next_review = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO pull_request_reviews \
+         (id, pull_request_id, reviewer_id, verdict, commit_id, body) \
+         VALUES ($1, $2, $3, 'approved', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', '')",
+    )
+    .bind(next_review)
+    .bind(pull)
+    .bind(actor)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let deferred = write_event(
+        &db.pool,
+        Some(org),
+        actor,
+        "pull_request.approved",
+        json!({ "review_id": next_review, "pull_request_id": pull }),
+    )
+    .await;
+
+    let (other_author, other_actor, other_pull, other_review) =
+        insert_reviewed_rows(&db.pool).await;
+    let other_address = set_email(&db.pool, other_author, true).await;
+    let other_org: Uuid =
+        sqlx::query_scalar("SELECT organization_id FROM repositories WHERE organization_id <> $1")
+            .bind(org)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let unaffected = write_event(
+        &db.pool,
+        Some(other_org),
+        other_actor,
+        "pull_request.approved",
+        json!({ "review_id": other_review, "pull_request_id": other_pull }),
+    )
+    .await;
+
+    githearth_server::outbox::fan_out_batch(&state, 10_000)
+        .await
+        .unwrap();
+    let mut registry = jobs::Registry::new();
+    githearth_server::notifications::register(&mut registry);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let runner = jobs::spawn(state.clone(), registry, shutdown.clone());
+    await_deliveries(&state, &[unaffected]).await;
+    let job = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let job: Option<(String, bool)> = sqlx::query_as(
+                "SELECT state, not_before > clock_timestamp() FROM jobs \
+                 WHERE organization_id = $1 AND last_error = 'organization email rate limit'",
+            )
+            .bind(org)
+            .fetch_optional(&db.pool)
+            .await
+            .unwrap();
+            if let Some(job) = job {
+                break job;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the first organization's mail was not deferred");
+    shutdown.cancel();
+    runner.await.unwrap();
+    assert_eq!(job, ("pending".into(), true));
+    assert_eq!(mail.attempts(), 2);
+    assert_eq!(mail.delivered()[1].to, other_address);
+    let (intent_id, unsent_and_unclaimed): (Uuid, bool) = sqlx::query_as(
+        "SELECT i.id, i.sent_at IS NULL AND i.claim_expires_at IS NULL \
+         FROM email_intents i JOIN notifications n ON n.id = i.notification_id \
+         WHERE n.event_id = $1",
+    )
+    .bind(next_review)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        unsent_and_unclaimed,
+        "the in-app notification and retry intent are durable"
+    );
+
+    // A fresh service instance has a fresh in-memory budget while replaying
+    // the same durable queue. Make that queued retry due without sleeping.
+    state.limits = Arc::new(githearth_server::limits::Limits::from_config(
+        &budget_config,
+    ));
+    jobs::mark_due_outbox_jobs(&db.pool, &["notification.outbox".into()]).await;
+    run_jobs(&state, Some(org)).await;
+    await_deliveries(&state, &[deferred]).await;
+    assert_eq!(mail.attempts(), 3);
+    assert_eq!(mail.delivered()[2].to, address);
+    assert_eq!(mail.delivered()[2].id, intent_id);
+    let sent: bool =
+        sqlx::query_scalar("SELECT sent_at IS NOT NULL FROM email_intents WHERE id = $1")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(sent);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn queued_notices_honor_current_preferences_when_smtp_recovers() {
+    use githearth_server::{config::SmtpTls, mail::transport_from_config};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let db = TestDb::new().await;
+    let disabled = transport_from_config(&Config::default()).unwrap();
+    let state = sql_state_with_mailer(&db.pool, disabled).await;
+    let (recipient, reviewer, reviewed_pull, review) = insert_reviewed_rows(&db.pool).await;
+    let address = set_email(&db.pool, recipient, true).await;
+    let (requester, _, requested_pull, _) = insert_reviewed_rows(&db.pool).await;
+    let request_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO pull_request_review_requests (pull_request_id, reviewer_id, requested_by) \
+         VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(requested_pull)
+    .bind(recipient)
+    .bind(requester)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let org = async |pull_request_id| {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT r.organization_id FROM repositories r JOIN pull_requests p \
+             ON p.repository_id = r.id WHERE p.id = $1",
+        )
+        .bind(pull_request_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let reviewed_org = org(reviewed_pull).await;
+    let requested_org = org(requested_pull).await;
+    let queue = async || {
+        let muted = write_event(
+            &db.pool,
+            Some(reviewed_org),
+            reviewer,
+            "pull_request.approved",
+            json!({ "review_id": review, "pull_request_id": reviewed_pull }),
+        )
+        .await;
+        let eligible = write_event(
+            &db.pool,
+            Some(requested_org),
+            requester,
+            "pull_request.review_requested",
+            json!({ "request_id": request_id, "pull_request_id": requested_pull }),
+        )
+        .await;
+        [muted, eligible]
+    };
+    let [muted_event, eligible_event] = queue().await;
+
+    githearth_server::outbox::fan_out_batch(&state, 10_000)
+        .await
+        .unwrap();
+    let mut registry = jobs::Registry::new();
+    githearth_server::notifications::register(&mut registry);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let runner = jobs::spawn(state.clone(), registry, shutdown.clone());
+    let pending = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM jobs WHERE kind = 'notification.outbox' \
+                 AND state = 'pending' AND last_error = 'mail transport failed'",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if pending == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    runner.await.unwrap();
+    pending.expect("disabled mail did not leave both durable retries");
+
+    let intents: Vec<(String, Uuid, bool)> = sqlx::query_as(
+        "SELECT kind, id, sent_at IS NULL AND claim_expires_at IS NULL \
+         FROM email_intents WHERE account_id = $1",
+    )
+    .bind(recipient)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(intents.len(), 2);
+    assert!(intents.iter().all(|(_, _, unsent)| *unsent));
+    let eligible_intent = intents
+        .iter()
+        .find(|(kind, _, _)| kind == "pull_request.review_requested")
+        .unwrap()
+        .1;
+    let muted_intent = intents
+        .iter()
+        .find(|(kind, _, _)| kind == "pull_request.reviewed")
+        .unwrap()
+        .1;
+
+    let token = fixture_session(&db.pool, recipient).await;
+    let app = router(state.clone());
+    let preference = async |enabled| {
+        let (status, body) = request(
+            &app,
+            "PUT",
+            "/api/v1/user/notification-preferences",
+            Some(&token),
+            json!({ "pull_request.reviewed": enabled }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let preferences = body.as_array().unwrap();
+        assert!(
+            preferences.contains(&json!({ "kind": "pull_request.reviewed", "email": enabled }))
+        );
+        assert!(
+            preferences
+                .contains(&json!({ "kind": "pull_request.review_requested", "email": true }))
+        );
+    };
+    preference(false).await;
+
+    let relay = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let config = Config {
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: relay.local_addr().unwrap().port(),
+        smtp_tls: SmtpTls::None,
+        smtp_from: "forge@example.test".into(),
+        outbound_allow_private: true,
+        ..Config::default()
+    };
+    let state = state.with_mailer(transport_from_config(&config).unwrap());
+    let finished = tokio_util::sync::CancellationToken::new();
+    let serve = async {
+        let mut attempts = 0;
+        let mut transcripts = Vec::new();
+        loop {
+            let mut socket = tokio::select! {
+                accepted = relay.accept() => accepted.unwrap().0,
+                _ = finished.cancelled() => break,
+            };
+            attempts += 1;
+            if attempts == 1 {
+                socket.shutdown().await.unwrap();
+                continue;
+            }
+            socket.write_all(concat!(
+                "220 relay ready\r\n250 hello\r\n250 sender accepted\r\n",
+                "250 recipient accepted\r\n354 send message\r\n250 queued\r\n221 goodbye\r\n",
+            ).as_bytes()).await.unwrap();
+            let mut transcript = String::new();
+            socket.read_to_string(&mut transcript).await.unwrap();
+            transcripts.push(transcript);
+        }
+        (attempts, transcripts)
+    };
+    jobs::mark_due_outbox_jobs(&db.pool, &["notification.outbox".into()]).await;
+    let drain = async {
+        run_jobs(&state, None).await;
+        await_deliveries(&state, &[muted_event, eligible_event]).await;
+        preference(true).await;
+        let replay = queue().await;
+        run_jobs(&state, None).await;
+        await_deliveries(&state, &replay).await;
+        finished.cancel();
+    };
+    let ((), (attempts, transcripts)) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(drain, serve)
+    })
+    .await
+    .expect("the eligible notification must retry after the relay disconnects");
+    assert_eq!(
+        transcripts.len(),
+        1,
+        "only the enabled kind should be delivered, including after replay"
+    );
+    assert_eq!(
+        attempts, 2,
+        "one failed connection and one successful delivery across retries"
+    );
+    let transcript = &transcripts[0];
+    assert!(transcript.contains(&format!("RCPT TO:<{address}>\r\n")));
+    assert!(transcript.contains(&format!("Message-ID: <{eligible_intent}@example.test>\r\n")));
+    assert!(!transcript.contains(&muted_intent.to_string()));
+    assert!(transcript.ends_with("\r\n.\r\nQUIT\r\n"));
+    let outcome: (i64, bool) = sqlx::query_as(
+        "SELECT count(*), bool_and(sent_at IS NOT NULL AND claim_expires_at IS NULL) \
+         FROM email_intents WHERE id IN ($1, $2)",
+    )
+    .bind(eligible_intent)
+    .bind(muted_intent)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(outcome, (2, true), "both original intents are terminal");
+    let completed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM outbox_deliveries WHERE event_id IN ($1, $2) AND state = 'delivered'",
+    )
+    .bind(eligible_event)
+    .bind(muted_event)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(completed, 2);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn an_outbox_job_retries_when_notification_tables_are_temporarily_locked() {
+    let db = TestDb::new().await;
+    let worker = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET lock_timeout = '200ms'")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&db.url)
+        .await
+        .unwrap();
+    let mail = Arc::new(MemoryTransport::new());
+    let state = sql_state_with_mailer(&worker, mail.clone()).await;
+    let (author, actor, pull, review) = insert_reviewed_rows(&db.pool).await;
+    let address = set_email(&db.pool, author, true).await;
+    let org: Uuid = sqlx::query_scalar("SELECT organization_id FROM repositories")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let event = write_event(
+        &db.pool,
+        Some(org),
+        actor,
+        "pull_request.approved",
+        json!({ "review_id": review, "pull_request_id": pull }),
+    )
+    .await;
+    githearth_server::outbox::fan_out_batch(&state, 10_000)
+        .await
+        .unwrap();
+    let kinds = ["notification.outbox".to_owned()];
+    for (attempt, lock_table) in [
+        (1, "LOCK TABLE notifications IN ACCESS EXCLUSIVE MODE"),
+        (2, "LOCK TABLE email_intents IN ACCESS EXCLUSIVE MODE"),
+    ] {
+        let mut block = db.pool.begin().await.unwrap();
+        sqlx::query(lock_table).execute(&mut *block).await.unwrap();
+        jobs::mark_due_outbox_jobs(&db.pool, &kinds).await;
+        let mut registry = jobs::Registry::new();
+        githearth_server::notifications::register(&mut registry);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let runner = jobs::spawn(state.clone(), registry, shutdown.clone());
+        let pending = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let pending: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'notification.outbox' \
+                     AND attempt >= $1 AND state = 'pending' AND last_error = 'database error')",
+                )
+                .bind(attempt)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+                if pending {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        shutdown.cancel();
+        runner.await.unwrap();
+        pending.expect("an unavailable notification table must leave a durable retry");
+        block.rollback().await.unwrap();
+        let rows: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM notifications), (SELECT count(*) FROM email_intents)",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            (0, 0),
+            "the in-app notification and email intent commit together"
+        );
+        assert_eq!(mail.attempts(), 0);
+    }
+
+    jobs::mark_due_outbox_jobs(&db.pool, &kinds).await;
+    run_jobs(&state, Some(org)).await;
+    await_deliveries(&state, &[event]).await;
+    let sent: (i64, Uuid) = sqlx::query_as(
+        "SELECT count(*) OVER (), i.id FROM email_intents i JOIN notifications n ON n.id = i.notification_id \
+         WHERE n.event_id = $1 AND i.sent_at IS NOT NULL",
+    )
+    .bind(review)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(sent.0, 1);
+    assert_eq!(mail.attempts(), 1);
+    let delivered = mail.delivered();
+    assert_eq!(delivered[0].to, address);
+    assert_eq!(delivered[0].id, sent.1);
+    worker.close().await;
     db.drop_db().await;
 }
 

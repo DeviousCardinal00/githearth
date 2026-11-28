@@ -1686,3 +1686,329 @@ pub async fn read_stored_secret(
 pub fn test_key_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(load_key(path, None)?.key.to_vec())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn key_files_accept_equivalent_encodings_and_rotation_requires_a_distinct_key() {
+        let files = tempfile::tempdir().unwrap();
+        let raw = files.path().join("raw");
+        let hex = files.path().join("hex");
+        let base64 = files.path().join("base64");
+        let versioned = files.path().join("versioned");
+        let bytes = [0xff; DATA_KEY_BYTES];
+        write_new_private(&raw, &bytes).unwrap();
+        write_new_private(&hex, format!("{}\n", hex::encode(bytes)).as_bytes()).unwrap();
+        write_new_private(&base64, BASE64.encode(bytes).as_bytes()).unwrap();
+        write_new_private(
+            &versioned,
+            format!(
+                "version = 1\nmethod = \"raw\"\nkey = {:?}\n",
+                BASE64.encode(bytes)
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        for path in [&raw, &hex, &base64, &versioned] {
+            let loaded = InstallationKeySet::from_paths(path, Some(Path::new("")), None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(loaded.current().key, bytes);
+            assert_eq!(loaded.record().wrap_method, RAW_WRAP_METHOD);
+            assert_eq!(loaded.ids(), [loaded.current().id()]);
+            assert!(!format!("{loaded:?}").contains(&BASE64.encode(bytes)));
+        }
+        let error = InstallationKeySet::from_paths(&raw, Some(&versioned), None).unwrap_err();
+        assert!(error.to_string().contains("same key"));
+        let config = Config {
+            installation_key_file: raw,
+            installation_key_previous_file: base64,
+            ..Config::default()
+        };
+        let error = InstallationKeySet::from_config(&config).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("predecessor must be a different key")
+        );
+        assert!(
+            InstallationKeySet::from_paths(Path::new(""), None, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn configured_passphrase_rotation_still_opens_legacy_raw_key_envelopes() {
+        let files = tempfile::tempdir().unwrap();
+        let previous = files.path().join("legacy.key");
+        let current = files.path().join("passphrase.key");
+        let passphrase = files.path().join("passphrase");
+        write_new_private(&previous, &[0xb3; DATA_KEY_BYTES]).unwrap();
+        write_new_private(&passphrase, b"fixture passphrase\n").unwrap();
+        let legacy = InstallationKeySet::from_paths(&previous, None, None)
+            .unwrap()
+            .unwrap();
+        let id = Uuid::new_v4();
+        let sealed = seal(&legacy, id, b"fixture encrypted under the raw key").unwrap();
+        let config = Config {
+            installation_key_file: current.clone(),
+            installation_key_previous_file: previous.clone(),
+            installation_key_passphrase_file: Some(passphrase),
+            ..Config::default()
+        };
+        let error = InstallationKeySet::from_config(&config).unwrap_err();
+        assert!(error.to_string().contains("is missing"));
+        generate_passphrase_key_file(&current).unwrap();
+        let unavailable = files.path().join("unmounted");
+        fs::rename(&previous, &unavailable).unwrap();
+        let error = InstallationKeySet::from_config(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("legacy.key") && error.to_string().contains("is missing")
+        );
+        fs::rename(unavailable, previous).unwrap();
+
+        let rotating = InstallationKeySet::from_config(&config).unwrap().unwrap();
+        assert_ne!(rotating.current().id(), legacy.current().id());
+        assert_eq!(
+            rotating.get(legacy.current().id()).unwrap().method(),
+            RAW_WRAP_METHOD
+        );
+        let row = WrappedDataKey {
+            id: sealed.data_key_id,
+            kek_id: sealed.kek_id,
+            wrap_method: sealed.wrap_method,
+            wrapped_key: sealed.wrapped_key,
+            owner_kind: None,
+            owner_id: None,
+            owner_key_id: None,
+        };
+        assert!(
+            open(&rotating, id, &row, &sealed.nonce, &sealed.ciphertext).unwrap()
+                == b"fixture encrypted under the raw key"
+        );
+    }
+
+    #[test]
+    fn unsafe_and_malformed_files_are_refused_without_overwriting_a_key() {
+        let files = tempfile::tempdir().unwrap();
+        let key = files.path().join("key");
+        generate_raw_key_file(&key).unwrap();
+        let before = fs::read(&key).unwrap();
+        assert_eq!(
+            fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            generate_raw_key_file(&key)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot create")
+        );
+        assert_eq!(fs::read(&key).unwrap(), before);
+
+        let link = files.path().join("link");
+        symlink(&key, &link).unwrap();
+        assert!(
+            load_key(&link, None)
+                .unwrap_err()
+                .to_string()
+                .contains("symbolic link")
+        );
+        assert!(
+            load_key(files.path(), None)
+                .unwrap_err()
+                .to_string()
+                .contains("regular file")
+        );
+        let missing = files.path().join("missing");
+        assert!(
+            load_key(&missing, None)
+                .unwrap_err()
+                .to_string()
+                .contains("is missing")
+        );
+
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(
+            load_key(&key, None)
+                .unwrap_err()
+                .to_string()
+                .contains("group or others")
+        );
+        let cases: &[(&[u8], &str)] = &[
+            (b"version = 1\nmethod = \"raw\"\n", "missing `key`"),
+            (
+                b"version = 1\nmethod = \"raw\"\nkey = \"AA==\"\n",
+                "must be 32 bytes",
+            ),
+            (
+                b"version = 1\nmethod = \"raw\"\nkey = \"!!!\"\n",
+                "not base64 or hex",
+            ),
+            (b"version = 1\nmethod = \"other\"\n", "unsupported method"),
+            (
+                b"version = 3\nmethod = \"raw\"\n",
+                "neither a versioned key file",
+            ),
+            (b"version = 1\nmethod = \"passphrase\"\n", "missing `salt`"),
+            (
+                b"version = 1\nmethod = \"passphrase\"\nsalt = \"!!!\"\n",
+                "invalid salt",
+            ),
+            (
+                b"version = 1\nmethod = \"passphrase\"\nsalt = \"AA==\"\n",
+                "salt must be 16 bytes",
+            ),
+        ];
+        for (index, (contents, expected)) in cases.iter().enumerate() {
+            let path = files.path().join(index.to_string());
+            write_new_private(&path, contents).unwrap();
+            assert!(
+                load_key(&path, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(expected)
+            );
+        }
+        let oversized = files.path().join("oversized");
+        write_new_private(&oversized, &vec![0; KEY_FILE_LIMIT as usize + 1]).unwrap();
+        assert!(
+            load_key(&oversized, None)
+                .unwrap_err()
+                .to_string()
+                .contains("larger than a key file")
+        );
+    }
+
+    #[test]
+    fn passphrase_descriptors_require_a_private_nonempty_passphrase_file() {
+        let files = tempfile::tempdir().unwrap();
+        let descriptor = files.path().join("descriptor");
+        generate_passphrase_key_file(&descriptor).unwrap();
+        assert!(
+            load_key(&descriptor, None)
+                .unwrap_err()
+                .to_string()
+                .contains("passphrase_file is not set")
+        );
+
+        let passphrase = files.path().join("passphrase");
+        write_new_private(&passphrase, b"\r\n").unwrap();
+        assert!(
+            load_key(&descriptor, Some(&passphrase))
+                .unwrap_err()
+                .to_string()
+                .contains("is empty")
+        );
+
+        fs::set_permissions(&passphrase, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            load_key(&descriptor, Some(&passphrase))
+                .unwrap_err()
+                .to_string()
+                .contains("group or others")
+        );
+        fs::set_permissions(&passphrase, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&passphrase, b"fixture passphrase\r\n").unwrap();
+
+        let parameters = files.path().join("parameters");
+        write_new_private(&parameters, b"version = 1\nmethod = \"passphrase\"\nsalt = \"AAAAAAAAAAAAAAAAAAAAAA==\"\nmemory_kib = 1\n").unwrap();
+        assert!(
+            load_key(&parameters, Some(&passphrase))
+                .unwrap_err()
+                .to_string()
+                .contains("invalid Argon2id parameters")
+        );
+    }
+
+    #[test]
+    fn encrypted_secrets_are_bound_to_both_identifiers_and_the_wrap_metadata() {
+        let files = tempfile::tempdir().unwrap();
+        let path = test_key_file(files.path(), "key").unwrap();
+        let keys = InstallationKeySet::from_paths(&path, None, None)
+            .unwrap()
+            .unwrap();
+        let secret_id = Uuid::new_v4();
+        let plaintext = b"fixture encrypted value";
+        let sealed = seal(&keys, secret_id, plaintext).unwrap();
+        let wrapper = WrappedDataKey {
+            id: sealed.data_key_id,
+            kek_id: sealed.kek_id,
+            wrap_method: sealed.wrap_method,
+            wrapped_key: sealed.wrapped_key,
+            owner_key_id: None,
+            owner_kind: None,
+            owner_id: None,
+        };
+        assert_eq!(
+            open(
+                &keys,
+                secret_id,
+                &wrapper,
+                &sealed.nonce,
+                &sealed.ciphertext
+            )
+            .unwrap(),
+            plaintext
+        );
+        let wrong_secret = open(
+            &keys,
+            Uuid::new_v4(),
+            &wrapper,
+            &sealed.nonce,
+            &sealed.ciphertext,
+        )
+        .unwrap_err();
+        assert!(wrong_secret.to_string().contains("cannot be decrypted"));
+        let short_nonce = open(
+            &keys,
+            secret_id,
+            &wrapper,
+            &sealed.nonce[..4],
+            &sealed.ciphertext,
+        )
+        .unwrap_err();
+        assert!(short_nonce.to_string().contains("invalid nonce"));
+        let mut wrong_wrapper = wrapper.clone();
+        wrong_wrapper.id = Uuid::new_v4();
+        let error = open(
+            &keys,
+            secret_id,
+            &wrong_wrapper,
+            &sealed.nonce,
+            &sealed.ciphertext,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot unwrap"));
+        wrong_wrapper = wrapper.clone();
+        wrong_wrapper.wrap_method = "unknown method".into();
+        let error = open(
+            &keys,
+            secret_id,
+            &wrong_wrapper,
+            &sealed.nonce,
+            &sealed.ciphertext,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("re-wrap it under the current method")
+        );
+        wrong_wrapper = wrapper;
+        wrong_wrapper.kek_id = "unknown key".into();
+        let error = open(
+            &keys,
+            secret_id,
+            &wrong_wrapper,
+            &sealed.nonce,
+            &sealed.ciphertext,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("wrapped by a retired key"));
+    }
+}

@@ -544,6 +544,30 @@ async fn assert_event_delivered(f: &Fixture, kind: &str) {
     );
 }
 
+async fn browser_pull_page(f: &Fixture) -> String {
+    let path = format!(
+        "/organizations/{}/repositories/{}/pulls/{}",
+        f.org_slug, f.repo_name, f.number
+    );
+    let request = Request::builder()
+        .uri(path)
+        .header("cookie", format!("githearth_session={}", f.owner_token))
+        .body(Body::empty())
+        .unwrap();
+    let response = f.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
 async fn pull_id(f: &Fixture) -> Uuid {
     sqlx::query_scalar("SELECT id FROM pull_requests WHERE number = $1 AND repository_id = $2")
         .bind(f.number as i32)
@@ -891,6 +915,11 @@ async fn require_code_owner_review_blocks_merge_until_an_owner_approves() {
     assert_eq!(owners.len(), 1);
     assert_eq!(owners[0]["name"], format!("@{writer_username}"));
     assert_eq!(owners[0]["approved"], false);
+    let before = browser_pull_page(&f).await;
+    assert!(before.contains("<h2>Code owners</h2>"));
+    assert!(before.contains(&format!(
+        "@{writer_username} <span class=\"muted\">(required)"
+    )));
 
     // The writer (an owner) approves at the head.
     let (status, _) = request(
@@ -918,6 +947,10 @@ async fn require_code_owner_review_blocks_merge_until_an_owner_approves() {
     .await;
     assert_eq!(detail["code_owner_review_satisfied"], true);
     assert_eq!(detail["required_code_owners"][0]["approved"], true);
+    let after = browser_pull_page(&f).await;
+    assert!(after.contains(&format!(
+        "@{writer_username} <span class=\"muted\">(approved)"
+    )));
 
     // The merge is accepted now.
     let (status, body) = request(
