@@ -1515,6 +1515,171 @@ fn assert_no_secret(body: &Value) {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn scoped_browse_ignores_replacements_with_private_fork_content() {
+    let f = build_fixture().await;
+    let target_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(target_id), &["api"]).await;
+    let (status, fork) = request(
+        &f.app,
+        "POST",
+        &format!("{}/forks", f.base()),
+        Some(&f.token),
+        json!({"organization": f.org_slug, "name": tag("fork")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{fork}");
+    assert_eq!(fork["visibility"], "private");
+    let fork_path = state_repo_path(
+        &f.storage_root,
+        fork["id"].as_str().unwrap().parse().unwrap(),
+    );
+    let fork_path = fork_path.to_str().unwrap();
+    let work = std::env::temp_dir().join(tag("git-browse-fork"));
+    let work_path = work.to_str().unwrap();
+    git_ok(git_cmd(&["clone", "--", fork_path, work_path])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        work_path,
+        "reset",
+        "--hard",
+        &f.root_commit,
+    ]))
+    .await;
+    std::fs::write(work.join("README.md"), "other readme\n").unwrap();
+    std::fs::write(work.join("secret.txt"), "only in the other repository\n").unwrap();
+    git_ok(git_cmd(&["-C", work_path, "add", "-A"])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        work_path,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-m",
+        "private fork change",
+    ]))
+    .await;
+    let private_commit = git_output(git_cmd(&["-C", work_path, "rev-parse", "HEAD"])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        work_path,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "push",
+        "--",
+        fork_path,
+        "HEAD:refs/heads/private-change",
+    ]))
+    .await;
+    std::fs::remove_dir_all(work).unwrap();
+
+    let repo = f.repo_path.to_str().unwrap();
+    // Mirror the fork commit under an internal ref, as for pull requests.
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--",
+        fork_path,
+        "refs/heads/private-change:refs/pulls/1/head",
+    ]))
+    .await;
+
+    let urls = [
+        format!("{}/tree/{}", f.base(), f.head),
+        format!("{}/blob/{}?path=renamed.md", f.base(), f.head),
+        format!("{}/blob/{}?path=secret.txt", f.base(), f.head),
+        format!("{}/commits/{}", f.base(), f.head),
+        format!("{}/commit/{}", f.base(), f.head),
+        format!("{}/compare/{}...{}", f.base(), f.root_commit, f.head),
+    ];
+    let mut before = Vec::new();
+    for url in &urls {
+        before.push(request(&f.app, "GET", url, Some(&scoped), Value::Null).await);
+    }
+    assert_eq!(before[2].0, StatusCode::NOT_FOUND);
+    assert_eq!(before[1].1["text"], "hello\n");
+    assert!(
+        before
+            .iter()
+            .enumerate()
+            .all(|(index, (status, _))| index == 2 || *status == StatusCode::OK)
+    );
+
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "replace",
+        &f.head,
+        &private_commit,
+    ]))
+    .await;
+    for (url, expected) in urls.iter().zip(before) {
+        let actual = request(&f.app, "GET", url, Some(&scoped), Value::Null).await;
+        assert_eq!(actual, expected, "{url}");
+    }
+    let (status, body) = request(
+        &f.app,
+        "GET",
+        &format!("{}/blob/{private_commit}?path=secret.txt", f.base()),
+        Some(&scoped),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_no_secret(&body);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn scoped_refs_lists_raw_targets_without_an_object_view() {
+    let f = build_fixture().await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+
+    // Git can list these refs with an empty object directory. The content
+    // view would refuse the symlinked object store before running any Git.
+    let objects = f.repo_path.join("objects");
+    let moved = f.repo_path.join("objects-original");
+    std::fs::rename(&objects, &moved).unwrap();
+    let empty = f.repo_path.join("objects-empty");
+    std::fs::create_dir(&empty).unwrap();
+    std::os::unix::fs::symlink(&empty, &objects).unwrap();
+    let (status, body) = request(
+        &f.app,
+        "GET",
+        &format!("{}/refs", f.base()),
+        Some(&scoped),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["default_branch"], "main");
+    assert!(
+        body["branches"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name": "main", "target": f.head}))
+    );
+    assert_eq!(
+        std::fs::read_dir(f.storage_root.join("tmp"))
+            .unwrap()
+            .count(),
+        0
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn scoped_token_reads_paths_at_a_full_commit_id() {
     let f = build_fixture().await;
     let repo_id = repository_id(&f, &f.repo_name).await;
@@ -2129,7 +2294,12 @@ async fn compare_leaves_repository_untouched_and_removes_scratch() {
         "a conflicting compare must not add objects to the repository"
     );
     let tmp = f.storage_root.join("tmp");
-    let leftovers = std::fs::read_dir(&tmp).unwrap().count();
+    let leftovers = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter(|entry| {
+            Uuid::parse_str(&entry.as_ref().unwrap().file_name().to_string_lossy()).is_ok()
+        })
+        .count();
     assert_eq!(
         leftovers, 0,
         "the compare scratch directory must be removed"

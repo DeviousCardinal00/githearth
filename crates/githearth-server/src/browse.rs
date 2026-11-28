@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::{
-    ApiError, AppState, Transport, authenticate_actor, invalid, repository_api,
+    Actor, ApiError, AppState, Transport, authenticate_actor, invalid, repository_api,
     repository_api::Loaded,
 };
 
@@ -92,14 +92,19 @@ async fn load_readable(
     headers: &HeaderMap,
     org: &str,
     repo: &str,
-) -> Result<Loaded, ApiError> {
+) -> Result<(Loaded, bool), ApiError> {
     let (actor, auth_age) = authenticate_actor(&state.pool, headers, Transport::Api).await?;
     let loaded = repository_api::load_repo_actor(state, &actor, auth_age, org, repo).await?;
     repository_api::require(state, &loaded, Action::RepositoryRead)?;
     if loaded.repo.status != RepositoryStatus::Active {
         return Err(not_found());
     }
-    Ok(loaded)
+    let scoped = match actor {
+        Actor::Account { confinement, .. }
+        | Actor::ServiceAccount { confinement, .. }
+        | Actor::Run { confinement, .. } => confinement.is_some(),
+    };
+    Ok((loaded, scoped))
 }
 
 /// Take the organization's Git slot through the share scheduler. Every web
@@ -231,22 +236,36 @@ async fn git_local_read<T>(
     organization: Uuid,
     repo_id: Uuid,
     deadline: Instant,
+    scoped: bool,
     work: impl FnOnce(&browse::LocalRepository, &FsPath) -> Result<T, StorageError> + Send + 'static,
 ) -> Result<T, ApiError>
 where
     T: Send + 'static,
 {
-    git_compare(
-        state,
-        organization,
-        repo_id,
-        move |path, scratch, timeout| {
-            let deadline = deadline.min(Instant::now() + timeout);
-            let local = browse::LocalRepository::open(path, scratch, deadline)?;
-            work(&local, scratch)
-        },
-    )
+    let permit = acquire_permit(state, organization).await?;
+    let storage = state.storage.clone();
+    let deadline =
+        deadline.min(Instant::now() + Duration::from_secs(state.config.git_timeout_seconds));
+    tokio::task::spawn_blocking(move || {
+        let path = storage.read_path(repo_id)?;
+        let scratch = storage.scratch_dir()?;
+        let result = (|| {
+            let local = storage.local_repository(&path, &scratch, deadline, scoped)?;
+            let result = work(&local, scratch.path());
+            local.check_deadline()?;
+            result
+        })();
+        drop(permit);
+        result
+    })
     .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage operation failed",
+        )
+    })?
+    .map_err(|error| map_storage_error(repo_id, error))
 }
 
 pub(crate) fn is_commit_id(value: &str) -> bool {
@@ -272,11 +291,13 @@ async fn refs(
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Result<Json<RefsJson>, ApiError> {
-    let loaded = load_readable(&state, &headers, &org, &repo).await?;
-    let repo_id = loaded.repo.id;
-    let result = git_local_read(&state, loaded.org_id, repo_id, deadline, |local, _| {
-        browse::refs(local.path(), local.timeout()?)
-    })
+    let (loaded, _) = load_readable(&state, &headers, &org, &repo).await?;
+    let result = git_read(
+        &state,
+        loaded.org_id,
+        loaded.repo.id,
+        move |path, timeout| browse::refs_until(path, deadline.min(Instant::now() + timeout)),
+    )
     .await?;
     Ok(Json(RefsJson {
         default_branch: result.default_branch,
@@ -327,7 +348,7 @@ async fn tree(
     Path((org, repo, rev)): Path<(String, String, String)>,
     Query(query): Query<TreeQuery>,
 ) -> Result<Json<TreeJson>, ApiError> {
-    let loaded = load_readable(&state, &headers, &org, &repo).await?;
+    let (loaded, scoped) = load_readable(&state, &headers, &org, &repo).await?;
     if !browse::valid_rev(&rev) {
         return Err(invalid());
     }
@@ -337,18 +358,20 @@ async fn tree(
         return Err(invalid());
     }
     let repo_id = loaded.repo.id;
-    let result = git_local_read(&state, loaded.org_id, repo_id, deadline, move |local, _| {
-        let Some(id) = local.resolve(&rev)? else {
-            return Ok(None);
-        };
-        let entries = browse::tree(
-            local.path(),
-            id.as_str(),
-            query.path.as_deref(),
-            local.timeout()?,
-        )?;
-        Ok(Some((id.to_string(), entries)))
-    })
+    let result = git_local_read(
+        &state,
+        loaded.org_id,
+        repo_id,
+        deadline,
+        scoped,
+        move |local, _| {
+            let Some(id) = local.resolve(&rev)? else {
+                return Ok(None);
+            };
+            let entries = local.tree(&id, query.path.as_deref())?;
+            Ok(Some((id.to_string(), entries)))
+        },
+    )
     .await?;
     let (id, entries) = result.ok_or_else(revision_not_found)?;
     let entries = entries.ok_or_else(not_found)?;
@@ -397,7 +420,7 @@ async fn blob(
     Path((org, repo, rev)): Path<(String, String, String)>,
     Query(query): Query<BlobQuery>,
 ) -> Result<Json<BlobJson>, ApiError> {
-    let loaded = load_readable(&state, &headers, &org, &repo).await?;
+    let (loaded, scoped) = load_readable(&state, &headers, &org, &repo).await?;
     let tagged: Option<RevisionId> = if rev.starts_with("git:") {
         Some(rev.parse().map_err(|_| invalid())?)
     } else if browse::valid_rev(&rev) {
@@ -411,20 +434,27 @@ async fn blob(
     }
     let repo_id = loaded.repo.id;
     let typed = tagged.is_some();
-    let result = git_local_read(&state, loaded.org_id, repo_id, deadline, move |local, _| {
-        let id = if let Some(RevisionId::Git(expected)) = tagged {
-            local
-                .resolve(expected.as_str())?
-                .filter(|id| id == &expected)
-        } else {
-            local.resolve(&rev)?
-        };
-        let Some(id) = id else {
-            return Ok(None);
-        };
-        let blob = local.blob(&id, &path, browse::MAX_BLOB_BYTES, typed)?;
-        Ok(Some(blob))
-    })
+    let result = git_local_read(
+        &state,
+        loaded.org_id,
+        repo_id,
+        deadline,
+        scoped,
+        move |local, _| {
+            let id = if let Some(RevisionId::Git(expected)) = tagged {
+                local
+                    .resolve(expected.as_str())?
+                    .filter(|id| id == &expected)
+            } else {
+                local.resolve(&rev)?
+            };
+            let Some(id) = id else {
+                return Ok(None);
+            };
+            let blob = local.blob(&id, &path, browse::MAX_BLOB_BYTES, typed)?;
+            Ok(Some(blob))
+        },
+    )
     .await?;
     let blob = if typed {
         result.ok_or_else(not_found)?
@@ -513,7 +543,7 @@ async fn batch_read(
         JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => invalid(),
         _ => ApiError(error.status(), "invalid input"),
     })?;
-    let loaded = load_readable(&state, &headers, &org, &repo).await?;
+    let (loaded, _) = load_readable(&state, &headers, &org, &repo).await?;
     if !is_commit_id(&input.commit) || input.paths.is_empty() {
         return Err(invalid());
     }
@@ -537,6 +567,7 @@ async fn batch_read(
         loaded.org_id,
         loaded.repo.id,
         deadline,
+        true,
         move |local, _| {
             browse::blobs_at_revision(
                 local,
@@ -626,7 +657,7 @@ async fn log(
     Path((org, repo, rev)): Path<(String, String, String)>,
     Query(query): Query<LogQuery>,
 ) -> Result<Json<LogJson>, ApiError> {
-    let loaded = load_readable(&state, &headers, &org, &repo).await?;
+    let (loaded, scoped) = load_readable(&state, &headers, &org, &repo).await?;
     if !browse::valid_rev(&rev) {
         return Err(invalid());
     }
@@ -651,23 +682,22 @@ async fn log(
 
     let limit = limit as usize;
     let repo_id = loaded.repo.id;
-    let (id, summaries) =
-        git_local_read(&state, loaded.org_id, repo_id, deadline, move |local, _| {
+    let (id, summaries) = git_local_read(
+        &state,
+        loaded.org_id,
+        repo_id,
+        deadline,
+        scoped,
+        move |local, _| {
             let Some(id) = local.resolve(&rev)? else {
                 return Ok(None);
             };
-            let summaries = browse::log(
-                local.path(),
-                id.as_str(),
-                query.path.as_deref(),
-                Some(after),
-                limit + 1,
-                local.timeout()?,
-            )?;
+            let summaries = local.log(&id, query.path.as_deref(), Some(after), limit + 1)?;
             Ok(Some((id.to_string(), summaries)))
-        })
-        .await?
-        .ok_or_else(revision_not_found)?;
+        },
+    )
+    .await?
+    .ok_or_else(revision_not_found)?;
 
     let has_more = summaries.len() > limit;
     let mut items = summaries;
@@ -727,18 +757,25 @@ async fn commit(
     headers: HeaderMap,
     Path((org, repo, id)): Path<(String, String, String)>,
 ) -> Result<Json<CommitJson>, ApiError> {
-    let loaded = load_readable(&state, &headers, &org, &repo).await?;
+    let (loaded, scoped) = load_readable(&state, &headers, &org, &repo).await?;
     if !is_commit_id(&id) {
         return Err(invalid());
     }
     let repo_id = loaded.repo.id;
     let expected: ObjectId = id.to_ascii_lowercase().parse().map_err(|_| invalid())?;
-    let detail = git_local_read(&state, loaded.org_id, repo_id, deadline, move |local, _| {
-        if local.resolve(expected.as_str())?.as_ref() != Some(&expected) {
-            return Ok(None);
-        }
-        browse::commit(local.path(), expected.as_str(), local.timeout()?)
-    })
+    let detail = git_local_read(
+        &state,
+        loaded.org_id,
+        repo_id,
+        deadline,
+        scoped,
+        move |local, _| {
+            if local.resolve(expected.as_str())?.as_ref() != Some(&expected) {
+                return Ok(None);
+            }
+            local.commit(&expected)
+        },
+    )
     .await?
     .ok_or_else(revision_not_found)?;
     Ok(Json(CommitJson {
@@ -798,7 +835,7 @@ async fn compare(
     headers: HeaderMap,
     Path((org, repo, spec)): Path<(String, String, String)>,
 ) -> Result<Json<CompareJson>, ApiError> {
-    let loaded = load_readable(&state, &headers, &org, &repo).await?;
+    let (loaded, scoped) = load_readable(&state, &headers, &org, &repo).await?;
     let Some((base, head)) = split_spec(&spec) else {
         return Err(invalid());
     };
@@ -809,17 +846,12 @@ async fn compare(
         loaded.org_id,
         repo_id,
         deadline,
+        scoped,
         move |local, scratch| {
             let (Some(base), Some(head)) = (local.resolve(&base)?, local.resolve(&head)?) else {
                 return Ok(None);
             };
-            browse::compare(
-                local.path(),
-                scratch,
-                base.as_str(),
-                head.as_str(),
-                local.timeout()?,
-            )
+            local.compare(scratch, &base, &head).map(Some)
         },
     )
     .await?

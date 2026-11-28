@@ -115,6 +115,7 @@ pub struct Storage {
     root: PathBuf,
     options: StorageOptions,
     locks: Mutex<HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>>,
+    local_objects: crate::browse::LocalObjectCache,
 }
 
 fn simple(id: Uuid) -> String {
@@ -228,6 +229,7 @@ impl Storage {
             root,
             options,
             locks: Mutex::new(HashMap::new()),
+            local_objects: crate::browse::LocalObjectCache::default(),
         })
     }
 
@@ -260,6 +262,7 @@ impl Storage {
             root,
             options: StorageOptions::default(),
             locks: Mutex::new(HashMap::new()),
+            local_objects: crate::browse::LocalObjectCache::default(),
         })
     }
 
@@ -364,6 +367,24 @@ impl Storage {
     /// map; no detail about the filesystem layout is exposed here.
     pub fn read_path(&self, repository: Uuid) -> Result<PathBuf, StorageError> {
         self.verified_dir(&self.repository_path(repository))
+    }
+
+    /// Open a read-only view backed by verified repository-local objects.
+    pub fn local_repository(
+        &self,
+        repo: &Path,
+        scratch: &ScratchDir,
+        deadline: std::time::Instant,
+        scoped: bool,
+    ) -> Result<crate::browse::LocalRepository, StorageError> {
+        crate::browse::LocalRepository::open(
+            repo,
+            scratch.path(),
+            &self.root.join("tmp"),
+            &self.local_objects,
+            deadline,
+            scoped,
+        )
     }
 
     /// Whether the repository's Git directory currently exists on disk. A
@@ -938,6 +959,26 @@ impl Storage {
                 continue;
             }
             let path = self.root.join("tmp").join(&candidate.name);
+            // A cached object directory may be shared by multiple Git readers.
+            // Keep the exclusive lease through removal so new readers miss it.
+            let _lease = if candidate
+                .name
+                .starts_with(crate::browse::OBJECT_VIEW_PREFIX)
+            {
+                let file = match fs::File::open(&path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                {
+                    Ok(()) => Some(file),
+                    Err(rustix::io::Errno::WOULDBLOCK) => continue,
+                    Err(error) => return Err(io::Error::from(error).into()),
+                }
+            } else {
+                None
+            };
             match fs::remove_dir_all(&path) {
                 Ok(()) => removed += 1,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
