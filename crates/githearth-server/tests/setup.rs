@@ -601,6 +601,37 @@ fn setup_with_a_non_postgres_url_is_rejected_without_echoing_it() {
 }
 
 #[test]
+fn fresh_setup_checks_the_postgres_connection_before_writing_files() {
+    let installation = Installation::new();
+    // Hold a local port without speaking PostgreSQL. TCP can connect, but
+    // setup must time out while establishing a PostgreSQL session.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let unreachable = format!("postgres://fixture:fixture-db-password@{address}/fresh_setup");
+    let malformed = "postgres://fixture:fixture-db-password@127.0.0.1:bad/fresh_setup";
+    let host_key = installation.join("ssh/ssh_host_key");
+
+    for (url, expected) in [
+        (unreachable.as_str(), "cannot connect to PostgreSQL"),
+        (malformed, "invalid PostgreSQL connection URL"),
+    ] {
+        let mut command = setup(&installation, url);
+        command.args(["--ssh-host-key-path", host_key.to_str().unwrap()]);
+        let output = run_with_stdin(command, PASSWORD.as_bytes());
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+        assert!(
+            err.contains("database connection step (no step completed)"),
+            "{err}"
+        );
+        assert!(err.contains(expected), "{err}");
+        assert_no_secrets(&output, url);
+        assert!(!both(&output).contains("fixture-db-password"));
+        assert_eq!(fs::read_dir(&installation.path).unwrap().count(), 0);
+    }
+}
+
+#[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn clean_host_reaches_a_doctor_clean_running_installation() {
     let installation = Installation::new();
@@ -1046,75 +1077,40 @@ fn second_run_changes_nothing_and_asks_for_nothing() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-fn interrupted_run_resumes_and_finishes_only_the_missing_steps() {
+fn fresh_setup_can_retry_after_the_database_becomes_available() {
     let installation = Installation::new();
     let mut database = Database::reserve();
 
-    // First run stops at the database: everything before it is done, and the
-    // configuration already records the URL the operator will use.
-    let mut command = setup(&installation, &database.url);
-    command.env("GITHEARTH_DATABASE_TIMEOUT_SECONDS", "1");
-    let failed = run_with_stdin(command, PASSWORD.as_bytes());
-    assert_eq!(failed.status.code(), Some(1));
+    let failed = setup_with_password(&installation, &database.url);
+    assert_eq!(failed.status.code(), Some(1), "{}", both(&failed));
     let err = stderr(&failed);
-    assert!(err.contains("stopped during the schema step"), "{err}");
     assert!(
-        err.contains("completed: configuration, installation key, storage directory, SSH host key"),
+        err.contains("database connection step (no step completed)"),
         "{err}"
     );
     assert!(err.contains("run it again to resume"), "{err}");
     assert!(err.contains("cannot connect to PostgreSQL"), "{err}");
-    // The URL came through the environment; it is never echoed.
-    assert!(!both(&failed).contains(&database.url), "{}", both(&failed));
-    assert!(installation.config().exists());
-    assert!(installation.host_key().exists());
-    assert!(
-        installation
-            .path
-            .join("githearth/installation.key")
-            .exists(),
-        "the interrupted run creates the installation key before the schema"
-    );
-    assert_eq!(
-        fs::read_to_string(installation.config())
-            .unwrap()
-            .matches(&database.url)
-            .count(),
-        1
-    );
-
-    // The same failure again: the configuration, storage and host key are
-    // already present, so the resumed failure must name them instead of
-    // claiming that no step completed.
-    let mut again = setup(&installation, &database.url);
-    again.env("GITHEARTH_DATABASE_TIMEOUT_SECONDS", "1");
-    let failed_again = run_with_stdin(again, PASSWORD.as_bytes());
-    assert_eq!(failed_again.status.code(), Some(1));
-    let err = stderr(&failed_again);
-    assert!(err.contains("stopped during the schema step"), "{err}");
-    assert!(
-        err.contains("completed: configuration, installation key, storage directory, SSH host key"),
-        "{err}"
-    );
-    assert!(!err.contains("no step completed"), "{err}");
+    assert_no_secrets(&failed, &database.url);
+    assert_eq!(fs::read_dir(&installation.path).unwrap().count(), 0);
 
     // The operator fixes the database and runs the same command again.
     database.create();
-    let config_before = fs::read(installation.config()).unwrap();
-    let key_before = fs::read(installation.host_key()).unwrap();
-    let resumed = setup_with_password(&installation, &database.url);
+    let retried = setup_with_password(&installation, &database.url);
     assert!(
-        resumed.status.success(),
+        retried.status.success(),
         "stdout: {}\nstderr: {}",
-        stdout(&resumed),
-        stderr(&resumed)
+        stdout(&retried),
+        stderr(&retried)
     );
-    let out = stdout(&resumed);
-    assert!(out.contains("unchanged    "), "{out}");
+    let out = stdout(&retried);
     assert!(out.contains("created      migrated to v"), "{out}");
     assert!(out.contains("first administrator"), "{out}");
-    assert_eq!(fs::read(installation.config()).unwrap(), config_before);
-    assert_eq!(fs::read(installation.host_key()).unwrap(), key_before);
+    assert_eq!(mode(&installation.config()), 0o600);
+    assert_eq!(mode(&installation.host_key()), 0o600);
+    assert_eq!(
+        mode(&installation.join("githearth/installation.key")),
+        0o600
+    );
     assert_eq!(admin_count(&database), 1);
 }
 
@@ -1290,43 +1286,21 @@ fn a_missing_database_reports_a_sanitized_error_and_the_url_can_be_corrected() {
     let database = Database::new();
     let missing = with_database(&database.url, "githearth_setup_missing_database");
     let _one = exclusive();
-    let mut command = setup(&installation, &missing);
-    command.env("GITHEARTH_DATABASE_TIMEOUT_SECONDS", "1");
-    let output = run_with_stdin(command, PASSWORD.as_bytes());
+    let output = run_with_stdin(setup(&installation, &missing), PASSWORD.as_bytes());
     assert_eq!(output.status.code(), Some(1));
     let err = stderr(&output);
     assert!(
         err.contains("cannot connect to PostgreSQL; check database availability and credentials"),
         "{err}"
     );
-    assert!(err.contains("stopped during the schema step"), "{err}");
-    assert_no_secrets(&output, &missing);
-    assert!(!err.contains("githearth_setup_missing_database"), "{err}");
-    assert!(installation.config().exists());
-    assert!(installation.host_key().exists());
-    assert_eq!(
-        fs::read_to_string(installation.config())
-            .unwrap()
-            .matches(&missing)
-            .count(),
-        1
+    assert!(
+        err.contains("database connection step (no step completed)"),
+        "{err}"
     );
+    assert_no_secrets(&output, &missing);
+    assert_eq!(fs::read_dir(&installation.path).unwrap().count(), 0);
 
-    // A corrected URL in the environment alone cannot repair the run: the
-    // recorded value is authoritative, and the error says to edit the file.
-    let refused = run(setup(&installation, &database.url));
-    assert_eq!(refused.status.code(), Some(1));
-    let err = stderr(&refused);
-    assert!(err.contains("records a different database URL"), "{err}");
-    assert!(err.contains("correct `database_url` in the file"), "{err}");
-
-    // The documented recovery: correct `database_url` in the configuration
-    // file, then run the same command again.
-    let text = fs::read_to_string(installation.config()).unwrap();
-    let corrected = text.replace(&missing, &database.url);
-    assert_ne!(corrected, text, "the recorded URL was replaced");
-    fs::write(installation.config(), corrected).unwrap();
-    fs::set_permissions(installation.config(), fs::Permissions::from_mode(0o600)).unwrap();
+    // Nothing recorded the rejected value, so retry with a corrected URL.
     let resumed = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
     assert!(
         resumed.status.success(),
@@ -1336,6 +1310,8 @@ fn a_missing_database_reports_a_sanitized_error_and_the_url_can_be_corrected() {
     );
     assert_eq!(admin_count(&database), 1);
     assert_no_secrets(&resumed, &database.url);
+    let config = fs::read_to_string(installation.config()).unwrap();
+    assert!(config.contains(&database.url) && !config.contains(&missing));
 }
 
 #[test]

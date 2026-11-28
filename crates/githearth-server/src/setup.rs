@@ -205,16 +205,19 @@ pub async fn run(options: &Options, password: &mut dyn PasswordSource) -> Result
     let mut report = Report {
         completed: Vec::new(),
     };
-    let (config, configuration) = match read_existing(&options.config)? {
+    let (config, configuration, pool) = match read_existing(&options.config)? {
         Some(existing) => {
             let outcome =
                 recorded_settings(&options.config, &existing.config, existing.mode, options);
-            (existing.config, outcome)
+            (existing.config, outcome, None)
         }
         None => {
             let config = options.configuration()?;
+            // Do not publish installation files until PostgreSQL accepts the
+            // supplied URL. Use the same pool for the schema step.
+            let pool = report.step_result("database connection", connect(&config).await)?;
             let outcome = write_config(&options.config, &config);
-            (config, outcome)
+            (config, outcome, Some(pool))
         }
     };
     report.step("configuration", configuration)?;
@@ -241,7 +244,7 @@ pub async fn run(options: &Options, password: &mut dyn PasswordSource) -> Result
         )?;
     }
 
-    report.step("schema", migrate_with(&config).await)?;
+    report.step("schema", migrate_with(&config, pool).await)?;
     report.step("administrator", bootstrap_with(&config, password).await)?;
 
     let doctor_code = doctor::run(&config).await;
@@ -257,28 +260,29 @@ impl Report {
     /// Reports one step. On failure the error says which step stopped the run
     /// and which steps are already done, so the next run only finishes the rest.
     fn step(&mut self, name: &str, outcome: Result<Outcome>) -> Result<()> {
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let done = if self.completed.is_empty() {
-                    "no step completed".to_owned()
-                } else {
-                    format!("completed: {}", self.completed.join(", "))
-                };
-                // The cause is repeated here because the binary prints only the
-                // outermost message; no cause below carries a secret.
-                bail!(
-                    "setup stopped during the {name} step ({done}); \
-                     run it again to resume: {error:#}"
-                );
-            }
-        };
+        let outcome = self.step_result(name, outcome)?;
         outcome.report();
         // Every successful step is recorded, not only the ones that created
         // something: on a resumed run the configuration, directories and host
         // key are already present, and a later failure must still name them.
         self.completed.push(name.to_owned());
         Ok(())
+    }
+
+    fn step_result<T>(&self, name: &str, result: Result<T>) -> Result<T> {
+        result.map_err(|error| {
+            let done = if self.completed.is_empty() {
+                "no step completed".to_owned()
+            } else {
+                format!("completed: {}", self.completed.join(", "))
+            };
+            // The binary prints only the outermost message. The caller must
+            // provide a cause that carries no secret.
+            anyhow::anyhow!(
+                "setup stopped during the {name} step ({done}); \
+                 run it again to resume: {error:#}"
+            )
+        })
     }
 }
 
@@ -836,8 +840,11 @@ fn host_key(path: &Path) -> Result<Outcome> {
     }
 }
 
-async fn migrate_with(config: &Config) -> Result<Outcome> {
-    let pool = connect(config).await?;
+async fn migrate_with(config: &Config, pool: Option<sqlx::PgPool>) -> Result<Outcome> {
+    let pool = match pool {
+        Some(pool) => pool,
+        None => connect(config).await?,
+    };
     let outcome = migrate(&pool, config.housekeeping_pin_retention_days).await;
     pool.close().await;
     outcome
