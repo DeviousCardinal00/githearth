@@ -94,7 +94,6 @@ impl Default for StorageOptions {
 /// request from dropping the lock while the directory operator is still
 /// running.
 pub struct RepositoryGuard {
-    repository: Uuid,
     /// In-process half: the same mutex [`Storage::repository_lock`] returns.
     _mutex: tokio::sync::OwnedMutexGuard<()>,
     /// Inter-process half. Closing the descriptor releases the `flock`; the
@@ -116,7 +115,6 @@ pub struct Storage {
     root: PathBuf,
     options: StorageOptions,
     locks: Mutex<HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>>,
-    local_objects: crate::browse::LocalObjectCache,
 }
 
 fn simple(id: Uuid) -> String {
@@ -230,7 +228,6 @@ impl Storage {
             root,
             options,
             locks: Mutex::new(HashMap::new()),
-            local_objects: crate::browse::LocalObjectCache::default(),
         })
     }
 
@@ -263,7 +260,6 @@ impl Storage {
             root,
             options: StorageOptions::default(),
             locks: Mutex::new(HashMap::new()),
-            local_objects: crate::browse::LocalObjectCache::default(),
         })
     }
 
@@ -336,7 +332,6 @@ impl Storage {
                 // caller while the file lock is held by another process.
                 let file = lock_file(&root, repository)?;
                 Ok(RepositoryGuard {
-                    repository,
                     _mutex: mutex,
                     _file: file,
                 })
@@ -346,10 +341,7 @@ impl Storage {
         }
         #[cfg(not(unix))]
         {
-            Ok(RepositoryGuard {
-                repository,
-                _mutex: mutex,
-            })
+            Ok(RepositoryGuard { _mutex: mutex })
         }
     }
 
@@ -378,46 +370,20 @@ impl Storage {
         self.verified_dir(&self.repository_path(repository))
     }
 
-    /// Join an in-flight scan of the same stable generation, or queue for
-    /// the writer lock. Joining a scan lets a later request use the completed
-    /// view even if the original request has already reached its deadline.
-    pub async fn lock_browse_generation(
-        &self,
-        repository: Uuid,
-    ) -> Result<Arc<RepositoryGuard>, StorageError> {
-        if let Some(generation) = self
-            .local_objects
-            .building_generation(&self.repository_path(repository))
-        {
-            return Ok(generation);
-        }
-        self.lock_repository(repository).await.map(Arc::new)
-    }
-
-    /// Open a read-only view of the generation protected by the writer lock.
-    /// The scan keeps its own reference to the lock if the caller times out.
+    /// Open request-local object access without acquiring the writer lock.
     pub fn local_repository<'a>(
         &self,
-        generation: &Arc<RepositoryGuard>,
+        repository: Uuid,
         scratch: &'a ScratchDir,
         deadline: std::time::Instant,
         scoped: bool,
     ) -> Result<crate::browse::LocalRepository<'a>, StorageError> {
-        let repo = self.read_path(generation.repository)?;
         crate::browse::LocalRepository::open(
-            &repo,
+            &self.read_path(repository)?,
             scratch,
-            &self.root.join("tmp"),
-            &self.local_objects,
             deadline,
             scoped,
-            Some(Arc::clone(generation)),
         )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn local_object_cache(&self) -> &crate::browse::LocalObjectCache {
-        &self.local_objects
     }
 
     #[cfg(test)]
@@ -428,15 +394,7 @@ impl Storage {
         deadline: std::time::Instant,
         scoped: bool,
     ) -> Result<crate::browse::LocalRepository<'a>, StorageError> {
-        crate::browse::LocalRepository::open(
-            repo,
-            scratch,
-            &self.root.join("tmp"),
-            &self.local_objects,
-            deadline,
-            scoped,
-            None,
-        )
+        crate::browse::LocalRepository::open(repo, scratch, deadline, scoped)
     }
 
     /// Whether the repository's Git directory currently exists on disk. A
@@ -1011,11 +969,9 @@ impl Storage {
                 continue;
             }
             let path = self.root.join("tmp").join(&candidate.name);
-            // Keep the exclusive lease through removal so new readers miss it.
+            // Keep the exclusive lease through removal, including for old object views.
             let _lease = if candidate.name.starts_with(SCRATCH_PREFIX)
-                || candidate
-                    .name
-                    .starts_with(crate::browse::OBJECT_VIEW_PREFIX)
+                || candidate.name.starts_with("githearth-objects-")
             {
                 let Some(lease) =
                     tmp_lease(&path, rustix::fs::FlockOperation::NonBlockingLockExclusive)?
@@ -1051,7 +1007,7 @@ impl Storage {
 
 const SCRATCH_PREFIX: &str = "githearth-scratch-";
 
-pub(crate) fn tmp_lease(
+fn tmp_lease(
     path: &Path,
     operation: rustix::fs::FlockOperation,
 ) -> Result<Option<fs::File>, StorageError> {
@@ -1071,10 +1027,7 @@ pub(crate) fn tmp_lease(
     }
 }
 
-pub(crate) fn leased_tmp_dir(
-    root: &Path,
-    prefix: &str,
-) -> Result<(PathBuf, fs::File), StorageError> {
+fn leased_tmp_dir(root: &Path, prefix: &str) -> Result<(PathBuf, fs::File), StorageError> {
     use std::os::unix::fs::DirBuilderExt;
 
     let path = root.join(format!("{prefix}{}", Uuid::new_v4()));

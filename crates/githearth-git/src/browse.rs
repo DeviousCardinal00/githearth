@@ -5,21 +5,15 @@
 //! killing the child on overrun. Output is parsed from NUL-separated formats;
 //! user-controlled paths and revisions are validated before Git sees them.
 
-use crate::{StorageError, git, layout::RepositoryGuard};
+use crate::{StorageError, git};
 use githearth_core::{ObjectId, RevisionId};
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ffi::OsString;
-use std::fs;
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::os::unix::process::CommandExt;
 
-use rustix::fs::{AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, linkat, openat};
 use rustix::process::{Pid, Signal, kill_process_group};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// Largest blob we will ever read into memory.
@@ -116,448 +110,16 @@ fn bounded_immutable_cmd(repo: &Path) -> Command {
     command
 }
 
-// Keep a bounded set of immutable views across requests. The reconciler also
-// sweeps these scratch directories, including ones left by a previous process.
-const MAX_CACHED_OBJECT_VIEWS: usize = 8;
-pub(crate) const OBJECT_VIEW_PREFIX: &str = "githearth-objects-";
-
-#[derive(Default)]
-pub(crate) struct LocalObjectCache {
-    state: Arc<Mutex<ObjectViews>>,
-}
-
-#[derive(Default)]
-struct ObjectViews {
-    entries: VecDeque<(PathBuf, Arc<LocalObjectView>)>,
-    builds: HashMap<PathBuf, Arc<ObjectViewBuild>>,
-}
-
-#[derive(Default)]
-struct ObjectViewBuild {
-    generation: Option<Weak<RepositoryGuard>>,
-    result: Mutex<Option<Result<(), StorageError>>>,
-    ready: Condvar,
-}
-
-impl ObjectViewBuild {
-    fn wait(&self, deadline: Instant) -> Result<(), StorageError> {
-        let mut result = self.result.lock().unwrap();
-        while result.is_none() {
-            (result, _) = self
-                .ready
-                .wait_timeout(result, remaining(deadline)?)
-                .unwrap();
-        }
-        remaining(deadline)?;
-        match result.as_ref().unwrap() {
-            Ok(()) => Ok(()),
-            Err(StorageError::Timeout) => Err(StorageError::Timeout),
-            Err(error) => Err(StorageError::Invalid(error.to_string())),
-        }
-    }
-}
-
-// Git publishes loose objects and pack/index files by linking or renaming
-// them into place. Track directory changes without visiting individual files.
-#[derive(PartialEq, Eq)]
-struct DirectoryStamp {
-    device: u64,
-    inode: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl From<fs::Metadata> for DirectoryStamp {
-    fn from(meta: fs::Metadata) -> Self {
-        Self {
-            device: meta.dev(),
-            inode: meta.ino(),
-            modified: (meta.mtime(), meta.mtime_nsec()),
-            changed: (meta.ctime(), meta.ctime_nsec()),
-        }
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct ObjectStoreStamp {
-    root: DirectoryStamp,
-    directories: BTreeMap<OsString, DirectoryStamp>,
-}
-
-fn object_directory(name: &[u8]) -> bool {
-    name == b"pack" || (name.len() == 2 && name.iter().all(u8::is_ascii_hexdigit))
-}
-
-impl ObjectStoreStamp {
-    fn read(objects: &Path, deadline: Option<Instant>) -> Result<Self, StorageError> {
-        let root = fs::symlink_metadata(objects)?;
-        if !root.is_dir() {
-            return Err(StorageError::Invalid("invalid object directory".into()));
-        }
-        let mut directories = BTreeMap::new();
-        for entry in fs::read_dir(objects)? {
-            if let Some(deadline) = deadline {
-                remaining(deadline)?;
-            }
-            let entry = entry?;
-            let name = entry.file_name();
-            if object_directory(name.as_bytes()) {
-                match fs::symlink_metadata(entry.path()) {
-                    Ok(meta) if meta.is_dir() => {
-                        directories.insert(name, meta.into());
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-        Ok(Self {
-            root: root.into(),
-            directories,
-        })
-    }
-}
-
-impl LocalObjectCache {
-    pub(crate) fn building_generation(&self, repo: &Path) -> Option<Arc<RepositoryGuard>> {
-        self.state
-            .lock()
-            .unwrap()
-            .builds
-            .get(repo)?
-            .generation
-            .as_ref()?
-            .upgrade()
-    }
-
-    fn view(
-        &self,
-        repo: &Path,
-        scratch_root: &Path,
-        deadline: Instant,
-        generation: Option<&Arc<RepositoryGuard>>,
-    ) -> Result<(Arc<LocalObjectView>, fs::File), StorageError> {
-        loop {
-            remaining(deadline)?;
-            let stamp = ObjectStoreStamp::read(&repo.join("objects"), Some(deadline))?;
-            let build = {
-                let mut state = self.state.lock().unwrap();
-                if let Some(index) = state
-                    .entries
-                    .iter()
-                    .position(|(path, view)| path == repo && view.stamp == stamp)
-                {
-                    let entry = state.entries.remove(index).expect("cached object view");
-                    if let Some(lease) = entry.1.lease()? {
-                        let view = Arc::clone(&entry.1);
-                        state.entries.push_front(entry);
-                        return Ok((view, lease));
-                    }
-                }
-                if let Some(build) = state.builds.get(repo) {
-                    Arc::clone(build)
-                } else {
-                    self.start_build(&mut state, repo, scratch_root, stamp, generation.cloned())?
-                }
-            };
-            build.wait(deadline)?;
-        }
-    }
-
-    // Populate the shared cache independently of any request's deadline.
-    // Deduplicate by repository and bound the number of concurrent scans.
-    fn start_build(
-        &self,
-        state: &mut ObjectViews,
-        repo: &Path,
-        scratch_root: &Path,
-        stamp: ObjectStoreStamp,
-        generation: Option<Arc<RepositoryGuard>>,
-    ) -> Result<Arc<ObjectViewBuild>, StorageError> {
-        if state.builds.len() >= MAX_CACHED_OBJECT_VIEWS {
-            return Err(StorageError::Timeout);
-        }
-        let build = Arc::new(ObjectViewBuild {
-            generation: generation.as_ref().map(Arc::downgrade),
-            ..ObjectViewBuild::default()
-        });
-        let completion = Arc::clone(&build);
-        let cache = Arc::clone(&self.state);
-        let repo = repo.to_owned();
-        let scratch_root = scratch_root.to_owned();
-        let build_repo = repo.clone();
-        std::thread::Builder::new().spawn(move || {
-            let objects = build_repo.join("objects");
-            // Receive-pack and maintenance take this same lock. Hold it
-            // through publication even if the request waiting on us expires.
-            let result = LocalObjectView::build(&objects, &scratch_root, stamp);
-            let mut state = cache.lock().unwrap();
-            let mut discarded = None;
-            let result = result.map(|(view, _lease)| {
-                if let Some(index) = state
-                    .entries
-                    .iter()
-                    .position(|(path, _)| path == &build_repo)
-                {
-                    discarded = state.entries.remove(index);
-                } else if state.entries.len() == MAX_CACHED_OBJECT_VIEWS {
-                    discarded = state.entries.pop_back();
-                }
-                state
-                    .entries
-                    .push_front((build_repo.clone(), Arc::new(view)));
-            });
-            *completion.result.lock().unwrap() = Some(result);
-            state.builds.remove(&build_repo);
-            completion.ready.notify_all();
-            drop(state);
-            drop(generation);
-            drop(discarded);
-        })?;
-        state.builds.insert(repo, Arc::clone(&build));
-        Ok(build)
-    }
-}
-
-struct LocalObjectView {
-    path: PathBuf,
-    stamp: ObjectStoreStamp,
-}
-
-impl LocalObjectView {
-    fn build(
-        objects: &Path,
-        scratch_root: &Path,
-        stamp: ObjectStoreStamp,
-    ) -> Result<(Self, fs::File), StorageError> {
-        let (path, lease) = crate::layout::leased_tmp_dir(scratch_root, OBJECT_VIEW_PREFIX)?;
-        let view = Self { path, stamp };
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let objects = openat(CWD, objects, flags, Mode::empty()).map_err(std::io::Error::from)?;
-        for name in view.stamp.directories.keys() {
-            let pack = name == "pack";
-            let directory = match openat(&objects, name, flags, Mode::empty()) {
-                Ok(directory) => directory,
-                Err(
-                    rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP,
-                ) => continue,
-                Err(error) => return Err(std::io::Error::from(error).into()),
-            };
-            let dest = view.path.join(name);
-            fs::create_dir(&dest)?;
-            for file in Dir::read_from(&directory).map_err(std::io::Error::from)? {
-                let file = file.map_err(std::io::Error::from)?;
-                let name = file.file_name().to_bytes();
-                let object_file = if pack {
-                    name.starts_with(b"pack-")
-                        && (name.ends_with(b".pack") || name.ends_with(b".idx"))
-                } else {
-                    matches!(name.len(), 38 | 62) && name.iter().all(u8::is_ascii_hexdigit)
-                };
-                if !object_file
-                    || !matches!(file.file_type(), FileType::RegularFile | FileType::Unknown)
-                {
-                    continue;
-                }
-                let target = dest.join(std::ffi::OsStr::from_bytes(name));
-                // linkat without SYMLINK_FOLLOW pins the directory entry. Verify
-                // the linked inode too, in case it changed during enumeration.
-                match linkat(&directory, file.file_name(), CWD, &target, AtFlags::empty()) {
-                    Ok(()) => {
-                        if !fs::symlink_metadata(&target)?.is_file() {
-                            fs::remove_file(target)?;
-                        }
-                    }
-                    Err(rustix::io::Errno::NOENT) => {}
-                    Err(error) => return Err(std::io::Error::from(error).into()),
-                }
-            }
-        }
-        Ok((view, lease))
-    }
-
-    // A request holds a shared lock until its last Git command exits. The
-    // scratch sweeper can reclaim idle views, including after a restart.
-    fn lease(&self) -> Result<Option<fs::File>, StorageError> {
-        crate::layout::tmp_lease(&self.path, FlockOperation::NonBlockingLockShared)
-    }
-}
-
-impl Drop for LocalObjectView {
-    fn drop(&mut self) {
-        // Unlinking a large view can take longer than the request's Git budget.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let path = std::mem::take(&mut self.path);
-            runtime.spawn_blocking(move || {
-                let _ = fs::remove_dir_all(path);
-            });
-        } else {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-}
-
-/// Request-local Git metadata plus a verified, reusable object directory.
-pub struct LocalRepository<'a> {
-    path: PathBuf,
-    _scratch: &'a crate::layout::ScratchDir,
-    deadline: Instant,
-    objects: Arc<LocalObjectView>,
-    _lease: fs::File,
-    scoped: bool,
-    _generation: Option<Arc<RepositoryGuard>>,
-}
-
-impl<'a> LocalRepository<'a> {
-    pub(crate) fn open(
-        repo: &Path,
-        scratch: &'a crate::layout::ScratchDir,
-        scratch_root: &Path,
-        cache: &LocalObjectCache,
-        deadline: Instant,
-        scoped: bool,
-        generation: Option<Arc<RepositoryGuard>>,
-    ) -> Result<Self, StorageError> {
-        remaining(deadline)?;
-        let repo = repo.canonicalize()?;
-        let (objects, lease) = cache.view(&repo, scratch_root, deadline, generation.as_ref())?;
-        let path = scratch.path().join("repository");
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
-        let local = Self {
-            path,
-            _scratch: scratch,
-            deadline,
-            objects,
-            _lease: lease,
-            scoped,
-            _generation: generation,
-        };
-        fs::copy(repo.join("HEAD"), local.path.join("HEAD"))?;
-        for name in [
-            "config",
-            "refs",
-            "packed-refs",
-            "reftable",
-            "shallow",
-            "logs",
-        ] {
-            symlink(repo.join(name), local.path.join(name))?;
-        }
-        symlink(&local.objects.path, local.path.join("objects"))?;
-        remaining(deadline)?;
-        Ok(local)
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn deadline(&self) -> Instant {
-        self.deadline
-    }
-
-    pub fn check_deadline(&self) -> Result<(), StorageError> {
-        remaining(self.deadline).map(|_| ())
-    }
-
-    fn commands(&self) -> BrowseCommands<'_> {
-        BrowseCommands {
-            repo: self.path(),
-            deadline: self.deadline,
-            command: if self.scoped {
-                bounded_immutable_cmd
-            } else {
-                cmd
-            },
-        }
-    }
-
-    pub fn tree(
-        &self,
-        id: &ObjectId,
-        path: Option<&str>,
-    ) -> Result<Option<Vec<TreeEntry>>, StorageError> {
-        tree_impl(self.commands(), id.as_str(), path, MAX_OUTPUT_BYTES)
-    }
-
-    pub fn log(
-        &self,
-        id: &ObjectId,
-        path: Option<&str>,
-        after: Option<u64>,
-        count: usize,
-    ) -> Result<Vec<CommitSummary>, StorageError> {
-        log_impl(self.commands(), id.as_str(), path, after, count)
-    }
-
-    pub fn commit(&self, id: &ObjectId) -> Result<Option<CommitDetail>, StorageError> {
-        commit_impl(self.commands(), id.as_str(), MAX_OUTPUT_BYTES)
-    }
-
-    pub fn compare(
-        &self,
-        scratch: &Path,
-        base: &ObjectId,
-        head: &ObjectId,
-    ) -> Result<Comparison, StorageError> {
-        compare_impl(self.commands(), scratch, base.to_string(), head.to_string())
-    }
-
-    /// Read a blob at a commit already checked by this view's resolver.
-    pub fn blob(
-        &self,
-        id: &ObjectId,
-        path: &str,
-        max_bytes: usize,
-        immutable: bool,
-    ) -> Result<Option<Blob>, StorageError> {
-        blob_impl(
-            self.path(),
-            id.as_str(),
-            self.scoped || immutable,
-            path,
-            max_bytes,
-            self.deadline,
-        )
-    }
-
-    /// Resolve a commit in the local object store. Callers must still check
-    /// publication or authorize access to a live pull request pin.
-    pub fn resolve_local(&self, rev: &str) -> Result<Option<ObjectId>, StorageError> {
-        resolve_commit_until(bounded_immutable_cmd(self.path()), rev, self.deadline)
-    }
-
-    /// Resolve only commits published through this repository's branches or
-    /// tags. Internal pull request pins and dangling objects may hold fork history.
-    pub fn resolve(&self, rev: &str) -> Result<Option<ObjectId>, StorageError> {
-        let Some(oid) = self.resolve_local(rev)? else {
-            return Ok(None);
-        };
-        Ok(self.is_published(&oid)?.then_some(oid))
-    }
-
-    pub fn is_published(&self, oid: &ObjectId) -> Result<bool, StorageError> {
-        let mut command = bounded_immutable_cmd(self.path());
-        command.args([
-            "for-each-ref",
-            "--count=1",
-            "--format=%(refname)",
-            "--contains",
-            oid.as_str(),
-            "refs/heads",
-            "refs/tags",
-        ]);
-        let refs = run_until(command, None, MAX_OUTPUT_BYTES, self.deadline)?;
-        Ok(!refs.is_empty())
-    }
-}
+mod local;
+mod local_pack;
+pub use local::LocalRepository;
 
 #[derive(Clone, Copy)]
 struct BrowseCommands<'a> {
     repo: &'a Path,
     deadline: Instant,
     command: fn(&Path) -> Command,
+    local: Option<&'a LocalRepository<'a>>,
 }
 
 impl<'a> BrowseCommands<'a> {
@@ -566,6 +128,7 @@ impl<'a> BrowseCommands<'a> {
             repo,
             deadline: Instant::now() + timeout,
             command: cmd,
+            local: None,
         }
     }
 
@@ -886,6 +449,7 @@ pub fn refs_until(repo: &Path, deadline: Instant) -> Result<Refs, StorageError> 
         repo,
         deadline,
         command: immutable_cmd,
+        local: None,
     })
 }
 
@@ -1208,19 +772,22 @@ pub fn blobs_at_revision(
     max_bytes: usize,
     max_total: usize,
 ) -> Result<BatchRead, StorageError> {
-    let deadline = local.deadline;
+    let deadline = local.deadline();
     if paths.is_empty() || paths.len() > MAX_BATCH_PATHS || !paths.iter().all(|p| valid_path(p)) {
         return Err(StorageError::Invalid("invalid batch".into()));
     }
     let repo = local.path();
     let max_bytes = max_bytes.clamp(1, MAX_BLOB_BYTES);
     let RevisionId::Git(oid) = revision;
+    if oid.as_str().len() != local.hash_len()? {
+        return Ok(BatchRead::RevisionNotFound);
+    }
     let resolved = local.resolve(oid.as_str())?;
     if resolved.as_ref() != Some(oid) {
         return Ok(BatchRead::RevisionNotFound);
     }
 
-    let entries = batch_blob_ids(repo, oid, paths, deadline)?;
+    let entries = local.batch_blob_ids(oid, paths)?;
     let mut sizes = HashMap::new();
     for id in entries.values() {
         sizes.insert(id.as_str(), 0u64);
@@ -1248,7 +815,7 @@ pub fn blobs_at_revision(
         .iter()
         .map(|p| {
             entries
-                .get(p.as_bytes())
+                .get(p.as_str())
                 .map(|id| (id.as_str(), sizes[id.as_str()]))
         })
         .collect();
@@ -1323,50 +890,6 @@ pub fn blobs_at_revision(
             })
             .collect(),
     ))
-}
-
-fn batch_blob_ids(
-    repo: &Path,
-    oid: &ObjectId,
-    paths: &[String],
-    deadline: Instant,
-) -> Result<HashMap<Vec<u8>, String>, StorageError> {
-    // Pathspecs of equal depth cannot contain one another. When a tree and
-    // its descendant share a call, ls-tree can emit the whole subtree.
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for path in paths {
-        groups
-            .entry(path.matches('/').count())
-            .or_default()
-            .push(path.as_str());
-    }
-    let mut entries = HashMap::new();
-    for group in groups.values() {
-        // Bound argv even when the caller supplies many maximum-length paths.
-        for chunk in group.chunks(16) {
-            let mut command = bounded_immutable_cmd(repo);
-            command.args(["ls-tree", "-z", "--full-tree", "--end-of-options"]);
-            command.arg(oid.as_str()).arg("--").args(chunk);
-            let listing = run_until(command, None, MAX_OUTPUT_BYTES, deadline)?;
-            for record in nul_fields(&listing) {
-                let (meta, name) = record
-                    .iter()
-                    .position(|&b| b == b'\t')
-                    .map(|i| (&record[..i], &record[i + 1..]))
-                    .ok_or_else(|| StorageError::Invalid("unexpected ls-tree record".into()))?;
-                let metadata = std::str::from_utf8(meta)
-                    .map_err(|_| StorageError::Invalid("ls-tree record is not UTF-8".into()))?;
-                let mut parts = metadata.split_whitespace();
-                if let (Some(_), Some("blob"), Some(id)) =
-                    (parts.next(), parts.next(), parts.next())
-                    && chunk.iter().any(|path| path.as_bytes() == name)
-                {
-                    entries.insert(name.to_vec(), id.to_owned());
-                }
-            }
-        }
-    }
-    Ok(entries)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1554,6 +1077,9 @@ fn diff_between(
     right: &str,
     max_output: usize,
 ) -> Result<(Vec<FileDiff>, bool), StorageError> {
+    if let Some(local) = commands.local {
+        local.prepare_diff(left, right)?;
+    }
     // Runs one of the three diff-tree listings against `left..right`.
     let diff = |flags: &[&str], cap| -> Result<RunResult, StorageError> {
         let mut command = commands.command();
@@ -1819,6 +1345,9 @@ fn run_merge_tree(
     base: &str,
     head: &str,
 ) -> Result<Mergeability, StorageError> {
+    if let Some(local) = commands.local {
+        local.prepare_merge(base, head)?;
+    }
     let mut command = commands.command();
     command
         .args([
@@ -2012,6 +1541,9 @@ fn split_patch(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use githearth_core::GitObjectFormat;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
     use std::process::Command as StdCommand;
 
     fn run_git(args: &[&str]) -> String {
@@ -2501,6 +2033,22 @@ mod tests {
     fn local_browse_excludes_symlinked_loose_objects() {
         let (dir, repo, head) = make_repo();
         let (other_dir, other_repo, _) = make_repo();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
+        let first_scratch = storage.scratch_dir().unwrap();
+        let first = storage
+            .local_repository_at(&repo, &first_scratch, deadline, true)
+            .unwrap();
+        let head = first.resolve(&head).unwrap().unwrap();
+        assert_eq!(
+            first
+                .blob(&head, "a.txt", 5, false)
+                .unwrap()
+                .unwrap()
+                .content,
+            b"hello"
+        );
+
         let blob_id = run_git(&["-C", dir.to_str().unwrap(), "rev-parse", "HEAD:a.txt"]);
         let (fanout, name) = blob_id.split_at(2);
         let object = Path::new("objects").join(fanout).join(name);
@@ -2511,26 +2059,80 @@ mod tests {
             "hello",
         );
 
-        let timeout = Duration::from_secs(5);
-        let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
         let scratch = storage.scratch_dir().unwrap();
         let local = storage
-            .local_repository_at(&repo, &scratch, Instant::now() + timeout, true)
+            .local_repository_at(&repo, &scratch, deadline, true)
             .unwrap();
-        assert!(!local.path().join(&object).exists());
-        assert!(local.resolve(&head).unwrap().is_some());
-        assert_eq!(
-            blob(local.path(), &head, "a.txt", 1, timeout).unwrap(),
-            None
-        );
+        assert_eq!(local.resolve(head.as_str()).unwrap().as_ref(), Some(&head));
+        assert_eq!(local.blob(&head, "a.txt", 1, false).unwrap(), None);
         assert!(
-            blob(local.path(), &head, "docs/guide.md", 1, timeout)
+            local
+                .blob(&head, "docs/guide.md", 1, false)
                 .unwrap()
                 .is_some()
         );
-        drop(local);
+        assert_eq!(
+            first
+                .blob(&head, "a.txt", 5, false)
+                .unwrap()
+                .unwrap()
+                .content,
+            b"hello"
+        );
+        drop((local, first));
         fs::remove_dir_all(dir).unwrap();
         fs::remove_dir_all(other_dir).unwrap();
+    }
+
+    #[test]
+    fn local_pack_lookup_handles_odd_prefixes_and_rejects_symlinked_packs() {
+        for (format, index_version) in
+            [(GitObjectFormat::Sha1, "1"), (GitObjectFormat::Sha256, "2")]
+        {
+            let (dir, repo, head) = make_repo_with_format(format);
+            run_git(&[
+                "--git-dir",
+                repo.to_str().unwrap(),
+                "-c",
+                &format!("pack.indexVersion={index_version}"),
+                "repack",
+                "-ad",
+            ]);
+            let objects = repo.join("objects");
+            assert!(!objects.join(&head[..2]).join(&head[2..]).exists());
+            let pack = fs::read_dir(objects.join("pack"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+                .unwrap();
+            let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let scratch = storage.scratch_dir().unwrap();
+            let local = storage
+                .local_repository_at(&repo, &scratch, deadline, true)
+                .unwrap();
+            let resolved = local.resolve(&head[..11]).unwrap().unwrap();
+            assert_eq!(resolved.as_str(), head);
+            assert_eq!(
+                local
+                    .blob(&resolved, "a.txt", 5, false)
+                    .unwrap()
+                    .unwrap()
+                    .content,
+                b"hello"
+            );
+
+            let elsewhere = dir.join("external.pack");
+            fs::rename(&pack, &elsewhere).unwrap();
+            symlink(elsewhere, pack).unwrap();
+            let next_scratch = storage.scratch_dir().unwrap();
+            let next = storage
+                .local_repository_at(&repo, &next_scratch, deadline, true)
+                .unwrap();
+            assert!(next.resolve(&head).unwrap().is_none());
+            drop((next, local));
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -2549,7 +2151,7 @@ mod tests {
         let head = local.resolve(&head).unwrap().unwrap();
 
         let candidates = storage.list_tmp().unwrap();
-        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates.len(), 1);
         assert_eq!(
             storage.clean_tmp(&candidates, &Default::default()).unwrap(),
             0
@@ -2561,162 +2163,6 @@ mod tests {
         drop(local);
         drop(scratch);
         assert!(!scratch_path.exists());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn cold_object_view_keeps_its_generation_after_a_request_expires() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (dir, repo, head) = make_repo();
-            let storage_root = dir.join("storage");
-            let scratch_root = storage_root.join("tmp");
-            let storage = crate::layout::Storage::open(storage_root).unwrap();
-            let id = uuid::Uuid::new_v4();
-            let stable_repo = storage.repository_path(id);
-            fs::create_dir_all(stable_repo.parent().unwrap()).unwrap();
-            fs::rename(repo, &stable_repo).unwrap();
-
-            let generation = storage.lock_browse_generation(id).await.unwrap();
-            let cache = storage.local_object_cache();
-            let objects = stable_repo.join("objects");
-            let stamp = ObjectStoreStamp::read(&objects, None).unwrap();
-            // Block publication until the first request has timed out and a
-            // competing writer has had a chance to contend for the lock.
-            let build = {
-                let mut state = cache.state.lock().unwrap();
-                let build = cache
-                    .start_build(
-                        &mut state,
-                        &stable_repo,
-                        &scratch_root,
-                        stamp,
-                        Some(generation),
-                    )
-                    .unwrap();
-                assert!(matches!(
-                    build.wait(Instant::now() + Duration::from_millis(5)),
-                    Err(StorageError::Timeout)
-                ));
-                assert!(storage.repository_lock(id).try_lock_owned().is_err());
-                build
-            };
-
-            // Keep the captured generation alive while a simulated push waits.
-            let retry = storage.lock_browse_generation(id).await.unwrap();
-            let writer = storage.lock_repository(id);
-            let mut writer = std::pin::pin!(writer);
-            std::future::poll_fn(|cx| {
-                assert!(std::future::Future::poll(writer.as_mut(), cx).is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            build.wait(deadline).unwrap();
-            let cached = Arc::clone(&cache.state.lock().unwrap().entries.front().unwrap().1);
-            let scratch = storage.scratch_dir().unwrap();
-            let local = storage
-                .local_repository(&retry, &scratch, deadline, true)
-                .unwrap();
-            assert!(Arc::ptr_eq(&cached, &local.objects));
-            let head = local.resolve(&head).unwrap().unwrap();
-            assert_eq!(
-                local
-                    .blob(&head, "a.txt", 5, false)
-                    .unwrap()
-                    .unwrap()
-                    .content,
-                b"hello"
-            );
-            drop(local);
-            drop(retry);
-
-            let _writer = writer.await.unwrap();
-            let new_file = dir.join("incoming");
-            fs::write(&new_file, "new object").unwrap();
-            run_git(&[
-                "--git-dir",
-                stable_repo.to_str().unwrap(),
-                "hash-object",
-                "-w",
-                new_file.to_str().unwrap(),
-            ]);
-            assert!(cached.stamp != ObjectStoreStamp::read(&objects, None).unwrap());
-            fs::remove_dir_all(dir).unwrap();
-        });
-    }
-
-    #[test]
-    fn reuses_verified_objects_until_the_store_changes() {
-        let (dir, repo, head) = make_repo();
-        let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let scratch = storage.scratch_dir().unwrap();
-        let first = storage
-            .local_repository_at(&repo, &scratch, deadline, true)
-            .unwrap();
-        let scratch2 = storage.scratch_dir().unwrap();
-        let second = storage
-            .local_repository_at(&repo, &scratch2, deadline, true)
-            .unwrap();
-        assert!(Arc::ptr_eq(&first.objects, &second.objects));
-
-        let tmp_entries = storage
-            .list_tmp()
-            .unwrap()
-            .into_iter()
-            .filter(|entry| entry.name.starts_with(OBJECT_VIEW_PREFIX))
-            .collect::<Vec<_>>();
-        assert_eq!(tmp_entries.len(), 1);
-        assert_eq!(
-            storage
-                .clean_tmp(&tmp_entries, &Default::default())
-                .unwrap(),
-            0
-        );
-
-        let original = first.resolve(&head).unwrap().unwrap();
-        assert_eq!(
-            first
-                .blob(&original, "a.txt", 5, false)
-                .unwrap()
-                .unwrap()
-                .content,
-            b"hello"
-        );
-        let work = dir.to_str().unwrap();
-        let id = run_git(&["-C", work, "rev-parse", "HEAD:a.txt"]);
-        let object = Path::new("objects").join(&id[..2]).join(&id[2..]);
-        fs::remove_file(repo.join(&object)).unwrap();
-        symlink(first.path().join(&object), repo.join(&object)).unwrap();
-
-        let scratch3 = storage.scratch_dir().unwrap();
-        let updated = storage
-            .local_repository_at(&repo, &scratch3, deadline, true)
-            .unwrap();
-        assert!(!Arc::ptr_eq(&first.objects, &updated.objects));
-        assert!(
-            updated
-                .blob(&original, "a.txt", 5, false)
-                .unwrap()
-                .is_none()
-        );
-        assert!(first.blob(&original, "a.txt", 5, false).unwrap().is_some());
-
-        drop(updated);
-        let idle_view = storage
-            .list_tmp()
-            .unwrap()
-            .into_iter()
-            .filter(|entry| entry.name.starts_with(OBJECT_VIEW_PREFIX))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            storage.clean_tmp(&idle_view, &Default::default()).unwrap(),
-            1
-        );
-        assert!(second.blob(&original, "a.txt", 5, false).unwrap().is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2872,6 +2318,7 @@ mod tests {
             repo: Path::new("."),
             deadline: Instant::now() + Duration::from_millis(750),
             command: delayed_command,
+            local: None,
         };
         assert!(matches!(
             compare_impl(commands, Path::new("."), "base".into(), "head".into()),

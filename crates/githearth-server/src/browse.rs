@@ -246,15 +246,10 @@ where
     let storage = state.storage.clone();
     let deadline =
         deadline.min(Instant::now() + Duration::from_secs(state.config.git_timeout_seconds));
-    let generation =
-        tokio::time::timeout_at(deadline.into(), storage.lock_browse_generation(repo_id))
-            .await
-            .map_err(|_| map_storage_error(repo_id, StorageError::Timeout))?
-            .map_err(|error| map_storage_error(repo_id, error))?;
     tokio::task::spawn_blocking(move || {
         let scratch = storage.scratch_dir()?;
         let result = (|| {
-            let local = storage.local_repository(&generation, &scratch, deadline, scoped)?;
+            let local = storage.local_repository(repo_id, &scratch, deadline, scoped)?;
             let result = work(&local, scratch.path());
             local.check_deadline()?;
             result
@@ -900,7 +895,7 @@ async fn compare(
                 }
             }
             if !unpublished.is_empty() {
-                // Query exact resolved IDs while the same local view is leased.
+                // Authorize the exact IDs resolved from local storage.
                 let pins = runtime.block_on(async {
                     tokio::time::timeout_at(
                         local.deadline().into(),
@@ -1072,6 +1067,237 @@ mod tests {
             installation_keys: None,
         };
         (state, repo_id)
+    }
+
+    fn git_for_repo(state: &AppState, repo: Uuid) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new("git");
+        command
+            .kill_on_drop(true)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("--git-dir")
+            .arg(state.storage.repository_path(repo));
+        command
+    }
+
+    async fn seed_loose(state: &AppState, repo: Uuid, extra_objects: usize) -> RevisionId {
+        use std::fmt::Write;
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+
+        let mut input = String::new();
+        for index in 0..extra_objects {
+            let content = format!("unrelated object {index}");
+            writeln!(input, "blob\ndata {}\n{content}", content.len()).unwrap();
+        }
+        input.push_str(concat!(
+            "commit refs/heads/main\n",
+            "committer T <t@t> 1700000000 +0000\n",
+            "data 4\nseed\n",
+            "M 100644 inline README\ndata 5\nhello\n\n",
+            "done\n"
+        ));
+        let mut child = git_for_repo(state, repo)
+            .args([
+                "-c",
+                "fastimport.unpackLimit=20000",
+                "-c",
+                "core.fsync=none",
+                "fast-import",
+                "--quiet",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .await
+            .unwrap();
+        assert!(child.wait().await.unwrap().success());
+        let output = git_for_repo(state, repo)
+            .arg("count-objects")
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let count = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            count.starts_with(&format!("{} objects", extra_objects + 3)),
+            "{count}"
+        );
+        let head = git_for_repo(state, repo)
+            .args(["rev-parse", "refs/heads/main"])
+            .output()
+            .await
+            .unwrap();
+        assert!(head.status.success());
+        RevisionId::Git(
+            String::from_utf8(head.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        )
+    }
+
+    async fn push_branch(state: &AppState, org: Uuid, source: Uuid, dest: Uuid) {
+        let _permit = acquire_permit(state, org).await.unwrap();
+        let _writer = state.storage.lock_repository(dest).await.unwrap();
+        let output = git_for_repo(state, source)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "receive.autogc=false",
+                "push",
+            ])
+            .arg(state.storage.repository_path(dest))
+            .arg("refs/heads/main:refs/heads/pushed")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let head = git_for_repo(state, dest)
+            .args(["show", "refs/heads/pushed:README"])
+            .output()
+            .await
+            .unwrap();
+        assert!(head.status.success());
+        assert_eq!(head.stdout, b"hello");
+    }
+
+    fn read_seeded(
+        local: &browse::LocalRepository<'_>,
+        revision: &RevisionId,
+    ) -> Result<(), StorageError> {
+        let result = browse::blobs_at_revision(local, revision, &["README".into()], 5, 5)?;
+        let browse::BatchRead::Files(files) = result else {
+            panic!("unexpected batch result: {result:?}");
+        };
+        assert_eq!(files[0].as_ref().unwrap().content, b"hello");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn push_completes_while_large_cold_browse_reads_are_in_flight() {
+        let (state, repo) = test_state("browse-cold-push", 4);
+        let org = Uuid::new_v4();
+        let revision = seed_loose(&state, repo, 16_384).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut reads = Vec::new();
+        let mut releases = Vec::new();
+        for _ in 0..2 {
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, resume) = tokio::sync::oneshot::channel();
+            let state = state.clone();
+            let revision = revision.clone();
+            reads.push(tokio::spawn(async move {
+                git_local_read(&state, org, repo, deadline, true, move |local, scratch| {
+                    let RevisionId::Git(head) = &revision;
+                    assert_eq!(local.resolve(head.as_str())?.as_ref(), Some(head));
+                    started.send(()).unwrap();
+                    // Keep both reads in flight through the ref update.
+                    resume.blocking_recv().unwrap();
+                    read_seeded(local, &revision)?;
+                    let objects = scratch.join("repository/objects");
+                    let loose = std::fs::read_dir(objects)?
+                        .map(|entry| std::fs::read_dir(entry?.path()).map(Iterator::count))
+                        .sum::<std::io::Result<usize>>()?;
+                    assert_eq!(loose, 3, "only the commit, tree and blob were needed");
+                    Ok(())
+                })
+                .await
+            }));
+            releases.push(release);
+            tokio::time::timeout(Duration::from_secs(3), running)
+                .await
+                .expect("cold read should start promptly")
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), push_branch(&state, org, repo, repo))
+            .await
+            .expect("push must finish with both cold reads still in flight");
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        for read in reads {
+            assert!(read.await.unwrap().is_ok());
+        }
+        std::fs::remove_dir_all(&state.config.storage_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_browse_during_receive_pack_leaves_an_organization_slot_for_a_peer_push() {
+        use githearth_git::layout::PackMode;
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+
+        let (state, repo) = test_state("browse-live-push", 4);
+        let org = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        state
+            .storage
+            .create(peer, Uuid::new_v4(), ObjectFormat::Sha1)
+            .unwrap();
+        let revision = seed_loose(&state, repo, 0).await;
+
+        // The transport owns both guards while receive-pack waits for input.
+        let push_permit = acquire_permit(&state, org).await.unwrap();
+        let writer = state.storage.lock_repository(repo).await.unwrap();
+        let mut push = tokio::process::Command::from(
+            state
+                .storage
+                .receive_pack(repo, PackMode::Rpc, None, FsPath::new(""))
+                .unwrap(),
+        )
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (read_done, done) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let other_state = state.clone();
+        let other_revision = revision.clone();
+        let active_read = tokio::spawn(async move {
+            git_local_read(&other_state, org, repo, deadline, true, move |local, _| {
+                read_seeded(local, &other_revision)?;
+                read_done.send(()).unwrap();
+                // Keep the second browse permit charged while the peer pushes.
+                resume.blocking_recv().unwrap();
+                Ok(())
+            })
+            .await
+        });
+        let probe = git_local_read(&state, org, repo, deadline, true, move |local, _| {
+            read_seeded(local, &revision)
+        });
+        let (completed, ready) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(probe, done)
+        })
+        .await
+        .expect("both reads must do Git work and finish while receive-pack holds the writer lock");
+        assert!(completed.is_ok());
+        ready.unwrap();
+        assert!(push.try_wait().unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(3), push_branch(&state, org, repo, peer))
+            .await
+            .expect("a peer push should have an organization permit");
+        release.send(()).unwrap();
+        assert!(active_read.await.unwrap().is_ok());
+        push.stdin.take().unwrap().write_all(b"0000").await.unwrap();
+        assert!(push.wait().await.unwrap().success());
+        drop((writer, push_permit));
+        std::fs::remove_dir_all(&state.config.storage_root).unwrap();
     }
 
     /// M1: the browser read paths take the organization's slot through the
