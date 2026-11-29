@@ -2035,6 +2035,11 @@ async fn transferred_name_tombstone_survives_a_duplicate_restore() {
 
     // The trashed duplicate exists before the move, through the real API.
     let duplicate = create_repo(&env, &name).await;
+    sqlx::query("UPDATE repositories SET visibility='public' WHERE id=$1")
+        .bind(duplicate)
+        .execute(&env.pool)
+        .await
+        .unwrap();
     delete_repo(&env, &name).await;
     assert_eq!(row_status(&env, duplicate).await, "deleted");
 
@@ -2048,6 +2053,8 @@ async fn transferred_name_tombstone_survives_a_duplicate_restore() {
         .execute(&env.pool)
         .await
         .unwrap();
+    fixture_membership(&env.pool, other_org, env.owner).await;
+    fixture_org_grant(&env.pool, other_org, env.owner, "read").await;
     let moved = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO repositories (id,organization_id,name,status,operation_id,created_by) \
@@ -2123,6 +2130,10 @@ async fn transferred_name_tombstone_survives_a_duplicate_restore() {
         "the moved-away page leaks the target: {html}"
     );
 
+    let missing = page(&env.app, &env.web_path("missing"), None).await;
+    assert_eq!(missing.0, StatusCode::SEE_OTHER);
+    assert_eq!(page(&env.app, &env.web_path(&name), None).await, missing);
+
     // Git is answered like a missing repository (the transfer slice's Git
     // rendering of gone), so a clone cannot reach the moved row either.
     let stderr = git_fail(git_cmd(&["ls-remote", &env.git_url(&name)])).await;
@@ -2191,8 +2202,8 @@ async fn a_rename_redirect_resolves_and_a_transfer_tombstone_never_does() {
     );
     assert_eq!(body["id"], json!(repo));
 
-    // A transferred-away name, in the same organization, stays `410` while
-    // the rename redirect keeps working: the tombstone wins only its own name.
+    // A transferred-away name is hidden from a source-only owner while the
+    // same-organization rename redirect keeps working.
     let moved_away = tag("moved-away");
     let other_org = Uuid::new_v4();
     sqlx::query("INSERT INTO organizations (id,slug,name) VALUES ($1,$2,'Other Org')")
@@ -2234,7 +2245,7 @@ async fn a_rename_redirect_resolves_and_a_transfer_tombstone_never_does() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::GONE, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_ne!(body["id"], json!(moved));
 
     let (status, body) = api(

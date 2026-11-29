@@ -380,6 +380,12 @@ pub(crate) async fn anonymous_gone(state: &AppState, org_slug: &str, name: &str)
     else {
         return false;
     };
+    if !matches!(
+        repositories::path_moved_away(&mut conn, org_id, name).await,
+        Ok(false)
+    ) {
+        return false;
+    }
     matches!(
         repositories::find_exact_any_status(&mut conn, org_id, name).await,
         Ok(Some(row))

@@ -375,7 +375,7 @@ pub async fn find_by_name(
 /// in another organization by construction: resolving it would hand the caller
 /// a row from the target organization while the caller is authorized against
 /// the source one. Callers that must answer `410` for a moved-away path check
-/// [`path_moved_away`] **before** this lookup, so the tombstone wins over both
+/// the transfer tombstone **before** this lookup, so the tombstone wins over both
 /// the exact row and the redirect fallback; this filter is what keeps the
 /// fallback from resurrecting one.
 pub async fn find_by_name_any_status(
@@ -414,13 +414,8 @@ pub async fn find_exact_any_status(
     .map(|r| r.as_ref().map(row_to_repository))
 }
 
-/// Whether `owner/name` used to be a repository that has since moved to another
-/// organization. The API, the browser and the Git transports answer such a path
-/// `410 Gone`, never a redirect and never whatever else may hold the name now.
-///
-/// This is the single transfer-tombstone test: a restore refuses to take the
-/// name back under it, `retire_redirect` leaves it alone, and the lookups in
-/// this module run it before their redirect fallback.
+/// Whether a transfer permanently retired this path. Git treats it as missing,
+/// and name claims and restores must honor the tombstone.
 pub async fn path_moved_away(
     conn: &mut PgConnection,
     organization_id: Uuid,
@@ -433,6 +428,25 @@ pub async fn path_moved_away(
     .bind(name)
     .fetch_one(&mut *conn)
     .await
+}
+
+/// Get the target of a transfer tombstone so callers can authorize disclosure
+/// of the move against the repository in its current organization.
+pub(crate) async fn moved_repository(
+    conn: &mut PgConnection,
+    organization_id: Uuid,
+    name: &str,
+) -> Result<Option<RepositoryRow>, sqlx::Error> {
+    sqlx::query(&format!(
+        "SELECT {REPO_COLS} FROM repositories WHERE id = (SELECT repository_id \
+         FROM repository_redirects WHERE organization_id=$1 AND lower(name)=lower($2) \
+         AND transferred_at IS NOT NULL)"
+    ))
+    .bind(organization_id)
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await
+    .map(|r| r.as_ref().map(row_to_repository))
 }
 
 /// Retire the rename redirect that still claims `name` for another repository

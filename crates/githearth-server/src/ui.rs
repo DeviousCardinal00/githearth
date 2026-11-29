@@ -380,10 +380,8 @@ pub(crate) fn not_found_page(username: Option<&str>) -> UiError {
     ))
 }
 
-/// `410 Gone` for an address a repository has moved away from (ADR 0003). The
-/// body says only that the address is gone — never where the repository went,
-/// and the same for a public and a private repository — so following an old
-/// link reveals nothing about the new home.
+/// `410 Gone` for an address a repository moved away from. Callers check
+/// access to the target before showing this page.
 pub(crate) fn moved_away_page(username: Option<&str>) -> UiError {
     UiError(Box::new(
         (
@@ -398,30 +396,6 @@ pub(crate) fn moved_away_page(username: Option<&str>) -> UiError {
         )
             .into_response(),
     ))
-}
-
-/// Whether `owner/name` used to be a repository that has since moved to another
-/// organization. The repository page and its sub-pages answer `410` instead of
-/// resolving the name, so a redirected or reused name never reaches them.
-pub(crate) async fn path_moved_away(state: &AppState, slug: &str, name: &str) -> bool {
-    if !crate::valid_path_param(slug) || !crate::valid_path_param(name) {
-        return false;
-    }
-    let Ok(mut conn) = state.pool.acquire().await else {
-        return false;
-    };
-    let org_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
-        .bind(slug)
-        .fetch_optional(&mut *conn)
-        .await
-        .ok()
-        .flatten();
-    let Some(org_id) = org_id else {
-        return false;
-    };
-    repositories::path_moved_away(&mut conn, org_id, name)
-        .await
-        .unwrap_or(false)
 }
 
 /// Styled 404 for paths no router matched. Without this fallback axum answers
@@ -1516,13 +1490,6 @@ async fn repository(
     headers: HeaderMap,
     Path((slug, name)): Path<(String, String)>,
 ) -> Result<Response, UiError> {
-    if path_moved_away(&state, &slug, &name).await {
-        let username = browser_auth(&state, &headers)
-            .await
-            .ok()
-            .map(|(account, _)| account.username);
-        return Err(moved_away_page(username.as_deref()));
-    }
     let (repo, username, csrf, account_id, auth_age, is_admin) =
         match browser_auth(&state, &headers).await {
             Ok((account, auth_age)) => {
@@ -1531,6 +1498,9 @@ async fn repository(
                         .await
                     {
                         Ok(loaded) => loaded,
+                        Err(e) if repository_api::is_moved_away(&e) => {
+                            return Err(moved_away_page(Some(&account.username)));
+                        }
                         Err(e) if e.status_code() == StatusCode::GONE => {
                             return Err(repository_gone_page(
                                 &state,
@@ -1571,6 +1541,9 @@ async fn repository(
                 )
             }
             Err(e) if e.status_code() == StatusCode::UNAUTHORIZED => {
+                if crate::git_admission::anonymous_can_read_moved(&state, &slug, &name).await {
+                    return Err(moved_away_page(None));
+                }
                 // An anonymous visitor may read public repositories only. The
                 // live lookup comes first: a new public repository that reused
                 // a deleted name must still resolve, not inherit the old row's

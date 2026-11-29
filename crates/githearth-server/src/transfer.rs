@@ -24,9 +24,9 @@
 //!   the move none of the source subjects do.
 //! - **The old path is gone.** The source `owner/name` is recorded in
 //!   `repository_redirects` with `transferred_at`, and every lookup (API,
-//!   browser, Git HTTP, SSH) refuses such a path (`410` on the API and the page)
-//!   before it can fall back to a redirect or to another repository that later
-//!   takes the name.
+//!   browser, Git HTTP, SSH) refuses such a path before falling back to a
+//!   redirect or a replacement. The API and browser return `410` only to
+//!   callers who can read the repository in its current organization.
 //! - **A failure moves nothing.** The only step outside the transaction is a
 //!   read-only storage check taken before the lock: a missing or unreadable Git
 //!   directory refuses the move (`503`). Nothing on disk is written, so no

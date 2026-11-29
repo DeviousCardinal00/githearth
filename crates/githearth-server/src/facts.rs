@@ -175,7 +175,7 @@ pub async fn load_in_transaction(
     snapshot(conn, account_id, organization_id, false, None).await
 }
 
-async fn organization(
+pub(crate) async fn organization(
     conn: &mut PgConnection,
     organization_id: Uuid,
 ) -> Result<Option<Organization>, sqlx::Error> {

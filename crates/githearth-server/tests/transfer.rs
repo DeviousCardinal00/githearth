@@ -6,9 +6,9 @@
 //! were, revokes every grant that reached the repository with one audit record,
 //! leaves a same-organization rename revoking nothing, refuses without the
 //! source or the target authority, cancels a queued merge intent while an
-//! executing one blocks the move, and makes the old `owner/name` a `410` on the
-//! API, the page and both Git transports — never a redirect and never another
-//! repository.
+//! executing one blocks the move, and retires the old `owner/name` on the API,
+//! the browser and both Git transports. Only readers of the destination can
+//! see the API and browser `410`.
 //!
 //! The fixtures write PostgreSQL directly because they are the tests' setup;
 //! every assertion in the acceptance path goes through the router, the Git
@@ -70,6 +70,26 @@ async fn api(
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+async fn scoped_token(app: &Router, user: &User, repository: Uuid) -> String {
+    let (status, body) = api(
+        app,
+        "POST",
+        "/api/v1/user/tokens",
+        Some(&user.token),
+        None,
+        Some(&json!({
+            "name": tag("token"),
+            "scopes": ["repo:read"],
+            "resource_set": [{"type": "repository", "id": repository}],
+            "audience": ["api", "git"],
+            "expires_in_seconds": 3600,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["token"].as_str().unwrap().to_owned()
 }
 
 /// A request whose response may be HTML (the Git routes, the browser pages).
@@ -1126,8 +1146,7 @@ async fn a_transfer_revokes_every_grant_with_one_audit_record_and_the_old_grante
     tx.rollback().await.unwrap();
     drop(conn);
 
-    // The old grantees cannot reach the repository: not at the old path
-    // (410), and not through the source organization any more.
+    // The old grantees get a 404 at both the retired and current paths.
     let (status, _) = api(
         &f.app,
         "GET",
@@ -1137,7 +1156,7 @@ async fn a_transfer_revokes_every_grant_with_one_audit_record_and_the_old_grante
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = api(
         &f.app,
         "GET",
@@ -1689,7 +1708,7 @@ async fn an_executing_transition_racing_the_move_is_serialized_and_refuses_it() 
 }
 
 // ---------------------------------------------------------------------------
-// U07: the old path is 410 everywhere, and never another tenant's repository
+// U07: the old path stays retired across all transports
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1757,39 +1776,78 @@ async fn the_old_path_is_gone_on_the_api_the_page_and_both_git_transports_even_a
     assert_eq!(status, StatusCode::OK, "{body}");
     let landed = body["name"].as_str().unwrap().to_owned();
 
-    // API: 410 for the owner, for a member, for an outsider, and unauthenticated.
-    for token in [&f.owner.token, &f.member.token, &f.outsider.token] {
+    let sibling = add_repo(&f.pool, f.other_id, &tag("sibling"), f.owner.id, None).await;
+    let foreign_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug=$1")
+        .bind(&f.foreign_slug)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let foreign = add_repo(&f.pool, foreign_id, &tag("foreign"), f.outsider.id, None).await;
+    let out_of_scope = scoped_token(&f.app, &f.owner, sibling).await;
+    let foreign_token = scoped_token(&f.app, &f.outsider, foreign).await;
+    let authorized = scoped_token(&f.app, &f.owner, f.repo_id).await;
+    let missing_api = format!("/api/v1/organizations/{}/repositories/missing", f.org_slug);
+
+    for token in [&f.owner.token, &authorized] {
         let (status, body) = api(&f.app, "GET", &old_path, Some(token), None, None).await;
         assert_eq!(status, StatusCode::GONE, "{body}");
+        assert_eq!(body["error"], "this repository has moved");
     }
-    // Signed out the API answers its usual challenge, which still reveals
-    // nothing (the same 401 any repository, present or not, gives an anonymous
-    // API caller); the browser below gets the `410` page.
-    let (status, _) = api(&f.app, "GET", &old_path, None, None, None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    // Git HTTP: the info/refs discovery is refused like a missing repository.
-    let discover = raw(
-        &f.app,
-        "GET",
-        &format!(
-            "/{}/{}.git/info/refs?service=git-upload-pack",
-            f.org_slug, f.repo_name
-        ),
-        &[(
-            "authorization",
-            &basic(&f.owner.username, f.owner.password()),
-        )],
-        Vec::new(),
-    )
-    .await;
-    assert_ne!(discover.0, StatusCode::OK, "the old path answered a fetch");
-    assert!(
-        discover.1.contains("not found"),
-        "Git HTTP answered something other than not found: {} {}",
-        discover.0,
-        discover.1
+    for token in [
+        &out_of_scope,
+        &foreign_token,
+        &f.member.token,
+        &f.outsider.token,
+    ] {
+        let missing = api(&f.app, "GET", &missing_api, Some(token), None, None).await;
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            api(&f.app, "GET", &old_path, Some(token), None, None).await,
+            missing
+        );
+    }
+    let missing = api(&f.app, "GET", &missing_api, None, None, None).await;
+    assert_eq!(missing.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        api(&f.app, "GET", &old_path, None, None, None).await,
+        missing
     );
+
+    // Git HTTP uses the missing-repository response regardless of who can
+    // read the destination. Anonymous discovery keeps its Basic challenge.
+    let discover = |name| {
+        format!(
+            "/{}/{name}.git/info/refs?service=git-upload-pack",
+            f.org_slug
+        )
+    };
+    for headers in [
+        vec![(
+            "authorization",
+            basic(&f.owner.username, f.owner.password()),
+        )],
+        vec![("authorization", basic(&f.owner.username, &out_of_scope))],
+        vec![("authorization", basic(&f.outsider.username, &foreign_token))],
+        vec![],
+    ] {
+        let headers: Vec<_> = headers
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
+        let missing = raw(&f.app, "GET", &discover("missing"), &headers, Vec::new()).await;
+        assert_eq!(
+            missing.0,
+            if headers.is_empty() {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        );
+        assert_eq!(
+            raw(&f.app, "GET", &discover(&f.repo_name), &headers, Vec::new()).await,
+            missing
+        );
+    }
 
     // SSH: the old path is `repository not found`.
     if has_ssh() {
@@ -1935,7 +1993,7 @@ async fn the_old_path_is_gone_on_the_api_the_page_and_both_git_transports_even_a
         "no anonymous API repository read"
     );
     let (status, _) = get_page(&f.app, &page_path, None).await;
-    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(status, StatusCode::SEE_OTHER);
     // The moved repository is at the target under its own name and ID.
     let (status, body) = api(
         &f.app,
@@ -2037,7 +2095,7 @@ async fn a_rename_before_a_transfer_retires_the_alias_with_the_move() {
     )
     .await;
     assert_eq!(status, StatusCode::GONE, "{body}");
-    let (status, _) = get_page(&f.app, &original_page, None).await;
+    let (status, _) = get_page(&f.app, &original_page, Some(&f.owner.cookie())).await;
     assert_eq!(status, StatusCode::GONE);
     f.finish().await;
 }
@@ -2091,17 +2149,34 @@ async fn a_browser_sub_page_of_a_moved_away_repository_is_gone_not_unavailable()
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // A browse sub-page through the API-error mapping: signed in and anonymous
-    // both get the `410` page, not a `503` or a sign-in prompt.
-    let tree = format!("{page}/tree/main");
-    let (status, html) = get_page(&f.app, &tree, Some(&f.owner.cookie())).await;
-    assert_eq!(status, StatusCode::GONE, "{html}");
-    let (status, html) = get_page(&f.app, &tree, None).await;
-    assert_eq!(status, StatusCode::GONE, "{html}");
-    // And a pull-request sub-page, the other browser loader.
-    let pulls = format!("{page}/pulls");
-    let (status, html) = get_page(&f.app, &pulls, Some(&f.owner.cookie())).await;
-    assert_eq!(status, StatusCode::GONE, "{html}");
+    let missing = format!("/organizations/{}/repositories/missing", f.org_slug);
+    let owner = f.owner.cookie();
+    let outsider = f.outsider.cookie();
+    for suffix in ["", "/tree/main", "/pulls", "/transfer"] {
+        let path = format!("{page}{suffix}");
+        let missing_path = format!("{missing}{suffix}");
+        let (status, html) = get_page(&f.app, &path, Some(&owner)).await;
+        assert_eq!(status, StatusCode::GONE, "{html}");
+        for (cookie, status) in [
+            (Some(outsider.as_str()), StatusCode::NOT_FOUND),
+            (None, StatusCode::SEE_OTHER),
+        ] {
+            let missing = get_page(&f.app, &missing_path, cookie).await;
+            assert_eq!(missing.0, status);
+            assert_eq!(get_page(&f.app, &path, cookie).await, missing);
+        }
+    }
+
+    sqlx::query("UPDATE repositories SET visibility='public' WHERE id=$1")
+        .bind(f.repo_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for suffix in ["", "/tree/main", "/transfer"] {
+        let (status, html) = get_page(&f.app, &format!("{page}{suffix}"), None).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert!(html.contains("This repository has moved"));
+    }
     f.finish().await;
 }
 
@@ -2373,12 +2448,12 @@ async fn browser_owner_can_retry_a_transfer_after_reviewing_open_fork_pulls() {
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(repo_row(&f.pool, f.repo_id).await.0, f.other_id);
     assert_eq!(pull_state(&f.pool, pull).await.0, "closed");
-    for visitor in [Some(cookie.as_str()), None] {
-        let (status, moved) = get_page(&f.app, &path, visitor).await;
-        assert_eq!(status, StatusCode::GONE);
-        assert!(moved.contains("This repository has moved"));
-        assert!(!moved.contains(&f.other_slug));
-    }
+    let (status, moved) = get_page(&f.app, &path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(moved.contains("This repository has moved"));
+    assert!(!moved.contains(&f.other_slug));
+    let (status, _) = get_page(&f.app, &path, None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
     f.finish().await;
 }
 

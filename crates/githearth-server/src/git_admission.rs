@@ -504,6 +504,31 @@ pub(crate) async fn anonymous_readable_repository(
     }
 }
 
+/// The browser can show the moved page to an anonymous reader of the target.
+pub(crate) async fn anonymous_can_read_moved(state: &AppState, slug: &str, name: &str) -> bool {
+    if reject_nul_path(slug, name).is_err() {
+        return false;
+    }
+    let Ok(mut conn) = state.pool.acquire().await else {
+        return false;
+    };
+    let Ok(Some(org_id)) = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+        .bind(slug)
+        .fetch_optional(&mut *conn)
+        .await
+    else {
+        return false;
+    };
+    let Ok(Some(repo)) = repositories::moved_repository(&mut conn, org_id, name).await else {
+        return false;
+    };
+    let Ok(Some(organization)) = crate::facts::organization(&mut conn, repo.organization_id).await
+    else {
+        return false;
+    };
+    fetch_may_see_gone(state, Requester::Anonymous, &organization, &repo)
+}
+
 /// Authorization after authentication, shared by HTTP and SSH transports (ADR 0005).
 pub async fn admit_account(
     state: &AppState,

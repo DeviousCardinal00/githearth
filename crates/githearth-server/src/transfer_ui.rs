@@ -192,6 +192,9 @@ fn map_error(
             return_to,
         );
     }
+    if repository_api::is_moved_away(&error) {
+        return ui::moved_away_page(Some(&s.account.username));
+    }
     match error.status_code() {
         StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST => {
             ui::not_found_page(Some(&s.account.username))
@@ -207,14 +210,15 @@ async fn transfer_page(
     headers: HeaderMap,
     Path((slug, name)): Path<(String, String)>,
 ) -> Result<Response, ui::UiError> {
-    if crate::ui::path_moved_away(&state, &slug, &name).await {
-        let username = ui::browser_auth(&state, &headers)
-            .await
-            .ok()
-            .map(|(account, _)| account.username);
-        return Err(ui::moved_away_page(username.as_deref()));
-    }
-    let s = session(&state, &headers).await?;
+    let s = match session(&state, &headers).await {
+        Ok(s) => s,
+        Err(error) => {
+            if crate::git_admission::anonymous_can_read_moved(&state, &slug, &name).await {
+                return Err(ui::moved_away_page(None));
+            }
+            return Err(error);
+        }
+    };
     render(&state, &s, &slug, &name, StatusCode::OK, &Draft::default()).await
 }
 

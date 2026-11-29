@@ -82,6 +82,9 @@ async fn load_repo_ui(
             let loaded =
                 match repository_api::load_repo(state, account.id, auth_age, slug, name).await {
                     Ok(loaded) => loaded,
+                    Err(error) if repository_api::is_moved_away(&error) => {
+                        return Err(ui::moved_away_page(Some(&account.username)));
+                    }
                     Err(error) if error.status_code() == StatusCode::GONE => {
                         return Err(ui::repository_gone_page(
                             state,
@@ -109,10 +112,7 @@ async fn load_repo_ui(
             ))
         }
         Err(e) if e.status_code() == StatusCode::UNAUTHORIZED => {
-            // An anonymous visitor sees the same `410` a signed-in one does for
-            // a repository that moved away, before the public-only fallback
-            // turns the address into a sign-in prompt.
-            if ui::path_moved_away(state, slug, name).await {
+            if crate::git_admission::anonymous_can_read_moved(state, slug, name).await {
                 return Err(ui::moved_away_page(None));
             }
             match repository_api::load_public_anonymous(state, slug, name).await {

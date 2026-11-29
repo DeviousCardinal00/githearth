@@ -23,8 +23,11 @@ fn org_not_found() -> ApiError {
     ApiError(StatusCode::NOT_FOUND, "not found")
 }
 /// The address belonged to a repository that moved to another organization.
-pub(crate) fn moved_away() -> ApiError {
+fn moved_away() -> ApiError {
     ApiError(StatusCode::GONE, "this repository has moved")
+}
+pub(crate) fn is_moved_away(error: &ApiError) -> bool {
+    error.status_code() == StatusCode::GONE && error.message() == moved_away().message()
 }
 fn not_active() -> ApiError {
     ApiError(StatusCode::CONFLICT, "repository is not active")
@@ -108,6 +111,25 @@ pub(crate) async fn load_repo(
     org_slug: &str,
     name: &str,
 ) -> Result<Loaded, ApiError> {
+    load_repo_with_facts(
+        state,
+        actor_id,
+        auth_age,
+        org_slug,
+        name,
+        async |conn, org_id| facts::load(conn, actor_id, org_id).await,
+    )
+    .await
+}
+
+async fn load_repo_with_facts(
+    state: &AppState,
+    actor_id: Uuid,
+    auth_age: u64,
+    org_slug: &str,
+    name: &str,
+    load_facts: impl AsyncFnOnce(&mut PgConnection, Uuid) -> Result<Option<facts::Facts>, sqlx::Error>,
+) -> Result<Loaded, ApiError> {
     if !valid_path_param(org_slug) || !valid_path_param(name) {
         return Err(invalid());
     }
@@ -118,13 +140,26 @@ pub(crate) async fn load_repo(
         .await?
         .ok_or_else(org_not_found)?;
 
-    // ADR 0003: an address a repository moved away from is `410 Gone` for
-    // every signed-in caller, before any fact about the repository is loaded, so
-    // a later reuse of the name can never make it resolve again.
-    if repositories::path_moved_away(&mut conn, org_id, name).await? {
-        return Err(moved_away());
+    // The tombstone takes precedence over any replacement at the old name.
+    // Authorize against the repository's current organization and the same
+    // principal (including token confinement) used for a live repository.
+    if let Some(repo) = repositories::moved_repository(&mut conn, org_id, name).await? {
+        let org_id = repo.organization_id;
+        let facts = load_facts(&mut conn, org_id).await?.ok_or_else(not_found)?;
+        let loaded = Loaded {
+            actor_id,
+            auth_age,
+            org_id,
+            facts,
+            repo,
+        };
+        return if permitted(state, &loaded, Action::RepositoryRead) {
+            Err(moved_away())
+        } else {
+            Err(not_found())
+        };
     }
-    let Some(facts) = facts::load(&mut conn, actor_id, org_id).await? else {
+    let Some(facts) = load_facts(&mut conn, org_id).await? else {
         return Err(org_not_found());
     };
 
@@ -298,53 +333,15 @@ pub(crate) async fn load_repo_actor(
     org_slug: &str,
     name: &str,
 ) -> Result<Loaded, ApiError> {
-    if !valid_path_param(org_slug) || !valid_path_param(name) {
-        return Err(invalid());
-    }
-    let mut conn = state.pool.acquire().await?;
-    let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
-        .bind(org_slug)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(org_not_found)?;
-
-    if repositories::path_moved_away(&mut conn, org_id, name).await? {
-        return Err(moved_away());
-    }
-    let Some(facts) = facts::load_actor(&mut conn, actor, org_id).await? else {
-        return Err(org_not_found());
-    };
-
-    let repo = match repositories::find_by_name(&mut conn, org_id, name).await? {
-        Some(repo) => repo,
-        None => match repositories::find_by_name_any_status(&mut conn, org_id, name).await? {
-            Some(row) if is_gone(row.status) => row,
-            _ => return Err(not_found()),
-        },
-    };
-
-    if is_gone(repo.status) {
-        let loaded = Loaded {
-            actor_id: actor.account_id().unwrap_or(Uuid::nil()),
-            auth_age,
-            org_id,
-            facts,
-            repo,
-        };
-        return if may_see_gone(state, &loaded) {
-            Err(gone())
-        } else {
-            Err(not_found())
-        };
-    }
-
-    Ok(Loaded {
-        actor_id: actor.account_id().unwrap_or(Uuid::nil()),
+    load_repo_with_facts(
+        state,
+        actor.account_id().unwrap_or(Uuid::nil()),
         auth_age,
-        org_id,
-        facts,
-        repo,
-    })
+        org_slug,
+        name,
+        async |conn, org_id| facts::load_actor(conn, actor, org_id).await,
+    )
+    .await
 }
 
 pub(crate) async fn create(
