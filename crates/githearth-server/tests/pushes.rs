@@ -1,4 +1,5 @@
-use githearth_git::journal::{Kind, Record, Update};
+use githearth_git::journal::{Journal, Kind, Record, Update};
+use githearth_git::layout::ObjectFormat;
 use githearth_server::{MIGRATOR, pushes};
 use sqlx::{ConnectOptions, PgPool};
 use std::str::FromStr;
@@ -413,6 +414,65 @@ async fn applied_through() {
         42
     );
     pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn replay_rejects_invalid_recovery_markers_after_journal_rotation() {
+    let pool = pool().await;
+    let storage = tempfile::tempdir().unwrap();
+    let config = githearth_server::config::Config {
+        database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap(),
+        storage_root: storage.path().canonicalize().unwrap(),
+        ..Default::default()
+    };
+    let state = githearth_server::AppState::new(pool.clone(), config)
+        .await
+        .unwrap();
+
+    for (remove_archive, reason) in [
+        (false, "prepared sequence does not match the marker"),
+        (true, "archived journal sequence 2 is missing"),
+    ] {
+        let (_, actor, repository) = fixture(&pool).await;
+        let operation = Uuid::new_v4();
+        let repo = state
+            .storage
+            .create(repository, operation, ObjectFormat::Sha1)
+            .unwrap();
+        let mut journal = Journal::open(&repo).unwrap();
+        journal
+            .append_prepared(operation, Some(actor), vec![], None)
+            .unwrap();
+        let commit = journal.append_marker(operation, Kind::Committed).unwrap();
+        let retained = Uuid::new_v4();
+        journal
+            .append_prepared(retained, Some(actor), vec![], None)
+            .unwrap();
+        let applied = journal.append_marker(retained, Kind::Committed).unwrap();
+        journal.rotate(0, commit).unwrap();
+        let forged = journal
+            .append_recovered_marker(operation, Kind::Aborted, commit)
+            .unwrap();
+        drop(journal);
+        if remove_archive {
+            std::fs::remove_file(repo.join("githearth/journal.1")).unwrap();
+        }
+        let mut conn = pool.acquire().await.unwrap();
+        pushes::advance(&mut conn, repository, applied)
+            .await
+            .unwrap();
+        let error = pushes::replay(&state, repository).await.unwrap_err();
+        assert!(matches!(error, pushes::ReplayError::Journal(_)), "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(
+            pushes::applied_through(&mut conn, repository)
+                .await
+                .unwrap(),
+            applied,
+            "replay advanced past invalid outcome {forged}"
+        );
+    }
 }
 
 #[tokio::test]

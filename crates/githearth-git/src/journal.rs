@@ -113,11 +113,30 @@ pub fn verify(repo_path: &Path) -> Result<u64, JournalError> {
 #[derive(Debug)]
 pub enum JournalError {
     Io(io::Error),
-    Corrupt { offset: u64 },
-    TornTail { offset: u64 },
-    OutOfOrder { sequence: u64, after: u64 },
-    InvalidMarker { sequence: u64, reason: &'static str },
-    TooLarge { size: usize },
+    Corrupt {
+        offset: u64,
+    },
+    TornTail {
+        offset: u64,
+    },
+    OutOfOrder {
+        sequence: u64,
+        after: u64,
+    },
+    InvalidMarker {
+        sequence: u64,
+        reason: &'static str,
+    },
+    MissingArchivedSequence {
+        sequence: u64,
+    },
+    Archive {
+        path: PathBuf,
+        source: Box<JournalError>,
+    },
+    TooLarge {
+        size: usize,
+    },
 }
 
 impl fmt::Display for JournalError {
@@ -133,6 +152,16 @@ impl fmt::Display for JournalError {
                 write!(
                     f,
                     "invalid journal outcome at sequence {sequence}: {reason}"
+                )
+            }
+            Self::MissingArchivedSequence { sequence } => {
+                write!(f, "archived journal sequence {sequence} is missing")
+            }
+            Self::Archive { path, source } => {
+                write!(
+                    f,
+                    "cannot verify journal archive {}: {source}",
+                    path.display()
                 )
             }
             Self::TooLarge { size } => write!(
@@ -342,6 +371,68 @@ impl Journal {
 
     pub fn records_after(&self, sequence: u64) -> impl Iterator<Item = &Record> {
         self.records.iter().filter(move |r| r.sequence > sequence)
+    }
+
+    /// Read the archived suffix needed to bind a live marker. Any gap could
+    /// hide an earlier outcome for the named preparation.
+    pub fn archived_records_from(&self, first: u64) -> Result<Vec<Record>, JournalError> {
+        let Some(live) = self.records.first() else {
+            return Ok(Vec::new());
+        };
+        if first >= live.sequence {
+            return Ok(Vec::new());
+        }
+        let dir = self.path.parent().expect("journal path has a parent");
+        let mut segments = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(sequence) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("journal."))
+                .and_then(|suffix| suffix.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            // An interrupted rotation can leave an archive for frames that
+            // are all still live.
+            if sequence < live.sequence && name == format!("journal.{sequence}").as_str() {
+                segments.push((sequence, entry.path()));
+            }
+        }
+        segments.sort_unstable_by_key(|(sequence, _)| *sequence);
+        let start = segments
+            .partition_point(|(sequence, _)| *sequence <= first)
+            .saturating_sub(1);
+        let mut records = Vec::new();
+        let mut expected = first;
+        for (start, path) in &segments[start..] {
+            let read = || {
+                let (frames, torn) = read_frames(&mut fs::File::open(path)?)?;
+                if let Some(offset) = torn {
+                    return Err(JournalError::TornTail { offset });
+                }
+                if frames.first().map(|record| record.sequence) != Some(*start) {
+                    return Err(JournalError::MissingArchivedSequence { sequence: *start });
+                }
+                Ok(frames)
+            };
+            let frames = read().map_err(|source| JournalError::Archive {
+                path: path.clone(),
+                source: Box::new(source),
+            })?;
+            for record in frames.into_iter().filter(|record| record.sequence >= first) {
+                if record.sequence != expected || expected >= live.sequence {
+                    return Err(JournalError::MissingArchivedSequence { sequence: expected });
+                }
+                expected += 1;
+                records.push(record);
+            }
+        }
+        if expected != live.sequence {
+            return Err(JournalError::MissingArchivedSequence { sequence: expected });
+        }
+        Ok(records)
     }
 
     pub fn rotate(&mut self, max_bytes: u64, applied_through: u64) -> Result<(), JournalError> {

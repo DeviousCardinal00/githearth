@@ -1,7 +1,7 @@
 use githearth_core::ObjectId;
 use githearth_git::journal::{Kind, Origin, Outcome, Principal, Record, classify};
 use sqlx::{Connection, PgConnection};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use uuid::Uuid;
 
@@ -278,11 +278,13 @@ pub async fn sweep_credentials(conn: &mut PgConnection) -> Result<u64, sqlx::Err
 /// Resolve explicit and adjacent markers before considering legacy late markers.
 fn journal_markers(
     records: &[Record],
+    archived: usize,
 ) -> Result<HashMap<usize, usize>, githearth_git::journal::JournalError> {
     use githearth_git::journal::JournalError::InvalidMarker;
 
     let mut markers = HashMap::new();
-    let mut legacy_late = Vec::new();
+    let mut late = Vec::new();
+    let mut crosses_rotation = HashMap::new();
     for (index, record) in records.iter().enumerate() {
         let invalid = |reason| InvalidMarker {
             sequence: record.sequence,
@@ -299,7 +301,12 @@ fn journal_markers(
                 return Err(invalid("invalid prepared sequence"));
             }
             if sequence < records[0].sequence {
-                continue; // Rotation can remove the preparation before its marker.
+                if index < archived {
+                    // This archived marker names a preparation before the
+                    // suffix needed to verify the live markers.
+                    continue;
+                }
+                return Err(invalid("prepared sequence is missing"));
             }
             let prepared = records[..index]
                 .binary_search_by_key(&sequence, |record| record.sequence)
@@ -309,6 +316,10 @@ fn journal_markers(
             {
                 return Err(invalid("prepared sequence does not match the marker"));
             }
+            if prepared < archived && index >= archived {
+                crosses_rotation.insert(prepared, index);
+                late.push((index, Some(prepared)));
+            }
             prepared
         } else if index > 0
             && records[index - 1].kind == Kind::Prepared
@@ -316,7 +327,7 @@ fn journal_markers(
         {
             index - 1
         } else {
-            legacy_late.push(index);
+            late.push((index, None));
             continue;
         };
         if markers.insert(prepared, index).is_some() {
@@ -328,28 +339,50 @@ fn journal_markers(
     // late marker may belong to any preceding attempt without such a marker
     // or a sequence-bound marker. Keep earlier candidates in the count even
     // after a legacy match, since old replay could append the same marker again.
-    let mut candidates = HashMap::new();
+    // A cross-rotation binding must also account for any earlier legacy
+    // outcome of its archived preparation.
+    let mut candidates: HashMap<_, HashSet<_>> = HashMap::new();
     let mut scanned = 0;
-    for marker in legacy_late {
+    for (marker, bound_preparation) in late {
         for (index, record) in records.iter().enumerate().take(marker).skip(scanned) {
-            if record.kind == Kind::Prepared && !markers.contains_key(&index) {
+            if record.kind == Kind::Prepared
+                && (!markers.contains_key(&index) || crosses_rotation.contains_key(&index))
+            {
                 candidates
                     .entry(record.operation)
-                    .and_modify(|candidate| *candidate = None)
-                    .or_insert(Some(index));
+                    .or_default()
+                    .insert(index);
             }
         }
         scanned = marker + 1;
         let record = &records[marker];
-        let Some(candidate) = candidates.get(&record.operation) else {
+        let Some(candidates) = candidates.get_mut(&record.operation) else {
             // An orphan marker can follow a rotated preparation or a failed
             // hook that aborted before writing a preparation.
             continue;
         };
-        let prepared = candidate.ok_or(InvalidMarker {
-            sequence: record.sequence,
-            reason: "ambiguous legacy outcome marker for multiple preparations with the same operation",
-        })?;
+        if let Some(prepared) = bound_preparation {
+            // A live bound marker ends the interval during which an older
+            // legacy marker could have resolved its archived preparation.
+            candidates.remove(&prepared);
+            continue;
+        }
+        let mut pending = candidates.iter();
+        let Some(&prepared) = pending.next() else {
+            continue;
+        };
+        if pending.next().is_some() {
+            return Err(InvalidMarker {
+                sequence: record.sequence,
+                reason: "ambiguous legacy outcome marker for multiple preparations with the same operation",
+            });
+        }
+        if let Some(&bound) = crosses_rotation.get(&prepared) {
+            return Err(InvalidMarker {
+                sequence: records[bound].sequence,
+                reason: "multiple markers name the same preparation",
+            });
+        }
         let first = *markers.entry(prepared).or_insert(marker);
         if records[first].kind != record.kind {
             return Err(InvalidMarker {
@@ -367,18 +400,40 @@ type JournalOutcomes = HashMap<usize, (Outcome, Option<usize>)>;
 /// sequence-bound, late, or inferred outcome, starting at its first retained
 /// old value and ending at the live ref. Aborts leave the current value in place.
 pub(crate) fn journal_outcomes(
+    journal: &githearth_git::journal::Journal,
     records: &[Record],
     refs_now: &HashMap<String, ObjectId>,
     repository: Uuid,
 ) -> Result<JournalOutcomes, ReplayError> {
-    let markers = journal_markers(records).map_err(ReplayError::Journal)?;
+    let mut archived = Vec::new();
+    if let Some(first) = records.first()
+        && let Some(target) = records
+            .iter()
+            .filter_map(|record| record.prepared_sequence)
+            .filter(|&sequence| sequence > 0 && sequence < first.sequence)
+            .min()
+    {
+        archived = journal
+            .archived_records_from(target)
+            .map_err(ReplayError::Journal)?;
+    }
+    let live_start = archived.len();
+    let history = if live_start == 0 {
+        records
+    } else {
+        archived.extend_from_slice(records);
+        &archived
+    };
+    let markers = journal_markers(history, live_start).map_err(ReplayError::Journal)?;
     let mut outcomes = HashMap::new();
     let mut history_refs = HashMap::new();
     for (index, record) in records.iter().enumerate() {
         if record.kind != Kind::Prepared {
             continue;
         }
-        let marker = markers.get(&index).copied();
+        let marker = markers
+            .get(&(index + live_start))
+            .map(|&position| position - live_start);
         let adjacent = marker.filter(|&position| position == index + 1);
         let outcome = classify(
             record,
@@ -539,13 +594,21 @@ async fn replay_metadata(
     let storage = state.storage.clone();
     let repo_path = storage.repository_path(repository);
 
-    let (records, refs_now) = tokio::task::spawn_blocking(move || {
+    let (records, outcomes) = tokio::task::spawn_blocking(move || {
         let journal =
             githearth_git::journal::Journal::open(&repo_path).map_err(ReplayError::Journal)?;
         let records: Vec<Record> = journal.records_after(0).cloned().collect();
         let refs_now =
             githearth_git::layout::read_refs(&repo_path).map_err(ReplayError::Storage)?;
-        Ok::<_, ReplayError>((records, refs_now))
+        let outcomes = if records
+            .last()
+            .is_some_and(|record| record.sequence > applied)
+        {
+            journal_outcomes(&journal, &records, &refs_now, repository)?
+        } else {
+            HashMap::new()
+        };
+        Ok::<_, ReplayError>((records, outcomes))
     })
     .await
     .map_err(|_| ReplayError::Invalid("journal task panicked"))??;
@@ -556,7 +619,6 @@ async fn replay_metadata(
     if i == records.len() {
         return Ok((summary, retargeted));
     }
-    let outcomes = journal_outcomes(&records, &refs_now, repository)?;
     let mut conn = state.pool.acquire().await?;
     while i < records.len() {
         let prepared = records[i].clone();
@@ -686,11 +748,11 @@ mod tests {
             journal.append_marker(operation, Kind::Aborted).unwrap();
             let records: Vec<_> = journal.records_after(0).cloned().collect();
             if sibling_has_marker {
-                let markers = journal_markers(&records).unwrap();
+                let markers = journal_markers(&records, 0).unwrap();
                 assert_eq!(records[markers[&0]].sequence, sequence);
                 assert_eq!(markers[&1], 2);
             } else {
-                let error = journal_markers(&records).unwrap_err();
+                let error = journal_markers(&records, 0).unwrap_err();
                 assert!(matches!(
                     error,
                     JournalError::InvalidMarker { sequence: rejected, .. } if rejected == sequence
@@ -717,6 +779,35 @@ mod tests {
         assert!(matches!(
             PushError::from(sqlx::Error::RowNotFound),
             PushError::Database(_)
+        ));
+    }
+
+    #[test]
+    fn cross_rotation_marker_cannot_resolve_a_preparation_with_a_legacy_outcome() {
+        use githearth_git::journal::{Journal, JournalError};
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("githearth")).unwrap();
+        let mut journal = Journal::open(directory.path()).unwrap();
+        let operation = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let prepared = journal
+            .append_prepared(operation, None, vec![], None)
+            .unwrap();
+        journal.append_prepared(other, None, vec![], None).unwrap();
+        journal.append_marker(other, Kind::Committed).unwrap();
+        let legacy = journal.append_marker(operation, Kind::Aborted).unwrap();
+        let forged = journal
+            .append_recovered_marker(operation, Kind::Aborted, prepared)
+            .unwrap();
+        journal.rotate(0, legacy).unwrap();
+        let records: Vec<_> = journal.records_after(0).cloned().collect();
+        assert!(matches!(
+            journal_outcomes(&journal, &records, &HashMap::new(), Uuid::new_v4()),
+            Err(ReplayError::Journal(JournalError::InvalidMarker {
+                sequence,
+                reason: "multiple markers name the same preparation",
+            })) if sequence == forged
         ));
     }
 
