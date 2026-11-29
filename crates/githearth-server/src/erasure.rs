@@ -1,0 +1,372 @@
+//! Logical deletion commits before irreversible custody and storage cleanup.
+//! A pending tombstone is already denied admission and can be resumed by the
+//! API or by reconciliation after interruption.
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::delete,
+};
+use githearth_git::object_store::TenantId;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{
+    ApiError, ApiResult, AppState, account_admin, data_keys, event_with, event_with_audit_metadata,
+    membership,
+};
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/admin/accounts/{id}", delete(delete_account))
+        .route("/api/v1/organizations/{id}", delete(delete_organization))
+}
+
+async fn delete_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Response> {
+    let (actor, credential) = account_admin::administrator(&state, &headers).await?;
+    let mut tx = state.pool.begin().await?;
+    account_admin::lock_enabled_admins(&mut tx).await?;
+    require_current_administrator(&mut tx, &credential).await?;
+    let target: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT is_admin, deleted_at IS NOT NULL FROM accounts WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (is_admin, deleted) = target.ok_or_else(not_found)?;
+    if !deleted {
+        if is_admin && !account_admin::another_enabled_admin(&mut tx, id).await? {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "the last enabled administrator cannot be deleted",
+            ));
+        }
+        let organizations: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT o.id, o.slug FROM organizations o JOIN memberships m ON m.organization_id = o.id
+             WHERE m.account_id = $1 AND o.deleted_at IS NULL ORDER BY o.id FOR NO KEY UPDATE OF o",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut stranded = Vec::new();
+        for (org, slug) in organizations {
+            if membership::owns_organization(&mut tx, org, id).await?
+                && membership::reachable_owner_count(&mut tx, org, id).await? == 0
+            {
+                stranded.push(slug);
+            }
+        }
+        if !stranded.is_empty() {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "transfer ownership before deleting the last owner",
+                    "organizations": stranded
+                })),
+            )
+                .into_response());
+        }
+        sqlx::query(
+            "UPDATE accounts SET deleted_at = clock_timestamp(), suspended = true,
+             is_admin = false, must_change_password = false, username = NULL,
+             password_hash = NULL, email = NULL, email_verified_at = NULL WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE grants SET revoked_at = clock_timestamp(), revoked_by = $2
+             WHERE subject_kind = 'account' AND subject_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .bind(actor.id)
+        .execute(&mut *tx)
+        .await?;
+        // These are account-owned records. Authored content and audit actor
+        // references keep their UUID; owned envelopes are removed separately.
+        for table in [
+            "sessions",
+            "access_tokens",
+            "ssh_keys",
+            "password_reset_tokens",
+            "email_verifications",
+            "email_changes",
+            "external_identities",
+            "totp_secrets",
+            "webauthn_credentials",
+            "recovery_codes",
+            "team_members",
+            "memberships",
+            "notification_preferences",
+            "email_intents",
+        ] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE account_id = $1"))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        cancel_runs(&mut tx, "triggered_by", id).await?;
+        remove_envelopes(&mut tx, "account", id).await?;
+        event_with_audit_metadata(
+            &mut tx,
+            None,
+            actor.id,
+            "account.deleted",
+            json!({"account_id": id}),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    finish_account(&state, id).await.map_err(cleanup_error)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn delete_organization(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let (actor, credential) = account_admin::administrator(&state, &headers).await?;
+    let mut tx = state.pool.begin().await?;
+    account_admin::lock_enabled_admins(&mut tx).await?;
+    require_current_administrator(&mut tx, &credential).await?;
+    let deleted: Option<bool> = sqlx::query_scalar(
+        "SELECT deleted_at IS NOT NULL FROM organizations WHERE id = $1 FOR NO KEY UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if !deleted.ok_or_else(not_found)? {
+        sqlx::query(
+            "UPDATE organizations SET suspended = true, deleted_at = clock_timestamp(),
+             name = '[deleted]' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        // The lifecycle rows are kept because historical pushes, reviews and
+        // audit records still refer to them. All public paths stop resolving.
+        sqlx::query(
+            "UPDATE repositories SET status = 'deleted', deleted_at = COALESCE(deleted_at, now()),
+             updated_at = now() WHERE organization_id = $1 AND status <> 'deleted'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        for table in ["repository_redirects", "repository_claims"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE organization_id = $1"))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "UPDATE grants SET revoked_at = clock_timestamp(), revoked_by = $2
+             WHERE scope_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .bind(actor.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE service_accounts SET disabled_at = clock_timestamp()
+             WHERE organization_id = $1 AND disabled_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        for table in ["access_tokens", "ssh_keys"] {
+            sqlx::query(&format!(
+                "DELETE FROM {table} WHERE service_account_id IN
+                 (SELECT id FROM service_accounts WHERE organization_id = $1)"
+            ))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        cancel_runs(&mut tx, "organization_id", id).await?;
+        remove_envelopes(&mut tx, "organization", id).await?;
+        event_with(
+            &mut tx,
+            Some(id),
+            actor.id,
+            "organization.deleted",
+            json!({"organization_id": id}),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    finish_organization(&state, id)
+        .await
+        .map_err(cleanup_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn require_current_administrator(
+    conn: &mut sqlx::PgConnection,
+    credential: &[u8],
+) -> ApiResult<()> {
+    if !crate::lookup_session(conn, credential).await?.0.is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "not permitted"));
+    }
+    Ok(())
+}
+
+async fn cancel_runs(conn: &mut sqlx::PgConnection, column: &str, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(&format!(
+        "UPDATE ci_runs SET status = 'cancelled', ended_at = clock_timestamp()
+         WHERE {column} = $1 AND status = 'running'"
+    ))
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(&format!(
+        "DELETE FROM access_tokens WHERE run_id IN (SELECT id FROM ci_runs WHERE {column} = $1)"
+    ))
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn remove_envelopes(conn: &mut sqlx::PgConnection, kind: &str, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "DELETE FROM stored_secrets WHERE data_key_id IN
+         (SELECT id FROM secret_data_keys WHERE owner_kind = $1 AND owner_id = $2)",
+    )
+    .bind(kind)
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM secret_data_keys WHERE owner_kind = $1 AND owner_id = $2")
+        .bind(kind)
+        .bind(id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+fn not_found() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "not found")
+}
+
+fn cleanup_error(error: anyhow::Error) -> ApiError {
+    tracing::warn!(%error, "identity erasure cleanup will retry");
+    ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "identity erasure cleanup pending",
+    )
+}
+
+async fn pending(pool: &sqlx::PgPool, table: &str, id: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM {table} WHERE id = $1
+         AND deleted_at IS NOT NULL AND erasure_completed_at IS NULL)"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+async fn complete(pool: &sqlx::PgPool, table: &str, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(&format!(
+        "UPDATE {table} SET erasure_completed_at = clock_timestamp()
+         WHERE id = $1 AND erasure_completed_at IS NULL"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn shred(state: &AppState, kind: data_keys::OwnerKind, id: Uuid) -> anyhow::Result<()> {
+    let directory = state.config.data_key_directory();
+    if directory.as_os_str().is_empty() {
+        let table = match kind {
+            data_keys::OwnerKind::Account => "accounts",
+            data_keys::OwnerKind::Organization => "organizations",
+        };
+        let has_key: bool = sqlx::query_scalar(&format!(
+            "SELECT data_key_id IS NOT NULL FROM {table} WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await?;
+        anyhow::ensure!(!has_key, "owner-key custody directory is unavailable");
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || data_keys::shred(&directory, kind, id)).await??;
+    Ok(())
+}
+
+async fn finish_account(state: &AppState, id: Uuid) -> anyhow::Result<()> {
+    if pending(&state.pool, "accounts", id).await? {
+        shred(state, data_keys::OwnerKind::Account, id).await?;
+        complete(&state.pool, "accounts", id).await?;
+    }
+    Ok(())
+}
+
+async fn finish_organization(state: &AppState, id: Uuid) -> anyhow::Result<()> {
+    if !pending(&state.pool, "organizations", id).await? {
+        return Ok(());
+    }
+    shred(state, data_keys::OwnerKind::Organization, id).await?;
+    let repositories: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, operation_id, created_by FROM repositories WHERE organization_id = $1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?;
+    for (repository, operation, creator) in repositories {
+        let storage = state.storage.clone();
+        let guard = storage.lock_repository(repository).await?;
+        let _guard = tokio::task::spawn_blocking(move || {
+            storage.erase_repository(repository, operation)?;
+            Ok::<_, githearth_git::StorageError>(guard)
+        })
+        .await??;
+        let mut tx = state.pool.begin().await?;
+        crate::repositories::close_fork_pull_requests(
+            &mut tx,
+            repository,
+            creator,
+            "source organization deleted",
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    let objects = state.objects.clone();
+    tokio::task::spawn_blocking(move || objects.erase_tenant(TenantId::new(id))).await??;
+    complete(&state.pool, "organizations", id).await?;
+    Ok(())
+}
+
+pub(crate) async fn reconcile(state: &AppState) -> sqlx::Result<usize> {
+    let mut errors = 0;
+    for (table, account) in [("accounts", true), ("organizations", false)] {
+        let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT id FROM {table} WHERE deleted_at IS NOT NULL
+             AND erasure_completed_at IS NULL ORDER BY id"
+        ))
+        .fetch_all(&state.pool)
+        .await?;
+        for id in ids {
+            let result = if account {
+                finish_account(state, id).await
+            } else {
+                finish_organization(state, id).await
+            };
+            if let Err(error) = result {
+                errors += 1;
+                let _ = cleanup_error(error);
+            }
+        }
+    }
+    Ok(errors)
+}

@@ -399,7 +399,10 @@ pub(crate) async fn create_fork(
             let row = repositories::get(&mut tx, fork_id)
                 .await?
                 .ok_or_else(not_found)?;
-            if row.organization_id != target_org_id || !row.name.eq_ignore_ascii_case(fork_name) {
+            if row.organization_id != target_org_id
+                || !row.name.eq_ignore_ascii_case(fork_name)
+                || row.status != RepositoryStatus::Active
+            {
                 return Err(not_found());
             }
             let result = RepositoryJson::from(&row);

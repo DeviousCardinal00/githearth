@@ -17,6 +17,7 @@ pub mod dns;
 pub mod doctor;
 mod edits;
 pub mod email_verification;
+mod erasure;
 pub mod export;
 pub mod facts;
 pub mod fairness;
@@ -59,6 +60,7 @@ pub mod repositories;
 pub mod repository_api;
 pub mod repository_restore;
 pub mod secrets;
+mod service_accounts;
 mod settings_ui;
 pub mod setup;
 pub mod ssh;
@@ -562,6 +564,8 @@ pub fn router(state: AppState) -> Router {
             .merge(audit::router())
             .merge(ui::router())
             .merge(account_admin::router())
+            .merge(erasure::router())
+            .merge(service_accounts::router())
             .merge(email_verification::router())
             .merge(identity::router())
             .merge(notification_email::router())
@@ -1148,6 +1152,7 @@ pub async fn reset_admin(pool: &PgPool, username: &str) -> anyhow::Result<ResetC
     sqlx::query("SELECT pg_advisory_xact_lock(706918231)")
         .execute(&mut *tx)
         .await?;
+    account_admin::lock_enabled_admins(&mut tx).await?;
     let id: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM accounts WHERE username = $1 FOR UPDATE")
             .bind(username)
@@ -1627,14 +1632,16 @@ async fn lookup_access_token_actor<'e>(
                   OR (t.legacy_deadline IS NOT NULL AND t.legacy_deadline <= clock_timestamp())) AS expired, \
                 a.id AS a_id, a.username, a.is_admin, a.suspended AS a_suspended, \
                 a.must_change_password AS a_mcp, \
-                sa.organization_id AS sa_org, (sa.disabled_at IS NOT NULL) AS sa_disabled, \
+                sa.organization_id AS sa_org, (sa.disabled_at IS NOT NULL OR so.suspended) AS sa_disabled, \
                 r.organization_id AS run_org, r.triggered_by, r.status AS run_status, \
-                (r.ended_at IS NOT NULL) AS run_ended, \
+                (r.ended_at IS NOT NULL OR ro.suspended) AS run_ended, \
                 ar.suspended AS ar_suspended, ar.must_change_password AS ar_mcp \
          FROM access_tokens t \
          LEFT JOIN accounts a ON a.id = t.account_id \
          LEFT JOIN service_accounts sa ON sa.id = t.service_account_id \
+         LEFT JOIN organizations so ON so.id = sa.organization_id \
          LEFT JOIN ci_runs r ON r.id = t.run_id \
+         LEFT JOIN organizations ro ON ro.id = r.organization_id \
          LEFT JOIN accounts ar ON ar.id = r.triggered_by \
          WHERE t.token_hash = $1 AND t.revoked_at IS NULL",
     )
@@ -1919,7 +1926,8 @@ async fn list_organizations(
     if !(1..=100).contains(&limit) {
         return Err(invalid());
     }
-    Ok(Json(sqlx::query_as::<_, Organization>("SELECT o.id,o.slug,o.name,m.role FROM organizations o JOIN memberships m ON m.organization_id=o.id WHERE m.account_id=$1 AND NOT o.suspended AND ($2::uuid IS NULL OR o.id > $2) ORDER BY o.id LIMIT $3")
+    Ok(Json(sqlx::query_as::<_, Organization>("SELECT o.id,o.slug,o.name,m.role FROM organizations o JOIN memberships m ON m.organization_id=o.id WHERE m.account_id=$1 AND NOT o.suspended
+        AND NOT EXISTS (SELECT 1 FROM organization_identity_policies p WHERE p.organization_id = o.id AND p.policy = 'required') AND ($2::uuid IS NULL OR o.id > $2) ORDER BY o.id LIMIT $3")
         .bind(account.id).bind(page.after).bind(limit).fetch_all(&state.pool).await?))
 }
 async fn read_organization(
@@ -1934,6 +1942,12 @@ async fn read_organization(
     let Some(facts) = facts::load(&mut conn, account.id, id).await? else {
         return Err(not_found());
     };
+    if facts::federation_unavailable(&mut conn, &facts).await? {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            facts::FEDERATION_UNAVAILABLE,
+        ));
+    }
     let decision = state.authz.authorize(&facts.request(
         githearth_authz::Action::OrganizationRead,
         Resource::Organization,

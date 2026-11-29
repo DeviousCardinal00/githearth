@@ -1,0 +1,1271 @@
+use super::{Database, Installation, PASSWORD, insert_account, store_secret};
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use githearth_git::object_store::{ObjectKey, TenantId};
+use githearth_server::{
+    AppState, audit, backup,
+    config::Config,
+    connect, data_keys,
+    git_admission::{self, CredentialRef, Want},
+    router, secrets, ssh, ssh_keys,
+};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::{PgPool, Row};
+use std::{collections::HashMap, fs, path::PathBuf, process::Command};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const TOKENS: &str = "/api/v1/user/tokens";
+const ORGANIZATIONS: &str = "/api/v1/organizations";
+
+async fn send(
+    app: &Router,
+    method: &str,
+    path: &str,
+    authorization: Option<String>,
+    cookie: Option<&str>,
+    body: Value,
+) -> (StatusCode, String) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    if path.ends_with("/edits") {
+        request = request.header("idempotency-key", "identity-service-acceptance");
+    }
+    if let Some(authorization) = authorization {
+        request = request.header("authorization", authorization);
+    }
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", format!("githearth_session={cookie}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn api(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Value,
+    expected: StatusCode,
+) -> Value {
+    let (status, body) = send(
+        app,
+        method,
+        path,
+        token.map(|token| format!("Bearer {token}")),
+        None,
+        body,
+    )
+    .await;
+    assert_eq!(status, expected, "{method} {path}: {body}");
+    serde_json::from_str(&body).unwrap_or(Value::Null)
+}
+
+async fn login(app: &Router, username: &str, password: &str) -> String {
+    api(
+        app,
+        "POST",
+        "/api/v1/login",
+        None,
+        json!({"username": username, "password": password}),
+        StatusCode::OK,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn admin(installation: &Installation, pool: &PgPool) -> (AppState, String, Uuid) {
+    let id = githearth_server::bootstrap_admin(pool, "local-admin", PASSWORD.to_owned())
+        .await
+        .unwrap();
+    let state = AppState::new(pool.clone(), installation.config.clone())
+        .await
+        .unwrap();
+    let token = login(&router(state.clone()), "local-admin", PASSWORD).await;
+    (state, token, id)
+}
+
+async fn org(app: &Router, token: &str, slug: &str) -> Uuid {
+    id(&api(
+        app,
+        "POST",
+        ORGANIZATIONS,
+        Some(token),
+        json!({"slug": slug, "name": slug}),
+        StatusCode::CREATED,
+    )
+    .await)
+}
+
+async fn repo(app: &Router, token: &str, slug: &str, name: &str) -> Uuid {
+    id(&api(
+        app,
+        "POST",
+        &format!("{ORGANIZATIONS}/{slug}/repositories"),
+        Some(token),
+        json!({"name": name}),
+        StatusCode::CREATED,
+    )
+    .await)
+}
+
+fn id(value: &Value) -> Uuid {
+    value["id"].as_str().unwrap().parse().unwrap()
+}
+
+async fn token(app: &Router, session: &str, subject: Value, repository: Uuid) -> (Uuid, String) {
+    let body = api(
+        app,
+        "POST",
+        TOKENS,
+        Some(session),
+        json!({
+            "name": "automation",
+            "subject": subject,
+            "resource_set": [{"type": "repository", "id": repository}],
+            "scopes": ["repo:read", "repo:write"],
+            "audience": ["api", "git"],
+            "expires_in_seconds": 3600
+        }),
+        StatusCode::CREATED,
+    )
+    .await;
+    (id(&body), body["token"].as_str().unwrap().to_owned())
+}
+
+fn command(program: &str, args: &[&str]) -> String {
+    let output = Command::new(program).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{program} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn seed(state: &AppState, repository: Uuid, installation: &Installation) -> String {
+    let work = installation
+        .path
+        .join(format!("source-{}", repository.simple()));
+    fs::create_dir(&work).unwrap();
+    let w = work.to_str().unwrap();
+    command("git", &["-C", w, "init", "-b", "main"]);
+    fs::write(work.join("README.md"), "original content\n").unwrap();
+    command("git", &["-C", w, "add", "README.md"]);
+    command(
+        "git",
+        &[
+            "-C",
+            w,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "initial",
+        ],
+    );
+    let bare = state.storage.repository_path(repository);
+    command(
+        "git",
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "fetch",
+            w,
+            "refs/heads/main:refs/heads/main",
+        ],
+    );
+    command("git", &["-C", w, "rev-parse", "HEAD"])
+}
+
+fn client_key(installation: &Installation, name: &str) -> (PathBuf, String) {
+    let path = installation.path.join(name);
+    command(
+        "ssh-keygen",
+        &[
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            path.to_str().unwrap(),
+        ],
+    );
+    let public = fs::read_to_string(path.with_extension("pub")).unwrap();
+    (path, public)
+}
+
+async fn ssh_probe(state: &AppState, private_key: &std::path::Path, path: &str, allowed: bool) {
+    let (server, port) = ssh::spawn(state.clone(), ssh_keys::authenticator(state.pool.clone()));
+    let port = port.await.unwrap().port();
+    let output = tokio::process::Command::new("git")
+        .env("GIT_SSH_COMMAND", format!(
+            "ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -i {}",
+            private_key.display()
+        ))
+        .args(["ls-remote", &format!("ssh://git@127.0.0.1:{port}/{path}.git")])
+        .output().await.unwrap();
+    server.abort();
+    let _ = server.await;
+    assert_eq!(
+        output.status.success(),
+        allowed,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn git_http(
+    app: &Router,
+    path: &str,
+    username: &str,
+    credential: &str,
+    expected: StatusCode,
+) {
+    let auth = STANDARD.encode(format!("{username}:{credential}"));
+    let (status, _) = send(
+        app,
+        "GET",
+        &format!("/{path}.git/info/refs?service=git-upload-pack"),
+        Some(format!("Basic {auth}")),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, expected, "Git HTTP {path}");
+}
+
+async fn browser(app: &Router, path: &str, session: &str, expected: StatusCode) -> String {
+    let (status, body) = send(app, "GET", path, None, Some(session), Value::Null).await;
+    assert_eq!(status, expected, "browser {path}");
+    body
+}
+
+async fn restored_state(installation: &Installation, label: &str) -> (Database, AppState) {
+    let archive = installation.backup().await;
+    let db = Database::for_restore(label);
+    let options = installation.restore_options(&archive, &db, label);
+    backup::run_restore(&options).await.unwrap();
+    let mut config = Config::load(Some(&options.config_path)).unwrap();
+    config.database_url = db.url.clone();
+    config.ssh_bind = "127.0.0.1:0".parse().unwrap();
+    config.hook_program = installation.config.hook_program.clone();
+    let pool = connect(&config).await.unwrap();
+    (db, AppState::new(pool, config).await.unwrap())
+}
+
+fn edit(commit: &str) -> Value {
+    json!({
+        "base": commit,
+        "target_ref": "refs/heads/main",
+        "expected_target": commit,
+        "message": "Automation edit",
+        "edits": [{"op": "modify", "path": "README.md", "content": STANDARD.encode("updated\n")}]
+    })
+}
+
+struct ServiceProbe<'a> {
+    token: &'a str,
+    key: &'a std::path::Path,
+    commit: &'a str,
+}
+
+impl ServiceProbe<'_> {
+    async fn denied(&self, state: &AppState) {
+        let app = router(state.clone());
+        let base = format!("{ORGANIZATIONS}/service-org/repositories/target");
+        for (method, endpoint, body) in [
+            ("GET", base.clone(), Value::Null),
+            (
+                "POST",
+                format!("{base}/batch-read"),
+                json!({"commit": self.commit, "paths":["README.md"]}),
+            ),
+            ("POST", format!("{base}/edits"), edit(self.commit)),
+        ] {
+            api(
+                &app,
+                method,
+                &endpoint,
+                Some(self.token),
+                body,
+                StatusCode::UNAUTHORIZED,
+            )
+            .await;
+        }
+        git_http(
+            &app,
+            "service-org/target",
+            "automation",
+            self.token,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        ssh_probe(state, self.key, "service-org/target", false).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker PostgreSQL, git, ssh and backup programs"]
+async fn service_lifecycle_denies_all_protocols_after_restart_and_restore() {
+    let mut installation = Installation::new("identity-service").await;
+    installation.config.ssh_bind = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    installation.config.hook_program = PathBuf::from(env!("CARGO_BIN_EXE_githearth-server"));
+    let pool = installation.pool().await;
+    let (state, admin, _) = admin(&installation, &pool).await;
+    let app = router(state.clone());
+    let org_id = org(&app, &admin, "service-org").await;
+    let repository = repo(&app, &admin, "service-org", "target").await;
+    let commit = seed(&state, repository, &installation);
+    let services = format!("{ORGANIZATIONS}/service-org/service-accounts");
+    let service = id(&api(
+        &app,
+        "POST",
+        &services,
+        Some(&admin),
+        json!({"name": "automation"}),
+        StatusCode::CREATED,
+    )
+    .await);
+    let service_path = format!("{services}/{service}");
+    let (key, public) = client_key(&installation, "service-key");
+    let key_record = api(
+        &app,
+        "POST",
+        &format!("{service_path}/ssh-keys"),
+        Some(&admin),
+        json!({"name":"service-key", "public_key": public}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let mut conn = pool.acquire().await.unwrap();
+    let ssh_identity =
+        ssh_keys::authenticate(&mut conn, key_record["fingerprint"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    drop(conn);
+    let (token_id, original) = token(
+        &app,
+        &admin,
+        json!({"kind":"service_account", "id": service}),
+        repository,
+    )
+    .await;
+    let base = format!("{ORGANIZATIONS}/service-org/repositories/target");
+    api(
+        &app,
+        "GET",
+        &base,
+        Some(&original),
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    api(
+        &app,
+        "POST",
+        &format!("{service_path}/grants"),
+        Some(&admin),
+        json!({"repository_id": repository, "role": "write"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &app,
+        "GET",
+        &base,
+        Some(&original),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!(
+            "Basic {}",
+            STANDARD.encode(format!("automation:{original}"))
+        )
+        .parse()
+        .unwrap(),
+    );
+    let admitted = git_admission::admit(&state, &headers, "service-org", "target", Want::Fetch)
+        .await
+        .unwrap();
+    let rotated = api(
+        &app,
+        "POST",
+        &format!("{TOKENS}/{token_id}/rotate"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &app,
+        "GET",
+        &base,
+        Some(&original),
+        Value::Null,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    assert_eq!(
+        git_admission::reload(&state, &admitted)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let active = rotated["token"].as_str().unwrap();
+    api(
+        &app,
+        "GET",
+        &base,
+        Some(active),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    api(
+        &app,
+        "POST",
+        &format!("{base}/batch-read"),
+        Some(active),
+        json!({"commit": commit, "paths": ["README.md"]}),
+        StatusCode::OK,
+    )
+    .await;
+    git_http(
+        &app,
+        "service-org/target",
+        "automation",
+        active,
+        StatusCode::OK,
+    )
+    .await;
+    ssh_probe(&state, &key, "service-org/target", true).await;
+    api(
+        &app,
+        "POST",
+        &format!("{base}/edits"),
+        Some(active),
+        edit(&commit),
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &app,
+        "DELETE",
+        &service_path,
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+
+    assert_eq!(
+        git_admission::admit_identity(
+            &state,
+            &ssh_identity,
+            CredentialRef::SshKey(ssh_identity.key_id),
+            "service-org",
+            "target",
+            Want::Fetch,
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::UNAUTHORIZED,
+    );
+
+    let probe = ServiceProbe {
+        token: active,
+        key: &key,
+        commit: &commit,
+    };
+    probe.denied(&state).await;
+    drop(app);
+    drop(state);
+    let restarted = AppState::new(pool.clone(), installation.config.clone())
+        .await
+        .unwrap();
+    probe.denied(&restarted).await;
+    let (_db, restored) = restored_state(&installation, "service").await;
+    probe.denied(&restored).await;
+    api(
+        &router(restored.clone()),
+        "GET",
+        &base,
+        Some(&admin),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    let audit_events: Vec<String> = sqlx::query_scalar(
+        "SELECT e.kind FROM audit_events e JOIN service_accounts s ON s.id = e.actor_id
+         WHERE s.id = $1 AND e.actor_kind = 'service_account' AND e.actor_account_id IS NULL
+         ORDER BY e.seq",
+    )
+    .bind(service)
+    .fetch_all(&restored.pool)
+    .await
+    .unwrap();
+    for kind in [
+        "service_account.created",
+        "token.rotated",
+        "service_account.deleted",
+    ] {
+        assert!(
+            audit_events.iter().any(|event| event == kind),
+            "missing {kind}"
+        );
+    }
+    let mut conn = restored.pool.acquire().await.unwrap();
+    assert!(audit::verify(&mut conn, Some(org_id)).await.unwrap().ok);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker PostgreSQL, git, ssh and backup programs"]
+async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backup() {
+    let installation = Installation::new("identity-account").await;
+    let pool = installation.pool().await;
+    let (state, admin, admin_id) = admin(&installation, &pool).await;
+    let app = router(state.clone());
+    let account = insert_account(&pool, "erased-owner", "erased@example.com").await;
+    let account_session = login(&app, "erased-owner", PASSWORD).await;
+    let org_id = org(&app, &account_session, "owner-fixture").await;
+    let repository = repo(&app, &account_session, "owner-fixture", "target").await;
+    let run = Uuid::new_v4();
+    sqlx::query("INSERT INTO ci_runs (id, organization_id, triggered_by) VALUES ($1,$2,$3)")
+        .bind(run)
+        .bind(org_id)
+        .bind(account)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, run_token) = token(
+        &app,
+        &account_session,
+        json!({"kind": "run", "id": run}),
+        repository,
+    )
+    .await;
+    let (_, personal_token) = token(
+        &app,
+        &account_session,
+        json!({"kind": "account"}),
+        repository,
+    )
+    .await;
+    let (_, key) = client_key(&installation, "owner-key");
+    api(
+        &app,
+        "POST",
+        "/api/v1/user/ssh-keys",
+        Some(&account_session),
+        json!({"name": "owner-key", "public_key": key}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let app_path = format!("{ORGANIZATIONS}/owner-fixture/repositories/target");
+    api(
+        &app,
+        "GET",
+        &app_path,
+        Some(&run_token),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+
+    let path = format!("/api/v1/admin/accounts/{account}");
+    api(
+        &app,
+        "DELETE",
+        &format!("/api/v1/admin/accounts/{admin_id}"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let blocked = api(
+        &app,
+        "DELETE",
+        &path,
+        Some(&admin),
+        Value::Null,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(blocked["organizations"], json!(["owner-fixture"]));
+    api(
+        &app,
+        "POST",
+        &format!("{ORGANIZATIONS}/owner-fixture/members"),
+        Some(&account_session),
+        json!({"username": "local-admin", "role": "owner"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &app,
+        "POST",
+        &format!("{path}/disable"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    api(
+        &app,
+        "GET",
+        &app_path,
+        Some(&run_token),
+        Value::Null,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    git_http(
+        &app,
+        "owner-fixture/target",
+        "run",
+        &run_token,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    api(
+        &app,
+        "POST",
+        &format!("{path}/enable"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    let account_session = login(&app, "erased-owner", PASSWORD).await;
+
+    let keys = installation.keys();
+    let secret = store_secret(
+        &pool,
+        &keys,
+        &installation.data_key_directory,
+        data_keys::OwnerKind::Account,
+        account,
+        "identity-fixture-seed",
+        b"owner specific authenticator seed",
+    )
+    .await;
+    githearth_server::identity::bind_account_data_key(&pool, account)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO totp_secrets (account_id, secret_id) VALUES ($1,$2)")
+        .bind(account)
+        .bind(secret)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO webauthn_credentials (id, account_id, credential_id, public_key, rp_id)
+        VALUES ($1,$2,decode('01','hex'),decode('01','hex'),'fixture.invalid')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(account)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO recovery_codes (id, account_id, code_hash)
+        VALUES ($1,$2,sha256('fixture recovery'::bytea))",
+    )
+    .bind(Uuid::new_v4())
+    .bind(account)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        secrets::load_secret_with_data_keys(
+            &pool,
+            secret,
+            &keys,
+            Some(&installation.data_key_directory)
+        )
+        .await
+        .unwrap(),
+        b"owner specific authenticator seed"
+    );
+
+    let issue = api(
+        &app,
+        "POST",
+        &format!("{app_path}/issues"),
+        Some(&account_session),
+        json!({"title": "Retained history", "body": "Authored before account erasure."}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let issue_page = format!(
+        "/organizations/owner-fixture/repositories/target/issues/{}",
+        issue["number"]
+    );
+    let key_id = data_keys::account_data_key_id(account);
+    let temporary_key = installation
+        .data_key_directory
+        .join(format!(".{key_id}.key.tmp-fixture"));
+    fs::copy(
+        installation
+            .data_key_directory
+            .join(format!("{key_id}.key")),
+        &temporary_key,
+    )
+    .unwrap();
+
+    let before = installation.backup().await;
+    let before_copy = installation.path.join("before-deletion.ghbackup");
+    fs::rename(before, &before_copy).unwrap();
+    api(
+        &app,
+        "DELETE",
+        &path,
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    api(
+        &app,
+        "DELETE",
+        &path,
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    api(
+        &app,
+        "POST",
+        &format!("{path}/enable"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    for credential in [&account_session, &run_token, &personal_token] {
+        api(
+            &app,
+            "GET",
+            &app_path,
+            Some(credential),
+            Value::Null,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+    assert!(
+        githearth_server::reset_admin(&pool, "erased-owner")
+            .await
+            .is_err()
+    );
+    assert!(!temporary_key.exists(), "orphaned wrapped key copy");
+    let history = browser(&app, &issue_page, &admin, StatusCode::OK).await;
+    assert!(history.contains("Retained history"));
+    assert!(!history.contains("erased-owner"));
+    assert!(
+        !installation
+            .data_key_directory
+            .join(format!("{key_id}.key"))
+            .exists()
+    );
+
+    let older = Database::for_restore("before");
+    let options = installation.restore_options(&before_copy, &older, "before");
+    let restored = backup::run_restore(&options).await.unwrap();
+    assert_eq!(restored.shredded_data_keys, 1);
+    let older_pool = PgPool::connect(&older.url).await.unwrap();
+    let profile: (String, Option<String>) =
+        sqlx::query_as("SELECT username, email FROM accounts WHERE id = $1")
+            .bind(account)
+            .fetch_one(&older_pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        profile,
+        (
+            "erased-owner".to_owned(),
+            Some("erased@example.com".to_owned())
+        )
+    );
+    let error = secrets::load_secret_with_data_keys(
+        &older_pool,
+        secret,
+        &keys,
+        Some(&installation.data_key_directory),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("shredded"), "{error:#}");
+
+    drop(app);
+    drop(state);
+    let restarted = AppState::new(pool, installation.config.clone())
+        .await
+        .unwrap();
+    assert_account_tombstone(&restarted.pool, account, secret).await;
+    let (_database, restored) = restored_state(&installation, "after-account").await;
+    assert_account_tombstone(&restored.pool, account, secret).await;
+    api(
+        &router(restored.clone()),
+        "GET",
+        &app_path,
+        Some(&run_token),
+        Value::Null,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+}
+
+async fn assert_account_tombstone(pool: &PgPool, account: Uuid, secret: Uuid) {
+    let row = sqlx::query(
+        "SELECT username, email, password_hash, suspended, is_admin, deleted_at IS NOT NULL AS deleted,
+                erasure_completed_at IS NOT NULL AS completed FROM accounts WHERE id = $1",
+    ).bind(account).fetch_one(pool).await.unwrap();
+    for column in ["username", "email", "password_hash"] {
+        assert_eq!(row.get::<Option<String>, _>(column), None);
+    }
+    assert!(row.get::<bool, _>("suspended"));
+    assert!(row.get::<bool, _>("deleted"));
+    assert!(row.get::<bool, _>("completed"));
+    assert!(!row.get::<bool, _>("is_admin"));
+    for table in [
+        "sessions",
+        "access_tokens",
+        "ssh_keys",
+        "totp_secrets",
+        "webauthn_credentials",
+        "recovery_codes",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {table} WHERE account_id = $1"
+        ))
+        .bind(account)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    let ciphertext: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM stored_secrets WHERE id = $1)")
+            .bind(secret)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!ciphertext);
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(audit::verify(&mut conn, None).await.unwrap().ok);
+    let actor: Uuid = sqlx::query_scalar(
+        "SELECT a.id FROM audit_events e JOIN accounts a ON a.id = e.actor_id
+         WHERE a.id = $1 AND a.deleted_at IS NOT NULL AND e.kind = 'session.created' LIMIT 1",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(actor, account);
+    let deletions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events
+         WHERE kind = 'account.deleted' AND metadata->>'account_id' = $1",
+    )
+    .bind(account.to_string())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(deletions, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker PostgreSQL, git, ssh and backup programs"]
+async fn organization_erasure_denies_admission_and_retries_physical_cleanup() {
+    let mut installation = Installation::new("identity-org").await;
+    installation.config.ssh_bind = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let pool = installation.pool().await;
+    let (state, admin, admin_id) = admin(&installation, &pool).await;
+    let app = router(state.clone());
+    let org_id = org(&app, &admin, "erase-org").await;
+    let repository = repo(&app, &admin, "erase-org", "inside").await;
+    let _commit = seed(&state, repository, &installation);
+    let path = format!("{ORGANIZATIONS}/erase-org/repositories/inside");
+    let fork = id(&api(
+        &app,
+        "POST",
+        &format!("{path}/forks"),
+        Some(&admin),
+        json!({"organization": "erase-org", "name":"fork"}),
+        StatusCode::CREATED,
+    )
+    .await);
+    let trash = repo(&app, &admin, "erase-org", "trash").await;
+    api(
+        &app,
+        "DELETE",
+        &format!("{ORGANIZATIONS}/erase-org/repositories/trash"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    assert!(state.storage.find_trash(trash).unwrap().is_some());
+    let tenant = TenantId::new(org_id);
+    let object = ObjectKey::parse("packages/release").unwrap();
+    let upload = state.objects.create_multipart(tenant, &object).unwrap();
+    state
+        .objects
+        .upload_part(tenant, &object, &upload, 1, b"pending")
+        .unwrap();
+    state.objects.put(tenant, &object, b"payload").unwrap();
+    assert!(state.objects.usage(tenant).unwrap().bytes > 0);
+    let stored_secret = store_secret(
+        &pool,
+        &installation.keys(),
+        &installation.data_key_directory,
+        data_keys::OwnerKind::Organization,
+        org_id,
+        "organization-fixture-secret",
+        b"organization-owned secret",
+    )
+    .await;
+    let run = Uuid::new_v4();
+    sqlx::query("INSERT INTO ci_runs (id, organization_id, triggered_by) VALUES ($1,$2,$3)")
+        .bind(run)
+        .bind(org_id)
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, run_token) = token(&app, &admin, json!({"kind": "run", "id": run}), repository).await;
+    let (_, pat) = token(&app, &admin, json!({"kind": "account"}), repository).await;
+    let (private, public) = client_key(&installation, "human-key");
+    api(
+        &app,
+        "POST",
+        "/api/v1/user/ssh-keys",
+        Some(&admin),
+        json!({"name":"human-key", "public_key": public}),
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &app,
+        "GET",
+        &path,
+        Some(&run_token),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    api(&app, "GET", &path, Some(&pat), Value::Null, StatusCode::OK).await;
+    browser(&app, "/organizations/erase-org", &admin, StatusCode::OK).await;
+    git_http(
+        &app,
+        "erase-org/inside",
+        "local-admin",
+        PASSWORD,
+        StatusCode::OK,
+    )
+    .await;
+    ssh_probe(&state, &private, "erase-org/inside", true).await;
+    // A damaged trash path forces an interruption after the SQL tombstone.
+    // Replace it with its intact directory and simulate the next startup's pass.
+    let entry = state.storage.find_trash(trash).unwrap().unwrap();
+    let saved = installation.path.join("original-trash");
+    fs::rename(&entry.path, &saved).unwrap();
+    fs::write(&entry.path, b"damaged trash path").unwrap();
+    let deletion = format!("{ORGANIZATIONS}/{org_id}");
+    api(
+        &app,
+        "DELETE",
+        &deletion,
+        Some(&admin),
+        Value::Null,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    api(
+        &app,
+        "GET",
+        &path,
+        Some(&run_token),
+        Value::Null,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    api(
+        &app,
+        "GET",
+        &path,
+        Some(&pat),
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    browser(
+        &app,
+        "/organizations/erase-org",
+        &admin,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    git_http(
+        &app,
+        "erase-org/inside",
+        "local-admin",
+        PASSWORD,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    ssh_probe(&state, &private, "erase-org/inside", false).await;
+    fs::remove_file(&entry.path).unwrap();
+    fs::rename(&saved, &entry.path).unwrap();
+    drop(app);
+    drop(state);
+
+    let restarted = AppState::new(pool, installation.config.clone())
+        .await
+        .unwrap();
+    let pass = githearth_server::reconcile::reconcile_once(&restarted, &mut HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(pass.errors, 0);
+    let app = router(restarted.clone());
+    api(
+        &app,
+        "DELETE",
+        &deletion,
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    api(
+        &app,
+        "POST",
+        &format!("{ORGANIZATIONS}/erase-org/repositories/trash/restore"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert!(
+        secrets::load_secret_with_data_keys(
+            &restarted.pool,
+            stored_secret,
+            &installation.keys(),
+            Some(&installation.data_key_directory)
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        !installation
+            .data_key_directory
+            .join(format!(
+                "{}.key",
+                data_keys::organization_data_key_id(org_id)
+            ))
+            .exists()
+    );
+    let (_database, restored) = restored_state(&installation, "after-org").await;
+    for state in [&restarted, &restored] {
+        for id in [repository, fork, trash] {
+            assert!(!state.storage.repository_path(id).exists());
+            assert!(state.storage.find_trash(id).unwrap().is_none());
+        }
+        assert!(state.objects.get(tenant, &object, None).is_err());
+        assert!(state.objects.list_parts(tenant, &object, &upload).is_err());
+        assert_eq!(state.objects.usage(tenant).unwrap().bytes, 0);
+        assert!(state.objects.put(tenant, &object, b"stale upload").is_err());
+        let mut conn = state.pool.acquire().await.unwrap();
+        assert!(audit::verify(&mut conn, Some(org_id)).await.unwrap().ok);
+        let erased: bool = sqlx::query_scalar(
+            "SELECT suspended AND deleted_at IS NOT NULL AND erasure_completed_at IS NOT NULL
+             FROM organizations WHERE id = $1",
+        )
+        .bind(org_id)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert!(erased);
+        api(
+            &router(state.clone()),
+            "GET",
+            &path,
+            Some(&run_token),
+            Value::Null,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker PostgreSQL and the server binary"]
+async fn federation_required_organization_fails_closed_while_local_recovery_is_audited() {
+    let installation = Installation::new("identity-outage").await;
+    let pool = installation.pool().await;
+    let (state, old_session, admin_id) = admin(&installation, &pool).await;
+    let app = router(state);
+    let required = org(&app, &old_session, "federated").await;
+    let local = org(&app, &old_session, "local").await;
+    let _repo = repo(&app, &old_session, "federated", "target").await;
+    browser(
+        &app,
+        "/organizations/federated",
+        &old_session,
+        StatusCode::OK,
+    )
+    .await;
+    sqlx::query("INSERT INTO organization_identity_policies (organization_id, policy) VALUES ($1,'required')")
+        .bind(required).execute(&pool).await.unwrap();
+
+    // No federated proof is available. The host command and explicit local
+    // redemption path must run without discovering or contacting an issuer.
+    let output = installation
+        .command(
+            &installation.config,
+            &["reset-admin", "--username", "local-admin"],
+        )
+        .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let code = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("single-use credential (shown once): "))
+        .unwrap();
+    api(
+        &app,
+        "GET",
+        "/api/v1/me",
+        Some(&old_session),
+        Value::Null,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let new_password = "local recovery password for the outage";
+    let redemption = json!({"username":"local-admin", "code":code, "new_password": new_password});
+    api(
+        &app,
+        "POST",
+        "/api/v1/password-reset/redeem",
+        None,
+        redemption.clone(),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    api(
+        &app,
+        "POST",
+        "/api/v1/password-reset/redeem",
+        None,
+        redemption,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let fresh = login(&app, "local-admin", new_password).await;
+    assert_eq!(
+        id(&api(
+            &app,
+            "GET",
+            "/api/v1/me",
+            Some(&fresh),
+            Value::Null,
+            StatusCode::OK
+        )
+        .await),
+        admin_id
+    );
+    api(
+        &app,
+        "GET",
+        &format!("{ORGANIZATIONS}/{local}"),
+        Some(&fresh),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    let unavailable = api(
+        &app,
+        "GET",
+        &format!("{ORGANIZATIONS}/{required}"),
+        Some(&fresh),
+        Value::Null,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert_eq!(
+        unavailable["error"],
+        "federation-required organization is unavailable"
+    );
+    let body = browser(
+        &app,
+        "/organizations/federated",
+        &fresh,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert!(body.contains("Federation-required organization is unavailable"));
+    git_http(
+        &app,
+        "federated/target",
+        "local-admin",
+        new_password,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+
+    let mut conn = pool.acquire().await.unwrap();
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM audit_events WHERE actor_id = $1 AND organization_id IS NULL ORDER BY seq",
+    ).bind(admin_id).fetch_all(&mut *conn).await.unwrap();
+    assert!(
+        kinds.iter().any(|kind| kind == "administrator.reset"),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|kind| kind == "account.password_reset_redeemed"),
+        "{kinds:?}"
+    );
+    assert!(audit::verify(&mut conn, None).await.unwrap().ok);
+}

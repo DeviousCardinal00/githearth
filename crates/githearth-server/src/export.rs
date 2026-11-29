@@ -161,7 +161,9 @@ pub struct ExportedObject {
 #[serde(deny_unknown_fields)]
 pub struct AccountRecord {
     pub id: Uuid,
-    pub username: String,
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
     pub email: Option<String>,
     pub email_verified_at: Option<String>,
     pub is_admin: bool,
@@ -175,6 +177,8 @@ pub struct OrganizationRecord {
     pub id: Uuid,
     pub slug: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
     pub suspended: bool,
     pub created_at: String,
 }
@@ -640,7 +644,7 @@ async fn load_metadata(conn: &mut sqlx::PgConnection) -> Result<Vec<MetadataReco
     // Accounts are the identity mapping: stable id, username, email and its
     // verification, plus the account's status. No credential material.
     let accounts = sqlx::query(
-        "SELECT id, username, email, \
+        "SELECT id, username, email, deleted_at::text AS deleted_at, \
          CASE WHEN email_verified_at IS NULL THEN NULL \
               ELSE to_char(email_verified_at AT TIME ZONE 'UTC', \
                    'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') END AS email_verified_at, \
@@ -656,6 +660,7 @@ async fn load_metadata(conn: &mut sqlx::PgConnection) -> Result<Vec<MetadataReco
         records.push(MetadataRecord::Account(AccountRecord {
             id,
             username: row.try_get("username")?,
+            deleted_at: row.try_get("deleted_at")?,
             email: row.try_get("email")?,
             email_verified_at: row.try_get("email_verified_at")?,
             is_admin: row.try_get("is_admin")?,
@@ -665,7 +670,7 @@ async fn load_metadata(conn: &mut sqlx::PgConnection) -> Result<Vec<MetadataReco
     }
 
     let organizations = sqlx::query(
-        "SELECT id, slug, name, suspended, \
+        "SELECT id, slug, name, suspended, deleted_at::text AS deleted_at, \
          to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at \
          FROM organizations ORDER BY id",
     )
@@ -677,6 +682,7 @@ async fn load_metadata(conn: &mut sqlx::PgConnection) -> Result<Vec<MetadataReco
             id,
             slug: row.try_get("slug")?,
             name: row.try_get("name")?,
+            deleted_at: row.try_get("deleted_at")?,
             suspended: row.try_get("suspended")?,
             created_at: row.try_get("created_at")?,
         }));
@@ -1383,9 +1389,9 @@ async fn insert_metadata(conn: &mut sqlx::PgConnection, records: &[MetadataRecor
             sqlx::query(
                 "INSERT INTO accounts \
                  (id, username, password_hash, is_admin, suspended, email, \
-                  email_verified_at, created_at, must_change_password) \
-                 VALUES ($1, $2, '!githearth-export-import-unusable', $3, $4, $5, \
-                         $6::timestamptz, $7::timestamptz, true)",
+                  email_verified_at, created_at, must_change_password, deleted_at)
+                 VALUES ($1, $2, CASE WHEN $8::timestamptz IS NULL THEN '!githearth-export-import-unusable' END,
+                         $3, $4, $5, $6::timestamptz, $7::timestamptz, $8 IS NULL, $8::timestamptz)",
             )
             .bind(account.id)
             .bind(&account.username)
@@ -1394,6 +1400,7 @@ async fn insert_metadata(conn: &mut sqlx::PgConnection, records: &[MetadataRecor
             .bind(&account.email)
             .bind(&account.email_verified_at)
             .bind(&account.created_at)
+            .bind(&account.deleted_at)
             .execute(&mut *conn)
             .await?;
         }
@@ -1401,14 +1408,15 @@ async fn insert_metadata(conn: &mut sqlx::PgConnection, records: &[MetadataRecor
     for record in records {
         if let MetadataRecord::Organization(organization) = record {
             sqlx::query(
-                "INSERT INTO organizations (id, slug, name, suspended, created_at) \
-                 VALUES ($1, $2, $3, $4, $5::timestamptz)",
+                "INSERT INTO organizations (id, slug, name, suspended, created_at, deleted_at)
+                 VALUES ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz)",
             )
             .bind(organization.id)
             .bind(&organization.slug)
             .bind(&organization.name)
             .bind(organization.suspended)
             .bind(&organization.created_at)
+            .bind(&organization.deleted_at)
             .execute(&mut *conn)
             .await?;
         }

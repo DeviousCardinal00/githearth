@@ -302,6 +302,11 @@ impl russh::server::Handler for SshHandler {
             Ok(a) => a,
             Err(e) => {
                 let msg = match e.0 {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                        if e.1 == crate::facts::FEDERATION_UNAVAILABLE =>
+                    {
+                        "githearth: federation-required organization is unavailable\n"
+                    }
                     axum::http::StatusCode::GONE => "githearth: repository is gone\n",
                     axum::http::StatusCode::NOT_FOUND => "githearth: repository not found\n",
                     _ => "githearth: not permitted\n",

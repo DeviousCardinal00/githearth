@@ -1554,3 +1554,6 @@ async fn rotation_rewraps_the_owner_key_through_the_shipped_path() {
     );
     pool.close().await;
 }
+
+#[path = "crypto_shredding/identity_service.rs"]
+mod identity_service;

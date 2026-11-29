@@ -279,7 +279,7 @@ pub(crate) async fn prepare_candidate(
                 candidate
             } else {
                 let (actor_name, author_name): (String, String) = sqlx::query_as(
-                    "SELECT a.username, b.username FROM accounts a CROSS JOIN accounts b
+                    "SELECT COALESCE(a.username, a.id::text), COALESCE(b.username, b.id::text) FROM accounts a CROSS JOIN accounts b
                      WHERE a.id = $1 AND b.id = $2",
                 )
                 .bind(actor_id)

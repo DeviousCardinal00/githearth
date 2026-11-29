@@ -336,7 +336,10 @@ pub(crate) async fn lookup_path(
     name: &str,
 ) -> Result<Option<PathLookup>, sqlx::Error> {
     sqlx::query(&format!(
-        "SELECT candidate.*, o.suspended \
+        "SELECT candidate.*, o.suspended OR EXISTS (
+             SELECT 1 FROM organization_identity_policies p
+             WHERE p.organization_id = o.id AND p.policy = 'required'
+         ) AS suspended \
          FROM ( \
              SELECT {REPO_COLS}, 1 AS priority FROM repositories \
              WHERE organization_id = $1 AND lower(name) = lower($2) AND status <> 'deleted' \
@@ -354,7 +357,14 @@ pub(crate) async fn lookup_path(
              FROM repository_redirects d JOIN repositories r ON r.id = d.repository_id \
              WHERE d.organization_id = $1 AND lower(d.name) = lower($2) \
              ORDER BY priority LIMIT 1 \
-         ) candidate JOIN organizations o ON o.id = candidate.organization_id",
+         ) candidate JOIN organizations o ON o.id = candidate.organization_id
+           JOIN organizations source ON source.id = $1
+           WHERE o.deleted_at IS NULL AND source.deleted_at IS NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM organization_identity_policies p
+                 WHERE p.organization_id = source.id AND p.policy = 'required'
+                   AND candidate.priority = 0
+             )",
     ))
     .bind(organization_id)
     .bind(name)

@@ -64,6 +64,11 @@ fn load_error(error: crate::ApiError, username: Option<&str>) -> ui::UiError {
     match error.status_code() {
         StatusCode::NOT_FOUND => ui::not_found_page(username),
         StatusCode::GONE => ui::gone_page(username),
+        StatusCode::SERVICE_UNAVAILABLE
+            if error.message() == crate::facts::FEDERATION_UNAVAILABLE =>
+        {
+            ui::federation_unavailable_page(username)
+        }
         _ => ui::unavailable_page(username),
     }
 }

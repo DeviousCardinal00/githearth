@@ -3190,12 +3190,12 @@ pub(crate) async fn apply_pull_suggestion(
     let (actor_username, comment_author_username) = {
         let mut conn = state.pool.acquire().await?;
         let actor_username: String =
-            sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1")
+            sqlx::query_scalar("SELECT COALESCE(username, id::text) FROM accounts WHERE id = $1")
                 .bind(actor_id)
                 .fetch_one(&mut *conn)
                 .await?;
         let comment_author_username: String =
-            sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1")
+            sqlx::query_scalar("SELECT COALESCE(username, id::text) FROM accounts WHERE id = $1")
                 .bind(comment.author_id)
                 .fetch_one(&mut *conn)
                 .await?;

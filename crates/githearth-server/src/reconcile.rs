@@ -78,6 +78,7 @@ pub async fn reconcile_once(
     attempts: &mut HashMap<Uuid, u32>,
 ) -> anyhow::Result<Summary> {
     let mut summary = Summary::default();
+    summary.errors += crate::erasure::reconcile(state).await?;
     let grace = Duration::from_secs(state.config.reconcile_grace_seconds);
 
     // ---- list tmp candidates FIRST (blocking) ----------------------------

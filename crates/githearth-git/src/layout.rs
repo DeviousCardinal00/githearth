@@ -809,6 +809,34 @@ impl Storage {
         Ok(())
     }
 
+    /// Permanently clear a tombstoned repository. The caller holds its
+    /// lifecycle lock across removal so trash, restore and create cannot race.
+    pub fn erase_repository(&self, repository: Uuid, operation: Uuid) -> Result<(), StorageError> {
+        let mut paths = vec![self.repository_path(repository), self.tmp_path(operation)];
+        let name = simple(repository);
+        for tree in ["trash", "orphans"] {
+            for entry in fs::read_dir(self.root.join(tree))? {
+                let entry = entry?;
+                if Self::timestamped(&entry.file_name().to_string_lossy())
+                    .is_some_and(|(id, _)| id == name)
+                {
+                    paths.push(entry.path());
+                }
+            }
+        }
+        for path in paths {
+            match self.verified_dir(&path) {
+                Ok(path) => {
+                    fs::remove_dir_all(&path)?;
+                    self.sync_ancestors(&path)?;
+                }
+                Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     pub fn upload_pack(
         &self,
         repository: Uuid,

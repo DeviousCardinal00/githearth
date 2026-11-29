@@ -576,12 +576,12 @@ pub async fn execute_intent(
             .fetch_one(&mut *conn)
             .await?;
         let actor_username: String =
-            sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1")
+            sqlx::query_scalar("SELECT COALESCE(username, id::text) FROM accounts WHERE id = $1")
                 .bind(intent.actor_id)
                 .fetch_one(&mut *conn)
                 .await?;
         let pr_author_username: String =
-            sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1")
+            sqlx::query_scalar("SELECT COALESCE(username, id::text) FROM accounts WHERE id = $1")
                 .bind(pull.author_id)
                 .fetch_one(&mut *conn)
                 .await?;

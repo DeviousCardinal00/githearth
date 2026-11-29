@@ -170,6 +170,12 @@ pub(crate) async fn load_repo_from_snapshot(
     // Load the same principal (including token confinement) for the resolved
     // organization. A tombstone is visible only to readers of its destination.
     let facts = load_facts(conn, org_id).await?.ok_or_else(not_found)?;
+    if facts::federation_unavailable(conn, &facts).await? {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            facts::FEDERATION_UNAVAILABLE,
+        ));
+    }
     let loaded = Loaded {
         actor_id,
         auth_age,
@@ -866,7 +872,10 @@ pub(crate) async fn create(
             let row = repositories::get(&mut tx, repo.id)
                 .await?
                 .ok_or(ApiError(StatusCode::NOT_FOUND, "not found"))?;
-            if row.organization_id != org_id || !row.name.eq_ignore_ascii_case(name) {
+            if row.organization_id != org_id
+                || !row.name.eq_ignore_ascii_case(name)
+                || row.status != RepositoryStatus::Active
+            {
                 return Err(not_found());
             }
             let result = RepositoryJson::from(&row);
