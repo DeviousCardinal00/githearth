@@ -1948,6 +1948,90 @@ async fn batch_read_never_returns_bytes_from_another_repository() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn batch_read_rejects_published_snapshots_with_alternate_only_objects() {
+    let f = build_fixture().await;
+    let alternate = f.storage_root.join("alternate");
+    let work = alternate.to_str().unwrap();
+    git_ok(git_cmd(&["init", "-q", "-b", "main", work])).await;
+    std::fs::create_dir(alternate.join("nested")).unwrap();
+    std::fs::write(alternate.join("outside.txt"), "alternate-only blob\n").unwrap();
+    std::fs::write(
+        alternate.join("nested/child.txt"),
+        "alternate-only subtree\n",
+    )
+    .unwrap();
+    git_ok(git_cmd(&["-C", work, "add", "."])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        work,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "incomplete local snapshot",
+    ]))
+    .await;
+    let commit = git_output(git_cmd(&["-C", work, "rev-parse", "HEAD"])).await;
+    let tree = git_output(git_cmd(&["-C", work, "rev-parse", "HEAD^{tree}"])).await;
+    let objects = alternate.join(".git/objects");
+    for id in [&commit, &tree] {
+        let (fanout, name) = id.split_at(2);
+        let dest = f.repo_path.join("objects").join(fanout);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::copy(objects.join(fanout).join(name), dest.join(name)).unwrap();
+    }
+    std::fs::write(
+        f.repo_path.join("objects/info/alternates"),
+        format!("{}\n", objects.display()),
+    )
+    .unwrap();
+    let repo = f.repo_path.to_str().unwrap();
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/incomplete",
+        &commit,
+    ]))
+    .await;
+
+    for path in ["outside.txt", "nested/child.txt"] {
+        let object = format!("{commit}:{path}");
+        git_ok(git_cmd(&["--git-dir", repo, "cat-file", "-e", &object])).await;
+        let (status, body) = batch(
+            &f,
+            &f.repo_name,
+            &f.token,
+            json!({"commit": commit, "paths": ["absent.txt", path]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert_eq!(body, json!({"error": "revision not found"}));
+    }
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &f.token,
+        json!({"commit": commit, "paths": ["absent.txt", ":(glob)*.txt"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["files"],
+        json!([
+            {"path": "absent.txt", "status": "missing"},
+            {"path": ":(glob)*.txt", "status": "missing"},
+        ])
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn batch_read_enforces_the_credential_boundary() {
     let f = build_fixture().await;
     let repo_id = repository_id(&f, &f.repo_name).await;
@@ -2253,7 +2337,7 @@ async fn compare_bad_spec_and_rev_400_unknown_rev_404() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn compare_resolves_abbreviated_live_pins_for_session_and_legacy_credentials() {
+async fn revision_reads_resolve_live_pins_after_branch_deletion() {
     let f = build_fixture().await;
     let repo = f.repo_path.to_str().unwrap();
     let pinned = git_output(git_cmd(&[
@@ -2304,15 +2388,31 @@ async fn compare_resolves_abbreviated_live_pins_for_session_and_legacy_credentia
     let (_, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
     let repo_id = repository_id(&f, &f.repo_name).await;
     let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    let mut reads = vec![
+        (format!("commit/{pinned}"), "id", pinned.as_str()),
+        (
+            format!("blob/git:sha1:{pinned}?path=renamed.md"),
+            "text",
+            "hello\n",
+        ),
+    ];
     for rev in [&pinned, &pinned[..12]] {
-        let url = format!("{}/compare/main...{rev}", f.base());
+        reads.extend([
+            (format!("tree/{rev}"), "id", pinned.as_str()),
+            (format!("blob/{rev}?path=renamed.md"), "text", "hello\n"),
+            (format!("commits/{rev}"), "id", pinned.as_str()),
+            (format!("compare/main...{rev}"), "head_id", pinned.as_str()),
+        ]);
+    }
+    for (suffix, field, value) in reads {
+        let url = format!("{}/{suffix}", f.base());
         for token in [&f.token, &legacy] {
             let (status, body) = request(&f.app, "GET", &url, Some(token), Value::Null).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(body["head_id"], pinned);
+            assert_eq!(status, StatusCode::OK, "{suffix}: {body}");
+            assert_eq!(body[field], value, "{suffix}");
         }
         let (status, body) = request(&f.app, "GET", &url, Some(&scoped), Value::Null).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(status, StatusCode::NOT_FOUND, "{suffix}: {body}");
     }
     finish(f).await;
 }

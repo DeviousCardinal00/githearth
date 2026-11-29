@@ -787,7 +787,9 @@ pub fn blobs_at_revision(
         return Ok(BatchRead::RevisionNotFound);
     }
 
-    let entries = local.batch_blob_ids(oid, paths)?;
+    let Some(entries) = local.batch_blob_ids(oid, paths)? else {
+        return Ok(BatchRead::RevisionNotFound);
+    };
     let mut sizes = HashMap::new();
     for id in entries.values() {
         sizes.insert(id.as_str(), 0u64);
@@ -804,6 +806,9 @@ pub fn blobs_at_revision(
             let record = records
                 .next()
                 .ok_or_else(|| StorageError::Invalid("unexpected cat-file size output".into()))?;
+            if record.strip_prefix(id) == Some(" missing") {
+                return Ok(BatchRead::RevisionNotFound);
+            }
             let size = record
                 .strip_prefix(&prefix)
                 .and_then(|size| size.parse::<u64>().ok())

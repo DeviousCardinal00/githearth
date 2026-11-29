@@ -64,15 +64,17 @@ requests or lower `max_bytes_per_file`.
 | 400 | Malformed JSON, unknown fields, or invalid commit, paths, or cap |
 | 401 | Missing, invalid, expired, or revoked credential, or audience lacks `api` |
 | 403 | Visible repository with insufficient read access |
-| 404 | Unknown or inaccessible repository, revision unavailable in its local object store, commit unreachable from its branches or tags, or a different object format |
+| 404 | Unknown or inaccessible repository, revision or an object needed to read a requested path unavailable in its local object store, commit unreachable from its branches or tags, or a different object format |
 | 410 | Repository path moved or was deleted |
 | 413 | More than 100 paths, total raw content over 8 MiB, or request body above the API limit |
 | 429 | API rate limit |
 | 503 | Git slot busy, deadline exceeded, or Git memory budget exceeded |
 
-Errors use a JSON object with an `error` field. A commit unavailable in the
-named repository's published history returns `{"error":"revision not found"}`.
-This includes an unmerged fork commit copied into the target for pull request
-processing. Batch reads use local object files and ignore Git alternates and
-replacement refs. If Git cannot read the object within its memory budget,
-the request returns 503 `{"error":"git memory limit exceeded"}`.
+Errors use a JSON object with an `error` field. The response is
+`{"error":"revision not found"}` if the commit is unavailable in the repository's
+published history or a tree or blob needed for a requested path is unavailable
+locally. This includes objects available only through Git alternates and
+unmerged fork commits copied into the target for pull request processing.
+Batch reads use local object files and ignore Git alternates and replacement
+refs. If Git cannot read the object within its memory budget, the request
+returns 503 `{"error":"git memory limit exceeded"}`.

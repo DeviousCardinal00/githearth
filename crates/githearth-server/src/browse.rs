@@ -267,6 +267,66 @@ where
     .map_err(|error| map_storage_error(repo_id, error))
 }
 
+// Resolve and authorize exact local IDs in the same leased repository used
+// for the read. Scoped credentials require publication on a branch or tag.
+async fn git_revision_read<T, const N: usize>(
+    state: &AppState,
+    loaded: Loaded,
+    deadline: Instant,
+    scoped: bool,
+    revs: [String; N],
+    work: impl FnOnce(&browse::LocalRepository<'_>, &FsPath, [ObjectId; N]) -> Result<T, StorageError>
+    + Send
+    + 'static,
+) -> Result<Option<T>, ApiError>
+where
+    T: Send + 'static,
+{
+    let runtime = tokio::runtime::Handle::current();
+    let read_state = state.clone();
+    git_local_read(
+        state,
+        loaded.org_id,
+        loaded.repo.id,
+        deadline,
+        scoped,
+        move |local, scratch| {
+            let mut ids = Vec::with_capacity(N);
+            let mut unpublished = Vec::new();
+            for rev in revs {
+                let Some(id) = local.resolve_local(&rev)? else {
+                    return Ok(Ok(None));
+                };
+                if !local.is_published(&id)? {
+                    if scoped {
+                        return Ok(Ok(None));
+                    }
+                    unpublished.push(id.to_string());
+                }
+                ids.push(id);
+            }
+            if !unpublished.is_empty() {
+                let pins = runtime.block_on(async {
+                    tokio::time::timeout_at(
+                        local.deadline().into(),
+                        crate::pulls::readable_revision_pins(&read_state, &loaded, &unpublished),
+                    )
+                    .await
+                });
+                match pins {
+                    Ok(Ok(pins)) if unpublished.iter().all(|oid| pins.contains(oid)) => {}
+                    Ok(Ok(_)) => return Ok(Ok(None)),
+                    Ok(Err(error)) => return Ok(Err(error)),
+                    Err(_) => return Err(StorageError::Timeout),
+                }
+            }
+            let ids = ids.try_into().expect("one ID per revision");
+            work(local, scratch, ids).map(|result| Ok(Some(result)))
+        },
+    )
+    .await?
+}
+
 pub(crate) fn is_commit_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -356,23 +416,19 @@ async fn tree(
     {
         return Err(invalid());
     }
-    let repo_id = loaded.repo.id;
-    let result = git_local_read(
+    let (id, entries) = git_revision_read(
         &state,
-        loaded.org_id,
-        repo_id,
+        loaded,
         deadline,
         scoped,
-        move |local, _| {
-            let Some(id) = local.resolve(&rev)? else {
-                return Ok(None);
-            };
+        [rev],
+        move |local, _, [id]| {
             let entries = local.tree(&id, query.path.as_deref())?;
-            Ok(Some((id.to_string(), entries)))
+            Ok((id.to_string(), entries))
         },
     )
-    .await?;
-    let (id, entries) = result.ok_or_else(revision_not_found)?;
+    .await?
+    .ok_or_else(revision_not_found)?;
     let entries = entries.ok_or_else(not_found)?;
     Ok(Json(TreeJson {
         id,
@@ -431,27 +487,24 @@ async fn blob(
     if !browse::valid_path(&path) {
         return Err(invalid());
     }
-    let repo_id = loaded.repo.id;
     let typed = tagged.is_some();
-    let result = git_local_read(
+    let rev = match &tagged {
+        Some(RevisionId::Git(id)) => id.to_string(),
+        None => rev,
+    };
+    let result = git_revision_read(
         &state,
-        loaded.org_id,
-        repo_id,
+        loaded,
         deadline,
         scoped,
-        move |local, _| {
-            let id = if let Some(RevisionId::Git(expected)) = tagged {
-                local
-                    .resolve(expected.as_str())?
-                    .filter(|id| id == &expected)
-            } else {
-                local.resolve(&rev)?
-            };
-            let Some(id) = id else {
+        [rev],
+        move |local, _, [id]| {
+            if let Some(RevisionId::Git(expected)) = tagged
+                && id != expected
+            {
                 return Ok(None);
-            };
-            let blob = local.blob(&id, &path, browse::MAX_BLOB_BYTES, typed)?;
-            Ok(Some(blob))
+            }
+            local.blob(&id, &path, browse::MAX_BLOB_BYTES, typed)
         },
     )
     .await?;
@@ -710,19 +763,15 @@ async fn log(
     }
 
     let limit = limit as usize;
-    let repo_id = loaded.repo.id;
-    let (id, summaries) = git_local_read(
+    let (id, summaries) = git_revision_read(
         &state,
-        loaded.org_id,
-        repo_id,
+        loaded,
         deadline,
         scoped,
-        move |local, _| {
-            let Some(id) = local.resolve(&rev)? else {
-                return Ok(None);
-            };
+        [rev],
+        move |local, _, [id]| {
             let summaries = local.log(&id, query.path.as_deref(), Some(after), limit + 1)?;
-            Ok(Some((id.to_string(), summaries)))
+            Ok((id.to_string(), summaries))
         },
     )
     .await?
@@ -790,22 +839,22 @@ async fn commit(
     if !is_commit_id(&id) {
         return Err(invalid());
     }
-    let repo_id = loaded.repo.id;
     let expected: ObjectId = id.to_ascii_lowercase().parse().map_err(|_| invalid())?;
-    let detail = git_local_read(
+    let detail = git_revision_read(
         &state,
-        loaded.org_id,
-        repo_id,
+        loaded,
         deadline,
         scoped,
-        move |local, _| {
-            if local.resolve(expected.as_str())?.as_ref() != Some(&expected) {
+        [expected.to_string()],
+        move |local, _, [id]| {
+            if id != expected {
                 return Ok(None);
             }
-            local.commit(&expected)
+            local.commit(&id)
         },
     )
     .await?
+    .flatten()
     .ok_or_else(revision_not_found)?;
     Ok(Json(CommitJson {
         author: AuthorJson {
@@ -868,54 +917,15 @@ async fn compare(
     let Some((base, head)) = split_spec(&spec) else {
         return Err(invalid());
     };
-    let (base, head) = (base.to_owned(), head.to_owned());
-    let repo_id = loaded.repo.id;
-    let organization = loaded.org_id;
-    let runtime = tokio::runtime::Handle::current();
-    let compare_state = state.clone();
-    let comparison = git_local_read(
+    let comparison = git_revision_read(
         &state,
-        organization,
-        repo_id,
+        loaded,
         deadline,
         scoped,
-        move |local, scratch| {
-            let (Some(base), Some(head)) =
-                (local.resolve_local(&base)?, local.resolve_local(&head)?)
-            else {
-                return Ok(Ok(None));
-            };
-            let mut unpublished = Vec::new();
-            for oid in [&base, &head] {
-                if !local.is_published(oid)? {
-                    if scoped {
-                        return Ok(Ok(None));
-                    }
-                    unpublished.push(oid.to_string());
-                }
-            }
-            if !unpublished.is_empty() {
-                // Authorize the exact IDs resolved from local storage.
-                let pins = runtime.block_on(async {
-                    tokio::time::timeout_at(
-                        local.deadline().into(),
-                        crate::pulls::readable_compare_pins(&compare_state, &loaded, &unpublished),
-                    )
-                    .await
-                });
-                match pins {
-                    Ok(Ok(pins)) if unpublished.iter().all(|oid| pins.contains(oid)) => {}
-                    Ok(Ok(_)) => return Ok(Ok(None)),
-                    Ok(Err(error)) => return Ok(Err(error)),
-                    Err(_) => return Err(StorageError::Timeout),
-                }
-            }
-            local
-                .compare(scratch, &base, &head)
-                .map(|comparison| Ok(Some(comparison)))
-        },
+        [base.to_owned(), head.to_owned()],
+        |local, scratch, [base, head]| local.compare(scratch, &base, &head),
     )
-    .await??
+    .await?
     .ok_or_else(revision_not_found)?;
 
     let (status, conflicts) = match comparison.mergeable {

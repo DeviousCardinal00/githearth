@@ -514,10 +514,10 @@ pub(crate) fn require_pull(
     }
 }
 
-/// Find live pins for a repository comparison. Repository readers can use
+/// Find live pins for a repository revision read. Repository readers can use
 /// the source repository's own retained heads. Copies in a different target
 /// repository require read access to the pull request that brought them in.
-pub(crate) async fn readable_compare_pins(
+pub(crate) async fn readable_revision_pins(
     state: &AppState,
     loaded: &Loaded,
     candidates: &[String],
