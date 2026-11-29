@@ -65,10 +65,22 @@ pub struct Receipt {
     pub reference: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
     pub sha256: String,
     pub executable: bool,
+}
+
+pub(crate) struct EditUploads {
+    pub renamed: BTreeMap<String, FileEntry>,
+    pub byte_limit: usize,
+    pub body_over_limit: bool,
+}
+
+struct EditAdmission<'a> {
+    credential: &'a Credential,
+    deadline: Instant,
+    uploads: EditUploads,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,6 +111,8 @@ struct Manifest<'a> {
 const NOT_FOUND: ApiError = ApiError(StatusCode::NOT_FOUND, "not found");
 const DENIED: ApiError = ApiError(StatusCode::FORBIDDEN, "not permitted");
 const STALE: ApiError = ApiError(StatusCode::CONFLICT, "stale expected tip");
+pub(crate) const EDIT_TOO_LARGE: ApiError =
+    ApiError(StatusCode::PAYLOAD_TOO_LARGE, "edit request exceeds limit");
 pub(crate) const PUBLICATION_TIMEOUT: ApiError = ApiError(
     StatusCode::REQUEST_TIMEOUT,
     "Scion publication lock deadline exceeded",
@@ -176,7 +190,23 @@ impl ChangesetStore {
         repository: Uuid,
         request: Publication,
     ) -> ApiResult<Receipt> {
-        self.publish_inner(actor, repository, request, None, None)
+        self.publish_inner(actor, repository, request, None).await
+    }
+
+    pub(crate) async fn authorize_edit(
+        &self,
+        actor: &Actor,
+        credential: &Credential,
+        repo: &repositories::RepositoryRow,
+        reference: &str,
+        exists: bool,
+    ) -> ApiResult<()> {
+        if !valid_ref(reference) {
+            return Err(crate::invalid());
+        }
+        let branch = publication_branch(repo.id, Some(reference), exists);
+        let mut tx = self.pool.begin().await?;
+        self.authorize_publication(&mut tx, actor, Some(credential), repo, &branch)
             .await
     }
 
@@ -187,9 +217,19 @@ impl ChangesetStore {
         request: Publication,
         credential: &Credential,
         deadline: Instant,
+        uploads: EditUploads,
     ) -> ApiResult<Receipt> {
-        self.publish_inner(actor, repository, request, Some(credential), Some(deadline))
-            .await
+        self.publish_inner(
+            actor,
+            repository,
+            request,
+            Some(EditAdmission {
+                credential,
+                deadline,
+                uploads,
+            }),
+        )
+        .await
     }
 
     async fn publish_inner(
@@ -197,8 +237,7 @@ impl ChangesetStore {
         actor: &Actor,
         repository: Uuid,
         request: Publication,
-        credential: Option<&Credential>,
-        deadline: Option<Instant>,
+        admission: Option<EditAdmission<'_>>,
     ) -> ApiResult<Receipt> {
         let Publication {
             operation_id,
@@ -207,7 +246,15 @@ impl ChangesetStore {
             message,
             changes,
         } = request;
-        if changes.keys().any(|path| {
+        let credential = admission.as_ref().map(|admission| admission.credential);
+        let deadline = admission.as_ref().map(|admission| admission.deadline);
+        let renamed = admission
+            .as_ref()
+            .map(|admission| &admission.uploads.renamed);
+        let paths = changes
+            .keys()
+            .chain(renamed.into_iter().flat_map(|files| files.keys()));
+        if paths.clone().any(|path| {
             path.len() > MAX_PATH_BYTES || path.split('/').count() > MAX_PATH_COMPONENTS
         }) {
             return Err(ApiError(
@@ -220,8 +267,9 @@ impl ChangesetStore {
             || message.trim().is_empty()
             || message.contains('\0')
             || parents.len() > 100
-            || changes.len() > 100
-            || !changes.keys().all(|path| valid_path(path))
+            || paths.clone().count() > 100
+            || !paths.clone().all(|path| valid_path(path))
+            || renamed.is_some_and(|files| files.keys().any(|path| changes.contains_key(path)))
             || target
                 .as_ref()
                 .is_some_and(|target| !valid_ref(&target.name))
@@ -242,11 +290,13 @@ impl ChangesetStore {
             .transpose()?;
         let reference = target.as_ref().map(|target| target.name.as_str());
         let mut objects = BTreeMap::new();
-        let edits: BTreeMap<_, _> = changes
+        let mut inline_bytes = 0;
+        let mut edits: BTreeMap<_, _> = changes
             .into_iter()
             .map(|(path, change)| {
                 let entry = match change {
                     FileChange::Put { bytes, executable } => {
+                        inline_bytes += bytes.len();
                         let digest = contents::digest(&bytes);
                         objects.insert(digest.clone(), bytes);
                         Some((digest, executable))
@@ -256,6 +306,15 @@ impl ChangesetStore {
                 (path, entry)
             })
             .collect();
+        if let Some(renamed) = renamed {
+            // A rename's manifest entry uses the digest already in the base.
+            // This gives the same receipt fingerprint without reading the object.
+            edits.extend(
+                renamed.iter().map(|(path, file)| {
+                    (path.clone(), Some((file.sha256.clone(), file.executable)))
+                }),
+            );
+        }
         let author = actor.audit_actor();
         let manifest = serde_json::to_vec(&Manifest {
             version: 1,
@@ -302,14 +361,7 @@ impl ChangesetStore {
         } else {
             lock.await?
         };
-        let branch = Ref {
-            repository,
-            name: reference
-                .unwrap_or("refs/heads/githearth-admission")
-                .to_owned(),
-            protection: None,
-            exists: expected.is_some(),
-        };
+        let branch = publication_branch(repository, reference, expected.is_some());
         self.authorize_publication(&mut tx, actor, credential, &repo, &branch)
             .await?;
         Self::require_index(&mut tx, repository).await?;
@@ -334,6 +386,21 @@ impl ChangesetStore {
                 ))
             };
         }
+        let rename_uploads = match admission {
+            Some(EditAdmission {
+                uploads, deadline, ..
+            }) => {
+                if uploads.body_over_limit {
+                    return Err(EDIT_TOO_LARGE);
+                }
+                let budget = uploads
+                    .byte_limit
+                    .checked_sub(inline_bytes)
+                    .ok_or(EDIT_TOO_LARGE)?;
+                Some((uploads.renamed, budget, deadline))
+            }
+            None => None,
+        };
         if let Some(name) = reference {
             let rules = protection::load_rules(&mut tx, repository).await?;
             if protection::matching_rule(&rules, name).is_some() {
@@ -376,11 +443,24 @@ impl ChangesetStore {
         tokio::task::spawn_blocking({
             let guard = guard.clone();
             let root = self.root.clone();
-            move || guard.publish(&root, objects)
+            move || {
+                if let Some((renamed, mut budget, deadline)) = rename_uploads {
+                    for entry in renamed.into_values() {
+                        let (size, bytes) = guard
+                            .read_prefix(&entry.sha256, budget, deadline)
+                            .map_err(storage_error)?;
+                        if size > budget as u64 {
+                            return Err(EDIT_TOO_LARGE);
+                        }
+                        budget -= bytes.len();
+                        objects.insert(entry.sha256, bytes);
+                    }
+                }
+                guard.publish(&root, objects).map_err(storage_error)
+            }
         })
         .await
-        .map_err(storage_error)?
-        .map_err(storage_error)?;
+        .map_err(storage_error)??;
 
         sqlx::query(
             "INSERT INTO scion_changesets (repository_id, revision, manifest) VALUES ($1, $2, $3)",
@@ -708,6 +788,17 @@ impl ChangesetStore {
 }
 
 type PathChanges = BTreeMap<String, Option<(String, bool)>>;
+
+fn publication_branch(repository: Uuid, reference: Option<&str>, exists: bool) -> Ref {
+    Ref {
+        repository,
+        name: reference
+            .unwrap_or("refs/heads/githearth-admission")
+            .to_owned(),
+        protection: None,
+        exists,
+    }
+}
 
 fn apply_changes(files: &mut BTreeMap<String, FileEntry>, edits: PathChanges) -> ApiResult<()> {
     for (path, entry) in edits {

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::changesets::{FileChange, Publication, RefUpdate};
+use crate::changesets::{EDIT_TOO_LARGE, EditUploads, FileChange, Publication, RefUpdate};
 
 use super::*;
 
@@ -23,21 +23,18 @@ fn nullable_revision<'de, D: serde::Deserializer<'de>>(
     Option::deserialize(deserializer)
 }
 
-const EDIT_TOO_LARGE: ApiError =
-    ApiError(StatusCode::PAYLOAD_TOO_LARGE, "edit request exceeds limit");
 const BAD_EDIT: ApiError = ApiError(
     StatusCode::UNPROCESSABLE_ENTITY,
     "edit does not apply to base",
 );
 
-fn put(content: String, executable: bool, budget: &mut usize) -> ApiResult<FileChange> {
+fn put(content: String, executable: bool) -> ApiResult<FileChange> {
     let bytes = STANDARD.decode(content).map_err(|_| {
         ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid base64 file content",
         )
     })?;
-    *budget = budget.checked_sub(bytes.len()).ok_or(EDIT_TOO_LARGE)?;
     Ok(FileChange::Put { bytes, executable })
 }
 
@@ -112,8 +109,8 @@ pub(super) async fn publish(
     };
     drop(source);
 
-    let mut budget = state.config.git_push_limit_bytes.min(MAX_PACK_BYTES);
     let mut changes = BTreeMap::new();
+    let mut renamed = BTreeMap::new();
     for change in request.edits {
         match change {
             Change::Add {
@@ -121,50 +118,43 @@ pub(super) async fn publish(
                 content,
                 executable,
             } if !entries.contains_key(&path) => {
-                changes.insert(path, put(content, executable, &mut budget)?);
+                changes.insert(path, put(content, executable)?);
             }
             Change::Modify { path, content } => {
                 let entry = entries.get(&path).ok_or(BAD_EDIT)?;
-                changes.insert(path, put(content, entry.executable, &mut budget)?);
+                changes.insert(path, put(content, entry.executable)?);
             }
             Change::Delete { path } if entries.contains_key(&path) => {
                 changes.insert(path, FileChange::Delete);
             }
             Change::Rename { from, to } if !entries.contains_key(&to) => {
                 let entry = entries.get(&from).ok_or(BAD_EDIT)?;
-                let permit =
-                    crate::browse::acquire_permit(&state, loaded.repo.organization_id).await?;
-                let bytes = store
-                    .read_for_edit(repository, entry.sha256.clone(), budget, deadline, permit)
-                    .await?;
-                budget -= bytes.len();
                 changes.insert(from, FileChange::Delete);
-                changes.insert(
-                    to,
-                    FileChange::Put {
-                        bytes,
-                        executable: entry.executable,
-                    },
-                );
+                renamed.insert(to, entry.clone());
             }
             _ => return Err(BAD_EDIT),
         }
     }
 
     let (fresh, auth_age, _) = authenticate(&state, &headers).await?;
-    if fresh.audit_actor().id != actor.audit_actor().id
-        || crate::repository_api::load_repo_actor(&state, &fresh, auth_age, &org, &repo)
-            .await?
-            .repo
-            .id
-            != repository
-    {
+    let fresh_repo =
+        crate::repository_api::load_repo_actor(&state, &fresh, auth_age, &org, &repo).await?;
+    if fresh.audit_actor().id != actor.audit_actor().id || fresh_repo.repo.id != repository {
         return Err(not_found());
     }
     let credential = bearer_credential(&headers)?;
+    store
+        .authorize_edit(
+            &fresh,
+            &credential,
+            &fresh_repo.repo,
+            &request.target_ref,
+            expected.is_some(),
+        )
+        .await?;
     let permit = tokio::time::timeout_at(
         deadline.into(),
-        git_http::acquire_git_permit(&state, loaded.repo.organization_id),
+        git_http::acquire_git_permit(&state, fresh_repo.repo.organization_id),
     )
     .await
     .map_err(|_| crate::changesets::PUBLICATION_TIMEOUT)?
@@ -172,6 +162,11 @@ pub(super) async fn publish(
     let maintenance = state.maintenance.track_write();
     let store = store.clone();
     let keys = state.installation_keys.clone();
+    let uploads = EditUploads {
+        renamed,
+        byte_limit: state.config.git_push_limit_bytes.min(MAX_PACK_BYTES),
+        body_over_limit: body.len() > state.config.body_limit_bytes,
+    };
     let receipt = tokio::spawn(crate::secrets::scope(keys, async move {
         let _maintenance = maintenance;
         let _permit = permit;
@@ -191,6 +186,7 @@ pub(super) async fn publish(
                 },
                 &credential,
                 deadline,
+                uploads,
             )
             .await
     }))

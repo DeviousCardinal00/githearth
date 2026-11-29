@@ -527,7 +527,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/me", get(me))
         .merge(browse::router())
-        .merge(edits::router())
         .merge(tokens::router());
     let json = if preview {
         base
@@ -599,8 +598,16 @@ pub fn router(state: AppState) -> Router {
                 delete(repository_api::revoke_access),
             )
     };
+    let json = if preview {
+        // Scion verifies receipts before applying the configured write limits.
+        // Bound the request body at the largest supported JSON size for replay.
+        json.layer(RequestBodyLimitLayer::new(state.config.body_limit_bytes))
+            .merge(edits::router().layer(RequestBodyLimitLayer::new(config::MAX_JSON_BODY_BYTES)))
+    } else {
+        json.merge(edits::router())
+            .layer(RequestBodyLimitLayer::new(state.config.body_limit_bytes))
+    };
     let json = json
-        .layer(RequestBodyLimitLayer::new(state.config.body_limit_bytes))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(state.config.request_timeout_seconds),

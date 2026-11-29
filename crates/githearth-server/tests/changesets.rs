@@ -1598,6 +1598,154 @@ async fn scion_long_history_bounds_publication_rebuild_and_history_metadata() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn scion_listings_enforce_metadata_byte_budgets() {
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let revision = f
+        .open()
+        .publish(
+            &f.actor,
+            f.repository,
+            change(None, None, &[], "seed", b"content"),
+        )
+        .await
+        .unwrap()
+        .revision;
+    let RevisionId::Scion(digest) = &revision else {
+        panic!("expected a Scion revision");
+    };
+    let files = "INSERT INTO scion_changeset_files (repository_id, revision, path, digest, executable)
+                 SELECT repository_id, revision, 'dir/' || repeat('é', 956) || lpad(i::text, 8, '0'),
+                        digest, executable FROM scion_changeset_files
+                 CROSS JOIN generate_series($3, $4) i
+                 WHERE repository_id = $1 AND revision = $2 AND path = 'seed'";
+    let refs = "INSERT INTO scion_refs (repository_id, name, revision)
+                SELECT $1, 'refs/heads/' || repeat('x', 877) || lpad(i::text, 8, '0'), $2
+                FROM generate_series($3, $4) i";
+    let client = tempfile::tempdir().unwrap();
+    let http = Http::start(&f.write_preview_config(client.path()), &f).await;
+    let session = f.session().await;
+    for (query, path, field, count) in [
+        (
+            files,
+            format!("{SOURCE}/tree/{revision}?path=dir"),
+            "entries",
+            512,
+        ),
+        (refs, format!("{SOURCE}/refs"), "branches", 1024),
+    ] {
+        // The first batch costs exactly 1 MiB, including per-entry overhead.
+        let insert = |start: i32, end: i32| {
+            sqlx::query(query)
+                .bind(f.repository)
+                .bind(digest.as_str())
+                .bind(start)
+                .bind(end)
+                .execute(&f.db.pool)
+        };
+        insert(1, count).await.unwrap();
+        let (status, body, _, _) = http.request("GET", &path, &session, None, None).await;
+        assert_eq!(status, 200, "{path}");
+        assert_eq!(body[field].as_array().unwrap().len(), count as usize);
+
+        insert(count + 1, 8192).await.unwrap();
+        let (status, body, payload, _) = http.request("GET", &path, &session, None, None).await;
+        assert_eq!(status, 413, "{path}: HTTP {status}");
+        assert!(payload < 1024, "{body}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn scion_edit_replays_rename_after_lowering_upload_limits() {
+    use serde_json::json;
+
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let base = f
+        .open()
+        .publish(
+            &f.actor,
+            f.repository,
+            change(Some(MAIN), None, &[], "from", &[b'x'; 2048]),
+        )
+        .await
+        .unwrap()
+        .revision;
+    let mut config = githearth_server::config::Config {
+        database_url: f.db.url.clone(),
+        storage_root: f.root.path().to_owned(),
+        installation_mode: InstallationMode::ScionOnly,
+        git_push_limit_bytes: 4096,
+        ..Default::default()
+    };
+    let http = Http::start_with_config(config.clone(), &f).await;
+    let session = f.session().await;
+    let path = format!("{SOURCE}/edits");
+    let operation = Uuid::new_v4();
+    let edit = json!({
+        "base": base.to_string(),
+        "expected_target": base.to_string(),
+        "target_ref": MAIN,
+        "message": "rename ".repeat(200),
+        "edits": [{"op": "rename", "from": "from", "to": "to"}],
+    });
+    assert!(edit.to_string().len() > 1024);
+    let (status, receipt, _, _) = http
+        .request("POST", &path, &session, Some(edit.clone()), Some(operation))
+        .await;
+    assert_eq!(status, 201, "{receipt}");
+    drop(http);
+    config.git_push_limit_bytes = 1024;
+    for body_limit in [config.body_limit_bytes, 1024] {
+        config.body_limit_bytes = body_limit;
+        let http = Http::start_with_config(config.clone(), &f).await;
+        let (status, replay, _, _) = http
+            .request("POST", &path, &session, Some(edit.clone()), Some(operation))
+            .await;
+        assert_eq!((status, &replay), (201, &receipt));
+
+        let mut changed = edit.clone();
+        changed["message"] = json!("different");
+        assert_eq!(
+            http.request("POST", &path, &session, Some(changed), Some(operation))
+                .await
+                .0,
+            422
+        );
+        let fresh = json!({
+            "base": receipt["revision"],
+            "expected_target": receipt["revision"],
+            "target_ref": MAIN,
+            "message": "another rename",
+            "edits": [{"op": "rename", "from": "to", "to": "next"}],
+        });
+        assert_eq!(
+            http.request("POST", &path, &session, Some(fresh), Some(Uuid::new_v4()))
+                .await
+                .0,
+            413
+        );
+    }
+    let http = Http::start_with_config(config, &f).await;
+    let fresh = json!({
+        "base": receipt["revision"],
+        "expected_target": receipt["revision"],
+        "target_ref": MAIN,
+        "message": edit["message"],
+        "edits": [{"op": "add", "path": "new", "content": "eA=="}],
+    });
+    assert_eq!(
+        http.request("POST", &path, &session, Some(fresh), Some(Uuid::new_v4()))
+            .await
+            .0,
+        413
+    );
+    assert_eq!(f.counts().await, (2, 1, 2, 1, 2, 2, 2));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn scion_edit_timeout_releases_scheduler_slot_while_rebuild_holds_fence() {
     use serde_json::json;
 
@@ -1628,6 +1776,7 @@ async fn scion_edit_timeout_releases_scheduler_slot_while_rebuild_holds_fence() 
     )
     .await;
     let session = f.session().await;
+    let reader = http.token(&session, repository, &["repo:read"]).await;
     // Pause the rebuild after it owns the publication lock, but before it
     // commits the marker, so the HTTP edit passes preflight and must wait.
     let mut blocker = f.db.pool.begin().await.unwrap();
@@ -1664,6 +1813,20 @@ async fn scion_edit_timeout_releases_scheduler_slot_while_rebuild_holds_fence() 
         "edits": [{"op": "modify", "path": "file", "content": "bmV3"}],
     });
     let path = format!("{SOURCE}/edits");
+    let mut rename = edit.clone();
+    rename["edits"] = json!([{"op": "rename", "from": "file", "to": "renamed"}]);
+    for denied in [edit.clone(), rename] {
+        let response = http.request("POST", &path, &reader, Some(denied), Some(Uuid::new_v4()));
+        tokio::select! {
+            response = response => assert_eq!(response.0, 403, "{response:?}"),
+            () = async {
+                while http.git_slots.available_permits() == 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => panic!("read-only edit acquired the scheduler slot"),
+        }
+    }
+    assert_eq!(http.git_slots.available_permits(), 1);
     let expired = Uuid::new_v4();
     let request = http.request("POST", &path, &session, Some(edit.clone()), Some(expired));
     let mut request = std::pin::pin!(request);

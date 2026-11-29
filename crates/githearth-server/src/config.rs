@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) const MAX_JSON_BODY_BYTES: usize = 1 << 20;
+
 /// The source storage format for an entire GitHearth installation.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1237,7 +1239,7 @@ impl Config {
             || !(1..=30).contains(&self.database_timeout_seconds)
             || !(1..=120).contains(&self.request_timeout_seconds)
             || !(1..=86400).contains(&self.token_ttl_seconds)
-            || !(1024..=1048576).contains(&self.body_limit_bytes)
+            || !(1024..=MAX_JSON_BODY_BYTES).contains(&self.body_limit_bytes)
             || !(1..=16).contains(&self.auth_concurrency)
             || !(5..=3600).contains(&self.reconcile_interval_seconds)
             || !(30..=86400).contains(&self.reconcile_grace_seconds)

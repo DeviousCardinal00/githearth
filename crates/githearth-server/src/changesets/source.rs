@@ -53,26 +53,6 @@ impl ChangesetStore {
         })
     }
 
-    pub(crate) async fn read_for_edit(
-        &self,
-        repository: Uuid,
-        digest: String,
-        limit: usize,
-        deadline: Instant,
-        permit: GitPermit,
-    ) -> ApiResult<Vec<u8>> {
-        self.verify_objects(repository, deadline, permit, move |guard| {
-            let (size, content) = guard
-                .read_prefix(&digest, limit, deadline)
-                .map_err(storage_error)?;
-            if size > limit as u64 {
-                return Err(TOO_LARGE);
-            }
-            Ok(content)
-        })
-        .await
-    }
-
     async fn verify_objects<T: Send + 'static>(
         &self,
         repository: Uuid,
@@ -135,18 +115,27 @@ impl Source<'_> {
     }
 
     pub(crate) async fn refs(&mut self) -> ApiResult<Vec<(String, RevisionId)>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT name, revision FROM scion_refs WHERE repository_id = $1 ORDER BY name COLLATE \"C\" LIMIT $2",
-        ).bind(self.repository).bind(browse::MAX_OUTPUT_BYTES as i64 / 128)
-         .fetch_all(&mut *self.tx).await?;
-        let mut bytes = 0;
+        // The row cap includes one extra entry to detect overflow even when
+        // every name is short. On overflow SQL returns a single NULL row.
+        let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+            "WITH listing AS (
+                SELECT name, revision FROM scion_refs WHERE repository_id = $1
+                ORDER BY name COLLATE \"C\" LIMIT ($2::bigint / 128 + 1)
+             ), budgeted AS (
+                SELECT *, sum(octet_length(name) + 128) OVER () <= $2 AS fits,
+                       row_number() OVER (ORDER BY name COLLATE \"C\") AS position
+                FROM listing
+             )
+             SELECT CASE WHEN fits THEN name END, CASE WHEN fits THEN revision END
+             FROM budgeted WHERE fits OR position = 1 ORDER BY position",
+        )
+        .bind(self.repository)
+        .bind(browse::MAX_OUTPUT_BYTES as i64)
+        .fetch_all(&mut *self.tx)
+        .await?;
         rows.into_iter()
             .map(|(name, revision)| {
-                bytes += name.len() + 128;
-                if bytes > browse::MAX_OUTPUT_BYTES {
-                    return Err(TOO_LARGE);
-                }
-                Ok((name, typed(revision)?))
+                Ok((name.ok_or(TOO_LARGE)?, typed(revision.ok_or(TOO_LARGE)?)?))
             })
             .collect()
     }
@@ -213,36 +202,41 @@ impl Source<'_> {
         }
         let prefix = path.map(|path| format!("{path}/")).unwrap_or_default();
         let end = path.map(|path| format!("{path}0"));
-        let rows: Vec<(String, Option<String>, Option<bool>)> = sqlx::query_as(
-            "SELECT child, max(digest) FILTER (WHERE is_file),
-                    bool_or(executable) FILTER (WHERE is_file)
-             FROM (
-                SELECT split_part(substr(path, length($3) + 1), '/', 1) AS child,
-                       strpos(substr(path, length($3) + 1), '/') = 0 AS is_file,
-                       digest, executable
-                FROM scion_changeset_files
-                WHERE repository_id = $1 AND revision = $2
-                  AND path COLLATE \"C\" >= $3 AND ($5::text IS NULL OR path COLLATE \"C\" < $5)
-             ) entries GROUP BY child ORDER BY child COLLATE \"C\" LIMIT $4",
+        let rows: Vec<(Option<String>, Option<String>, Option<bool>)> = sqlx::query_as(
+            "WITH listing AS (
+                SELECT child, max(digest) FILTER (WHERE is_file) AS digest,
+                       bool_or(executable) FILTER (WHERE is_file) AS executable
+                FROM (
+                    SELECT split_part(substr(path, length($3) + 1), '/', 1) AS child,
+                           strpos(substr(path, length($3) + 1), '/') = 0 AS is_file,
+                           digest, executable
+                    FROM scion_changeset_files
+                    WHERE repository_id = $1 AND revision = $2
+                      AND path COLLATE \"C\" >= $3 AND ($5::text IS NULL OR path COLLATE \"C\" < $5)
+                ) entries GROUP BY child ORDER BY child COLLATE \"C\" LIMIT ($4::bigint / 128 + 1)
+             ), budgeted AS (
+                SELECT *, sum(octet_length(child) + 128) OVER () <= $4 AS fits,
+                       row_number() OVER (ORDER BY child COLLATE \"C\") AS position
+                FROM listing
+             )
+             SELECT CASE WHEN fits THEN child END, CASE WHEN fits THEN digest END,
+                    CASE WHEN fits THEN executable END
+             FROM budgeted WHERE fits OR position = 1 ORDER BY position",
         )
         .bind(self.repository)
         .bind(raw(revision)?)
         .bind(&prefix)
-        .bind(browse::MAX_OUTPUT_BYTES as i64 / 128)
+        .bind(browse::MAX_OUTPUT_BYTES as i64)
         .bind(end)
         .fetch_all(&mut *self.tx)
         .await?;
         if path.is_some() && rows.is_empty() {
             return Err(NOT_FOUND);
         }
-        let mut bytes = 0;
         let revision = revision.to_string();
         rows.into_iter()
             .map(|(name, digest, executable)| {
-                bytes += name.len() + 128;
-                if bytes > browse::MAX_OUTPUT_BYTES {
-                    return Err(TOO_LARGE);
-                }
+                let name = name.ok_or(TOO_LARGE)?;
                 let (kind, mode, id) = match digest {
                     Some(id) => (
                         EntryKind::Blob,
