@@ -37,7 +37,10 @@ Supply 1 to 100 edits. Paths are literal UTF-8 repository-relative names
 up to 4096 bytes. NUL bytes and empty, `.`, `..`, and `.git` segments
 are invalid. Each path may appear once. An edit path may also never be an
 ancestor of another edit path. The server evaluates every edit against the
-base tree.
+base tree. New entries, including directories created by an edit, must have
+distinct case-folded names from their siblings in the resulting tree.
+Existing collisions may remain, and a case-only rename is allowed when it
+leaves no collision.
 
 | Operation | Fields | Effect |
 | --- | --- | --- |
@@ -49,8 +52,9 @@ base tree.
 Send file bytes as standard padded Base64. Use an empty string for an empty
 file. The commit message can be up to 64 KiB. The server's API body and Git
 push limits apply, with an 8 MiB maximum for the generated Git RPC. The
-server returns 413 if the data needed to build the edited tree exceeds its
-Git output limits.
+server returns 413 if the edit exceeds its Git output or tree entry limits.
+Building an edit can read up to 65,536 entries across the directories it
+touches.
 
 ## Response and retries
 
@@ -76,8 +80,12 @@ attempt's 60-second lease expires, the retry can resolve the operation from
 the original repository's journal. Reusing a completed key with a different
 request returns 422.
 
-A target that moved before a new operation can publish returns 409. Invalid
-edits return 422. Branch policy refusals return 403. The edit goes through
+A moved target or a rejected ref update returns 409. Invalid edits,
+including new case-fold collisions or objects rejected by Git's unpack or
+fsck checks, return 422. Branch policy refusals return 403. Definitive
+rejections release the key immediately. If the server returns 503 with
+`edit outcome unknown`, retry with the same key so the server can recover
+the operation after its lease expires. The edit goes through
 native Git receive-pack, including quarantine, storage quotas, pre-receive
 policy, the ref transaction journal, and push audit and outbox events. Generated
 commits are unsigned, so a signed-commit rule can refuse them. To propose a

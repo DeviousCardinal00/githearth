@@ -3,13 +3,17 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use githearth_core::ObjectId;
+use unicase::UniCase;
 
 use crate::StorageError;
-use crate::browse::{self, MAX_OUTPUT_BYTES, cmd, nul_fields, run_bounded_input, utf8};
-use crate::merge::{Identity, commit_tree, with_scratch};
+use crate::browse::{
+    MAX_OUTPUT_BYTES, bounded_immutable_cmd, resolve_commit_until, run_bounded_impl, run_until,
+    utf8, valid_path,
+};
+use crate::merge::{Identity, configure_commit_tree, with_scratch};
 
 pub enum Edit {
     Add {
@@ -47,31 +51,6 @@ fn invalid(message: &str) -> StorageError {
     StorageError::Invalid(message.into())
 }
 
-fn remaining(deadline: Instant) -> Result<Duration, StorageError> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .ok_or(StorageError::Timeout)
-}
-
-fn run(
-    command: Command,
-    input: &[u8],
-    max: usize,
-    deadline: Instant,
-) -> Result<Vec<u8>, StorageError> {
-    let result = run_bounded_input(command, input, max, remaining(deadline)?)?;
-    if !result.success {
-        return Err(browse::stderr_error(&result.stderr));
-    }
-    if result.truncated {
-        return Err(StorageError::TooLarge {
-            size: result.stdout.len() as u64,
-            limit: max,
-        });
-    }
-    Ok(result.stdout)
-}
-
 /// Capture a branch's exact tip and, for a new branch, require a published base.
 fn validate_base(repo: &Path, request: &Request, deadline: Instant) -> Result<(), StorageError> {
     if !request.reference.starts_with("refs/heads/")
@@ -80,20 +59,21 @@ fn validate_base(repo: &Path, request: &Request, deadline: Instant) -> Result<()
     {
         return Err(invalid("invalid target branch"));
     }
-    let mut check = cmd(repo);
+    let command = || bounded_immutable_cmd(repo);
+    let mut check = command();
     check.args(["check-ref-format", &request.reference]);
-    if !browse::run_bounded(check, MAX_OUTPUT_BYTES, remaining(deadline)?)?.success {
+    if !run_bounded_impl(check, None, MAX_OUTPUT_BYTES, deadline, false)?.success {
         return Err(invalid("invalid target branch"));
     }
 
-    let mut refs = cmd(repo);
+    let mut refs = command();
     refs.args([
         "for-each-ref",
         "--count=1",
         "--format=%(refname) %(objectname) %(symref)",
         &request.reference,
     ]);
-    let output = run(refs, b"", MAX_OUTPUT_BYTES, deadline)?;
+    let output = run_until(refs, None, MAX_OUTPUT_BYTES, deadline)?;
     let mut fields = utf8(&output)?;
     if fields.ends_with('\n') {
         fields.pop();
@@ -111,9 +91,9 @@ fn validate_base(repo: &Path, request: &Request, deadline: Instant) -> Result<()
         None if creating && fields.is_empty() => {
             // for-each-ref can omit a dangling symbolic ref. Git must not
             // resolve the requested branch name to another ref on creation.
-            let mut symbolic = cmd(repo);
+            let mut symbolic = command();
             symbolic.args(["symbolic-ref", "--quiet", &request.reference]);
-            let result = browse::run_bounded(symbolic, MAX_OUTPUT_BYTES, remaining(deadline)?)?;
+            let result = run_bounded_impl(symbolic, None, MAX_OUTPUT_BYTES, deadline, false)?;
             if result.success {
                 return Err(StorageError::RefMoved(request.reference.clone()));
             }
@@ -121,12 +101,24 @@ fn validate_base(repo: &Path, request: &Request, deadline: Instant) -> Result<()
         _ => return Err(StorageError::RefMoved(request.reference.clone())),
     }
 
-    let resolved = browse::resolve_revision(repo, request.base.as_str(), remaining(deadline)?)?;
-    if resolved != Some(githearth_core::RevisionId::Git(request.base.clone()))
-        || (creating
-            && !browse::is_published(repo, request.base.as_str(), true, remaining(deadline)?)?)
-    {
+    let resolved = resolve_commit_until(command(), request.base.as_str(), deadline)?;
+    if resolved.as_ref() != Some(&request.base) {
         return Err(invalid("base must be a published commit"));
+    }
+    if creating {
+        let mut published = command();
+        published.args([
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--contains",
+            request.base.as_str(),
+            "refs/heads",
+            "refs/tags",
+        ]);
+        if run_until(published, None, MAX_OUTPUT_BYTES, deadline)?.is_empty() {
+            return Err(invalid("base must be a published commit"));
+        }
     }
     Ok(())
 }
@@ -141,7 +133,7 @@ fn validate_paths(edits: &[Edit]) -> Result<(), StorageError> {
             Edit::Rename { from, to } => [Some(from.as_str()), Some(to.as_str())],
         };
         for path in paths_for_edit.into_iter().flatten() {
-            if !browse::valid_path(path)
+            if !valid_path(path)
                 || path
                     .split('/')
                     .any(|part| part.eq_ignore_ascii_case(".git"))
@@ -179,16 +171,19 @@ impl Entry {
 // Rewrite only directories that contain an edit, keeping every original
 // entry by its raw Git name (including non-UTF-8 names and empty trees).
 type Entries = HashMap<Vec<u8>, Entry>;
+const MAX_TREE_ENTRIES: usize = 65_536;
 
 struct Directory<'a> {
     parent: Option<(usize, &'a str)>,
     entries: Entries,
+    new_names: Vec<&'a str>,
     children: HashMap<&'a str, usize>,
 }
 
 struct Tree<'a> {
     directories: Vec<Directory<'a>>,
     read_bytes_left: usize,
+    entries_left: usize,
 }
 
 impl<'a> Tree<'a> {
@@ -200,11 +195,13 @@ impl<'a> Tree<'a> {
         let mut tree = Self {
             directories: Vec::new(),
             read_bytes_left: 32 * MAX_OUTPUT_BYTES,
+            entries_left: MAX_TREE_ENTRIES,
         };
         let entries = tree.read(command, base.as_str(), deadline)?;
         tree.directories.push(Directory {
             parent: None,
             entries,
+            new_names: Vec::new(),
             children: HashMap::new(),
         });
         Ok(tree)
@@ -218,15 +215,27 @@ impl<'a> Tree<'a> {
     ) -> Result<Entries, StorageError> {
         let mut list = command();
         list.args(["ls-tree", "-z", tree]);
-        let bytes = run(
+        let bytes = run_until(
             list,
-            b"",
+            None,
             self.read_bytes_left.min(8 * MAX_OUTPUT_BYTES),
             deadline,
         )?;
         self.read_bytes_left -= bytes.len();
-        let mut entries = HashMap::new();
-        for record in nul_fields(&bytes) {
+        let records = bytes.split_inclusive(|&byte| byte == 0);
+        let count = records.clone().count();
+        if count > self.entries_left {
+            return Err(StorageError::TooLarge {
+                size: (MAX_TREE_ENTRIES - self.entries_left + count) as u64,
+                limit: MAX_TREE_ENTRIES,
+            });
+        }
+        self.entries_left -= count;
+        let mut entries = HashMap::with_capacity(count);
+        for record in records {
+            let record = record
+                .strip_suffix(&[0])
+                .ok_or_else(|| invalid("unterminated tree entry"))?;
             let tab = record
                 .iter()
                 .position(|&b| b == b'\t')
@@ -255,12 +264,12 @@ impl<'a> Tree<'a> {
         command: &impl Fn() -> Command,
         path: &'a str,
         deadline: Instant,
-    ) -> Result<(&mut Entries, &'a [u8]), StorageError> {
+    ) -> Result<(&mut Directory<'a>, &'a str), StorageError> {
         let mut cursor = 0;
         let mut components = path.split('/').peekable();
         while let Some(component) = components.next() {
             if components.peek().is_none() {
-                return Ok((&mut self.directories[cursor].entries, component.as_bytes()));
+                return Ok((&mut self.directories[cursor], component));
             }
             let directory = &self.directories[cursor];
             if let Some(&child) = directory.children.get(component) {
@@ -281,6 +290,7 @@ impl<'a> Tree<'a> {
             self.directories.push(Directory {
                 parent: Some((cursor, component)),
                 entries,
+                new_names: Vec::new(),
                 children: HashMap::new(),
             });
             cursor = child;
@@ -302,6 +312,7 @@ impl<'a> Tree<'a> {
                 self.directories[*parent].entries.remove(name.as_bytes());
                 continue;
             }
+            directory.check_new_names()?;
             let mut input = Vec::new();
             for (name, entry) in directory.entries {
                 input.extend_from_slice(
@@ -312,13 +323,17 @@ impl<'a> Tree<'a> {
             }
             let mut write = command();
             write.args(["mktree", "-z"]);
-            let oid = utf8(&run(write, &input, MAX_OUTPUT_BYTES, deadline)?)?
+            let oid = utf8(&run_until(write, Some(&input), MAX_OUTPUT_BYTES, deadline)?)?
                 .trim()
                 .to_owned();
             let Some((parent, name)) = directory.parent else {
                 return Ok(oid);
             };
-            self.directories[parent].entries.insert(
+            let directory = &mut self.directories[parent];
+            if !directory.entries.contains_key(name.as_bytes()) {
+                directory.new_names.push(name);
+            }
+            directory.entries.insert(
                 name.as_bytes().to_vec(),
                 Entry {
                     mode: "040000".into(),
@@ -338,12 +353,40 @@ fn take_leaf(entries: &mut Entries, name: &[u8]) -> Result<Entry, StorageError> 
     }
 }
 
-fn put_leaf(entries: &mut Entries, name: &[u8], entry: Entry) -> Result<(), StorageError> {
-    if entries.contains_key(name) {
-        return Err(invalid("edit destination already exists at base"));
+impl<'a> Directory<'a> {
+    fn put_leaf(&mut self, name: &'a str, entry: Entry) -> Result<(), StorageError> {
+        if self.entries.contains_key(name.as_bytes()) {
+            return Err(invalid("edit destination already exists at base"));
+        }
+        self.entries.insert(name.as_bytes().to_vec(), entry);
+        self.new_names.push(name);
+        Ok(())
     }
-    entries.insert(name.to_vec(), entry);
-    Ok(())
+
+    fn check_new_names(&self) -> Result<(), StorageError> {
+        if self.new_names.is_empty() {
+            return Ok(());
+        }
+        let mut folded = HashMap::with_capacity(self.new_names.len());
+        let collision = || invalid("edit introduces a case-fold collision");
+        for &name in &self.new_names {
+            if folded.insert(UniCase::new(name), name).is_some() {
+                return Err(collision());
+            }
+        }
+        for name in self
+            .entries
+            .keys()
+            .filter_map(|name| std::str::from_utf8(name).ok())
+        {
+            if let Some(&added) = folded.get(&UniCase::new(name))
+                && added != name
+            {
+                return Err(collision());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Build one commit without changing the repository's objects or refs.
@@ -361,14 +404,14 @@ pub fn prepare(
     let objects = scratch.join("objects");
     std::fs::create_dir(&objects)?;
     let command = || {
-        let mut command = cmd(repo);
+        let mut command = bounded_immutable_cmd(repo);
         with_scratch(&mut command, repo, Some(&objects));
         command
     };
     let hash_blob = |content: &[u8]| {
         let mut hash = command();
         hash.args(["hash-object", "-w", "--stdin"]);
-        let oid = utf8(&run(hash, content, MAX_OUTPUT_BYTES, deadline)?)?;
+        let oid = utf8(&run_until(hash, Some(content), MAX_OUTPUT_BYTES, deadline)?)?;
         Ok::<_, StorageError>(oid.trim().to_owned())
     };
     let mut tree = Tree::open(&command, &request.base, deadline)?;
@@ -379,43 +422,48 @@ pub fn prepare(
                 content,
                 executable,
             } => {
-                let (entries, name) = tree.parent(&command, path, deadline)?;
+                let (directory, name) = tree.parent(&command, path, deadline)?;
                 let mode = if *executable { "100755" } else { "100644" };
-                put_leaf(entries, name, Entry::blob(mode, hash_blob(content)?))?;
+                directory.put_leaf(name, Entry::blob(mode, hash_blob(content)?))?;
             }
             Edit::Modify { path, content } => {
-                let (entries, name) = tree.parent(&command, path, deadline)?;
-                let mut entry = take_leaf(entries, name)?;
+                let (directory, name) = tree.parent(&command, path, deadline)?;
+                let mut entry = take_leaf(&mut directory.entries, name.as_bytes())?;
                 if entry.kind != "blob" {
                     return Err(invalid("modify requires a file or symlink at base"));
                 }
                 entry.oid = hash_blob(content)?;
-                entries.insert(name.to_vec(), entry);
+                directory.entries.insert(name.as_bytes().to_vec(), entry);
             }
             Edit::Delete { path } => {
-                let (entries, name) = tree.parent(&command, path, deadline)?;
-                take_leaf(entries, name)?;
+                let (directory, name) = tree.parent(&command, path, deadline)?;
+                take_leaf(&mut directory.entries, name.as_bytes())?;
             }
             Edit::Rename { from, to } => {
-                let (entries, name) = tree.parent(&command, from, deadline)?;
-                let entry = take_leaf(entries, name)?;
-                let (entries, name) = tree.parent(&command, to, deadline)?;
-                put_leaf(entries, name, entry)?;
+                let (directory, name) = tree.parent(&command, from, deadline)?;
+                let entry = take_leaf(&mut directory.entries, name.as_bytes())?;
+                let (directory, name) = tree.parent(&command, to, deadline)?;
+                directory.put_leaf(name, entry)?;
             }
         }
     }
 
     let tree = tree.write(&command, deadline)?;
-    let commit = commit_tree(
-        repo,
-        Some(&objects),
+    let mut commit = command();
+    configure_commit_tree(
+        &mut commit,
         &tree,
         &[request.base.as_str()],
-        request.message.as_bytes(),
         identity,
         identity,
-        remaining(deadline)?,
-    )?
+    );
+    let commit = utf8(&run_until(
+        commit,
+        Some(request.message.as_bytes()),
+        MAX_OUTPUT_BYTES,
+        deadline,
+    )?)?
+    .trim()
     .parse::<ObjectId>()
     .map_err(|_| invalid("invalid commit-tree output"))?;
 
@@ -433,11 +481,122 @@ pub fn prepare(
     let mut pack = command();
     pack.args(["pack-objects", "--stdout", "--revs", "--window=0"]);
     let revisions = format!("{commit}\n^{}\n", request.base);
-    rpc.extend(run(
+    rpc.extend(run_until(
         pack,
-        revisions.as_bytes(),
+        Some(revisions.as_bytes()),
         rpc_limit.saturating_sub(rpc.len()),
         deadline,
     )?);
     Ok(Prepared { commit, rpc })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browse::{cmd, run_bounded_input};
+    use std::time::Duration;
+
+    #[test]
+    fn small_edit_rejects_packed_trees_over_entry_or_allocation_limits() {
+        let root = std::env::temp_dir().join(format!("githearth-edits-{}", uuid::Uuid::new_v4()));
+        let storage = crate::layout::Storage::open(&root).unwrap();
+        let repo = storage
+            .create(
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
+                crate::layout::ObjectFormat::Sha1,
+            )
+            .unwrap();
+        let git = |args: &[&str], input: &[u8]| {
+            let mut command = cmd(&repo);
+            command.args(args);
+            let result = run_bounded_input(command, input, 4096, Duration::from_secs(30)).unwrap();
+            assert!(
+                result.success,
+                "{args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            utf8(&result.stdout).unwrap().trim().to_owned()
+        };
+        let blob = hex::decode(git(&["hash-object", "-w", "--stdin"], b"base")).unwrap();
+        let identity = Identity {
+            name: "Test".into(),
+            email: "test@example.com".into(),
+            time: 1,
+            offset: "+0000".into(),
+        };
+
+        for (entries, padding) in [(MAX_TREE_ENTRIES + 1, 0), (32_768, 1024)] {
+            let mut raw = Vec::new();
+            let padding = "x".repeat(padding);
+            for index in 0..entries {
+                raw.extend_from_slice(format!("100644 file-{index:06}{padding}\0").as_bytes());
+                raw.extend_from_slice(&blob);
+            }
+            let tree = git(&["hash-object", "-t", "tree", "-w", "--stdin"], &raw);
+            drop(raw);
+            let pack_prefix = repo.join("objects/pack/pack");
+            git(
+                &["pack-objects", pack_prefix.to_str().unwrap()],
+                tree.as_bytes(),
+            );
+            std::fs::remove_file(repo.join("objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+            let base = git(
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit-tree",
+                    &tree,
+                    "-m",
+                    "Packed tree",
+                ],
+                b"",
+            )
+            .parse::<ObjectId>()
+            .unwrap();
+            git(&["update-ref", "refs/heads/main", base.as_str()], b"");
+
+            let scratch = storage.scratch_dir().unwrap();
+            let result = prepare(
+                &repo,
+                scratch.path(),
+                Request {
+                    base: base.clone(),
+                    expected_target: base,
+                    reference: "refs/heads/main".into(),
+                    message: "Add one file".into(),
+                    edits: vec![Edit::Add {
+                        path: "new-file".into(),
+                        content: vec![0],
+                        executable: false,
+                    }],
+                },
+                &identity,
+                8 * MAX_OUTPUT_BYTES,
+                Instant::now() + Duration::from_secs(15),
+            );
+            if padding.is_empty() {
+                assert!(
+                    matches!(
+                        result,
+                        Err(StorageError::TooLarge {
+                            limit: MAX_TREE_ENTRIES,
+                            ..
+                        })
+                    ),
+                    "{:?}",
+                    result.err()
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(StorageError::MemoryLimit)),
+                    "{:?}",
+                    result.err()
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

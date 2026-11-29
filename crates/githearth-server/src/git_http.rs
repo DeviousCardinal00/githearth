@@ -180,8 +180,8 @@ async fn info_refs(
 
     let token = CancellationToken::new();
     let body = Body::from_stream(stream_git_output(
-        child, stdout, stderr, prefix, repo_id, deadline, permit, None, None, token, None, true,
-        None,
+        child, None, stdout, stderr, prefix, repo_id, deadline, permit, None, None, token, None,
+        true, None,
     ));
 
     let mut response = Response::new(body);
@@ -323,6 +323,7 @@ async fn upload_pack(
 
     let output = stream_git_output(
         child,
+        None,
         stdout,
         stderr,
         Vec::new(),
@@ -403,8 +404,23 @@ async fn receive_pack(
         return Err(GitHttpError::RateLimited);
     }
 
-    let session = prepare_push(&state, &admitted, maintenance_permit).await?;
-    receive_admitted(state, admitted, headers, body, session, Uuid::new_v4()).await
+    let session = prepare_push(
+        &state,
+        admitted.organization,
+        admitted.repository.id,
+        maintenance_permit,
+    )
+    .await?;
+    receive_admitted(
+        state,
+        admitted,
+        headers,
+        body,
+        session,
+        Uuid::new_v4(),
+        None,
+    )
+    .await
 }
 
 pub(crate) struct PushSession {
@@ -416,19 +432,19 @@ pub(crate) struct PushSession {
 /// Serialize every writer with journal preflight before accepting a pack.
 pub(crate) async fn prepare_push(
     state: &AppState,
-    admitted: &git_admission::Admitted,
+    organization: Uuid,
+    repo_id: Uuid,
     maintenance_permit: crate::maintenance::WritePermit,
 ) -> Result<PushSession, GitHttpError> {
-    let permit = acquire_git_permit(state, admitted.organization).await?;
+    let permit = acquire_git_permit(state, organization).await?;
     // Per-repository lock BEFORE any pool connection (see reconcile.rs lock
     // ordering).  Held until the response stream finishes so the journal
     // records of one ref transaction stay adjacent.
     let repo_guard = state
         .storage
-        .lock_repository(admitted.repository.id)
+        .lock_repository(repo_id)
         .await
         .map_err(|_| GitHttpError::ServerError)?;
-    let repo_id = admitted.repository.id;
 
     // Remove lock files left by a receive-pack killed mid-update (we hold the
     // per-repository lock, so nothing else can be writing refs).
@@ -461,6 +477,7 @@ pub(crate) async fn receive_admitted(
     body: axum::body::Body,
     session: PushSession,
     operation: Uuid,
+    edit_deadline: Option<tokio::time::Instant>,
 ) -> Result<Response, GitHttpError> {
     let PushSession {
         permit,
@@ -468,8 +485,9 @@ pub(crate) async fn receive_admitted(
         maintenance_permit,
     } = session;
     let repo_id = admitted.repository.id;
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(state.config.git_timeout_seconds);
+    let deadline = edit_deadline.unwrap_or_else(|| {
+        tokio::time::Instant::now() + Duration::from_secs(state.config.git_timeout_seconds)
+    });
     let limit = state.config.git_push_limit_bytes;
 
     // Content-Length check — reject before spawning git.
@@ -513,11 +531,12 @@ pub(crate) async fn receive_admitted(
 
     let cmd = state
         .storage
-        .receive_pack(
+        .receive_pack_command(
             repo_id,
             githearth_git::layout::PackMode::Rpc,
             git_protocol.as_deref(),
             &hooks_dir,
+            edit_deadline.is_some(),
         )
         .map_err(|e| {
             tracing::error!(
@@ -563,6 +582,9 @@ pub(crate) async fn receive_admitted(
     if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
         hook_cmd.env("LLVM_PROFILE_FILE", profile);
     }
+    if edit_deadline.is_some() {
+        hook_cmd.process_group(0);
+    }
     // Record the credential before spawning git: if this insert fails the push
     // is refused, never leaving an untraced push. Fetches insert nothing.
     {
@@ -591,15 +613,27 @@ pub(crate) async fn receive_admitted(
     // Once the pack is fully fed, a client that went away must not kill
     // receive-pack mid-ref-update (that would leave stale lock files); the
     // deadline still bounds it.  So: no kill on drop, no kill on disconnect.
-    let mut child = match hook_cmd
-        .kill_on_drop(false)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
+    let spawned = if edit_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        Err(GitHttpError::ReceiveDeadline)
+    } else {
+        hook_cmd
+            .kill_on_drop(false)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                tracing::error!(
+                    category = "git",
+                    repository_id = %repo_id,
+                    "cannot spawn git: {e}"
+                );
+                GitHttpError::ServerError
+            })
+    };
+    let mut child = match spawned {
         Ok(child) => child,
-        Err(e) => {
+        Err(error) => {
             drop(token_guard);
             // The credential was recorded before spawning; a push that never
             // starts must not leave it dangling (issue #143).
@@ -607,12 +641,7 @@ pub(crate) async fn receive_admitted(
                 .bind(operation)
                 .execute(&state.pool)
                 .await;
-            tracing::error!(
-                category = "git",
-                repository_id = %repo_id,
-                "cannot spawn git: {e}"
-            );
-            return Err(GitHttpError::ServerError);
+            return Err(error);
         }
     };
 
@@ -705,9 +734,14 @@ pub(crate) async fn receive_admitted(
         }))
     };
 
+    let process_group = edit_deadline
+        .and_then(|_| child.id())
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(rustix::process::Pid::from_raw);
     let (done_tx, done_rx) = oneshot::channel();
     let mut output = Box::pin(futures_util::StreamExt::peekable(stream_git_output(
         child,
+        process_group,
         stdout,
         stderr,
         Vec::new(),
@@ -740,7 +774,7 @@ pub(crate) async fn receive_admitted(
         return Err(GitHttpError::BadRequest("invalid git request body"));
     }
     if first_output.is_none() && matches!(done_rx.await, Ok(false)) {
-        return Err(GitHttpError::BadRequest("invalid git request body"));
+        return Err(GitHttpError::MissingReceiveStatus);
     }
     let body = Body::from_stream(output);
 
@@ -1345,6 +1379,7 @@ async fn stream_gzip_body_to_stdin(
 #[allow(clippy::too_many_arguments)]
 fn stream_git_output(
     mut child: tokio::process::Child,
+    process_group: Option<rustix::process::Pid>,
     stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
     prefix: Vec<u8>,
@@ -1383,20 +1418,32 @@ fn stream_git_output(
             }
         };
 
+        let kill = |child: &mut tokio::process::Child| {
+            if let Some(group) = process_group {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            } else {
+                let _ = child.start_kill();
+            }
+        };
         let status = tokio::select! {
-            s = child.wait() => s,
+            s = child.wait() => {
+                if process_group.is_some() {
+                    kill(&mut child);
+                }
+                s
+            },
             _ = tokio::time::sleep_until(deadline) => {
                 tracing::warn!(repository_id = %repo_id, "git deadline exceeded; killing");
-                let _ = child.start_kill();
+                kill(&mut child);
                 child.wait().await
             }
             _ = kill_requested => {
-                let _ = child.start_kill();
+                kill(&mut child);
                 child.wait().await
             }
             _ = supervisor_token.cancelled(), if kill_on_disconnect => {
                 // Client disconnected (response body dropped its guard).
-                let _ = child.start_kill();
+                kill(&mut child);
                 child.wait().await
             }
         };
@@ -1565,6 +1612,8 @@ pub(crate) enum GitHttpError {
     ServerError,
     UnsupportedContentEncoding,
     Diverged,
+    MissingReceiveStatus,
+    ReceiveDeadline,
 }
 
 impl IntoResponse for GitHttpError {
@@ -1600,6 +1649,10 @@ impl IntoResponse for GitHttpError {
                 "unsupported Content-Encoding",
             )
                 .into_response(),
+            Self::MissingReceiveStatus => {
+                (StatusCode::BAD_REQUEST, "invalid git request body").into_response()
+            }
+            Self::ReceiveDeadline => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             Self::Diverged => (StatusCode::CONFLICT, "repository needs repair").into_response(),
         }
     }

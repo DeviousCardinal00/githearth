@@ -70,7 +70,7 @@ fn immutable_cmd(repo: &Path) -> Command {
 // keep pack windows and cached delta bases small.
 const MAX_GIT_ALLOCATION: usize = 32 << 20;
 
-fn bounded_object_cmd(repo: &Path) -> Command {
+pub(crate) fn bounded_git() -> Command {
     #[cfg(target_os = "linux")]
     let command = {
         // The script is fixed, and Git arguments are passed as positional
@@ -87,7 +87,7 @@ fn bounded_object_cmd(repo: &Path) -> Command {
     #[cfg(not(target_os = "linux"))]
     let command = git();
 
-    let mut command = repo_cmd(command, repo);
+    let mut command = command;
     command
         .env("GIT_NO_LAZY_FETCH", "1")
         // Older supported Git versions can still attempt a promisor fetch.
@@ -104,8 +104,8 @@ fn bounded_object_cmd(repo: &Path) -> Command {
     command
 }
 
-fn bounded_immutable_cmd(repo: &Path) -> Command {
-    let mut command = bounded_object_cmd(repo);
+pub(crate) fn bounded_immutable_cmd(repo: &Path) -> Command {
+    let mut command = repo_cmd(bounded_git(), repo);
     command.arg("--no-replace-objects");
     command
 }
@@ -214,7 +214,7 @@ pub(crate) fn run_bounded_input(
     )
 }
 
-fn run_bounded_impl(
+pub(crate) fn run_bounded_impl(
     mut command: Command,
     input: Option<&[u8]>,
     max_output: usize,
@@ -334,7 +334,7 @@ fn run(command: Command, timeout: Duration, max_output: usize) -> Result<Vec<u8>
     )
 }
 
-fn run_until(
+pub(crate) fn run_until(
     command: Command,
     input: Option<&[u8]>,
     max_output: usize,
@@ -405,7 +405,7 @@ fn resolve_commit(
     )
 }
 
-fn resolve_commit_until(
+pub(crate) fn resolve_commit_until(
     command: Command,
     rev: &str,
     deadline: Instant,

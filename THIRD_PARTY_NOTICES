@@ -397,6 +397,7 @@ tracing-subscriber 0.3.23 — MIT
 try-lock 0.2.5 — MIT
 typed-arena 2.0.2 — MIT
 typenum 1.20.1 — MIT OR Apache-2.0
+unicase 2.10.0 — MIT OR Apache-2.0
 unicode-bidi 0.3.18 — MIT OR Apache-2.0
 unicode-ident 1.0.27 — (MIT OR Apache-2.0) AND Unicode-3.0
 unicode-normalization 0.1.26 — (MIT OR Apache-2.0) AND Unicode-3.0

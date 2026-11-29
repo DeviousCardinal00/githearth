@@ -307,12 +307,7 @@ pub(crate) fn commit_tree(
 ) -> Result<String, StorageError> {
     let mut command = cmd(repo);
     with_scratch(&mut command, repo, scratch);
-    command.arg("commit-tree").arg(tree);
-    for parent in parents {
-        command.arg("-p").arg(parent);
-    }
-    command.arg("-F").arg("-");
-    with_identities(&mut command, author, committer);
+    configure_commit_tree(&mut command, tree, parents, author, committer);
     let result = run_bounded_input(command, message, MAX_OUTPUT_BYTES, timeout)?;
     if !result.success {
         return Err(stderr_error(&result.stderr));
@@ -324,6 +319,21 @@ pub(crate) fn commit_tree(
         });
     }
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
+}
+
+pub(crate) fn configure_commit_tree(
+    command: &mut Command,
+    tree: &str,
+    parents: &[&str],
+    author: &Identity,
+    committer: &Identity,
+) {
+    command.arg("commit-tree").arg(tree);
+    for parent in parents {
+        command.arg("-p").arg(parent);
+    }
+    command.arg("-F").arg("-");
+    with_identities(command, author, committer);
 }
 
 /// Direct a write command's new objects into `scratch` (when supplied) with the

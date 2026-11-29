@@ -190,26 +190,54 @@ async fn publish(
             |idem| async {
                 let request: EditRequest = serde_json::from_slice(&body).map_err(|_| invalid())?;
                 let request = edits::Request::try_from(request)?;
-                let admitted = git_admission::admit_api_push(
-                    &state,
-                    actor.clone(),
-                    auth_age,
-                    credential,
-                    &org,
-                    &repo,
-                )
-                .await?;
-                let repository = admitted.repository.id;
-                if idem.prior_operation_id.is_some() && idem.prior_repository_id != Some(repository)
-                {
-                    return Err(ApiError(StatusCode::NOT_FOUND, "not found"));
-                }
-                // The admission and claim hold no database locks while waiting for
-                // the storage guard. Recheck the path after acquiring it.
-                let session = git_http::prepare_push(&state, &admitted, maintenance)
+                let idem = RepositoryIdem(idem);
+                let prior = idem.0.prior_operation_id;
+                let (organization, repository) = if prior.is_some() {
+                    let repository = idem.0.prior_repository_id.ok_or_else(not_found)?;
+                    authorize_replay(&state, &actor, Some(replay_for(repository))).await?;
+                    let row =
+                        crate::repositories::get(&mut *state.pool.acquire().await?, repository)
+                            .await?
+                            .ok_or_else(not_found)?;
+                    (row.organization_id, repository)
+                } else {
+                    let admitted = git_admission::admit_api_push(
+                        &state,
+                        actor.clone(),
+                        auth_age,
+                        credential,
+                        &org,
+                        &repo,
+                    )
+                    .await?;
+                    (admitted.organization, admitted.repository.id)
+                };
+                let session = git_http::prepare_push(&state, organization, repository, maintenance)
                     .await
                     .map_err(push_error)?;
                 let (actor, auth_age, credential) = authenticate(&state, &headers).await?;
+                if actor.audit_actor().id != actor_id {
+                    return Err(not_found());
+                }
+                if let Some(operation) = prior {
+                    authorize_replay(&state, &actor, Some(replay_for(repository))).await?;
+                    if let Some(commit) =
+                        recovered_commit(&state, repository, actor_id, operation, &request).await?
+                    {
+                        return store_receipt(
+                            &state,
+                            &idem,
+                            repository,
+                            operation,
+                            &request.reference,
+                            commit,
+                        )
+                        .await;
+                    }
+                }
+
+                // A fresh write must still resolve to the same repository after
+                // preflight, even if a path was renamed or reused in the meantime.
                 let fresh = git_admission::admit_api_push(
                     &state,
                     actor.clone(),
@@ -219,26 +247,74 @@ async fn publish(
                     &repo,
                 )
                 .await?;
-                if fresh.repository.id != repository || actor.audit_actor().id != actor_id {
-                    return Err(ApiError(StatusCode::NOT_FOUND, "not found"));
+                if fresh.repository.id != repository {
+                    return Err(not_found());
                 }
-                execute(&state, fresh, actor, session, RepositoryIdem(idem), request).await
+                if prior.is_some() {
+                    clear_operation(&state, &idem).await?;
+                }
+                execute(&state, fresh, actor, session, idem, request).await
             },
         )
         .await?;
-        idempotency::authorize_repository_replay(
-            &state,
-            replay,
-            async |_| Err(ApiError(StatusCode::NOT_FOUND, "not found")),
-            async |conn, org_id| facts::load_actor_in_transaction(conn, &actor, org_id).await,
-            git_admission::authorize_edit_replay,
-        )
-        .await?;
+        authorize_replay(&state, &actor, replay).await?;
         Ok::<_, ApiError>((status, response))
     }))
     .await
     .map_err(|_| internal())??;
     Ok((status, Json(response)))
+}
+
+fn not_found() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "not found")
+}
+
+fn replay_for(repository: Uuid) -> idempotency::Replay {
+    idempotency::Replay {
+        operation_id: None,
+        repository_id: Some(repository),
+    }
+}
+
+async fn authorize_replay(
+    state: &AppState,
+    actor: &Actor,
+    replay: Option<idempotency::Replay>,
+) -> ApiResult<()> {
+    idempotency::authorize_repository_replay(
+        state,
+        replay,
+        async |_| Err(not_found()),
+        async |conn, org_id| facts::load_actor_in_transaction(conn, actor, org_id).await,
+        git_admission::authorize_edit_replay,
+    )
+    .await
+}
+
+/// Preflight applies the original repository's journal before this lookup.
+async fn recovered_commit(
+    state: &AppState,
+    repository: Uuid,
+    actor: Uuid,
+    operation: Uuid,
+    request: &edits::Request,
+) -> ApiResult<Option<ObjectId>> {
+    let committed: Option<String> = sqlx::query_scalar(
+        "SELECT u.new_oid FROM repository_pushes p
+         JOIN ref_updates u USING (repository_id, journal_sequence)
+         WHERE p.operation_id = $1 AND p.repository_id = $2 AND p.actor_id = $3
+           AND u.ref_name = $4 AND u.old_oid = $5",
+    )
+    .bind(operation)
+    .bind(repository)
+    .bind(actor)
+    .bind(&request.reference)
+    .bind(request.expected_target.as_str())
+    .fetch_optional(&state.pool)
+    .await?;
+    committed
+        .map(|oid| oid.parse().map_err(|_| internal()))
+        .transpose()
 }
 
 async fn execute(
@@ -250,41 +326,9 @@ async fn execute(
     request: edits::Request,
 ) -> ApiResult<(StatusCode, Value)> {
     let repository = admitted.repository.id;
-    let operation = idem.0.prior_operation_id.unwrap_or_else(Uuid::new_v4);
-    if idem.0.prior_operation_id.is_some() {
-        // Preflight has recovered journaled pushes, even if the first attempt
-        // stopped before writing a receipt. Read the historical result before
-        // comparing the live branch, which may have moved again.
-        let committed: Option<String> = sqlx::query_scalar(
-            "SELECT u.new_oid FROM repository_pushes p
-             JOIN ref_updates u USING (repository_id, journal_sequence)
-             WHERE p.operation_id = $1 AND p.repository_id = $2 AND p.actor_id = $3
-               AND u.ref_name = $4 AND u.old_oid = $5",
-        )
-        .bind(operation)
-        .bind(repository)
-        .bind(actor.audit_actor().id)
-        .bind(&request.reference)
-        .bind(request.expected_target.as_str())
-        .fetch_optional(&state.pool)
-        .await?;
-        if let Some(commit) = committed {
-            let commit = commit.parse().map_err(|_| internal())?;
-            return store_receipt(
-                state,
-                &idem,
-                repository,
-                operation,
-                &request.reference,
-                commit,
-            )
-            .await;
-        }
-        clear_operation(state, &idem).await?;
-    }
-
+    let operation = Uuid::new_v4();
     let reference = request.reference.clone();
-    let timeout = Duration::from_secs(state.config.git_timeout_seconds);
+    let deadline = Instant::now() + Duration::from_secs(state.config.git_timeout_seconds);
     let rpc_limit = state.config.git_push_limit_bytes.min(MAX_PACK_BYTES);
     let storage = state.storage.clone();
     let identity = identity(&actor);
@@ -297,7 +341,7 @@ async fn execute(
             request,
             &identity,
             rpc_limit,
-            Instant::now() + timeout,
+            deadline,
         )
     })
     .await
@@ -311,16 +355,24 @@ async fn execute(
         return Err(idempotency::claim_lost());
     }
 
-    let response = git_http::receive_admitted(
+    let response = match git_http::receive_admitted(
         state.clone(),
         admitted,
         HeaderMap::new(),
         Body::from(prepared.rpc),
         session,
         operation,
+        Some(deadline.into()),
     )
     .await
-    .map_err(push_error)?;
+    {
+        Ok(response) => response,
+        Err(GitHttpError::MissingReceiveStatus) => return Err(unknown()),
+        Err(error) => {
+            clear_operation(state, &idem).await?;
+            return Err(push_error(error));
+        }
+    };
     let reply = to_bytes(response.into_body(), 8192)
         .await
         .map_err(|_| unknown())?;
@@ -425,14 +477,22 @@ fn receive_status(mut reply: &[u8], reference: &str) -> ApiResult<ReceiveStatus>
     let (_, reason) = result
         .strip_prefix("ng ")
         .and_then(|line| line.split_once(' '))
-        .filter(|(name, _)| *name == reference)
+        .filter(|(name, reason)| *name == reference && !reason.is_empty())
         .ok_or_else(unknown)?;
     let error = match (unpack, reason) {
         ("unpack ok", "pre-receive hook declined") => {
             ApiError(StatusCode::FORBIDDEN, "push refused by repository policy")
         }
-        ("unpack ok", "failed to update ref") => {
-            ApiError(StatusCode::CONFLICT, "ref update was rejected")
+        ("unpack ok", _) => ApiError(StatusCode::CONFLICT, "ref update was rejected"),
+        ("unpack unpack-objects abnormal exit" | "unpack index-pack abnormal exit", _) => ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Git rejected the edit objects",
+        ),
+        _ if unpack
+            .strip_prefix("unpack ")
+            .is_some_and(|reason| !reason.is_empty()) =>
+        {
+            internal()
         }
         _ => return Err(unknown()),
     };
@@ -459,6 +519,7 @@ fn push_error(error: GitHttpError) -> ApiError {
         GitHttpError::ConcurrencyExhausted => {
             ApiError(StatusCode::SERVICE_UNAVAILABLE, "git requests busy")
         }
+        GitHttpError::ReceiveDeadline => storage_error(StorageError::Timeout),
         GitHttpError::PayloadTooLarge => {
             ApiError(StatusCode::PAYLOAD_TOO_LARGE, "edit pack exceeds limit")
         }

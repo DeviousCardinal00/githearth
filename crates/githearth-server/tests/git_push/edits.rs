@@ -335,6 +335,24 @@ async fn edit_keys_follow_the_original_repository_when_its_name_is_reused() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // Simulate a lost receipt while the original name is still vacant.
+    sqlx::query(
+        "INSERT INTO operations (actor_id, key, request_hash, status, claim_id,
+                                 operation_id, receipt_repository_id, created_at, expires_at)
+         SELECT actor_id, 'renamed-edit', request_hash, 'running', $3,
+                operation_id, receipt_repository_id, now() - interval '61 seconds', expires_at
+         FROM operations WHERE actor_id = $1 AND key = $2",
+    )
+    .bind(account)
+    .bind(key)
+    .bind(Uuid::new_v4())
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        publish(&fx, &credential, Some("renamed-edit"), &input).await,
+        receipt
+    );
     let (_, outside) = access_token(
         &fx,
         ("account", account),
@@ -402,7 +420,7 @@ async fn edit_keys_follow_the_original_repository_when_its_name_is_reused() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
-async fn lost_acknowledgement_recovers_original_commit_after_a_git_writer_advances_the_branch() {
+async fn lost_acknowledgement_recovers_original_commit_after_branch_advance_and_name_reuse() {
     let fx = setup(PUSH_LIMIT).await;
     let credential = session(&fx).await;
     let key = tag("lost-ack");
@@ -518,7 +536,45 @@ async fn lost_acknowledgement_recovers_original_commit_after_a_git_writer_advanc
         StatusCode::CONFLICT
     );
 
+    let path = api_path(&fx);
+    let (status, body) = request(
+        &fx.app,
+        "PATCH",
+        path.strip_suffix("/edits").unwrap(),
+        Some(&credential),
+        json!({"name": tag("renamed")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, replacement) = request(
+        &fx.app,
+        "POST",
+        &format!("/api/v1/organizations/{}/repositories", fx.org_slug),
+        Some(&credential),
+        json!({"name": fx.repo_name}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{replacement}");
+    let replacement_id = replacement["id"].as_str().unwrap().parse().unwrap();
+    let (_, replacement_token) = access_token(
+        &fx,
+        ("account", owner(&fx).await),
+        &["repo:write"],
+        &["api"],
+        Some(replacement_id),
+    )
+    .await;
+
     // Expire the in-flight lease without sleeping for a minute.
+    sqlx::query("UPDATE operations SET created_at=now()-interval '61 seconds' WHERE key=$1")
+        .bind(&key)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        publish(&fx, &replacement_token, Some(&key), &input).await.0,
+        StatusCode::NOT_FOUND
+    );
     sqlx::query("UPDATE operations SET created_at=now()-interval '61 seconds' WHERE key=$1")
         .bind(&key)
         .execute(&fx.pool)
@@ -634,6 +690,154 @@ async fn validates_base_and_applies_branch_and_signature_policy() {
         StatusCode::CONFLICT
     );
     wait_for_journal_applied(&fx.pool, fx.repo_id, 2).await;
+    cleanup(&fx.storage_root);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn definitive_fsck_rejection_releases_the_key_but_missing_status_keeps_it() {
+    let fx = setup(PUSH_LIMIT).await;
+    let credential = session(&fx).await;
+    let invalid = edit(
+        &fx.base_commit,
+        json!([{"op":"add", "path":".gitmodules", "content":STANDARD.encode("[invalid\n")}]),
+    );
+
+    git_ok(git_cmd(&[
+        "--git-dir",
+        fx.repo_path_str(),
+        "config",
+        "receive.fsck.gitmodulesParse",
+        "error",
+    ]))
+    .await;
+    // Force both native unpack paths (unpack-objects and index-pack).
+    for limit in ["100", "1"] {
+        git_ok(git_cmd(&[
+            "--git-dir",
+            fx.repo_path_str(),
+            "config",
+            "receive.unpackLimit",
+            limit,
+        ]))
+        .await;
+        for _ in 0..2 {
+            let (status, body) = publish(&fx, &credential, Some("fsck"), &invalid).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["error"], "Git rejected the edit objects");
+        }
+    }
+
+    let hook = fx.storage_root.join("hooks/pre-receive");
+    let original = std::fs::read(&hook).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nkill -KILL \"$PPID\"\n").unwrap();
+    let input = modify_readme(&fx.base_commit);
+    let (status, body) = publish(&fx, &credential, Some("missing-report"), &input).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body["error"],
+        "edit outcome unknown; retry with the same key"
+    );
+    assert_eq!(tip(&fx).await, fx.base_commit);
+    assert!(journal_records(&fx.repo_path).is_empty());
+
+    std::fs::write(hook, original).unwrap();
+    assert_eq!(
+        publish(&fx, &credential, Some("missing-report"), &input)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    sqlx::query("UPDATE operations SET created_at=now()-interval '61 seconds' WHERE key='missing-report' AND actor_id=$1")
+        .bind(owner(&fx).await)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let (status, body) = publish(&fx, &credential, Some("missing-report"), &input).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    cleanup(&fx.storage_root);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn rejects_new_case_fold_collisions_and_preserves_existing_ones() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let fx = setup(PUSH_LIMIT).await;
+    let repo = fx.repo_path_str();
+    let credential = session(&fx).await;
+    let blob = git_output(git_cmd(&["--git-dir", repo, "rev-parse", "main:README.md"])).await;
+    let mut child = git_cmd(&["--git-dir", repo, "mktree"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for name in ["README.md", "Guide", "guide", "Straße"] {
+        writeln!(stdin, "100644 blob {blob}\t{name}").unwrap();
+    }
+    drop(stdin);
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let tree = std::str::from_utf8(&result.stdout).unwrap().trim();
+    let base = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit-tree",
+        tree,
+        "-p",
+        &fx.base_commit,
+        "-m",
+        "Seed case-sensitive names",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/main",
+        &base,
+    ]))
+    .await;
+
+    for changes in [
+        json!([{"op":"add", "path":"readme.md", "content":""}]),
+        json!([{"op":"add", "path":"STRASSE", "content":""}]),
+        json!([{"op":"add", "path":"readme.md/child", "content":""}]),
+        json!([{"op":"add", "path":"New/a", "content":""}, {"op":"add", "path":"new/b", "content":""}]),
+        json!([{"op":"add", "path":"new/A", "content":""}, {"op":"add", "path":"new/a", "content":""}]),
+        json!([{"op":"rename", "from":"README.md", "to":"GUIDE"}]),
+    ] {
+        let input = edit(&base, changes);
+        let (status, body) = publish(&fx, &credential, Some("case-fold"), &input).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{input}: {body}");
+    }
+
+    let input = edit(
+        &base,
+        json!([{"op":"rename", "from":"README.md", "to":"readme.md"}]),
+    );
+    let (status, body) = publish(&fx, &credential, Some("case-fold"), &input).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let names = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "ls-tree",
+        "--name-only",
+        "main",
+    ]))
+    .await;
+    assert!(names.lines().any(|name| name == "Guide"));
+    assert!(names.lines().any(|name| name == "guide"));
+    assert!(names.lines().any(|name| name == "readme.md"));
+    assert!(!names.lines().any(|name| name == "README.md"));
     cleanup(&fx.storage_root);
 }
 

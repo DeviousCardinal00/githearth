@@ -834,8 +834,24 @@ impl Storage {
         protocol: Option<&str>,
         hooks_dir: &Path,
     ) -> Result<std::process::Command, StorageError> {
+        self.receive_pack_command(repository, mode, protocol, hooks_dir, false)
+    }
+
+    /// Use the bounded Git environment for generated edit packs.
+    pub fn receive_pack_command(
+        &self,
+        repository: Uuid,
+        mode: PackMode,
+        protocol: Option<&str>,
+        hooks_dir: &Path,
+        bounded: bool,
+    ) -> Result<std::process::Command, StorageError> {
         let path = self.verified_dir(&self.repository_path(repository))?;
-        let mut cmd = crate::git();
+        let mut cmd = if bounded {
+            crate::browse::bounded_git()
+        } else {
+            crate::git()
+        };
         // Repositories created before hooks existed still run our hooks.
         if !hooks_dir.as_os_str().is_empty() {
             cmd.arg("-c")
