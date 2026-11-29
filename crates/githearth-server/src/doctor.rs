@@ -46,8 +46,8 @@ impl Check {
             detail: s,
         }
     }
-    fn skip(name: &str) -> Self {
-        let s = format!("{SKIP} {name}: database unavailable");
+    fn skip(name: &str, reason: &str) -> Self {
+        let s = format!("{SKIP} {name}: {reason}");
         Self {
             status: Status::Skip,
             name: name.into(),
@@ -123,11 +123,22 @@ pub async fn report(config: &Config) -> Vec<Check> {
     match db_connect(config).await {
         Ok(pool) => {
             checks.push(Check::ok("database", "connected"));
-            let schema = schema_check(&pool).await;
-            checks.push(match schema {
-                Ok(d) => Check::ok("schema", d),
-                Err(d) => Check::fail("schema", d),
-            });
+            match schema_check(&pool).await {
+                Ok(detail) => {
+                    checks.push(Check::ok("schema", detail));
+                    checks.push(match crate::installation::verify(&pool, config).await {
+                        Ok(()) => Check::ok("installation identity", "database and storage match"),
+                        Err(error) => Check::fail("installation identity", error),
+                    });
+                }
+                Err(detail) => {
+                    checks.push(Check::fail("schema", detail));
+                    checks.push(Check::skip(
+                        "installation identity",
+                        "schema validation failed",
+                    ));
+                }
+            }
             checks.push(legacy_tokens_check(&pool, config).await);
             checks.push(installation_key_check(config, &pool).await);
             if hybrid {
@@ -149,8 +160,8 @@ pub async fn report(config: &Config) -> Vec<Check> {
                 checks.push(outbox_check(&pool).await);
                 checks.push(housekeeping_check(&pool, config).await);
                 // Only reported when it has something to report: a clean install
-                // has no skipped request. So `doctor` runs fourteen checks there
-                // and fifteen on an install whose base backfill warned, which is
+                // has no skipped request. So `doctor` runs fifteen checks there
+                // and sixteen on an install whose base backfill warned, which is
                 // what `docs/operations/install.md` documents.
                 if let Some(check) = base_backfill_check(&pool).await {
                     checks.push(check);
@@ -160,14 +171,18 @@ pub async fn report(config: &Config) -> Vec<Check> {
         }
         Err(e) => {
             checks.push(Check::fail("database", e));
-            checks.push(Check::skip("schema"));
-            checks.push(Check::skip("tokens"));
-            checks.push(Check::skip("installation key"));
+            let skip = |name| Check::skip(name, "database unavailable");
+            checks.extend(
+                [
+                    "schema",
+                    "installation identity",
+                    "tokens",
+                    "installation key",
+                ]
+                .map(skip),
+            );
             if hybrid {
-                checks.push(Check::skip("lifecycle"));
-                checks.push(Check::skip("jobs"));
-                checks.push(Check::skip("outbox"));
-                checks.push(Check::skip("housekeeping"));
+                checks.extend(["lifecycle", "jobs", "outbox", "housekeeping"].map(skip));
             }
         }
     }

@@ -90,6 +90,50 @@ async fn query_admin_count(pool: &PgPool) -> i64 {
         .unwrap()
 }
 
+async fn migrate_before_installation_identity(pool: &PgPool) {
+    let previous = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            githearth_server::MIGRATOR
+                .iter()
+                .filter(|migration| migration.version < 79)
+                .cloned()
+                .collect(),
+        ),
+        ..githearth_server::MIGRATOR
+    };
+    previous.run(pool).await.unwrap();
+}
+
+async fn insert_repository(pool: &PgPool, admin: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "WITH org AS (
+             INSERT INTO organizations (id, slug, name) VALUES ($1, $2, 'Upgrade fixture')
+             RETURNING id
+         )
+         INSERT INTO repositories (id, organization_id, name, status, operation_id, created_by)
+         SELECT $1, id, 'fixture', 'active', gen_random_uuid(), $3 FROM org",
+    )
+    .bind(id)
+    .bind(format!("org-{}", id.simple()))
+    .bind(admin)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn assert_unbound(pool: &PgPool) {
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT to_regclass('installation_identity') IS NULL
+         AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version >= 79)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(untouched);
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -104,6 +148,87 @@ async fn previous_release_schema_upgrades_and_keeps_data() {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn previous_scion_schema_upgrades_without_git() {
     verify_previous_schema_upgrade(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn legacy_hybrid_rejects_swapped_roots_without_binding_or_moving_repositories() {
+    let first = DisposableDatabase::fresh("githearth_tupg_first").await;
+    let second = DisposableDatabase::fresh("githearth_tupg_second").await;
+    let first_pool = PgPool::connect(&first.url).await.unwrap();
+    let second_pool = PgPool::connect(&second.url).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut installations = Vec::new();
+    for (name, db, pool) in [
+        ("first", &first, &first_pool),
+        ("second", &second, &second_pool),
+    ] {
+        migrate_before_installation_identity(pool).await;
+        let id = insert_repository(pool, bootstrap_admin(pool).await).await;
+        let root = temp.path().join(name);
+        let storage = githearth_git::layout::Storage::open(&root).unwrap();
+        let repository = storage
+            .create(id, Uuid::new_v4(), githearth_core::GitObjectFormat::Sha1)
+            .unwrap();
+        installations.push((db, pool, root, repository, id));
+    }
+
+    for (index, (db, _, _, _, _)) in installations.iter().enumerate() {
+        let (_, _, wrong_root, _, _) = &installations[1 - index];
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", &db.url)
+            .env("GITHEARTH_STORAGE_ROOT", wrong_root)
+            .arg("migrate");
+        let output = run(command);
+        assert!(!output.status.success());
+        assert!(
+            stderr(&output).contains("without a live database row"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    for (_, pool, root, repository, id) in &installations {
+        assert_unbound(pool).await;
+        assert!(!root.join(".githearth-storage-id").exists());
+        assert!(!root.join(".githearth-installation-mode").exists());
+        assert_eq!(fs::read_dir(root.join("orphans")).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_to_string(repository.join("HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
+        let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, status FROM repositories")
+            .fetch_all(*pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![(*id, "active".into())]);
+    }
+    let (db, pool, _, _, _) = &installations[0];
+    let empty = temp.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let mut command = server();
+    command
+        .env("GITHEARTH_DATABASE_URL", &db.url)
+        .env("GITHEARTH_STORAGE_ROOT", &empty)
+        .arg("migrate");
+    let output = run(command);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("missing from legacy Git storage"),
+        "{}",
+        stderr(&output)
+    );
+    assert_unbound(pool).await;
+    assert_eq!(fs::read_dir(empty).unwrap().count(), 0);
+    for (db, _, root, _, _) in &installations {
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", &db.url)
+            .env("GITHEARTH_STORAGE_ROOT", root)
+            .arg("migrate");
+        let output = run(command);
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
 }
 
 async fn verify_previous_schema_upgrade(scion: bool) {
@@ -135,32 +260,31 @@ async fn verify_previous_schema_upgrade(scion: bool) {
         )
         .unwrap();
     }
+    let preview_listener = scion.then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let preview_bind = preview_listener
+        .as_ref()
+        .map(|listener| listener.local_addr().unwrap());
     let command = || {
         let mut command = server();
         command.arg("--config").arg(&config_path);
         if scion {
-            command.env("PATH", &storage_root);
+            command
+                .env("PATH", &storage_root)
+                .env("GITHEARTH_BIND", preview_bind.unwrap().to_string());
         }
         command
     };
 
     let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
 
-    // Build "previous release" migrator: all but the newest migration
-    let all_but_last: Vec<sqlx::migrate::Migration> = githearth_server::MIGRATOR
-        .iter()
-        .take(githearth_server::MIGRATOR.iter().count().saturating_sub(1))
-        .cloned()
-        .collect();
-    let prev_migrator = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(all_but_last),
-        ..githearth_server::MIGRATOR
-    };
-    prev_migrator.run(&pool).await.unwrap();
-
-    // Create representative data at that schema
+    migrate_before_installation_identity(&pool).await;
     let admin = bootstrap_admin(&pool).await;
     assert_eq!(query_admin_count(&pool).await, 1);
+    let empty_repository = if scion {
+        Some(insert_repository(&pool, admin).await)
+    } else {
+        None
+    };
 
     pool.close().await;
 
@@ -199,9 +323,49 @@ async fn verify_previous_schema_upgrade(scion: bool) {
         assert!(!doctor_out.contains(" email"), "{doctor_out}");
     }
 
+    assert!(doctor_out.contains("skip installation identity: schema validation failed"));
+    if let Some(empty_repository) = empty_repository {
+        let preview = storage_root.join("scion-v1");
+        let plain_migrate = run({
+            let mut cmd = command();
+            cmd.arg("migrate");
+            cmd
+        });
+        assert!(!plain_migrate.status.success());
+        assert!(stderr(&plain_migrate).contains("legacy repositories without Scion history"));
+
+        let confirmed_migrate = || {
+            let mut cmd = command();
+            cmd.args(["migrate", "--confirm-original-scion-preview-pairing"]);
+            cmd
+        };
+        let running = run(confirmed_migrate());
+        assert!(!running.status.success());
+        drop(preview_listener);
+
+        let foreign = preview.join(Uuid::new_v4().simple().to_string());
+        fs::create_dir(&foreign).unwrap();
+        let wrong = run(confirmed_migrate());
+        assert!(!wrong.status.success());
+        assert!(
+            stderr(&wrong).contains("without a database row"),
+            "{}",
+            stderr(&wrong)
+        );
+        assert!(foreign.is_dir());
+        let pool = PgPool::connect(&database_url).await.unwrap();
+        assert_unbound(&pool).await;
+        assert!(!storage_root.join(".githearth-storage-id").exists());
+        fs::remove_dir(foreign).unwrap();
+        assert!(!preview.join(empty_repository.simple().to_string()).exists());
+    }
+
     // migrate
     let mut migrate_cmd = command();
     migrate_cmd.arg("migrate");
+    if scion {
+        migrate_cmd.arg("--confirm-original-scion-preview-pairing");
+    }
     let migrate_output = run(migrate_cmd);
     assert!(
         migrate_output.status.success(),
@@ -231,6 +395,24 @@ async fn verify_previous_schema_upgrade(scion: bool) {
 
     // data created before is still there
     let pool2 = sqlx::PgPool::connect(&database_url).await.unwrap();
+    if let Some(repository) = empty_repository {
+        let (preserved, revisions): (bool, i64) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM repositories WHERE id = $1 AND status = 'active'),
+                    (SELECT count(*) FROM scion_changesets)",
+        )
+        .bind(repository)
+        .fetch_one(&pool2)
+        .await
+        .unwrap();
+        assert!(preserved);
+        assert_eq!(revisions, 0);
+        assert!(
+            !storage_root
+                .join("scion-v1")
+                .join(repository.simple().to_string())
+                .exists()
+        );
+    }
     let preserved: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE is_admin")
         .fetch_one(&pool2)
         .await

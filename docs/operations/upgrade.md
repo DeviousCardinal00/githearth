@@ -12,11 +12,15 @@ restore as Hybrid.
 
 Scion only upgrades in place with the original preview storage, database,
 configuration and installation key. Scion preflight skips SMTP checks.
-Before binding a legacy Scion database, migration checks the preview marker,
-native storage layout and repository history. If a preview repository has no
-native history, its database row alone cannot identify the backend. Use the
-original preview installation to publish its first Scion changeset before
-upgrading. A service that previously used `serve-scion-preview` can use
+Before writing the binding, migration checks repository IDs against the
+storage inventory in both directions. Hybrid checks the Git repository
+directories and trash. Scion checks the preview mode marker, native
+repository directories and database history. A mismatched inventory stops
+migration before it records an identity or applies schema changes.
+
+Scion preview repositories with no published edits may have no storage
+directory. Use the [offline binding procedure](#bind-a-preview-with-empty-repositories)
+for these installations. A service that used `serve-scion-preview` can use
 `serve` with the same configuration after migration.
 
 Changing the profile requires the whole-site conversion path, which has its
@@ -50,14 +54,17 @@ own qualification gate. [Phase 12.2](../plan/08-delivery-backlog.md#task-12-2)
    githearth-server doctor --config /path/to/config.toml
    ```
    Expect `fail schema: N pending migrations` when the release adds migrations
-   (`ok schema` when it adds none). Every other check must be `ok` or `warn`.
+   (`ok schema` when it adds none). Doctor skips the installation identity check
+   while migrations are pending. All other checks must be `ok` or `warn`.
    `serve` refuses to start until the schema matches the binary.
 
 5. **Run the migrations**
    ```
    githearth-server migrate --config /path/to/config.toml
    ```
-   Rerun `doctor`; all checks must read `ok` or `warn` (0 failed).
+   For a Scion preview with empty repositories, use the command below in
+   place of plain `migrate`. Rerun `doctor` and confirm it reports
+   `ok   installation identity` and 0 failures.
    The release that adds token subjects (migration 0055) must not be applied
    while any old `serve` process is still running: that process has no
    `subject_kind` predicate and would accept a new scoped account token as an
@@ -74,6 +81,28 @@ own qualification gate. [Phase 12.2](../plan/08-delivery-backlog.md#task-12-2)
    Use the [client round trips](install.md#first-client-round-trip) for the
    corresponding commands. For an offline Git storage check in Hybrid, use
    `githearth check <storage-root>`.
+
+## Bind a preview with empty repositories
+
+1. Stop every preview server that uses the database or storage. Complete the
+   pre-upgrade backup and keep those servers stopped through migration.
+2. Use the original service configuration and deployment records to confirm
+   the effective PostgreSQL host and database name, the original storage
+   directory or volume, and the installation key. Check any service
+   environment overrides before running the command. Empty repositories may
+   have no on-disk IDs, so an empty marked storage tree by itself cannot prove
+   the pairing.
+3. Run the offline migration after confirming those settings.
+
+   ```sh
+   githearth-server migrate --config /path/to/config.toml --confirm-original-scion-preview-pairing
+   ```
+
+   The confirmation supplies provenance for repositories without history.
+   The command still checks for Git push history, rejects unknown on-disk
+   Scion IDs, and requires a storage directory for every repository with
+   Scion history. It records the shared identity without creating changesets.
+   Rerun `doctor` with the same configuration before starting `serve`.
 
 ## Rollback
 

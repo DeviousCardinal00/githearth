@@ -711,7 +711,7 @@ fn clean_host_reaches_a_doctor_clean_running_installation() {
     );
     let out = stdout(&output);
     assert!(out.contains("created      "), "{out}");
-    assert!(out.contains("14 checks, 0 failed"), "{out}");
+    assert!(out.contains("15 checks, 0 failed"), "{out}");
     assert!(out.contains("setup complete"), "{out}");
     assert_no_secrets(&output, &database.url);
 
@@ -851,7 +851,7 @@ fn scion_only_setup_and_serve_work_without_git_or_ssh() {
         "profile: Scion only (scion_only)",
         "required services and tools: PostgreSQL",
         "supported protocols: scion-source-api-v1",
-        "7 checks, 0 failed",
+        "8 checks, 0 failed",
     ] {
         assert!(
             report.lines().any(|actual| actual.contains(line)),
@@ -1138,14 +1138,14 @@ fn relative_paths_are_recorded_absolute_and_work_from_another_directory() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-fn the_doctor_count_is_fourteen_clean_and_fifteen_with_a_base_backfill_warning() {
+fn the_doctor_count_is_fifteen_clean_and_sixteen_with_a_base_backfill_warning() {
     let installation = Installation::new();
     let database = Database::new();
     let output = setup_with_password(&installation, &database.url);
     assert!(output.status.success(), "{}", both(&output));
     assert!(
-        stdout(&output).contains("14 checks, 0 failed"),
-        "a clean install is fourteen checks: {}",
+        stdout(&output).contains("15 checks, 0 failed"),
+        "a clean install is fifteen checks: {}",
         stdout(&output)
     );
 
@@ -1223,10 +1223,10 @@ fn the_doctor_count_is_fourteen_clean_and_fifteen_with_a_base_backfill_warning()
     let disk_warnings = usize::from(text.lines().any(|line| line.starts_with("warn disk:")));
     assert!(
         text.contains(&format!(
-            "15 checks, 0 failed, {} warnings",
+            "16 checks, 0 failed, {} warnings",
             1 + disk_warnings
         )),
-        "the base-backfill warning is the fifteenth check: {text}"
+        "the base-backfill warning is the sixteenth check: {text}"
     );
     assert!(text.contains("warn base backfill:"), "{text}");
     assert!(
@@ -1274,7 +1274,7 @@ fn a_resumed_run_uses_the_recorded_url_and_reads_no_stdin() {
     );
     assert!(out.contains("existing settings used"), "{out}");
     assert!(out.contains("administrator exists"), "{out}");
-    assert!(out.contains("14 checks, 0 failed"), "{out}");
+    assert!(out.contains("15 checks, 0 failed"), "{out}");
     assert_eq!(
         before,
         snapshot(&installation.path),
@@ -1370,7 +1370,7 @@ fn second_run_changes_nothing_and_asks_for_nothing() {
     assert!(out.contains("administrator exists"), "{out}");
     assert!(out.contains("up to date"), "{out}");
     assert!(out.contains("existing key kept"), "{out}");
-    assert!(out.contains("14 checks, 0 failed"), "{out}");
+    assert!(out.contains("15 checks, 0 failed"), "{out}");
     assert_no_secrets(&second, &database.url);
 
     let after = snapshot(&installation.path);

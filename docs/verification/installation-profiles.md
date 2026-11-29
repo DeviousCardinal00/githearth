@@ -59,9 +59,10 @@ occur before each timed write.
   (32,768 bytes) from the immutable revision published by that iteration and
   verifies every returned byte. Hybrid and Scion use the same Python HTTP
   client and one batch-read request with a repository-scoped API credential.
-  M4.2 predates batch-read and uses eight typed blob requests with a session
-  credential. The Hybrid and Scion revision identifiers differ because each
-  profile stores the same snapshot in its own format.
+  M4.2 has no batch-read API. It uses N serial typed blob requests with a
+  session credential to read N files (eight requests per sample here). The
+  Hybrid and Scion revision identifiers differ because each profile stores the
+  same snapshot in its own format.
 - **Clone versus sparse read.** Git clones the full tree and accumulated
   history into an empty directory, then verifies the tip and the target file.
   Scion's CLI requests just the target file at the typed revision. The p95 and
@@ -109,7 +110,10 @@ completed with zero failures and one low-space warning in each profile.
 
 The tables report total HTTP bytes across 30 measured operations per
 profile. Each matched snapshot contained 32,768 bytes of file data.
-The historical baseline used eight serial requests per sample.
+The baseline p95 covers eight serial requests for the eight files. The
+Hybrid and Scion p95s cover one batch request per sample. These timings
+measure the client-visible cost of each request pattern, including round
+trips. They cannot isolate a storage-engine speedup.
 
 | Profile | p95 (ms) | Sent (bytes) | Received (bytes) |
 | --- | ---: | ---: | ---: |

@@ -295,9 +295,9 @@ Check the live capabilities endpoint to confirm a listener bound successfully.
 
 Invalid configuration exits 1 before the checks. Hybrid limits
 `storage_root` to 84 bytes for the hook admission socket. Scion only validates
-its storage marker and runs the storage, disk, email, email DNS, limits,
-database, schema, tokens and installation key checks. Hybrid runs the
-following fourteen read-only checks:
+its storage marker and runs the storage, disk, limits, database, schema,
+installation identity, tokens and installation key checks. Hybrid runs the
+following fifteen read-only checks:
 
 - **git** — verifies Git ≥ 2.40 is available
 - **storage** — checks the storage root exists, is a writable directory, is not a symlink, is not world-writable, and every subdirectory (`repositories/`, `tmp/`, `trash/`, `orphans/`) that already exists is a real writable directory
@@ -307,6 +307,7 @@ following fourteen read-only checks:
 - **limits** — checks the trusted-proxy prerequisite for the per-address budgets. With `trusted_proxies` set it reports how many proxy addresses are trusted. With none set it is `ok` when `public_url` is loopback (the local profile reads the connection peer) and warns when `public_url` is public, because a reverse proxy would make every per-address budget share the proxy's address (see [limits](limits.md))
 - **database** — connects to PostgreSQL and verifies connectivity
 - **schema** — compares applied migrations against the binary; detects pending, failed, or tampered migrations
+- **installation identity** — after schema validation passes, checks that the configured profile and storage UUID match the database binding and that the binding is complete
 - **tokens** — reports how many legacy `repo:read`/`repo:write` tokens remain and the enforced cutoff (the UTC midnight after `legacy_token_deprecation_date`, default 2027-06-30; see [tokens](tokens.md))
 - **installation key** — reports the installation key id, the number of stored secrets and whether rotation is complete; fails when secrets exist and the key is missing or wrong, or when a plaintext audit IP key remains. It prints no key material
 - **lifecycle** — warns about repositories stuck in `creating` or `deleting` past the reconcile grace period (the reconciler retries them)
@@ -314,17 +315,17 @@ following fourteen read-only checks:
 - **outbox** — warns when an outbox delivery is `dead` (names `jobs requeue`, see [outbox.md](outbox.md)); warns when a registered consumer has no handler; otherwise reports the pending, delivering and delivered counts
 - **housekeeping** — warns when an active repository has never run housekeeping or is more than two `housekeeping_interval_seconds` overdue (the scheduler has stopped), or when a repository's last run failed or was deferred; reports ok when housekeeping is disabled by configuration
 
-A fifteenth **base backfill** check appears only when a pull request's base could
+A sixteenth **base backfill** check appears only when a pull request's base could
 not be reconstructed because its target branch was deleted before the upgrade;
 it is a warning naming the affected requests. A clean install therefore prints
-`14 checks`, and an installation with a recorded base backfill prints
-`15 checks` (one warning). Skips replace checks rather than adding one: an
-unreachable database still prints fourteen lines.
+`15 checks`, and an installation with a recorded base backfill prints
+`16 checks` (one warning). Skips replace checks rather than adding one: an
+unreachable database still prints fifteen lines.
 
-When the database cannot be reached the `schema`, `tokens`, `installation key`,
+When the database cannot be reached the `schema`, `installation identity`, `tokens`, `installation key`,
 `lifecycle`, `jobs`, `outbox` and `housekeeping` checks are skipped
 (`skip <name>: database unavailable`) rather than counted
-as failures, so one outage counts as one failure, not eight.
+as failures, so one outage counts as one failure.
 
 Exit code is 0 when all checks pass (warnings and skips are allowed), 1 otherwise.
 The last line prints a summary: `N checks, F failed, W warnings, S skipped`.
@@ -342,12 +343,13 @@ ok   email: not configured (smtp_host is empty); no mail is sent
 ok   email DNS: not configured; no SPF, DKIM or DMARC record is required until SMTP is enabled
 ok   limits: per-address budgets use the connection peer; no reverse proxy is configured
 ok   database: connected
-ok   schema: latest v71
+ok   schema: latest v79
+ok   installation identity: database and storage match
 ok   tokens: no legacy tokens; legacy repo:read/repo:write tokens are refused from the day after 2027-06-30
 ok   installation key: sha256:…, 1 secret(s), rotation complete
 ok   lifecycle: no stuck repositories
 ok   jobs: no dead, late or stuck jobs
 ok   outbox: 0 pending, 0 delivering, 0 delivered delivery(ies)
 ok   housekeeping: repositories are up to date
-14 checks, 0 failed, 0 warnings, 0 skipped
+15 checks, 0 failed, 0 warnings, 0 skipped
 ```

@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use sqlx::{Connection, PgConnection, PgPool};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Write},
     os::unix::fs::MetadataExt,
@@ -110,77 +111,197 @@ fn root_fingerprint(directory: &File, root: &Path) -> Result<String> {
     ))
 }
 
-// Upgrade installs predating 0079. A Git-era database defaults to Hybrid.
-// Preview Scion storage must have its old marker, and each live database
-// repository must have native history. Empty legacy repositories have no
-// backend discriminator, so a populated, ambiguous database is refused.
+#[derive(Clone, Copy)]
+enum Binding {
+    Verify,
+    Migrate,
+    ConfirmScionPreview,
+    Archive,
+}
+
+fn storage_subdirectory(root: &Path, name: &str) -> Result<bool> {
+    let path = root.join(name);
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => bail!("{} must be a real directory", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
+    }
+}
+
+fn git_repository_inventory(root: &Path, repositories: &BTreeMap<Uuid, String>) -> Result<()> {
+    let mut live = BTreeSet::new();
+    let mut trash = BTreeSet::new();
+    let has_live = storage_subdirectory(root, "repositories")?;
+    let has_trash = storage_subdirectory(root, "trash")?;
+    if has_live || has_trash {
+        let storage = githearth_git::layout::Storage::open_root(root, Default::default())?;
+        if has_live {
+            let scan = storage.scan()?;
+            ensure!(
+                scan.malformed.is_empty(),
+                "invalid legacy Git repository layout"
+            );
+            for id in scan.repositories {
+                ensure!(live.insert(id), "duplicate Git storage repository {id}");
+                storage
+                    .read_path(id)
+                    .context("invalid legacy Git repository path")?;
+                ensure!(
+                    repositories
+                        .get(&id)
+                        .is_some_and(|status| status != "deleted"),
+                    "Git storage contains repository {id} without a live database row; use the original storage and database"
+                );
+            }
+        }
+        if has_trash {
+            for entry in storage.list_trash()? {
+                let id = entry.repository;
+                ensure!(
+                    repositories.contains_key(&id),
+                    "Git trash contains repository {id} without a database row; use the original storage and database"
+                );
+                trash.insert(id);
+            }
+        }
+    }
+    for (id, status) in repositories {
+        ensure!(
+            status == "deleted"
+                || live.contains(id)
+                || (matches!(status.as_str(), "deleting" | "restoring") && trash.contains(id)),
+            "database repository {id} is missing from legacy Git storage; use the original storage and database"
+        );
+    }
+    Ok(())
+}
+
+fn scion_repository_inventory(directory: &File) -> Result<BTreeSet<Uuid>> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
+    let store = openat(
+        directory,
+        crate::changesets::ROOT_DIR,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .context("cannot open the original Scion preview repository directory")?;
+    let mut ids = BTreeSet::new();
+    for entry in Dir::read_from(&store)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let id = name
+            .to_str()
+            .ok()
+            .and_then(|name| {
+                Uuid::parse_str(name)
+                    .ok()
+                    .filter(|id| id.simple().to_string() == name)
+            })
+            .context("invalid legacy Scion repository directory name")?;
+        let stat = statat(&store, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
+            "Scion storage repository {id} must be a real directory"
+        );
+        ids.insert(id);
+    }
+    Ok(ids)
+}
+
 async fn check_legacy(
     conn: &mut PgConnection,
     config: &Config,
+    directory: Option<&File>,
     marked: bool,
-    trusted_archive: bool,
+    binding: Binding,
 ) -> Result<()> {
-    if trusted_archive {
+    if matches!(binding, Binding::Archive) {
         return Ok(());
     }
+    let has_repositories = has_table(conn, "repositories").await?;
     let scion_schema = has_table(conn, "scion_changesets").await?;
+    let history: BTreeSet<Uuid> = if scion_schema {
+        sqlx::query_scalar("SELECT DISTINCT repository_id FROM scion_changesets")
+            .fetch_all(&mut *conn)
+            .await
+            .context("cannot verify legacy Scion repository history")?
+            .into_iter()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let repositories: BTreeMap<Uuid, String> = if has_repositories {
+        sqlx::query_as("SELECT id, status FROM repositories")
+            .fetch_all(&mut *conn)
+            .await
+            .context("cannot read legacy database repository inventory")?
+            .into_iter()
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let root = &config.storage_root;
     if config.installation_mode == InstallationMode::Hybrid {
-        if scion_schema
-            && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM scion_changesets)")
-                .fetch_one(&mut *conn)
-                .await?
-        {
-            bail!(
-                "database contains Scion history; use its Scion storage or follow the installation conversion path"
-            );
-        }
-        let git_storage = config
-            .storage_root
-            .join("repositories")
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.is_dir());
-        if !git_storage && has_table(conn, "repositories").await? {
-            ensure!(
-                !sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM repositories WHERE status <> 'deleted')"
-                )
-                .fetch_one(conn)
-                .await
-                .context("cannot verify legacy database repository history")?,
-                "database has existing repositories; use its original Git storage for migration"
-            );
-        }
+        ensure!(
+            history.is_empty(),
+            "database contains Scion history; use its Scion storage or follow the installation conversion path"
+        );
         for name in [crate::changesets::ROOT_DIR, "changesets"] {
             ensure!(
-                config.storage_root.join(name).symlink_metadata().is_err(),
+                !storage_subdirectory(root, name)?,
                 "storage contains Scion data; use a matching installation profile"
             );
         }
-    } else if has_table(conn, "repositories").await? || has_table(conn, "_sqlx_migrations").await? {
+        return git_repository_inventory(root, &repositories);
+    }
+
+    ensure!(
+        !storage_subdirectory(root, "repositories")? && !storage_subdirectory(root, "trash")?,
+        "storage contains a Git repository layout; use the original Scion storage"
+    );
+    let confirmed = matches!(binding, Binding::ConfirmScionPreview);
+    let legacy_database = has_repositories || has_table(conn, "_sqlx_migrations").await?;
+    if !legacy_database && !confirmed && !storage_subdirectory(root, crate::changesets::ROOT_DIR)? {
+        return Ok(());
+    }
+    ensure!(
+        marked && (scion_schema || !legacy_database) && (!confirmed || legacy_database),
+        "existing database or storage has no Scion installation identity; use the original preview database and storage"
+    );
+    let inventory =
+        scion_repository_inventory(directory.context("Scion preview storage is missing")?)?;
+    if has_table(conn, "repository_pushes").await? {
         ensure!(
-            marked
-                && scion_schema
-                && config
-                    .storage_root
-                    .join(crate::changesets::ROOT_DIR)
-                    .symlink_metadata()
-                    .is_ok_and(|metadata| metadata.is_dir()),
-            "existing database has no Scion installation identity; use the original preview storage or follow the installation conversion path"
-        );
-        let git_repositories: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM repository_pushes) OR EXISTS( \
-             SELECT 1 FROM repositories r WHERE r.status <> 'deleted' AND \
-             NOT EXISTS(SELECT 1 FROM scion_changesets c WHERE c.repository_id = r.id))",
-        )
-        .fetch_one(conn)
-        .await
-        .context("cannot verify legacy database repository history")?;
-        ensure!(
-            !git_repositories,
-            "database has Git activity or repositories without verifiable Scion history; use the \
-             original installation or follow the installation conversion path"
+            !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM repository_pushes)")
+                .fetch_one(&mut *conn)
+                .await
+                .context("cannot verify legacy Git repository activity")?,
+            "database contains Git activity; use its Git storage or follow the installation conversion path"
         );
     }
+    for id in &inventory {
+        ensure!(
+            repositories.contains_key(id),
+            "Scion storage contains repository {id} without a database row; use the original storage and database"
+        );
+    }
+    for id in &history {
+        ensure!(
+            inventory.contains(id),
+            "database repository {id} is missing from legacy Scion storage; use the original storage and database"
+        );
+    }
+    ensure!(
+        confirmed
+            || repositories
+                .iter()
+                .all(|(id, status)| status == "deleted" || history.contains(id)),
+        "legacy repositories without Scion history require offline verification; see the upgrade guide for `migrate --confirm-original-scion-preview-pairing`"
+    );
     Ok(())
 }
 
@@ -188,9 +309,9 @@ async fn check(
     conn: &mut PgConnection,
     config: &Config,
     directory: Option<&File>,
-    allow_pending: bool,
-    trusted_archive: bool,
+    binding: Binding,
 ) -> Result<Option<Identity>> {
+    let allow_pending = !matches!(binding, Binding::Verify);
     let identity = database_identity(conn).await?;
     let root = &config.storage_root;
     let (marked, storage_id) = match directory {
@@ -229,7 +350,7 @@ async fn check(
                 storage_id.is_none(),
                 "storage belongs to a different database installation"
             );
-            check_legacy(conn, config, marked, trusted_archive).await?;
+            check_legacy(conn, config, directory, marked, binding).await?;
         }
     }
     Ok(identity)
@@ -241,8 +362,7 @@ pub async fn verify(pool: &PgPool, config: &Config) -> Result<()> {
         &mut *pool.acquire().await?,
         config,
         directory.as_ref(),
-        false,
-        false,
+        Binding::Verify,
     )
     .await?;
     Ok(())
@@ -337,15 +457,43 @@ pub async fn migrate(
     config: &Config,
     prepare: impl FnOnce(bool) -> Result<()>,
 ) -> Result<()> {
-    let mut conn = lock_database(pool).await?;
-    let directory = open_root(config)?;
-    check(&mut conn, config, directory.as_ref(), true, false).await?;
+    migrate_with_binding(pool, config, prepare, Binding::Migrate).await
+}
 
+pub async fn migrate_confirmed_scion_preview(pool: &PgPool, config: &Config) -> Result<()> {
+    ensure!(
+        config.installation_mode == InstallationMode::ScionOnly,
+        "preview binding requires installation_mode = \"scion_only\""
+    );
+    ensure!(
+        matches!(
+            crate::maintenance::prove(config).await?,
+            crate::maintenance::Fence::NotRunning { .. }
+        ),
+        "stop the Scion preview server before binding"
+    );
+    migrate_with_binding(pool, config, |_| Ok(()), Binding::ConfirmScionPreview).await
+}
+
+async fn migrate_with_binding(
+    pool: &PgPool,
+    config: &Config,
+    prepare: impl FnOnce(bool) -> Result<()>,
+    binding: Binding,
+) -> Result<()> {
+    let mut conn = lock_database(pool).await?;
     let root = &config.storage_root;
-    let created = directory.is_none() && crate::setup::create_storage_root(root)?;
-    let directory = open_root(config)?.context("storage root disappeared")?;
+    let (directory, created) = match open_root(config)? {
+        Some(directory) => (directory, false),
+        None => {
+            check(&mut conn, config, None, binding).await?;
+            let created = crate::setup::create_storage_root(root)?;
+            let directory = open_root(config)?.context("storage root disappeared")?;
+            (directory, created)
+        }
+    };
     directory.lock()?;
-    let identity = check(&mut conn, config, Some(&directory), true, false).await?;
+    let identity = check(&mut conn, config, Some(&directory), binding).await?;
     // Setup supplies its config and keys only after the locked check.
     prepare(created)?;
     config
@@ -372,7 +520,7 @@ pub(crate) async fn bind_archive(pool: &PgPool, config: &Config) -> Result<()> {
     let mut conn = lock_database(pool).await?;
     let directory = open_root(config)?.context("archive has no storage root")?;
     directory.lock()?;
-    let identity = check(&mut conn, config, Some(&directory), true, true).await?;
+    let identity = check(&mut conn, config, Some(&directory), Binding::Archive).await?;
     if has_table(&mut conn, "installation_identity").await? {
         config
             .installation_mode

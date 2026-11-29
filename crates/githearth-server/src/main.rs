@@ -31,7 +31,12 @@ enum Command {
         #[arg(long)]
         repository: uuid::Uuid,
     },
-    Migrate,
+    /// Apply database migrations and bind the installation to its storage.
+    Migrate {
+        /// Confirm the pairing from the stopped preview's original deployment records.
+        #[arg(long)]
+        confirm_original_scion_preview_pairing: bool,
+    },
     /// Run read-only preflight checks against configuration, storage, database, and Git.
     Doctor,
     /// Create the first admin; password is read from stdin (never command arguments).
@@ -366,7 +371,7 @@ async fn run(args: Args) -> Result<()> {
         args.command,
         Command::Serve
             | Command::Doctor
-            | Command::Migrate
+            | Command::Migrate { .. }
             | Command::BootstrapAdmin { .. }
             | Command::Backup { .. }
             | Command::Maintenance { .. }
@@ -454,8 +459,14 @@ async fn run(args: Args) -> Result<()> {
         | Command::Export { .. }
         | Command::Import { .. }
         | Command::Maintenance { .. } => unreachable!("handled above"),
-        Command::Migrate => {
-            installation::migrate(&pool, &config, |_| Ok(())).await?;
+        Command::Migrate {
+            confirm_original_scion_preview_pairing,
+        } => {
+            if confirm_original_scion_preview_pairing {
+                installation::migrate_confirmed_scion_preview(&pool, &config).await?;
+            } else {
+                installation::migrate(&pool, &config, |_| Ok(())).await?;
+            }
             // 0059 repairs 0045's fixed 30-day backfill with the documented
             // default; this raises it further if the operator configured a
             // longer retention. A SQL migration cannot read the config file.
