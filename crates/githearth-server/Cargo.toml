@@ -46,6 +46,7 @@ rustix = { version = "1", features = ["pty"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+url = "2"
 
 [lints]
 workspace = true

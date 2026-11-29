@@ -19,6 +19,10 @@ use std::process::Command;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 fn tag(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4().simple())
 }
@@ -187,6 +191,7 @@ struct Fixture {
     feature_head: String,
     work: PathBuf,
     number: i64,
+    _database: DisposableDatabase,
 }
 
 fn repo_href(org: &str, repo: &str) -> String {
@@ -202,9 +207,9 @@ fn merge_href(org: &str, repo: &str, number: i64) -> String {
 async fn build_fixture() -> Fixture {
     let storage_root = std::env::temp_dir().join(format!("githearth-merge-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&storage_root).unwrap();
+    let database = DisposableDatabase::fresh("githearth_merge_intents").await;
     let config = Config {
-        database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL")
-            .expect("set GITHEARTH_TEST_DATABASE_URL"),
+        database_url: database.url.clone(),
         database_max_connections: 4,
         database_timeout_seconds: 3,
         storage_root: storage_root.clone(),
@@ -311,6 +316,7 @@ async fn build_fixture() -> Fixture {
         feature_head,
         work,
         number,
+        _database: database,
     }
 }
 

@@ -1,5 +1,9 @@
 //! Upgrade drill integration tests — `#[ignore]`.
 //! Requires a disposable PostgreSQL database and the compiled binary.
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use sqlx::PgPool;
 use std::{
     fs,
@@ -64,23 +68,6 @@ fn write_config(path: &PathBuf, database_url: &str, storage_root: &str) {
     std::fs::write(path, content).unwrap();
 }
 
-async fn fresh_database(name: &str) -> String {
-    let url = std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("GITHEARTH_TEST_DATABASE_URL");
-    let (origin, _) = url.rsplit_once('/').unwrap();
-    let maint = sqlx::PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    format!("{origin}/{name}")
-}
-
 async fn bootstrap_admin(pool: &PgPool) -> Uuid {
     let id = Uuid::new_v4();
     let hash = githearth_server::hash_password("twelve-chars12").unwrap();
@@ -110,11 +97,8 @@ async fn query_admin_count(pool: &PgPool) -> i64 {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn previous_release_schema_upgrades_and_keeps_data() {
-    let db_name = format!(
-        "githearth_tupg_prev_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_tupg_prev").await;
+    let database_url = database.url.clone();
     let storage_root = temp_storage_root();
     fs::create_dir_all(&storage_root).unwrap();
     let root_str = storage_root.to_str().unwrap();
@@ -213,11 +197,8 @@ async fn previous_release_schema_upgrades_and_keeps_data() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn require_checks_true_rules_still_gate_merges_after_upgrade() {
-    let db_name = format!(
-        "githearth_tupg_checks_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_tupg_checks").await;
+    let database_url = database.url.clone();
 
     // Build the schema just before 0023 (the commit statuses migration), where
     // branch_protection_rules still carries the bare `require_checks` boolean.
@@ -334,9 +315,11 @@ async fn producer_binding_upgrade_preserves_legacy_rules_and_status_attribution(
     use githearth_server::MIGRATOR;
     use serde_json::{Value, json};
 
-    let db_name = format!("githearth_tupg_producers_{}", Uuid::new_v4().simple());
-    let database_url = fresh_database(&db_name).await;
-    let pool = PgPool::connect(&database_url).await.unwrap();
+    let database = DisposableDatabase::fresh("githearth_tupg_producers").await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(database.options().clone())
+        .await
+        .unwrap();
     let through_66 = sqlx::migrate::Migrator {
         migrations: MIGRATOR
             .iter()
@@ -424,11 +407,8 @@ async fn producer_binding_upgrade_preserves_legacy_rules_and_status_attribution(
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn newer_schema_is_refused_by_older_binary() {
-    let db_name = format!(
-        "githearth_tupg_newer_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_tupg_newer").await;
+    let database_url = database.url.clone();
     let storage_root = temp_storage_root();
     fs::create_dir_all(&storage_root).unwrap();
     let root_str = storage_root.to_str().unwrap();
@@ -487,11 +467,8 @@ async fn newer_schema_is_refused_by_older_binary() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn serve_starts_on_a_matching_schema() {
-    let db_name = format!(
-        "githearth_tupg_match_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_tupg_match").await;
+    let database_url = database.url.clone();
     let storage_root = temp_storage_root();
     fs::create_dir_all(&storage_root).unwrap();
     let root_str = storage_root.to_str().unwrap();

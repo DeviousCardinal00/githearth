@@ -7,10 +7,20 @@ use axum::{
 use githearth_server::{AppState, MIGRATOR, config::Config, connect, router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::{Connection, PgPool};
+use sqlx::{
+    ConnectOptions, Connection, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use std::path::PathBuf;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+#[path = "support/database.rs"]
+mod database;
+#[path = "support/migrated_database.rs"]
+mod migrated_database;
+use database::DisposableDatabase;
+use migrated_database::TestDb;
 
 async fn request(
     app: &Router,
@@ -263,29 +273,37 @@ async fn two_organizations_have_independent_chains() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn update_delete_truncate_are_refused() {
-    let (_, pool, storage_root, owner, _slug, org_id) = setup().await;
+    // TRUNCATE CASCADE needs exclusive locks on the audit table and its dependents.
+    let db = TestDb::new().await;
+    let config = Config {
+        database_url: db.url.clone(),
+        ..Config::default()
+    };
+    let pool = connect(&config).await.unwrap();
+    let owner = fixture_account(&pool, &tag("owner"), false).await;
+    let (org_id, _) = fixture_org(&pool, owner).await;
     let id = insert_event(&pool, Some(org_id), owner, "doomed").await;
     let err = sqlx::query("UPDATE audit_events SET kind='edited' WHERE id=$1")
         .bind(id)
         .execute(&pool)
         .await
         .unwrap_err();
-    assert!(violation(&err), "UPDATE is refused");
+    assert!(violation(&err), "UPDATE is refused: {err:?}");
     let err = sqlx::query("DELETE FROM audit_events WHERE id=$1")
         .bind(id)
         .execute(&pool)
         .await
         .unwrap_err();
-    assert!(violation(&err), "DELETE is refused");
+    assert!(violation(&err), "DELETE is refused: {err:?}");
     // The outbox FK would refuse a bare TRUNCATE; CASCADE lets the TRUNCATE
     // trigger be the thing that raises 23514.
     let err = sqlx::query("TRUNCATE audit_events CASCADE")
         .execute(&pool)
         .await
         .unwrap_err();
-    assert!(violation(&err), "TRUNCATE is refused");
-    cleanup(&storage_root);
+    assert!(violation(&err), "TRUNCATE is refused: {err:?}");
     pool.close().await;
+    db.pool.close().await;
 }
 
 #[tokio::test]
@@ -328,7 +346,8 @@ async fn tampering_is_detected_with_first_bad_seq() {
 async fn backfilled_rows_verify() {
     // Recreate the pre-migration state: apply migrations 0001..0006, insert
     // chain-agnostic rows, then apply 0007 which backfills them.
-    let url = fresh_database("githearth_audit_backfill", "").await;
+    let database = DisposableDatabase::fresh("githearth_audit_backfill").await;
+    let url = database.url.clone();
     let config = Config {
         database_url: url,
         database_timeout_seconds: 5,
@@ -385,13 +404,13 @@ async fn backfilled_rows_verify() {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn unicode_check_name_metadata_verifies_on_non_utf8_database() {
     // WIN1252 stores é in one byte and can represent the migration comments.
-    let database_url = fresh_database(
+    let database = DisposableDatabase::fresh_with_options(
         "githearth_audit_win1252",
         "TEMPLATE template0 ENCODING 'WIN1252' LOCALE_PROVIDER libc LOCALE 'C'",
     )
     .await;
-    let pool = PgPool::connect(&database_url).await.unwrap();
-    MIGRATOR.run(&pool).await.unwrap();
+    let db = TestDb::migrate(database, PgPoolOptions::new()).await;
+    let pool = db.pool.clone();
     let owner = fixture_account(&pool, &tag("owner"), false).await;
     let (org_id, _) = fixture_org(&pool, owner).await;
 
@@ -657,23 +676,272 @@ fn violation(error: &sqlx::Error) -> bool {
         .as_database_error()
         .is_some_and(|e| e.code().as_deref() == Some("23514"))
 }
-/// A database this test always starts empty, dropped and recreated per run.
-async fn fresh_database(name: &str, options: &str) -> String {
-    let url = std::env::var("GITHEARTH_TEST_DATABASE_URL")
-        .expect("set GITHEARTH_TEST_DATABASE_URL to a disposable database");
-    let (origin, _) = url
-        .rsplit_once('/')
-        .expect("URL must end in a database name");
-    let maint = sqlx::PgPool::connect(&format!("{origin}/postgres"))
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn disposable_database_overrides_dbname_query_parameter() {
+    let shared = DisposableDatabase::fresh("shared").await;
+    let shared_pool = PgPoolOptions::new()
+        .connect_with(shared.options().clone())
         .await
         .unwrap();
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maint)
+    let mut base = url::Url::parse(&shared.url).unwrap();
+    base.set_path("/unused_path");
+    base.query_pairs_mut()
+        .append_pair("dbname", shared.name())
+        .append_pair("application_name", "fixture_dbname_test");
+
+    let name = DisposableDatabase::unique_name("githearth_dbname");
+    let database = DisposableDatabase::create(base.as_str(), name.clone()).await;
+    assert!(
+        !url::Url::parse(&database.url)
+            .unwrap()
+            .query_pairs()
+            .any(|(key, _)| key == "dbname")
+    );
+    let db = TestDb::migrate(database, PgPoolOptions::new()).await;
+    let account = fixture_account(&db.pool, "dbname-check", false).await;
+
+    let target: (String, String) =
+        sqlx::query_as("SELECT current_database(), current_setting('application_name')")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(target, (name, "fixture_dbname_test".into()));
+    let written: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1)")
+        .bind(account)
+        .fetch_one(&db.pool)
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name} {options}"))
-        .execute(&maint)
+    assert!(written);
+    let shared_untouched: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public._sqlx_migrations') IS NULL
+            AND to_regclass('public.accounts') IS NULL",
+    )
+    .fetch_one(&shared_pool)
+    .await
+    .unwrap();
+    assert!(shared_untouched);
+    db.pool.close().await;
+    shared_pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires password-authenticated PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn disposable_database_reuses_scoped_pgpass_credentials() {
+    use std::{io::Write, process::Command};
+
+    const CHILD: &str = "GITHEARTH_SCOPED_PGPASS_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let database = DisposableDatabase::fresh("githearth_pgpass").await;
+        let name = database.name().to_owned();
+        let db = TestDb::migrate(database, PgPoolOptions::new()).await;
+        let migrated: bool = sqlx::query_scalar(
+            "SELECT current_database() = $1 AND to_regclass('public.accounts') IS NOT NULL",
+        )
+        .bind(&name)
+        .fetch_one(&db.pool)
         .await
         .unwrap();
-    format!("{origin}/{name}")
+        assert!(migrated);
+
+        let pool = connect(&Config {
+            database_url: db.url.clone(),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let current: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(current, name);
+        pool.close().await;
+        db.pool.close().await;
+        return;
+    }
+
+    let base = std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap();
+    let options: PgConnectOptions = base.parse().unwrap();
+    let password =
+        database::encoded_password(&options).expect("configure a test database password");
+    let (password, _) = url::form_urlencoded::parse(password.as_bytes())
+        .next()
+        .unwrap();
+    let database = options
+        .get_database()
+        .expect("configure a test database name");
+    let escape_field = |field: &str| field.replace('\\', "\\\\").replace(':', "\\:");
+    let mut pgpass = tempfile::NamedTempFile::new().unwrap();
+    writeln!(
+        pgpass,
+        "{}:{}:{}:{}:{}",
+        escape_field(options.get_host()),
+        options.get_port(),
+        escape_field(database),
+        escape_field(options.get_username()),
+        password,
+    )
+    .unwrap();
+
+    let mut base = url::Url::parse(&base).unwrap();
+    let _ = base.set_password(None);
+    let query: Vec<_> = base
+        .query_pairs()
+        .into_owned()
+        .filter(|(key, _)| key != "password")
+        .collect();
+    base.set_query(None);
+    if !query.is_empty() {
+        base.query_pairs_mut().extend_pairs(query);
+    }
+
+    // Give only the child a password file so parallel tests keep their environment.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "disposable_database_reuses_scoped_pgpass_credentials",
+        ])
+        .env(CHILD, "1")
+        .env("GITHEARTH_TEST_DATABASE_URL", base.as_str())
+        .env("PGPASSFILE", pgpass.path())
+        .env_remove("PGPASSWORD")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn disposable_database_is_dropped_during_unwinding() {
+    let db = DisposableDatabase::fresh("githearth_panic_cleanup").await;
+    assert!(db.exists().await);
+    let name = db.name().to_owned();
+    // Leave a live session for FORCE to terminate during unwinding.
+    let mut connection = db.options().connect().await.unwrap();
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _db = db;
+        panic!("intentional test panic");
+    }))
+    .expect_err("the test panic should propagate through database cleanup");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"intentional test panic")
+    );
+    assert!(
+        sqlx::query("SELECT 1")
+            .execute(&mut connection)
+            .await
+            .is_err()
+    );
+
+    let base = std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap();
+    let admin = PgPool::connect(&base).await.unwrap();
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+            .bind(name)
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert!(
+        !exists,
+        "the database should be gone before unwinding finishes"
+    );
+    admin.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn duplicate_database_creation_preserves_the_existing_database_and_session() {
+    let database = DisposableDatabase::fresh("githearth_duplicate").await;
+    let mut connection = database.options().connect().await.unwrap();
+    let base = std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap();
+    let name = database.name().to_owned();
+
+    let error = tokio::spawn(async move { DisposableDatabase::create(&base, name).await })
+        .await
+        .err()
+        .expect("duplicate CREATE DATABASE should fail");
+    assert!(error.is_panic());
+    assert!(database.exists().await);
+    let current: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(current, database.name());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn disposable_database_is_dropped_when_creation_is_cancelled() {
+    use std::time::Duration;
+
+    let base = std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap();
+    let name = DisposableDatabase::unique_name("githearth_create_cancel");
+    let admin = PgPool::connect(&base).await.unwrap();
+
+    // Hold CREATE before it can commit, and observe it from another connection.
+    let mut lock = admin.begin().await.unwrap();
+    sqlx::query("LOCK pg_database IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+
+    let mut create = Box::pin(DisposableDatabase::create(&base, name.clone()));
+    let backend = tokio::select! {
+        database = &mut create => {
+            lock.rollback().await.unwrap();
+            drop(database);
+            panic!("CREATE DATABASE should be blocked by the catalog lock");
+        }
+        backend = tokio::time::timeout(Duration::from_secs(10), async {
+            let statement = format!("CREATE DATABASE \"{name}\"");
+            loop {
+                if let Some(pid) = sqlx::query_scalar::<_, i32>(
+                    "SELECT pid FROM pg_stat_activity WHERE query = $1 AND wait_event_type = 'Lock'",
+                )
+                .bind(&statement)
+                .fetch_optional(&admin)
+                .await
+                .unwrap()
+                {
+                    break pid;
+                }
+            }
+        }) => backend,
+    };
+
+    // Release the lock on another runtime thread while Drop joins CREATE.
+    let release_lock = tokio::spawn(lock.rollback());
+    drop(create);
+    release_lock.await.unwrap().unwrap();
+    let backend = backend.expect("PostgreSQL should receive the CREATE DATABASE statement");
+
+    // Check after the original backend has exited so a late CREATE cannot
+    // make an early absence check pass.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+        )
+        .bind(backend)
+        .fetch_one(&admin)
+        .await
+        .unwrap()
+        {}
+    })
+    .await
+    .expect("the CREATE DATABASE connection should close");
+    let database = DisposableDatabase::reserve(&base, name);
+    assert!(
+        !database.exists().await,
+        "cancelled CREATE left a database behind"
+    );
+    admin.close().await;
 }

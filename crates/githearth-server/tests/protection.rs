@@ -11,6 +11,10 @@ use std::path::PathBuf;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 async fn request(
     app: &Router,
     method: &str,
@@ -133,11 +137,18 @@ async fn add_member(pool: &PgPool, org_id: Uuid, role: &str) -> Uuid {
 }
 
 async fn setup() -> (Router, PgPool, PathBuf, Uuid, Uuid, String) {
+    let database_url =
+        std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
+    setup_with_database_url(database_url).await
+}
+
+async fn setup_with_database_url(
+    database_url: String,
+) -> (Router, PgPool, PathBuf, Uuid, Uuid, String) {
     let storage_root = std::env::temp_dir().join(format!("githearth-prot-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&storage_root).unwrap();
     let config = Config {
-        database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL")
-            .expect("set GITHEARTH_TEST_DATABASE_URL"),
+        database_url,
         database_max_connections: 4,
         database_timeout_seconds: 3,
         body_limit_bytes: 200_000,
@@ -615,7 +626,9 @@ async fn invalid_required_status_checks_422_on_create_and_patch() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn creates_validated_producer_bindings_and_displays_them_in_settings() {
-    let (app, pool, storage, owner, org_id, slug) = setup().await;
+    let database = DisposableDatabase::fresh("githearth_producer_bindings").await;
+    let (app, pool, storage, owner, org_id, slug) =
+        setup_with_database_url(database.url.clone()).await;
     fixture_repository(&pool, org_id, "r", owner).await;
     let token = fixture_session(&pool, owner).await;
     let path = protection_path(&slug, "r");
@@ -681,7 +694,9 @@ async fn creates_validated_producer_bindings_and_displays_them_in_settings() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn audits_temporary_producer_binding_changes_and_restoration() {
-    let (app, pool, storage, owner, org_id, slug) = setup().await;
+    let database = DisposableDatabase::fresh("githearth_producer_bindings").await;
+    let (app, pool, storage, owner, org_id, slug) =
+        setup_with_database_url(database.url.clone()).await;
     let repo = fixture_repository(&pool, org_id, "r", owner).await;
     let token = fixture_session(&pool, owner).await;
     let path = protection_path(&slug, "r");

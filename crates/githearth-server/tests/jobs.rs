@@ -1,6 +1,10 @@
 //! Job runner integration tests — `#[ignore]`.
 //! Requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use githearth_server::{
     AppState,
     config::Config,
@@ -16,22 +20,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-async fn fresh_database(name: &str) -> String {
-    let url = std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("GITHEARTH_TEST_DATABASE_URL");
-    let (origin, _) = url.rsplit_once('/').unwrap();
-    let maint = sqlx::PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .unwrap();
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maint)
-        .await;
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    format!("{origin}/{name}")
-}
 
 fn fast_config(storage_root: &std::path::Path, database_url: &str) -> Config {
     Config {
@@ -90,11 +78,8 @@ async fn enqueue_test(
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn duplicate_workers_each_runs_once() {
-    let db_name = format!(
-        "githearth_jobs_dup_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_dup").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let config = fast_config(&storage, &database_url);
     let (state, pool) = setup(config.clone()).await;
@@ -153,11 +138,8 @@ async fn duplicate_workers_each_runs_once() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn crash_mid_job_recovered() {
-    let db_name = format!(
-        "githearth_jobs_crash_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_crash").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let config = fast_config(&storage, &database_url);
     let (state, pool) = setup(config.clone()).await;
@@ -201,11 +183,8 @@ async fn crash_mid_job_recovered() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn stale_completion_rejected() {
-    let db_name = format!(
-        "githearth_jobs_stale_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_stale").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let config = fast_config(&storage, &database_url);
     let (_state, pool) = setup(config.clone()).await;
@@ -246,11 +225,8 @@ async fn stale_completion_rejected() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn backoff_bounds() {
-    let db_name = format!(
-        "githearth_jobs_backoff_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_backoff").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let config = fast_config(&storage, &database_url);
     let (state, pool) = setup(config.clone()).await;
@@ -332,11 +308,8 @@ async fn backoff_bounds() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn attempt_cap_failed_becomes_dead() {
-    let db_name = format!(
-        "githearth_jobs_cap_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_cap").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let config = fast_config(&storage, &database_url);
     let (state, pool) = setup(config.clone()).await;
@@ -376,11 +349,8 @@ async fn attempt_cap_failed_becomes_dead() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn poison_pill_dead_after_max_attempts() {
-    let db_name = format!(
-        "githearth_jobs_poison_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_poison").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let config = fast_config(&storage, &database_url);
     let (state, pool) = setup(config.clone()).await;
@@ -426,11 +396,8 @@ async fn poison_pill_dead_after_max_attempts() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn dedupe_active_noop() {
-    let db_name = format!(
-        "githearth_jobs_dedup_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_dedup").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let config = fast_config(&storage, &database_url);
     let (_state, pool) = setup(config.clone()).await;
@@ -470,11 +437,8 @@ async fn dedupe_active_noop() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn dedupe_after_done_reenqueues() {
-    let db_name = format!(
-        "githearth_jobs_rededup_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_rededup").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let config = fast_config(&storage, &database_url);
     let (_state, pool) = setup(config.clone()).await;
@@ -514,11 +478,8 @@ async fn dedupe_after_done_reenqueues() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn unknown_kind_becomes_dead() {
-    let db_name = format!(
-        "githearth_jobs_unknown_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_unknown").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let config = fast_config(&storage, &database_url);
     let (state, pool) = setup(config.clone()).await;
@@ -549,11 +510,8 @@ async fn unknown_kind_becomes_dead() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn panic_retries() {
-    let db_name = format!(
-        "githearth_jobs_panic_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_panic").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let mut config = fast_config(&storage, &database_url);
     config.job_timeout_seconds = 5;
@@ -586,11 +544,8 @@ async fn panic_retries() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn timeout_retries() {
-    let db_name = format!(
-        "githearth_jobs_timeout_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_timeout").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let mut config = fast_config(&storage, &database_url);
     config.job_timeout_seconds = 1;
@@ -629,11 +584,8 @@ async fn timeout_retries() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn shutdown_returns_running_to_pending() {
-    let db_name = format!(
-        "githearth_jobs_shutdown_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_shutdown").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let mut config = fast_config(&storage, &database_url);
     config.job_timeout_seconds = 2;
@@ -685,11 +637,8 @@ async fn shutdown_returns_running_to_pending() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn retention_deletes_old_done_only() {
-    let db_name = format!(
-        "githearth_jobs_retain_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_retain").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let mut config = fast_config(&storage, &database_url);
     config.job_retention_days = 1;
@@ -741,11 +690,8 @@ async fn retention_deletes_old_done_only() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn doctor_jobs_check_states() {
-    let db_name = format!(
-        "githearth_jobs_doctor_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_doctor").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let mut config = fast_config(&storage, &database_url);
     config.job_timeout_seconds = 60;
@@ -814,11 +760,8 @@ async fn doctor_jobs_check_states() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn on_delete_cascade() {
-    let db_name = format!(
-        "githearth_jobs_cascade_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_cascade").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let config = fast_config(&storage, &database_url);
     let (_state, pool) = setup(config.clone()).await;
@@ -871,8 +814,8 @@ async fn on_delete_cascade() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn one_organization_cannot_take_every_job_worker() {
-    let database_url =
-        fresh_database(&format!("githearth_jobs_share_{}", Uuid::new_v4().simple())).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_share").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let mut config = fast_config(&storage, &database_url);
     config.job_concurrency = 4;
@@ -954,8 +897,8 @@ async fn one_organization_cannot_take_every_job_worker() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn slow_job_does_not_hold_other_slots() {
-    let database_url =
-        fresh_database(&format!("githearth_jobs_slots_{}", Uuid::new_v4().simple())).await;
+    let database = DisposableDatabase::fresh("githearth_jobs_slots").await;
+    let database_url = database.url.clone();
     let storage = temp_storage_root();
     let mut config = fast_config(&storage, &database_url);
     config.job_concurrency = 2;
@@ -1001,7 +944,8 @@ async fn slow_job_does_not_hold_other_slots() {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn the_runner_sweeps_expired_limit_keys() {
     let storage_root = temp_storage_root();
-    let url = fresh_database("githearth_jobs_limit_sweep").await;
+    let database = DisposableDatabase::fresh("githearth_jobs_limit_sweep").await;
+    let url = database.url.clone();
     let (state, pool) = setup(fast_config(&storage_root, &url)).await;
 
     let stale = std::time::Instant::now() - Duration::from_secs(120);

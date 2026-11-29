@@ -3,6 +3,10 @@
 //! Each test owns a temporary installation directory and its own database so
 //! the suite passes in parallel and repeatedly. The database cases are
 //! `--ignored` like the other real-PostgreSQL tests in this crate.
+#[path = "support/database.rs"]
+mod database;
+use database::{DisposableDatabase as Database, with_database};
+
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -36,48 +40,16 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// One database per test, removed on drop like `tests/binary.rs` does with schemas.
-struct Database {
-    admin_url: String,
-    name: String,
-    url: String,
-    created: bool,
-}
-
 impl Database {
     fn new() -> Self {
-        let mut database = Self::reserve();
-        database.create();
-        database
+        runtime().block_on(Self::fresh("githearth_setup"))
     }
 
     /// A name and URL for a database that does not exist yet, so a test can
     /// interrupt a run on an unreachable database and then create it.
-    fn reserve() -> Self {
-        let admin_url = base_url();
-        let name = format!("githearth_setup_{}", Uuid::new_v4().simple());
-        // Connect to the new database explicitly through the options so a
-        // search_path or another parameter in the base URL cannot redirect it.
-        let url = with_database(&admin_url, &name);
-        Self {
-            admin_url,
-            name,
-            url,
-            created: false,
-        }
-    }
-
-    fn create(&mut self) {
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        runtime().block_on(async {
-            let pool = sqlx::PgPool::connect(&admin_url).await.unwrap();
-            sqlx::query(&format!("CREATE DATABASE {name}"))
-                .execute(&pool)
-                .await
-                .expect("cannot create the test database");
-            pool.close().await;
-        });
-        self.created = true;
+    fn uncreated() -> Self {
+        let name = Self::unique_name("githearth_setup");
+        Self::reserve(&base_url(), name)
     }
 
     /// Counts rows matching `condition`, or 0 when `table` does not exist yet:
@@ -110,48 +82,6 @@ async fn table_exists(pool: &sqlx::PgPool, table: &str) -> bool {
     .fetch_one(pool)
     .await
     .unwrap_or(false)
-}
-
-impl Drop for Database {
-    fn drop(&mut self) {
-        if !self.created {
-            return;
-        }
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let _ = runtime().block_on(async move {
-            let pool = sqlx::PgPool::connect(&admin_url).await?;
-            // Terminate leftover sessions so the drop cannot wait forever.
-            let _ = sqlx::query(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                 WHERE datname = $1 AND pid <> pg_backend_pid()",
-            )
-            .bind(&name)
-            .execute(&pool)
-            .await;
-            sqlx::query(&format!("DROP DATABASE IF EXISTS {name}"))
-                .execute(&pool)
-                .await?;
-            pool.close().await;
-            Ok::<(), sqlx::Error>(())
-        });
-    }
-}
-
-/// Replaces the database name in a PostgreSQL URL, keeping any query string.
-fn with_database(base: &str, database: &str) -> String {
-    let (without_query, query) = match base.split_once('?') {
-        Some((head, query)) => (head, Some(query)),
-        None => (base, None),
-    };
-    let head = without_query.trim_end_matches('/');
-    let slash = head.rfind('/').expect("database URL has a path");
-    let mut url = format!("{}/{database}", &head[..slash]);
-    if let Some(query) = query {
-        url.push('?');
-        url.push_str(query);
-    }
-    url
 }
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1220,7 +1150,7 @@ fn second_run_changes_nothing_and_asks_for_nothing() {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn fresh_setup_can_retry_after_the_database_becomes_available() {
     let installation = Installation::new();
-    let mut database = Database::reserve();
+    let mut database = Database::uncreated();
 
     let failed = setup_with_password(&installation, &database.url);
     assert_eq!(failed.status.code(), Some(1), "{}", both(&failed));
@@ -1235,7 +1165,7 @@ fn fresh_setup_can_retry_after_the_database_becomes_available() {
     assert_eq!(fs::read_dir(&installation.path).unwrap().count(), 0);
 
     // The operator fixes the database and runs the same command again.
-    database.create();
+    runtime().block_on(database.create_reserved());
     let retried = setup_with_password(&installation, &database.url);
     assert!(
         retried.status.success(),

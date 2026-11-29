@@ -5,6 +5,10 @@
 //! create and drop each case's scratch database, and to ask whether a restore
 //! left a destination database behind; assertions about repositories, metadata
 //! and keys go through the API, Git or the restored files.
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase as Database;
+
 use githearth_git::object_store::{
     ByteRange, FsObjectStore, ObjectKey, ObjectStore, ObjectStoreError, TenantId,
 };
@@ -59,106 +63,20 @@ fn exclusive() -> std::sync::MutexGuard<'static, ()> {
     DB.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-fn with_database(base: &str, database: &str) -> String {
-    let (head, query) = match base.split_once('?') {
-        Some((head, query)) => (head, Some(query)),
-        None => (base, None),
-    };
-    let head = head.trim_end_matches('/');
-    let slash = head.rfind('/').expect("database URL has a path");
-    let mut url = format!("{}/{database}", &head[..slash]);
-    if let Some(query) = query {
-        url.push('?');
-        url.push_str(query);
-    }
-    url
-}
-
-struct Database {
-    admin_url: String,
-    name: String,
-    url: String,
-    created: bool,
-}
-
 impl Database {
     fn new(label: &str) -> Self {
-        let mut database = Self::reserve(label);
-        database.create();
-        database
-    }
-
-    fn reserve(label: &str) -> Self {
-        let admin_url = base_url();
-        let name = format!("githearth_b6_{}_{}", label, Uuid::new_v4().simple());
-        let url = with_database(&admin_url, &name);
-        Self {
-            admin_url,
-            name,
-            url,
-            created: false,
-        }
-    }
-
-    fn create(&mut self) {
         let _one = exclusive();
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        runtime().block_on(async {
-            let pool = sqlx::PgPool::connect(&admin_url).await.unwrap();
-            sqlx::query(&format!("CREATE DATABASE {}", quote_ident(&name)))
-                .execute(&pool)
-                .await
-                .expect("cannot create the test database");
-            pool.close().await;
-        });
-        self.created = true;
+        let name = Self::unique_name(&format!("githearth_b6_{label}"));
+        runtime().block_on(Self::create(&base_url(), name))
     }
 
-    fn exists(&self) -> bool {
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        runtime().block_on(async {
-            let pool = sqlx::PgPool::connect(&admin_url).await.unwrap();
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
-                    .bind(&name)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            pool.close().await;
-            exists
-        })
+    fn for_restore(label: &str) -> Self {
+        let name = Self::unique_name(&format!("githearth_b6_{label}"));
+        Self::reserve(&base_url(), name)
     }
-}
 
-impl Drop for Database {
-    fn drop(&mut self) {
-        if !self.created {
-            return;
-        }
-        let _one = DB.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let _ = runtime().block_on(async move {
-            let pool = sqlx::PgPool::connect(&admin_url).await?;
-            let _ = sqlx::query(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                 WHERE datname = $1 AND pid <> pg_backend_pid()",
-            )
-            .bind(&name)
-            .execute(&pool)
-            .await;
-            sqlx::query(&format!("DROP DATABASE IF EXISTS {}", quote_ident(&name)))
-                .execute(&pool)
-                .await?;
-            pool.close().await;
-            Ok::<(), sqlx::Error>(())
-        });
+    fn exists_on_server(&self) -> bool {
+        runtime().block_on(self.exists())
     }
 }
 
@@ -254,7 +172,7 @@ impl Installation {
         Self {
             log: path.join("serve.log"),
             path,
-            database: Database::reserve(label),
+            database: Database::for_restore(label),
             http_port: free_port(),
             ssh_port: free_port(),
             child: None,
@@ -326,13 +244,12 @@ impl Installation {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err));
-        let mut child = command.spawn().unwrap();
+        let child = self.child.insert(command.spawn().unwrap());
         assert!(
-            wait_ready(&mut child, self.http_port),
+            wait_ready(child, self.http_port),
             "serve never became ready: {}",
             fs::read_to_string(&self.log).unwrap_or_default()
         );
-        self.child = Some(child);
     }
 
     fn stop(&mut self) {
@@ -478,6 +395,7 @@ impl Installation {
 
 impl Drop for Installation {
     fn drop(&mut self) {
+        // Reap the server and its pools before the database guard runs.
         if let Some(mut child) = self.child.take() {
             let _ = shutdown::terminate(&mut child);
         }
@@ -1035,12 +953,11 @@ fn a_push_racing_the_snapshot_is_in_the_restore_or_was_refused() {
     // Restore on a fresh database and storage, then prove what the snapshot
     // says about both commits.
     installation.stop();
-    let mut destination = Installation::reserve("race-dest");
+    let destination = Installation::reserve("race-dest");
     let restored_storage = destination.path.join("restored-storage");
     let restored_config = destination.path.join("restored-config.toml");
     let key_for_restore = key_file(&destination.path, "race.key", "race-passphrase");
     // The restore creates this database; drop it even if the case panics.
-    destination.database.created = true;
     let output = run(restore_command(
         &restored_config,
         &archive,
@@ -1117,7 +1034,6 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let restored_storage = destination.path.join("restored-storage");
     let restored_config = destination.path.join("restored-config.toml");
     // The restore creates this database; drop it even if the case panics.
-    destination.database.created = true;
     let output = run(restore_command(
         &restored_config,
         &archive,
@@ -1224,8 +1140,7 @@ fn restore_can_recreate_the_filesystem_paths_recorded_in_the_archive() {
     fs::rename(source.storage(), &former_storage).unwrap();
     fs::rename(source.host_key(), &former_key).unwrap();
 
-    let mut destination = Installation::reserve("record-paths-dest");
-    destination.database.created = true;
+    let destination = Installation::reserve("record-paths-dest");
     let restored_config = destination.path.join("restored.toml");
     let mut restore = server();
     restore.env("GITHEARTH_DATABASE_URL", &destination.database.url);
@@ -1247,7 +1162,7 @@ fn restore_can_recreate_the_filesystem_paths_recorded_in_the_archive() {
         config.database_url == destination.database.url,
         "the restored configuration must name the new database"
     );
-    assert!(destination.database.exists());
+    assert!(destination.database.exists_on_server());
     assert_eq!(
         fs::read(source.host_key()).unwrap(),
         fs::read(former_key).unwrap()
@@ -1326,8 +1241,7 @@ fn limited_postgres_login_exports_read_only_and_recovers_after_createdb_is_grant
     let backup = source.backup(&archive, &key);
     assert!(backup.status.success(), "{}", both(&backup));
 
-    let mut imported = Installation::reserve("limited-import");
-    imported.database.created = true;
+    let imported = Installation::reserve("limited-import");
     let import_path = imported.path.join("imported-storage");
     let import = || {
         let mut command = server();
@@ -1342,8 +1256,7 @@ fn limited_postgres_login_exports_read_only_and_recovers_after_createdb_is_grant
             .arg(&import_path);
         command
     };
-    let mut restored = Installation::reserve("limited-restore");
-    restored.database.created = true;
+    let restored = Installation::reserve("limited-restore");
     let restore_path = restored.path.join("restored-storage");
     let config = restored.path.join("restored-config.toml");
     let host_key = restored.path.join("restored-host-key");
@@ -1367,7 +1280,7 @@ fn limited_postgres_login_exports_read_only_and_recovers_after_createdb_is_grant
         diagnostic.contains("cannot connect to PostgreSQL; check database availability"),
         "{diagnostic}"
     );
-    assert!(!imported.database.exists());
+    assert!(!imported.database.exists_on_server());
     assert!(!import_path.exists());
     login.set_login_available(true);
 
@@ -1382,8 +1295,8 @@ fn limited_postgres_login_exports_read_only_and_recovers_after_createdb_is_grant
             both(&output)
         );
     }
-    assert!(!imported.database.exists());
-    assert!(!restored.database.exists());
+    assert!(!imported.database.exists_on_server());
+    assert!(!restored.database.exists_on_server());
     for path in [&import_path, &restore_path, &config, &host_key] {
         assert!(!path.exists(), "failed recovery published {path:?}");
     }
@@ -1460,8 +1373,7 @@ fn restore_rolls_back_published_state_when_the_host_key_cannot_be_written() {
     );
     assert!(!both(&output).contains(passphrase));
 
-    let mut destination = Installation::reserve("late-restore-dest");
-    destination.database.created = true;
+    let destination = Installation::reserve("late-restore-dest");
     let storage = destination.path.join("restored-storage");
     let config = destination.path.join("restored-config.toml");
     let blocked = destination.path.join("host-key-parent");
@@ -1491,7 +1403,7 @@ fn restore_rolls_back_published_state_when_the_host_key_cannot_be_written() {
     let failed = run_with_stdin(restore(), key_file_contents.as_bytes());
     assert!(!failed.status.success(), "restore unexpectedly succeeded");
     assert!(both(&failed).contains("File exists"), "{}", both(&failed));
-    assert!(!destination.database.exists());
+    assert!(!destination.database.exists_on_server());
     assert!(!storage.exists());
     assert!(!config.exists());
     assert!(!host_key.exists());
@@ -1504,7 +1416,7 @@ fn restore_rolls_back_published_state_when_the_host_key_cannot_be_written() {
         "restoring to the same destination: {}",
         both(&succeeded)
     );
-    assert!(destination.database.exists());
+    assert!(destination.database.exists_on_server());
     assert!(storage.is_dir());
     assert!(config.is_file());
     assert_eq!(
@@ -1565,8 +1477,7 @@ fn an_http_only_installation_can_restore_without_an_ssh_host_key() {
     let output = source.backup(&archive, &key);
     assert!(output.status.success(), "{}", both(&output));
 
-    let mut destination = Installation::reserve("http-only-dest");
-    destination.database.created = true;
+    let destination = Installation::reserve("http-only-dest");
     let storage = destination.path.join("storage");
     fs::create_dir(&storage).unwrap();
     let config = destination.path.join("restored.toml");
@@ -1580,7 +1491,7 @@ fn an_http_only_installation_can_restore_without_an_ssh_host_key() {
         Some(&key),
     ));
     assert!(output.status.success(), "{}", both(&output));
-    assert!(destination.database.exists());
+    assert!(destination.database.exists_on_server());
     assert!(!host_key.exists());
     assert!(storage.join("repositories").is_dir());
     let restored: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
@@ -1834,10 +1745,9 @@ fn objects_survive_restart_and_backup_restore_and_corruption_is_refused() {
             .any(|record| record.key == log.as_str())
     );
 
-    let mut destination = Installation::reserve("objects-dest");
+    let destination = Installation::reserve("objects-dest");
     let restored_storage = destination.path.join("restored-storage");
     let restored_config = destination.path.join("restored-config.toml");
-    destination.database.created = true;
     let output = run(restore_command(
         &restored_config,
         &archive,
@@ -2031,9 +1941,8 @@ fn wrong_missing_corrupt_and_incomplete_archives_are_refused_distinctly_and_touc
             "incomplete",
         ),
     ] {
-        let mut destination = Installation::reserve(&format!("fail-{label}"));
+        let destination = Installation::reserve(&format!("fail-{label}"));
         // The restore may create this database before a late failure; drop it.
-        destination.database.created = true;
         let sentinel = destination.path.join("sentinel");
         fs::write(&sentinel, "untouched").unwrap();
         let storage = destination.path.join("would-be-storage");
@@ -2054,7 +1963,7 @@ fn wrong_missing_corrupt_and_incomplete_archives_are_refused_distinctly_and_touc
         assert!(text.contains(extra), "{label} message was: {text}");
         messages.push(text);
         assert!(
-            !destination.database.exists(),
+            !destination.database.exists_on_server(),
             "{label}: destination database was created"
         );
         assert!(

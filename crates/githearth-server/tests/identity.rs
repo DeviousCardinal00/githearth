@@ -7,6 +7,10 @@
 //!
 //! Fail-without-the-mechanism notes are on the individual tests.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use axum::{
     Router,
     body::Body,
@@ -25,11 +29,10 @@ use githearth_server::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::{ConnectOptions, Connection, PgPool, postgres::PgConnectOptions};
+use sqlx::PgPool;
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -136,45 +139,6 @@ async fn columns_containing(pool: &PgPool, needle: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // Per-test database and fixture
 // ---------------------------------------------------------------------------
-
-struct Db {
-    name: String,
-    url: String,
-    admin: PgConnectOptions,
-}
-
-impl Db {
-    async fn new() -> Self {
-        let base =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let name = format!("githearth_identity_{}", Uuid::new_v4().simple());
-        let url = {
-            let (origin, _) = base.rsplit_once('/').unwrap();
-            format!("{origin}/{name}")
-        };
-        let admin = PgConnectOptions::from_str(&base)
-            .unwrap()
-            .disable_statement_logging();
-        let mut conn = admin.clone().connect().await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-        Self { name, url, admin }
-    }
-
-    async fn drop_db(self) {
-        let mut conn = self.admin.connect().await.unwrap();
-        let _ = sqlx::query(&format!(
-            "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
-            self.name
-        ))
-        .execute(&mut conn)
-        .await;
-        let _ = conn.close().await;
-    }
-}
 
 struct Fixture {
     app: Router,
@@ -396,7 +360,7 @@ async fn browser_request(
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn browser_email_change_requires_the_same_account_and_single_use_confirmation() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let owner = user(&f.pool, "change-owner").await;
     let other = user(&f.pool, "change-other").await;
@@ -437,13 +401,12 @@ async fn browser_email_change_requires_the_same_account_and_single_use_confirmat
     assert_eq!((email, verified), (destination, true));
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn browser_recovery_revokes_the_previous_session_and_consumes_the_link() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let owner = user(&f.pool, "browser-recovery").await;
     f.mail.fail_next(1);
@@ -480,13 +443,12 @@ async fn browser_recovery_revokes_the_previous_session_and_consumes_the_link() {
     assert_eq!(sessions, 0);
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn competing_email_changes_keep_the_losers_address_and_retry_only_the_notice() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let first = user(&f.pool, "claim-first").await;
     let second = user(&f.pool, "claim-second").await;
@@ -549,13 +511,12 @@ async fn competing_email_changes_keep_the_losers_address_and_retry_only_the_noti
     assert!(mails_to(&f.mail, &loser.email).is_empty());
     assert_eq!(mails_to(&f.mail, &destination).len(), 2);
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn queued_security_mail_is_discarded_when_the_account_is_suspended_before_delivery() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let owner = user(&f.pool, "suspended-mail").await;
     let next = format!("{}@example.com", tag("new-address"));
@@ -603,13 +564,12 @@ async fn queued_security_mail_is_discarded_when_the_account_is_suspended_before_
     assert!(mails_to(&f.mail, &next).is_empty());
     assert_eq!(mails_to(&f.mail, &owner.email).len(), 1);
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn email_change_keeps_confirmation_and_old_address_notice_retriable_across_rate_limits() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let budget = |config: &mut Config| config.email_security_per_address = 1;
     let mut f = fixture_with(&db.url, budget).await;
     let owner = user(&f.pool, "address-budget").await;
@@ -664,7 +624,6 @@ async fn email_change_keeps_confirmation_and_old_address_notice_retriable_across
     assert!(old_mail[1].body.contains(&next));
     assert!(!old_mail[1].body.contains(&token));
     finish(f).await;
-    db.drop_db().await;
 }
 
 async fn wait_for_security_mail_deferral(state: &AppState, event_kind: &str) {
@@ -880,7 +839,7 @@ async fn confirm_change(f: &Fixture, session: &str, token: &str) -> Raw {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_change_of_address_waits_for_the_new_address_and_the_old_address_keeps_mail_until_then() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let u = user(&f.pool, "move").await;
     let old = u.email.clone();
@@ -968,13 +927,12 @@ async fn a_change_of_address_waits_for_the_new_address_and_the_old_address_keeps
     );
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn an_expired_reused_or_wrong_account_change_token_is_refused() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
 
     // Wrong account: the token belongs to A, the session to B.
@@ -1053,7 +1011,6 @@ async fn an_expired_reused_or_wrong_account_change_token_is_refused() {
     assert_eq!(r_stored, r_new);
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,7 +1020,7 @@ async fn an_expired_reused_or_wrong_account_change_token_is_refused() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn recovery_refuses_unknown_wrong_account_and_expired_tokens_with_one_body() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let a = user(&f.pool, "recover").await;
     let b = user(&f.pool, "stranger").await;
@@ -1163,13 +1120,12 @@ async fn recovery_refuses_unknown_wrong_account_and_expired_tokens_with_one_body
     assert_eq!(audits, 1);
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_reset_request_above_the_per_address_velocity_is_refused() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     // Two security mails per address per hour. The endpoint must call M4.2's
     // limiter: the third request for the same address is refused, a different
     // address is not.
@@ -1201,13 +1157,12 @@ async fn a_reset_request_above_the_per_address_velocity_is_refused() {
     assert_eq!(rows, 0, "an unknown address writes no token");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn anonymous_recovery_requests_are_budgeted_per_client_before_the_address_budget() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     // Two security mails per client per hour, and a per-address budget high
     // enough that only the client budget can refuse. Distinct addresses are
     // the attack: each one would otherwise add a map entry.
@@ -1236,13 +1191,12 @@ async fn anonymous_recovery_requests_are_budgeted_per_client_before_the_address_
     assert_eq!(status, StatusCode::ACCEPTED, "{body} {text}");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn anonymous_recovery_confirmation_charges_the_same_per_client_budget() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture_with(&db.url, |config| {
         config.anonymous_security_per_address = 2;
         config.email_security_per_address = 100;
@@ -1289,13 +1243,12 @@ async fn anonymous_recovery_confirmation_charges_the_same_per_client_budget() {
     assert_eq!(ok.status, StatusCode::NO_CONTENT, "{}", ok.text());
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn an_unverified_address_receives_no_recovery_link_and_no_change_link() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let u = user_with_verified(&f.pool, "unverified", false).await;
 
@@ -1331,13 +1284,12 @@ async fn an_unverified_address_receives_no_recovery_link_and_no_change_link() {
     assert!(mails_to(&f.mail, &stranger).is_empty());
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_recovery_request_for_an_unknown_address_is_indistinguishable_from_a_known_one() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let known = user(&f.pool, "known").await;
     let unknown = format!("missing-{}@example.com", Uuid::new_v4().simple());
@@ -1349,7 +1301,6 @@ async fn a_recovery_request_for_an_unknown_address_is_indistinguishable_from_a_k
     assert_eq!(a.2, b.2, "the response body is identical");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,7 +1311,7 @@ async fn a_recovery_request_for_an_unknown_address_is_indistinguishable_from_a_k
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn no_change_or_recovery_token_and_no_plaintext_password_is_stored_in_a_text_or_json_column()
 {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let u = user(&f.pool, "scan").await;
     let new = format!("scan-new-{}@example.com", Uuid::new_v4().simple());
@@ -1455,7 +1406,6 @@ async fn no_change_or_recovery_token_and_no_plaintext_password_is_stored_in_a_te
     );
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1465,7 +1415,7 @@ async fn no_change_or_recovery_token_and_no_plaintext_password_is_stored_in_a_te
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_second_change_request_supersedes_the_first_and_exactly_one_concurrent_redemption_wins() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
 
     // Supersession: the first link is dead once a second request exists.
@@ -1521,7 +1471,6 @@ async fn a_second_change_request_supersedes_the_first_and_exactly_one_concurrent
     );
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1531,7 +1480,7 @@ async fn a_second_change_request_supersedes_the_first_and_exactly_one_concurrent
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn linking_an_external_identity_requires_a_verified_matching_address() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let a = user(&f.pool, "linked").await;
     let b = user(&f.pool, "unverified-account").await;
@@ -1619,7 +1568,6 @@ async fn linking_an_external_identity_requires_a_verified_matching_address() {
     assert_eq!(rows, 1, "only the verified matching link was written");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1629,7 +1577,7 @@ async fn linking_an_external_identity_requires_a_verified_matching_address() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn the_data_key_reference_is_the_key_lanes_deterministic_id_and_is_not_a_row_foreign_key() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let u = user(&f.pool, "keyed").await;
     let org = Uuid::new_v4();
@@ -1757,13 +1705,12 @@ async fn the_data_key_reference_is_the_key_lanes_deterministic_id_and_is_not_a_r
     );
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn authenticator_seeds_are_stored_by_reference_and_recovery_codes_are_hashed() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_identity").await;
     let f = fixture(&db.url).await;
     let u = user(&f.pool, "factor").await;
 
@@ -1996,5 +1943,4 @@ async fn authenticator_seeds_are_stored_by_reference_and_recovery_codes_are_hash
     );
 
     finish(f).await;
-    db.drop_db().await;
 }

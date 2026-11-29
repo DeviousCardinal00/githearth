@@ -102,6 +102,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 use uuid::Uuid;
 
+#[cfg(test)]
+#[path = "../tests/support/database.rs"]
+mod test_database;
+
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Opens `<storage_root>/objects` with the configured deadline and quota.

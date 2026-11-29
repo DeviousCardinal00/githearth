@@ -6,6 +6,10 @@
 //! key through the database; the reads are the same library read path the
 //! product uses at the point of use.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase as Database;
+
 use githearth_server::{
     MIGRATOR, audit,
     backup::{self, RestoreOptions},
@@ -32,95 +36,20 @@ fn nonce() -> usize {
     COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
 fn base_url() -> String {
     std::env::var("GITHEARTH_TEST_DATABASE_URL").expect(
         "set GITHEARTH_TEST_DATABASE_URL to a disposable PostgreSQL database; see docs/foundation.md",
     )
 }
 
-fn with_database(base: &str, database: &str) -> String {
-    let (head, query) = match base.split_once('?') {
-        Some((head, query)) => (head, Some(query)),
-        None => (base, None),
-    };
-    let head = head.trim_end_matches('/');
-    let slash = head.rfind('/').expect("database URL has a path");
-    let mut url = format!("{}/{database}", &head[..slash]);
-    if let Some(query) = query {
-        url.push('?');
-        url.push_str(query);
-    }
-    url
-}
-
-struct Database {
-    admin_url: String,
-    name: String,
-    url: String,
-}
-
 impl Database {
     async fn new(label: &str) -> Self {
-        let db = Self::reserve(label);
-        let pool = PgPool::connect(&db.admin_url).await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{}\"", db.name))
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
-        db
+        Self::fresh(&format!("gth_shred_{label}")).await
     }
 
-    fn reserve(label: &str) -> Self {
-        let admin_url = base_url();
-        // Repeated test containers can have the same PID. Each source and
-        // restore destination owns its name, including a DB created by restore.
-        let name = format!("gth_shred_{label}_{}", Uuid::new_v4().simple());
-        let url = with_database(&admin_url, &name);
-        Self {
-            admin_url,
-            name,
-            url,
-        }
-    }
-
-    async fn exists(&self) -> bool {
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let pool = PgPool::connect(&admin_url).await.unwrap();
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
-                .bind(&name)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        pool.close().await;
-        exists
-    }
-}
-
-impl Drop for Database {
-    fn drop(&mut self) {
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let _ = std::thread::spawn(move || {
-            runtime().block_on(async move {
-                let pool = PgPool::connect(&admin_url).await?;
-                sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
-                    .execute(&pool)
-                    .await?;
-                pool.close().await;
-                Ok::<(), sqlx::Error>(())
-            })
-        })
-        .join();
+    fn for_restore(label: &str) -> Self {
+        let name = Self::unique_name(&format!("gth_shred_{label}"));
+        Self::reserve(&base_url(), name)
     }
 }
 
@@ -458,7 +387,7 @@ async fn account_shred_makes_an_older_backup_unreadable_and_keeps_the_row() {
             .exists()
     );
 
-    let destination = Database::reserve("account-dest");
+    let destination = Database::for_restore("account-dest");
     let options = installation.restore_options(&archive, &destination, "account");
     let restored = backup::run_restore(&options).await.unwrap();
     assert_eq!(
@@ -569,7 +498,7 @@ async fn organization_shred_is_scoped_to_its_own_secrets() {
         data_keys::organization_data_key_id(organization)
     );
 
-    let destination = Database::reserve("organization-dest");
+    let destination = Database::for_restore("organization-dest");
     let options = installation.restore_options(&archive, &destination, "organization");
     let restored = backup::run_restore(&options).await.unwrap();
     assert_eq!(restored.shredded_data_keys, 1);
@@ -652,7 +581,7 @@ async fn a_pre_key_backup_cannot_be_shredded() {
     .unwrap();
     assert!(!report.had_key, "there was no key to destroy");
 
-    let destination = Database::reserve("prekey-dest");
+    let destination = Database::for_restore("prekey-dest");
     let options = installation.restore_options(&archive, &destination, "prekey");
     let restored = backup::run_restore(&options).await.unwrap();
     assert_eq!(
@@ -705,7 +634,7 @@ async fn restore_refuses_a_missing_key_and_accepts_a_shredded_one() {
     // Remove the key without writing a tombstone: a lost key, not a deletion.
     fs::remove_file(&key_path).unwrap();
 
-    let missing = Database::reserve("missing-dest");
+    let missing = Database::for_restore("missing-dest");
     let options = installation.restore_options(&archive, &missing, "missing");
     let error = match backup::run_restore(&options).await {
         Ok(_) => panic!("restore must refuse a referenced owner key that is merely missing"),
@@ -728,7 +657,7 @@ async fn restore_refuses_a_missing_key_and_accepts_a_shredded_one() {
         account,
     )
     .unwrap();
-    let shredded = Database::reserve("shredded-dest");
+    let shredded = Database::for_restore("shredded-dest");
     let options = installation.restore_options(&archive, &shredded, "shredded");
     let restored = backup::run_restore(&options).await.unwrap();
     assert_eq!(restored.shredded_data_keys, 1);
@@ -990,7 +919,7 @@ async fn restore_refuses_a_shredded_key_unless_accept_shredded_is_given() {
     .unwrap();
     let archive = installation.backup().await;
 
-    let refused = Database::reserve("accept-refused");
+    let refused = Database::for_restore("accept-refused");
     let options = installation.restore_options_with(&archive, &refused, "refused", false);
     let output = installation.restore_command(&options).await;
     assert_eq!(output.status.code(), Some(1));
@@ -1006,7 +935,7 @@ async fn restore_refuses_a_shredded_key_unless_accept_shredded_is_given() {
     assert!(!options.config_path.exists());
     assert!(!options.storage_root.unwrap().exists());
 
-    let accepted = Database::reserve("accept-accepted");
+    let accepted = Database::for_restore("accept-accepted");
     let options = installation.restore_options_with(&archive, &accepted, "accepted", true);
     let output = installation.restore_command(&options).await;
     assert!(
@@ -1204,7 +1133,7 @@ async fn shredding_one_account_leaves_another_account_readable() {
     )
     .unwrap();
 
-    let destination = Database::reserve("two-accounts-dest");
+    let destination = Database::for_restore("two-accounts-dest");
     let options = installation.restore_options(&archive, &destination, "two-accounts");
     let restored = backup::run_restore(&options).await.unwrap();
     assert_eq!(restored.shredded_data_keys, 1);
@@ -1402,7 +1331,7 @@ async fn an_older_custody_copy_unshreds_the_archive_and_the_current_directory_do
     .unwrap();
 
     // The current directory: the shred holds.
-    let current = Database::reserve("custody-current");
+    let current = Database::for_restore("custody-current");
     let options = installation.restore_options(&archive, &current, "custody-current");
     assert_eq!(
         backup::run_restore(&options)
@@ -1443,7 +1372,7 @@ async fn an_older_custody_copy_unshreds_the_archive_and_the_current_directory_do
         )
         .unwrap();
     }
-    let older = Database::reserve("custody-older");
+    let older = Database::for_restore("custody-older");
     let options = installation.restore_options(&archive, &older, "custody-older");
     assert_eq!(
         backup::run_restore(&options)

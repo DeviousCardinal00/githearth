@@ -11,6 +11,10 @@
 //! failing transport in the credential test). Fixtures use SQL only to seed
 //! accounts and to age a token; every assertion goes through the router.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use axum::{
     Router,
     body::Body,
@@ -25,10 +29,8 @@ use githearth_server::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::{ConnectOptions, Connection, PgPool, postgres::PgConnectOptions};
+use sqlx::PgPool;
 use std::{
-    path::PathBuf,
-    str::FromStr,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -50,45 +52,6 @@ fn sha256(value: &str) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // Per-test database
 
-struct Db {
-    name: String,
-    url: String,
-    admin: PgConnectOptions,
-}
-
-impl Db {
-    async fn new() -> Self {
-        let base =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let name = format!("githearth_email_{}", Uuid::new_v4().simple());
-        let url = {
-            let (origin, _) = base.rsplit_once('/').unwrap();
-            format!("{origin}/{name}")
-        };
-        let admin = PgConnectOptions::from_str(&base)
-            .unwrap()
-            .disable_statement_logging();
-        let mut conn = admin.clone().connect().await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-        Self { name, url, admin }
-    }
-
-    async fn drop_db(self) {
-        let mut conn = self.admin.connect().await.unwrap();
-        let _ = sqlx::query(&format!(
-            "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
-            self.name
-        ))
-        .execute(&mut conn)
-        .await;
-        let _ = conn.close().await;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Fixture
 
@@ -102,7 +65,7 @@ struct Fixture {
     app: Router,
     state: AppState,
     pool: PgPool,
-    storage_root: PathBuf,
+    _storage: tempfile::TempDir,
 }
 
 async fn user(pool: &PgPool, prefix: &str) -> User {
@@ -141,13 +104,13 @@ async fn fixture_with(
     mailer: Arc<dyn MailTransport>,
     adjust: impl FnOnce(&mut Config),
 ) -> Fixture {
-    let storage_root = std::env::temp_dir().join(format!("githearth-email-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&storage_root).unwrap();
+    // AppState binds a Unix hook socket beneath the storage root.
+    let storage = tempfile::tempdir_in("/tmp").unwrap();
     let mut config = Config {
         database_url: url.to_owned(),
         database_max_connections: 4,
         database_timeout_seconds: 3,
-        storage_root: storage_root.clone(),
+        storage_root: storage.path().to_owned(),
         job_poll_interval_ms: 50,
         public_url: "https://forge.example".into(),
         ..Config::default()
@@ -164,12 +127,11 @@ async fn fixture_with(
         app,
         state,
         pool,
-        storage_root,
+        _storage: storage,
     }
 }
 
 async fn finish(f: Fixture) {
-    let _ = std::fs::remove_dir_all(&f.storage_root);
     f.pool.close().await;
 }
 
@@ -302,7 +264,7 @@ async fn request_and_capture_link(
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_link_verifies_once_and_a_second_redemption_is_refused() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_email").await;
     let mail = Arc::new(MemoryTransport::new());
     let f = fixture(&db.url, mail.clone()).await;
     let u = user(&f.pool, "verify").await;
@@ -347,13 +309,12 @@ async fn a_link_verifies_once_and_a_second_redemption_is_refused() {
     assert_eq!(audits, 1);
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn browser_confirmation_uses_only_the_superseding_address() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_email").await;
     let mail = Arc::new(MemoryTransport::new());
     let f = fixture(&db.url, mail.clone()).await;
     let owner = user(&f.pool, "browser-verify").await;
@@ -412,13 +373,12 @@ async fn browser_confirmation_uses_only_the_superseding_address() {
     assert!(!refusal.contains(&new_email));
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn an_expired_token_is_refused() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_email").await;
     let mail = Arc::new(MemoryTransport::new());
     let f = fixture(&db.url, mail.clone()).await;
     let u = user(&f.pool, "expired").await;
@@ -444,13 +404,12 @@ async fn an_expired_token_is_refused() {
     assert!(!verified);
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_used_token_is_refused_even_when_the_account_is_unverified_again() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_email").await;
     let mail = Arc::new(MemoryTransport::new());
     let f = fixture(&db.url, mail.clone()).await;
     let u = user(&f.pool, "single-use").await;
@@ -502,13 +461,12 @@ async fn a_used_token_is_refused_even_when_the_account_is_unverified_again() {
     assert_eq!(audits, 1, "the replay wrote no second audit event");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_link_superseded_by_a_new_request_is_refused() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_email").await;
     let mail = Arc::new(MemoryTransport::new());
     let f = fixture(&db.url, mail.clone()).await;
     let u = user(&f.pool, "superseded").await;
@@ -533,13 +491,12 @@ async fn a_link_superseded_by_a_new_request_is_refused() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_duplicate_address_is_refused_without_disclosing_the_other_account() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_email").await;
     let f = fixture(&db.url, Arc::new(MemoryTransport::new())).await;
     let holder = user(&f.pool, "holder").await;
     let requester = user(&f.pool, "requester").await;
@@ -576,13 +533,12 @@ async fn a_duplicate_address_is_refused_without_disclosing_the_other_account() {
     assert_eq!(email, None);
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_changed_address_does_not_verify_the_wrong_one() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_email").await;
     let mail = Arc::new(MemoryTransport::new());
     let f = fixture(&db.url, mail.clone()).await;
     let u = user(&f.pool, "changed").await;
@@ -611,13 +567,12 @@ async fn a_changed_address_does_not_verify_the_wrong_one() {
     assert!(!verified);
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn the_token_is_stored_only_as_its_hash_in_any_text_or_json_column() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_email").await;
     let mail = Arc::new(MemoryTransport::new());
     let f = fixture(&db.url, mail.clone()).await;
     let u = user(&f.pool, "scan").await;
@@ -660,13 +615,12 @@ async fn the_token_is_stored_only_as_its_hash_in_any_text_or_json_column() {
         .unwrap();
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn an_administrator_can_request_a_link_for_another_account() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_email").await;
     let mail = Arc::new(MemoryTransport::new());
     let f = fixture(&db.url, mail.clone()).await;
     let admin = user(&f.pool, "admin").await;
@@ -704,7 +658,6 @@ async fn an_administrator_can_request_a_link_for_another_account() {
     assert_eq!(body["error"], "not permitted");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 /// A transport whose error deliberately carries a credential-shaped string.
@@ -767,20 +720,19 @@ fn install_log_capture() -> LogBuffer {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn an_smtp_credential_is_not_in_an_error_body_or_a_job_error() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_email").await;
     let logs = install_log_capture();
     logs.0.lock().unwrap().clear();
-    let directory = std::env::temp_dir().join(format!("githearth-email-cred-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let storage_root = directory.join("repositories");
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let storage_root = directory.path().join("repositories");
     let secret = "smtp-credential-must-not-appear-7f3a";
-    let credential_file = directory.join("smtp-password");
+    let credential_file = directory.path().join("smtp-password");
     std::fs::write(&credential_file, format!("{secret}\n")).unwrap();
     let config = Config {
         database_url: db.url.clone(),
         database_max_connections: 4,
         database_timeout_seconds: 3,
-        storage_root: storage_root.clone(),
+        storage_root,
         smtp_host: "smtp.example.com".into(),
         smtp_port: 587,
         smtp_from: "githearth@example.com".into(),
@@ -861,9 +813,7 @@ async fn an_smtp_credential_is_not_in_an_error_body_or_a_job_error() {
         "a log line leaked the SMTP credential"
     );
 
-    let _ = std::fs::remove_dir_all(&directory);
     pool.close().await;
-    db.drop_db().await;
 }
 
 /// Every public-schema text or JSON column containing `needle`, as
@@ -905,7 +855,7 @@ async fn columns_containing(pool: &PgPool, needle: &str) -> Vec<String> {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_verification_mail_is_refused_over_the_per_address_budget() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_email").await;
     let mail = Arc::new(MemoryTransport::new());
     let f = fixture_with(&db.url, mail.clone(), |config| {
         config.email_security_per_address = 1;
@@ -964,5 +914,4 @@ async fn a_verification_mail_is_refused_over_the_per_address_budget() {
     assert_eq!(mail.attempts(), 1, "and no SMTP attempt is made");
 
     finish(f).await;
-    db.drop_db().await;
 }

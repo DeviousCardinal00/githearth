@@ -1,94 +1,24 @@
 use githearth_core::RepositoryStatus;
+#[path = "support/database.rs"]
+mod database;
+#[path = "support/migrated_database.rs"]
+mod migrated_database;
+use migrated_database::TestDb;
+
 use githearth_git::object_store::{ObjectKey, ObjectStoreError, TenantId};
 use githearth_server::config::Config;
 use githearth_server::reconcile::{self, Summary};
-use githearth_server::{AppState, MIGRATOR, repositories};
-use sqlx::ConnectOptions;
-use sqlx::Connection;
+use githearth_server::{AppState, repositories};
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::mpsc;
 use std::time::Duration;
 use uuid::Uuid;
 
 fn tag(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4().simple())
-}
-
-/// Create a dedicated test database, run migrations, and return it together
-/// with a cleanup handle.  Each test gets its own database so assertions on
-/// global Summary counts are deterministic.
-struct TestDb {
-    db_name: String,
-    pool: PgPool,
-    /// Full connection URL for the test database.
-    url: String,
-    /// Connection options for the admin database (used for DROP DATABASE).
-    admin_opts: PgConnectOptions,
-}
-
-impl TestDb {
-    async fn with_max_connections(max_connections: u32) -> Self {
-        let base_url =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let db_name = format!("githearth_test_{}", Uuid::new_v4().simple());
-
-        // Connect to the base database to CREATE DATABASE.
-        let admin_opts = PgConnectOptions::from_str(&base_url)
-            .unwrap()
-            .disable_statement_logging();
-        let mut admin_conn = admin_opts.clone().connect().await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{}\"", db_name))
-            .execute(&mut admin_conn)
-            .await
-            .unwrap();
-        admin_conn.close().await.unwrap();
-
-        // Build the URL for the new database by replacing the db name in the
-        // base URL (everything after the last '/').
-        let test_url = replace_db_name(&base_url, &db_name);
-
-        let test_opts = PgConnectOptions::from_str(&test_url)
-            .unwrap()
-            .disable_statement_logging();
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect_with(test_opts)
-            .await
-            .unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-
-        Self {
-            db_name,
-            pool,
-            url: test_url,
-            admin_opts,
-        }
-    }
-
-    async fn drop_db(self) {
-        // close() waits for checked-out connections, and some tests still hold
-        // one here; DROP ... WITH (FORCE) disconnects whatever remains.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.pool.close()).await;
-        let mut admin_conn = self.admin_opts.connect().await.unwrap();
-        let _ = sqlx::query(&format!("DROP DATABASE \"{}\" WITH (FORCE)", self.db_name))
-            .execute(&mut admin_conn)
-            .await;
-    }
-}
-
-/// Replace the database name in a PostgreSQL URL (the segment after the last '/').
-fn replace_db_name(url: &str, new_db: &str) -> String {
-    if let Some(pos) = url.rfind('/') {
-        let (base, _old_db) = url.split_at(pos);
-        format!("{base}/{new_db}")
-    } else {
-        format!("{url}/{new_db}")
-    }
 }
 
 struct TestEnv {
@@ -161,7 +91,13 @@ async fn setup(grace_seconds: u64) -> TestEnv {
 }
 
 async fn setup_with_pool(grace_seconds: u64, max_connections: u32) -> TestEnv {
-    let db = TestDb::with_max_connections(max_connections).await;
+    let db = TestDb::migrated(
+        "githearth_test",
+        PgPoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(Duration::from_secs(1)),
+    )
+    .await;
     let db_url = db.url.clone();
     let storage_root = std::env::temp_dir().join(format!("githearth-reconcile-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&storage_root).unwrap();
@@ -184,7 +120,13 @@ async fn setup_with_pool(grace_seconds: u64, max_connections: u32) -> TestEnv {
 /// Build a [`TestEnv`] with a single-connection pool and a long DB timeout
 /// so a lock-ordering deadlock shows as the test timeout (not a pool error).
 async fn setup_single_conn(grace_seconds: u64, db_timeout_seconds: u64) -> TestEnv {
-    let db = TestDb::with_max_connections(1).await;
+    let db = TestDb::migrated(
+        "githearth_test",
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(1)),
+    )
+    .await;
     let db_url = db.url.clone();
     let storage_root = std::env::temp_dir().join(format!("githearth-reconcile-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&storage_root).unwrap();
@@ -215,7 +157,6 @@ async fn setup_single_conn(grace_seconds: u64, db_timeout_seconds: u64) -> TestE
 
 async fn teardown(env: TestEnv) {
     let _ = std::fs::remove_dir_all(&env.storage_root);
-    env.db.drop_db().await;
 }
 
 fn repo_path(storage_root: &Path, id: Uuid) -> PathBuf {

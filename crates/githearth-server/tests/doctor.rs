@@ -8,6 +8,9 @@ use std::{
 
 #[path = "support/database.rs"]
 mod database;
+#[path = "support/migrated_database.rs"]
+mod migrated_database;
+use migrated_database::TestDb;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -103,7 +106,7 @@ fn doctor_with_missing_storage_root_warns_but_fails_from_unreachable_db() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn doctor_with_fresh_database_reports_all_ok() {
-    let db = database::TestDb::new().await;
+    let db = TestDb::new().await;
     let root = self_storage_root();
     fs::create_dir_all(&root).unwrap();
     let config_path = temp_file("doctor-fresh.toml");
@@ -141,13 +144,12 @@ async fn doctor_with_fresh_database_reports_all_ok() {
     assert!(out.contains("0 failed"), "{out}");
     let _ = fs::remove_file(&config_path);
     let _ = fs::remove_dir_all(&root);
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn doctor_reports_an_untraversable_storage_path_without_writing() {
-    let db = database::TestDb::new().await;
+    let db = TestDb::new().await;
     let directory = tempfile::tempdir().unwrap();
     let blocker = directory.path().join("existing-file");
     let storage = blocker.join("storage");
@@ -176,13 +178,12 @@ async fn doctor_reports_an_untraversable_storage_path_without_writing() {
     }
     assert!(report.contains("ok   database: connected"), "{report}");
     assert_eq!(fs::read(&blocker).unwrap(), b"keep this file");
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn doctor_reports_specific_checks_when_database_tables_are_unavailable() {
-    let db = database::TestDb::new().await;
+    let db = TestDb::new().await;
     let root = tempfile::tempdir().unwrap();
     sqlx::raw_sql(
         "ALTER TABLE jobs RENAME TO unavailable_jobs;
@@ -227,13 +228,12 @@ async fn doctor_reports_specific_checks_when_database_tables_are_unavailable() {
     .await
     .unwrap();
     assert_eq!(tables_unavailable, (true, true, true, true, true));
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn doctor_names_a_missing_installation_key_and_misplaced_storage_file() {
-    let db = database::TestDb::new().await;
+    let db = TestDb::new().await;
     let root = tempfile::tempdir().unwrap();
     let storage = root.path().join("forge");
     fs::create_dir(&storage).unwrap();
@@ -268,13 +268,12 @@ async fn doctor_names_a_missing_installation_key_and_misplaced_storage_file() {
     );
     assert_eq!(fs::read(occupied).unwrap(), b"unrelated file");
     assert!(!missing_key.exists());
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn doctor_distinguishes_expired_legacy_tokens_from_a_database_without_them() {
-    let db = database::TestDb::new().await;
+    let db = TestDb::new().await;
     let root = tempfile::tempdir().unwrap();
     sqlx::raw_sql(
         "WITH operator AS (
@@ -311,13 +310,12 @@ async fn doctor_distinguishes_expired_legacy_tokens_from_a_database_without_them
         report.contains("ok   tokens: no legacy tokens;"),
         "{report}"
     );
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn doctor_checks_smtp_modes_without_consuming_its_stdin_credential() {
-    let db = database::TestDb::new().await;
+    let db = TestDb::new().await;
     let root = tempfile::tempdir().unwrap();
     let run_doctor = |tls: &str, port: &str, credential: Option<&str>| {
         let mut command = server();
@@ -418,7 +416,6 @@ async fn doctor_checks_smtp_modes_without_consuming_its_stdin_credential() {
     let invalid = run_doctor("unknown", "587", None);
     assert_eq!(invalid.status.code(), Some(1));
     assert_eq!(stderr(&invalid), "invalid GITHEARTH_SMTP_TLS\n");
-    db.drop_db().await;
 }
 
 #[test]

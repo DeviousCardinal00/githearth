@@ -359,7 +359,6 @@ fn cross_client_histories_and_candidate_evidence_survive_restore() {
     source.stop();
 
     let mut restored = Installation::reserve("cross");
-    restored.database.created = true;
     let output = run(restore_command(
         &restored.config(),
         &archive,

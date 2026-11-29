@@ -20,6 +20,10 @@
 //! Each test creates and drops its own database; set
 //! `GITHEARTH_KEEP_TEST_DATABASE=1` to keep it for inspection.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use axum::{
     Router,
     body::Body,
@@ -34,10 +38,9 @@ use githearth_server::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::{ConnectOptions, Connection, PgPool, postgres::PgConnectOptions};
+use sqlx::PgPool;
 use std::{
     process::Stdio,
-    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -52,60 +55,21 @@ use uuid::Uuid;
 // Fixture
 // ---------------------------------------------------------------------------
 
-struct Db {
-    name: String,
-    url: String,
-    admin: PgConnectOptions,
+async fn new_database(migrate: bool) -> DisposableDatabase {
+    let mut db = DisposableDatabase::fresh("githearth_outbox").await;
+    if std::env::var("GITHEARTH_KEEP_TEST_DATABASE").is_ok() {
+        db.keep();
+    }
+    if migrate {
+        let pool = database_pool(&db).await;
+        MIGRATOR.run(&pool).await.unwrap();
+        pool.close().await;
+    }
+    db
 }
 
-impl Db {
-    /// A fresh database; `migrate` applies the whole schema, `false` leaves it
-    /// empty so a test can stage the pre-upgrade schema itself.
-    async fn new(migrate: bool) -> Self {
-        let base =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let name = format!("githearth_outbox_{}", Uuid::new_v4().simple());
-        let admin = PgConnectOptions::from_str(&base)
-            .unwrap()
-            .disable_statement_logging();
-        let mut conn = admin.clone().connect().await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-        let (origin, _) = base.rsplit_once('/').unwrap();
-        let db = Self {
-            url: format!("{origin}/{name}"),
-            name,
-            admin,
-        };
-        if migrate {
-            let pool = db.pool().await;
-            MIGRATOR.run(&pool).await.unwrap();
-            pool.close().await;
-        }
-        db
-    }
-
-    async fn pool(&self) -> PgPool {
-        sqlx::PgPool::connect(&self.url).await.unwrap()
-    }
-
-    async fn drop_db(self) {
-        if std::env::var("GITHEARTH_KEEP_TEST_DATABASE").is_ok() {
-            eprintln!("keeping test database {}", self.name);
-            return;
-        }
-        let mut conn = self.admin.connect().await.unwrap();
-        let _ = sqlx::query(&format!(
-            "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
-            self.name
-        ))
-        .execute(&mut conn)
-        .await;
-        let _ = conn.close().await;
-    }
+async fn database_pool(db: &DisposableDatabase) -> PgPool {
+    PgPool::connect(&db.url).await.unwrap()
 }
 
 fn fast_config(url: &str) -> Config {
@@ -133,7 +97,7 @@ async fn state_for(config: &Config) -> (AppState, PgPool) {
     (state, pool)
 }
 
-async fn jobs_command(db: &Db, args: &[&str]) -> String {
+async fn jobs_command(db: &DisposableDatabase, args: &[&str]) -> String {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GITHEARTH_") {
@@ -413,10 +377,10 @@ async fn delivery_states(pool: &PgPool, consumer: &str) -> Vec<(String, i32)> {
     .unwrap()
 }
 
-async fn finish(config: &Config, pool: PgPool, db: Db) {
+async fn finish(config: &Config, pool: PgPool, db: DisposableDatabase) {
     let _ = std::fs::remove_dir_all(&config.storage_root);
     pool.close().await;
-    db.drop_db().await;
+    drop(db);
 }
 
 // ---------------------------------------------------------------------------
@@ -429,7 +393,7 @@ async fn finish(config: &Config, pool: PgPool, db: Db) {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn every_event_after_the_cutover_reaches_every_consumer_across_a_crash() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     let (actor, _) = account(&pool, "fanout_actor").await;
@@ -506,7 +470,7 @@ async fn every_event_after_the_cutover_reaches_every_consumer_across_a_crash() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_consumer_down_for_thirty_minutes_keeps_its_budget_and_recovers() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     let (actor, _) = account(&pool, "outage_actor").await;
@@ -629,7 +593,7 @@ async fn a_consumer_down_for_thirty_minutes_keeps_its_budget_and_recovers() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn one_consumers_failure_does_not_delay_another() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     let (actor, _) = account(&pool, "isolation_actor").await;
@@ -764,7 +728,7 @@ async fn one_consumers_failure_does_not_delay_another() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn duplicates_are_harmless() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     let (actor, _) = account(&pool, "dup_actor").await;
@@ -825,7 +789,7 @@ async fn duplicates_are_harmless() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_crash_between_enqueue_and_the_mark_delivers_the_same_job() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     let (actor, _) = account(&pool, "crash_actor").await;
@@ -933,7 +897,7 @@ async fn a_crash_between_enqueue_and_the_mark_delivers_the_same_job() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_consumer_registered_later_receives_nothing_older() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     let (actor, _) = account(&pool, "late_actor").await;
@@ -1001,7 +965,7 @@ async fn a_consumer_registered_later_receives_nothing_older() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_chain_created_after_registration_starts_at_its_own_beginning() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     let (actor, _) = account(&pool, "newchain_actor").await;
@@ -1061,8 +1025,8 @@ async fn a_chain_created_after_registration_starts_at_its_own_beginning() {
 async fn an_upgrade_with_an_old_backlog_delivers_nothing_from_before() {
     // The pre-upgrade schema: every migration before the fan-out ones, through
     // a migrator whose history holds exactly those.
-    let db = Db::new(false).await;
-    let pool = db.pool().await;
+    let db = new_database(false).await;
+    let pool = database_pool(&db).await;
     let all = sqlx::migrate::Migrator::new(std::path::Path::new("./migrations"))
         .await
         .unwrap();
@@ -1230,7 +1194,7 @@ async fn an_upgrade_with_an_old_backlog_delivers_nothing_from_before() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn one_event_produces_one_notification_job_and_codeowners_stay_direct() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     let app: Router = router(state.clone());
@@ -1420,7 +1384,7 @@ async fn one_event_produces_one_notification_job_and_codeowners_stay_direct() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn an_exhausted_delivery_is_dead_and_requeue_recovers_it() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     assert_eq!(jobs_command(&db, &["list"]).await, "no dead deliveries\n");
@@ -1649,7 +1613,7 @@ async fn an_exhausted_delivery_is_dead_and_requeue_recovers_it() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn the_runner_honours_the_consumers_backoff_cap() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     let consumer = Consumer {
@@ -1694,7 +1658,7 @@ async fn the_runner_honours_the_consumers_backoff_cap() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_consumer_without_a_handler_is_refused() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     let (actor, _) = account(&pool, "nohandler_actor").await;
@@ -1747,7 +1711,7 @@ async fn a_consumer_without_a_handler_is_refused() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_registered_consumer_cannot_lose_its_handler() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (_state, pool) = state_for(&config).await;
 
@@ -1796,7 +1760,7 @@ async fn a_registered_consumer_cannot_lose_its_handler() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn doctor_counts_a_pending_delivery() {
-    let db = Db::new(true).await;
+    let db = new_database(true).await;
     let config = fast_config(&db.url);
     let (state, pool) = state_for(&config).await;
     let (actor, _) = account(&pool, "pending_actor").await;

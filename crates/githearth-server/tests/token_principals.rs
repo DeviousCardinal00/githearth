@@ -3,6 +3,10 @@
 //!
 //! Requires a disposable PostgreSQL database via `GITHEARTH_TEST_DATABASE_URL`
 //! and, for the SSH and Git HTTP cases, the system `git` and `ssh` binaries.
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use axum::{
     Router,
     body::Body,
@@ -37,29 +41,6 @@ fn temp_storage_root(label: &str) -> PathBuf {
 
 /// A database this test starts empty, so a migration or deadline change cannot
 /// disturb another test.
-async fn fresh_database(label: &str) -> String {
-    let url = database_url();
-    let (origin, _) = url
-        .rsplit_once('/')
-        .expect("URL must end in a database name");
-    let maint = PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .unwrap();
-    let name = format!(
-        "githearth_tp_{label}_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    format!("{origin}/{name}")
-}
-
 async fn api_pool(url: Option<String>, storage: Option<PathBuf>) -> (PgPool, Router, Config) {
     let config = Config {
         database_url: url.unwrap_or_else(database_url),
@@ -313,7 +294,8 @@ fn repo_path(org: &str, repo: &str) -> String {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn migration_preserves_existing_tokens_and_the_audit_chain() {
-    let url = fresh_database("mig").await;
+    let database = DisposableDatabase::fresh("githearth_tp_mig").await;
+    let url = database.url.clone();
     let pool = PgPool::connect(&url).await.unwrap();
     // Everything before 0055: the schema M4.1 left behind. Filter by version,
     // not "all but the newest": 0056 arrived after this test was written, so
@@ -444,7 +426,8 @@ async fn migration_preserves_existing_tokens_and_the_audit_chain() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn migration_rehashes_in_seq_order_without_permuting_seq_or_outbox() {
-    let url = fresh_database("mig_order").await;
+    let database = DisposableDatabase::fresh("githearth_tp_mig_order").await;
+    let url = database.url.clone();
     let pool = PgPool::connect(&url).await.unwrap();
     // Everything before 0055, by version: the rehash under test is 0055.
     let previous = sqlx::migrate::Migrator {
@@ -618,7 +601,8 @@ async fn migration_rehashes_in_seq_order_without_permuting_seq_or_outbox() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn token_subjects_cannot_be_two_or_none() {
-    let url = fresh_database("subject").await;
+    let database = DisposableDatabase::fresh("githearth_tp_subject").await;
+    let url = database.url.clone();
     let pool = PgPool::connect(&url).await.unwrap();
     MIGRATOR.run(&pool).await.unwrap();
     let account = fixture_account(&pool, &tag("subject"), "unused-password").await;
@@ -708,7 +692,8 @@ async fn token_subjects_cannot_be_two_or_none() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn audit_actors_cannot_be_two_subjects_or_none() {
-    let url = fresh_database("actor").await;
+    let database = DisposableDatabase::fresh("githearth_tp_actor").await;
+    let url = database.url.clone();
     let pool = PgPool::connect(&url).await.unwrap();
     MIGRATOR.run(&pool).await.unwrap();
     let account = fixture_account(&pool, &tag("actor"), "unused-password").await;
@@ -1326,7 +1311,8 @@ async fn every_subject_is_confined_on_the_api() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn legacy_token_works_until_its_stated_end_then_is_refused() {
-    let url = fresh_database("legacy").await;
+    let database = DisposableDatabase::fresh("githearth_tp_legacy").await;
+    let url = database.url.clone();
     let (pool, app, config) = api_pool(Some(url), None).await;
     let username = tag("user");
     let owner = fixture_account(&pool, &username, "correct horse battery staple").await;
@@ -1855,7 +1841,8 @@ async fn ssh_service_account_key_cannot_exceed_its_grants() {
         eprintln!("SKIP: ssh binary not found");
         return;
     }
-    let url = fresh_database("ssh").await;
+    let database = DisposableDatabase::fresh("githearth_tp_ssh").await;
+    let url = database.url.clone();
     let storage = temp_storage_root("ssh");
     std::fs::create_dir_all(&storage).unwrap();
     let host_key = storage.join("ssh_host_key");

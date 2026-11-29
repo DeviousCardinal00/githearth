@@ -1,4 +1,8 @@
 //! Browser login/navigation UI contract tests (PostgreSQL-backed).
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use axum::{
     Router,
     body::Body,
@@ -10,29 +14,10 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-async fn fresh_db(name: &str) -> String {
-    let url = std::env::var("GITHEARTH_TEST_DATABASE_URL")
-        .expect("set GITHEARTH_TEST_DATABASE_URL to a disposable database");
-    let (origin, _) = url.rsplit_once('/').expect("URL must end in database name");
-    let maint = sqlx::PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    format!("{origin}/{name}")
-}
-
-async fn setup_with_secure(secure: bool) -> (Router, PgPool, String) {
-    let db_name = format!("githearth_ui_{}", Uuid::new_v4().simple());
-    let url = fresh_db(&db_name).await;
+async fn setup_with_secure(secure: bool) -> (Router, PgPool, DisposableDatabase) {
+    let db = DisposableDatabase::fresh("githearth_ui").await;
     let config = Config {
-        database_url: url.clone(),
+        database_url: db.url.clone(),
         database_max_connections: 4,
         database_timeout_seconds: 3,
         secure_cookies: secure,
@@ -88,10 +73,10 @@ async fn setup_with_secure(secure: bool) -> (Router, PgPool, String) {
         .unwrap();
     let state = AppState::new(pool.clone(), config).await.unwrap();
     let app = router(state);
-    (app, pool, db_name)
+    (app, pool, db)
 }
 
-async fn setup() -> (Router, PgPool, String) {
+async fn setup() -> (Router, PgPool, DisposableDatabase) {
     setup_with_secure(true).await
 }
 

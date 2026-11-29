@@ -2,7 +2,9 @@
 //! Opt in with --ignored, like the other database-backed tests.
 #[path = "support/database.rs"]
 mod database;
-use database::TestDb;
+#[path = "support/migrated_database.rs"]
+mod migrated_database;
+use migrated_database::TestDb;
 
 use std::net::SocketAddr;
 
@@ -139,8 +141,6 @@ async fn http_action_records_client_ip_on_audit_row() {
         plaintext.is_none(),
         "the audit IP key must be encrypted at rest"
     );
-
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -174,8 +174,6 @@ async fn mapped_and_plain_ipv4_share_digest() {
     assert_eq!(rows[1].0.as_deref(), Some("203.0.113.7"));
     assert_eq!(rows[0].1, rows[1].1);
     assert!(rows[0].1.is_some());
-
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -191,8 +189,6 @@ async fn http_action_without_connect_info_records_null() {
 
     let (ip, key_id, digest) = ip_row_for_actor(&pool, account).await;
     assert_eq!((ip, key_id, digest), (None, None, None));
-
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -227,8 +223,6 @@ async fn verify_accepts_mixed_null_and_set_client_ips() {
     assert_eq!(rows, 2);
     assert!(ok, "chain with mixed client_ip must verify");
     assert_eq!(first_bad_seq, None);
-
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -298,8 +292,6 @@ async fn pruning_client_ip_keeps_chain_verifiable() {
         .unwrap();
     let (rows, ok, bad) = verify_chain(&pool, Some(org_id)).await;
     assert_eq!((rows, ok, bad), (1, true, None));
-
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -349,8 +341,6 @@ async fn deleting_key_keeps_chain_verifiable() {
     let (_rows, ok, bad) = verify_chain(&pool, None).await;
     assert!(ok, "site chain must still verify after key deletion");
     assert_eq!(bad, None);
-
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -439,8 +429,6 @@ async fn only_ip_pruning_updates_are_allowed() {
             .await
             .unwrap_err(),
     );
-
-    db.drop_db().await;
 }
 
 fn assert_append_only(err: sqlx::Error) {

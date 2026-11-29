@@ -1,4 +1,8 @@
 //! Real PostgreSQL contract test; explicitly opt in with --ignored.
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use axum::{
     Router,
     body::Body,
@@ -61,26 +65,6 @@ async fn count(pool: &PgPool, table: &str) -> i64 {
 
 /// A database this test always starts empty: dropped and recreated per run on
 /// the same server, so it cannot collide with the other tests' fixture data.
-async fn fresh_database(name: &str) -> String {
-    let url = std::env::var("GITHEARTH_TEST_DATABASE_URL")
-        .expect("set GITHEARTH_TEST_DATABASE_URL to a disposable database");
-    let (origin, _) = url
-        .rsplit_once('/')
-        .expect("URL must end in a database name");
-    let maint = sqlx::PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    format!("{origin}/{name}")
-}
-
 /// A unique storage root in the system temp dir so AppState setup never
 /// writes under the source tree.
 fn temp_storage_root() -> std::path::PathBuf {
@@ -90,8 +74,9 @@ fn temp_storage_root() -> std::path::PathBuf {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn postgres_foundation_contract() {
+    let database = DisposableDatabase::fresh("githearth_t1a_foundation").await;
     let config = Config {
-        database_url: fresh_database("githearth_t1a_foundation").await,
+        database_url: database.url.clone(),
         // The cursor and rollback cases create multiple organizations as the same account.
         organization_creation_per_account: 16,
         database_timeout_seconds: 1,
@@ -1245,8 +1230,9 @@ async fn postgres_authz_events_commit_order_contract() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn suspended_account_cannot_sign_in_or_create_organizations() {
+    let database = DisposableDatabase::fresh("githearth_suspended_login").await;
     let config = Config {
-        database_url: fresh_database("githearth_suspended_login").await,
+        database_url: database.url.clone(),
         database_timeout_seconds: 1,
         storage_root: temp_storage_root(),
         ..Config::default()
@@ -1286,8 +1272,9 @@ async fn suspended_account_cannot_sign_in_or_create_organizations() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn push_credentials_check_rejects_invalid_rows() {
+    let database = DisposableDatabase::fresh("githearth_pc_check").await;
     let config = Config {
-        database_url: fresh_database("githearth_pc_check").await,
+        database_url: database.url.clone(),
         database_timeout_seconds: 1,
         storage_root: temp_storage_root(),
         ..Config::default()
@@ -1363,8 +1350,9 @@ async fn push_credentials_check_rejects_invalid_rows() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn authenticate_access_token_returns_token_id() {
+    let database = DisposableDatabase::fresh("githearth_aattid").await;
     let config = Config {
-        database_url: fresh_database("githearth_aattid").await,
+        database_url: database.url.clone(),
         database_timeout_seconds: 1,
         storage_root: temp_storage_root(),
         ..Config::default()
