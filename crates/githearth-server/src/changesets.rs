@@ -1,0 +1,612 @@
+//! Authoritative history for the Scion-only preview storage backend.
+
+mod contents;
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::File,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::http::StatusCode;
+use githearth_authz::{Action, Engine, Ref, Resource};
+use githearth_core::{ChangesetId, RepositoryStatus, RevisionId};
+use serde::Serialize;
+use serde_json::json;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::{
+    Actor, ApiError, ApiResult, config::InstallationMode, facts, protection, repositories,
+};
+use contents::{Lock, LockMode, Observations, RepositoryDir};
+
+/// An internal preview backend for an explicitly marked Scion-only data root.
+pub struct ChangesetStore {
+    pool: PgPool,
+    authz: Engine,
+    root: Arc<File>,
+    observations: Arc<Mutex<HashMap<Uuid, Observations>>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum FileChange {
+    Put { bytes: Vec<u8>, executable: bool },
+    Delete,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefUpdate {
+    pub name: String,
+    /// None requires the named ref to be absent.
+    pub expected_tip: Option<RevisionId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Publication {
+    pub operation_id: Uuid,
+    /// The first parent supplies the base snapshot. Additional parents
+    /// record merge ancestry in caller order.
+    pub parents: Vec<RevisionId>,
+    pub target: Option<RefUpdate>,
+    pub message: String,
+    pub changes: BTreeMap<String, FileChange>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub operation_id: Uuid,
+    pub revision: RevisionId,
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    pub sha256: String,
+    pub executable: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub parents: Vec<RevisionId>,
+    pub files: BTreeMap<String, FileEntry>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sweep {
+    Busy,
+    Removed(usize),
+}
+
+#[derive(Serialize)]
+struct Manifest<'a> {
+    version: u8,
+    repository: Uuid,
+    operation: Uuid,
+    actor_kind: &'a str,
+    actor: Uuid,
+    parents: &'a [String],
+    target: Option<(&'a str, Option<String>)>,
+    message: &'a str,
+    changes: &'a BTreeMap<String, Option<(String, bool)>>,
+}
+
+const NOT_FOUND: ApiError = ApiError(StatusCode::NOT_FOUND, "not found");
+const DENIED: ApiError = ApiError(StatusCode::FORBIDDEN, "not permitted");
+const STALE: ApiError = ApiError(StatusCode::CONFLICT, "stale expected tip");
+// Leave room for the repository UUID, revision digest, and index tuple overhead.
+const MAX_PATH_BYTES: usize = 2048;
+const MAX_PATH_COMPONENTS: usize = 128;
+
+fn storage_error(error: impl std::fmt::Display) -> ApiError {
+    tracing::error!(%error, "Scion content storage operation failed");
+    ApiError(StatusCode::SERVICE_UNAVAILABLE, "Scion storage unavailable")
+}
+
+fn raw(revision: &RevisionId) -> ApiResult<&str> {
+    match revision {
+        RevisionId::Scion(id) => Ok(id.as_str()),
+        RevisionId::Git(_) => Err(crate::invalid()),
+    }
+}
+
+fn typed(digest: String) -> ApiResult<RevisionId> {
+    digest
+        .parse::<ChangesetId>()
+        .map(RevisionId::Scion)
+        .map_err(storage_error)
+}
+
+fn valid_path(path: &str) -> bool {
+    githearth_git::browse::valid_path(path)
+        && !path
+            .split('/')
+            .any(|name| name.eq_ignore_ascii_case(".git"))
+}
+
+fn valid_ref(name: &str) -> bool {
+    name.len() <= 1024
+        && name
+            .strip_prefix("refs/heads/")
+            .is_some_and(protection::valid_segments)
+}
+
+impl ChangesetStore {
+    /// Opens a pre-provisioned preview installation. The data root must have
+    /// been marked Scion only before entering this storage path.
+    pub fn open(pool: PgPool, mode: InstallationMode, root: &Path) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            mode == InstallationMode::ScionOnly,
+            "Scion-only storage is disabled"
+        );
+        let directory = contents::open_root(root)?;
+        anyhow::ensure!(
+            mode.check_storage_at(&directory, root)?,
+            "Scion-only storage requires an installation marker"
+        );
+        contents::init(&directory)?;
+        Ok(Self {
+            pool,
+            authz: Engine::new()?,
+            root: Arc::new(directory),
+            observations: Arc::default(),
+        })
+    }
+
+    /// Publish a new revision and its optional ref update, or replay the
+    /// original result for the same repository, principal and operation.
+    pub async fn publish(
+        &self,
+        actor: &Actor,
+        repository: Uuid,
+        request: Publication,
+    ) -> ApiResult<Receipt> {
+        let Publication {
+            operation_id,
+            parents,
+            target,
+            message,
+            changes,
+        } = request;
+        if changes.keys().any(|path| {
+            path.len() > MAX_PATH_BYTES || path.split('/').count() > MAX_PATH_COMPONENTS
+        }) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "Scion paths may contain at most 2048 bytes and 128 components",
+            ));
+        }
+        if operation_id.is_nil()
+            || message.len() > 64 * 1024
+            || message.trim().is_empty()
+            || message.contains('\0')
+            || parents.len() > 100
+            || changes.len() > 100
+            || !changes.keys().all(|path| valid_path(path))
+            || target
+                .as_ref()
+                .is_some_and(|target| !valid_ref(&target.name))
+        {
+            return Err(crate::invalid());
+        }
+        let parents: Vec<String> = parents
+            .iter()
+            .map(|id| raw(id).map(str::to_owned))
+            .collect::<Result<_, _>>()?;
+        if parents.iter().collect::<HashSet<_>>().len() != parents.len() {
+            return Err(crate::invalid());
+        }
+        let expected = target
+            .as_ref()
+            .and_then(|target| target.expected_tip.as_ref())
+            .map(raw)
+            .transpose()?;
+        let reference = target.as_ref().map(|target| target.name.as_str());
+        let mut objects = BTreeMap::new();
+        let edits: BTreeMap<_, _> = changes
+            .into_iter()
+            .map(|(path, change)| {
+                let entry = match change {
+                    FileChange::Put { bytes, executable } => {
+                        let digest = contents::digest(&bytes);
+                        objects.insert(digest.clone(), bytes);
+                        Some((digest, executable))
+                    }
+                    FileChange::Delete => None,
+                };
+                (path, entry)
+            })
+            .collect();
+        let author = actor.audit_actor();
+        let manifest = serde_json::to_vec(&Manifest {
+            version: 1,
+            repository,
+            operation: operation_id,
+            actor_kind: author.kind,
+            actor: author.id,
+            parents: &parents,
+            target: reference.map(|name| (name, expected.map(str::to_owned))),
+            message: &message,
+            changes: &edits,
+        })
+        .map_err(storage_error)?;
+        let revision = contents::digest(&manifest);
+        let receipt = Receipt {
+            operation_id,
+            revision: typed(revision.clone())?,
+            reference: reference.map(str::to_owned),
+        };
+
+        let guard = Arc::new(self.wait_for_lock(repository, LockMode::Publish).await?);
+        // This row lock also fences COMMIT when its acknowledgement was lost
+        // and the filesystem guard is released before PostgreSQL finishes it.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        sqlx::query("SET LOCAL synchronous_commit = on")
+            .execute(&mut *tx)
+            .await?;
+        let repo = repositories::lock_row(&mut tx, repository, true)
+            .await?
+            .ok_or(NOT_FOUND)?;
+        let auth = self.authorize(&mut tx, actor, &repo).await?;
+        let branch = Ref {
+            repository,
+            name: reference
+                .unwrap_or("refs/heads/githearth-admission")
+                .to_owned(),
+            protection: None,
+            exists: expected.is_some(),
+        };
+        let authz_repo = repositories::authz_repository(&repo);
+        if !self
+            .authz
+            .authorize(&auth.request(Action::RefPush, Resource::Ref(&authz_repo, &branch), None))
+            .is_allowed()
+        {
+            return Err(DENIED);
+        }
+
+        let prior: Option<(String, Uuid, String, Option<String>)> = sqlx::query_as(
+            "SELECT actor_kind, actor_id, revision, ref_name FROM scion_operations WHERE repository_id = $1 AND operation_id = $2",
+        ).bind(repository).bind(operation_id).fetch_optional(&mut *tx).await?;
+        if let Some((kind, id, prior_revision, reference)) = prior {
+            return if kind == author.kind && id == author.id && prior_revision == revision {
+                Ok(Receipt {
+                    reference,
+                    ..receipt
+                })
+            } else {
+                Err(ApiError(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "operation ID reused",
+                ))
+            };
+        }
+        if let Some(name) = reference {
+            let rules = protection::load_rules(&mut tx, repository).await?;
+            if protection::matching_rule(&rules, name).is_some() {
+                return Err(DENIED);
+            }
+            let tip: Option<String> = sqlx::query_scalar(
+                "SELECT revision FROM scion_refs WHERE repository_id = $1 AND name = $2",
+            )
+            .bind(repository)
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if tip.as_deref() != expected {
+                return Err(STALE);
+            }
+            if expected.is_some() && parents.first().map(String::as_str) != expected {
+                return Err(crate::invalid());
+            }
+        }
+        let known: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM scion_changesets WHERE repository_id = $1 AND revision = ANY($2)",
+        )
+        .bind(repository)
+        .bind(&parents)
+        .fetch_one(&mut *tx)
+        .await?;
+        if known != parents.len() as i64 {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unknown changeset parent",
+            ));
+        }
+        let mut files = if let Some(base) = parents.first() {
+            Self::files(&mut tx, repository, base).await?
+        } else {
+            BTreeMap::new()
+        };
+        for (path, entry) in edits {
+            if let Some((sha256, executable)) = entry {
+                files.insert(path, FileEntry { sha256, executable });
+            } else if files.remove(&path).is_none() {
+                return Err(crate::invalid());
+            }
+        }
+        if files.keys().any(|path| {
+            path.match_indices('/')
+                .any(|(index, _)| files.contains_key(&path[..index]))
+        }) {
+            return Err(crate::invalid());
+        }
+
+        tokio::task::spawn_blocking({
+            let guard = guard.clone();
+            let root = self.root.clone();
+            move || guard.publish(&root, objects)
+        })
+        .await
+        .map_err(storage_error)?
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "INSERT INTO scion_changesets (repository_id, revision, manifest) VALUES ($1, $2, $3)",
+        )
+        .bind(repository)
+        .bind(&revision)
+        .bind(manifest)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO scion_changeset_parents (repository_id, revision, position, parent)
+             SELECT $1, $2, (ordinal - 1)::integer, parent
+             FROM unnest($3::text[]) WITH ORDINALITY AS p(parent, ordinal)",
+        )
+        .bind(repository)
+        .bind(&revision)
+        .bind(&parents)
+        .execute(&mut *tx)
+        .await?;
+
+        let mut paths = Vec::with_capacity(files.len());
+        let mut digests = Vec::with_capacity(files.len());
+        let mut modes = Vec::with_capacity(files.len());
+        for (path, file) in files {
+            paths.push(path);
+            digests.push(file.sha256);
+            modes.push(file.executable);
+        }
+        sqlx::query(
+            "INSERT INTO scion_changeset_files (repository_id, revision, path, digest, executable)
+             SELECT $1, $2, path, digest, executable
+             FROM unnest($3::text[], $4::text[], $5::boolean[]) AS f(path, digest, executable)",
+        )
+        .bind(repository)
+        .bind(&revision)
+        .bind(&paths)
+        .bind(&digests)
+        .bind(&modes)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some(name) = reference {
+            sqlx::query(
+                "INSERT INTO scion_refs (repository_id, name, revision) VALUES ($1, $2, $3)
+                 ON CONFLICT (repository_id, name) DO UPDATE SET revision = EXCLUDED.revision",
+            )
+            .bind(repository)
+            .bind(name)
+            .bind(&revision)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO scion_operations (repository_id, operation_id, actor_kind, actor_id, revision, ref_name)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        ).bind(repository).bind(operation_id).bind(author.kind).bind(author.id).bind(&revision).bind(reference).execute(&mut *tx).await?;
+        crate::event_with_actor(&mut tx, Some(repo.organization_id), author, "scion.changeset.published",
+            json!({"repository_id": repository, "operation_id": operation_id, "revision": receipt.revision.to_string(),
+                "ref": reference, "previous_revision": target.and_then(|t| t.expected_tip).map(|id| id.to_string())}),
+        ).await?;
+        repositories::commit_with_repository_lock(tx, guard).await?;
+        Ok(receipt)
+    }
+
+    pub async fn resolve(
+        &self,
+        actor: &Actor,
+        repository: Uuid,
+        revision: &RevisionId,
+    ) -> ApiResult<Snapshot> {
+        let revision = raw(revision)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        self.read_authorized(&mut tx, actor, repository).await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scion_changesets WHERE repository_id = $1 AND revision = $2)",
+        ).bind(repository).bind(revision).fetch_one(&mut *tx).await?;
+        if !exists {
+            return Err(NOT_FOUND);
+        }
+        let parents: Vec<String> = sqlx::query_scalar(
+            "SELECT parent FROM scion_changeset_parents WHERE repository_id = $1 AND revision = $2 ORDER BY position",
+        ).bind(repository).bind(revision).fetch_all(&mut *tx).await?;
+        let files = Self::files(&mut tx, repository, revision).await?;
+        tx.commit().await?;
+        Ok(Snapshot {
+            parents: parents.into_iter().map(typed).collect::<Result<_, _>>()?,
+            files,
+        })
+    }
+
+    pub async fn read_file(
+        &self,
+        actor: &Actor,
+        repository: Uuid,
+        revision: &RevisionId,
+        path: &str,
+    ) -> ApiResult<Vec<u8>> {
+        let revision = raw(revision)?;
+        if !valid_path(path) {
+            return Err(crate::invalid());
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        self.read_authorized(&mut tx, actor, repository).await?;
+        let digest: String = sqlx::query_scalar(
+            "SELECT digest FROM scion_changeset_files WHERE repository_id = $1 AND revision = $2 AND path = $3",
+        ).bind(repository).bind(revision).bind(path).fetch_optional(&mut *tx).await?.ok_or(NOT_FOUND)?;
+        tx.commit().await?;
+        let guard = self.wait_for_lock(repository, LockMode::Read).await?;
+        tokio::task::spawn_blocking(move || guard.read(&digest))
+            .await
+            .map_err(storage_error)?
+            .map_err(storage_error)
+    }
+
+    pub async fn tip(
+        &self,
+        actor: &Actor,
+        repository: Uuid,
+        reference: &str,
+    ) -> ApiResult<Option<RevisionId>> {
+        if !valid_ref(reference) {
+            return Err(crate::invalid());
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        self.read_authorized(&mut tx, actor, repository).await?;
+        let tip: Option<String> = sqlx::query_scalar(
+            "SELECT revision FROM scion_refs WHERE repository_id = $1 AND name = $2",
+        )
+        .bind(repository)
+        .bind(reference)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        tip.map(typed).transpose()
+    }
+
+    /// Operator sweep. A busy repository is deferred to the next sweep.
+    /// Every accepted revision is retained, including revisions with no ref.
+    /// Keep this store open across sweeps to accumulate the observation interval.
+    pub async fn sweep(&self, repository: Uuid, grace: Duration) -> ApiResult<Sweep> {
+        let guard = match self.try_lock(repository, LockMode::Sweep).await? {
+            Lock::Acquired(guard) => guard,
+            Lock::Missing => return Ok(Sweep::Removed(0)),
+            Lock::Busy => return Ok(Sweep::Busy),
+        };
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        repositories::lock_row(&mut tx, repository, true)
+            .await?
+            .ok_or(NOT_FOUND)?;
+        let live: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT digest FROM scion_changeset_files WHERE repository_id = $1",
+        )
+        .bind(repository)
+        .fetch_all(&mut *tx)
+        .await?;
+        let observations = self.observations.clone();
+        let (guard, removed) = tokio::task::spawn_blocking(move || {
+            let previous = observations
+                .lock()
+                .unwrap()
+                .remove(&repository)
+                .unwrap_or_default();
+            let (removed, observed) =
+                guard.sweep(live.into_iter().collect(), previous, grace, Instant::now)?;
+            if !observed.is_empty() {
+                observations.lock().unwrap().insert(repository, observed);
+            }
+            Ok::<_, std::io::Error>((guard, removed))
+        })
+        .await
+        .map_err(storage_error)?
+        .map_err(storage_error)?;
+        tx.commit().await?;
+        drop(guard);
+        Ok(Sweep::Removed(removed))
+    }
+
+    async fn try_lock(&self, repository: Uuid, mode: LockMode) -> ApiResult<Lock> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || contents::lock(&root, repository, mode))
+            .await
+            .map_err(storage_error)?
+            .map_err(storage_error)
+    }
+
+    async fn wait_for_lock(&self, repository: Uuid, mode: LockMode) -> ApiResult<RepositoryDir> {
+        loop {
+            match self.try_lock(repository, mode).await? {
+                Lock::Acquired(guard) => return Ok(guard),
+                Lock::Missing => {
+                    return Err(storage_error(
+                        "Scion repository object directory is missing",
+                    ));
+                }
+                // Leave blocking threads available for the task holding the lock.
+                Lock::Busy => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    }
+
+    async fn read_authorized(
+        &self,
+        conn: &mut PgConnection,
+        actor: &Actor,
+        repository: Uuid,
+    ) -> ApiResult<()> {
+        let repo = repositories::get(conn, repository)
+            .await?
+            .ok_or(NOT_FOUND)?;
+        self.authorize(conn, actor, &repo).await?;
+        Ok(())
+    }
+
+    async fn authorize(
+        &self,
+        conn: &mut PgConnection,
+        actor: &Actor,
+        repo: &repositories::RepositoryRow,
+    ) -> ApiResult<facts::Facts> {
+        if repo.status != RepositoryStatus::Active {
+            return Err(NOT_FOUND);
+        }
+        let facts = facts::load_actor_in_transaction(conn, actor, repo.organization_id)
+            .await?
+            .ok_or(NOT_FOUND)?;
+        if !self
+            .authz
+            .authorize(&facts.request(
+                Action::RepositoryRead,
+                Resource::Repository(&repositories::authz_repository(repo)),
+                None,
+            ))
+            .is_allowed()
+        {
+            return Err(NOT_FOUND);
+        }
+        Ok(facts)
+    }
+
+    async fn files(
+        conn: &mut PgConnection,
+        repository: Uuid,
+        revision: &str,
+    ) -> ApiResult<BTreeMap<String, FileEntry>> {
+        let rows: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT path, digest, executable FROM scion_changeset_files WHERE repository_id = $1 AND revision = $2",
+        ).bind(repository).bind(revision).fetch_all(conn).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(path, sha256, executable)| (path, FileEntry { sha256, executable }))
+            .collect())
+    }
+}

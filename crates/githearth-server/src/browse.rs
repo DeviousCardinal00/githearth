@@ -542,6 +542,7 @@ async fn blob(
         let typed = tagged.is_some();
         let rev = match &tagged {
             Some(RevisionId::Git(id)) => id.to_string(),
+            Some(RevisionId::Scion(_)) => return Err(invalid()),
             None => rev,
         };
         let result = git_revision_read(&state, &loaded, deadline, [rev], move |local, _, [id]| {
@@ -565,7 +566,9 @@ async fn blob(
             loaded.org_id,
             loaded.repo.id,
             move |fs_path, timeout| {
-                let RevisionId::Git(oid) = &revision;
+                let RevisionId::Git(oid) = &revision else {
+                    return Ok(Err(invalid()));
+                };
                 match authorize_legacy_revisions(
                     &read_state,
                     &loaded,
@@ -1365,7 +1368,9 @@ mod tests {
             let revision = revision.clone();
             reads.push(tokio::spawn(async move {
                 git_local_read(&state, org, repo, deadline, move |local, scratch| {
-                    let RevisionId::Git(head) = &revision;
+                    let RevisionId::Git(head) = &revision else {
+                        panic!("expected a Git revision");
+                    };
                     assert_eq!(local.resolve(head.as_str())?.as_ref(), Some(head));
                     started.send(()).unwrap();
                     // Keep both reads in flight through the ref update.
