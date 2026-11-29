@@ -8,6 +8,7 @@ use rustls::{
 };
 use serde_json::{Value, json};
 use std::{
+    fs,
     io::{BufRead, BufReader, Write},
     net::TcpListener,
     path::Path,
@@ -805,23 +806,78 @@ fn https_uses_the_custom_ca_bundle_and_still_verifies_the_server_name() {
 #[test]
 fn custom_ca_file_errors_do_not_echo_the_path_or_credential() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/remote-tls");
-    for (path, message) in [
+    let output = remote_command(&["read", "https://127.0.0.1:1", "acme/w", BASE, "a"])
+        .env("GITHEARTH_CA_FILE", fixtures.join("missing").join(TOKEN))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "githearth: cannot open GITHEARTH_CA_FILE\n"
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn https_rejects_an_entire_invalid_ca_bundle() {
+    let ca = include_str!("fixtures/remote-tls/ca-bundle.pem");
+    let leaf = include_str!("fixtures/remote-tls/server.pem");
+    let (_, issuer) = ca.split_once("-----END CERTIFICATE-----\n").unwrap();
+    let private_key = include_str!("fixtures/remote-tls/server-key.pem");
+    let invalid_pem = "invalid PEM in GITHEARTH_CA_FILE; expected only CERTIFICATE blocks";
+    let cases = [
         (
-            fixtures.join("ca-bundle.pem").join(TOKEN),
-            "cannot open GITHEARTH_CA_FILE",
-        ),
-        (
-            fixtures.join("server-key.pem"),
+            "empty",
+            "\r\n\n".to_owned(),
             "GITHEARTH_CA_FILE contains no PEM certificates",
         ),
-    ] {
+        (
+            "corrupted footer",
+            ca.replacen(
+                "-----END CERTIFICATE-----",
+                &format!("-----END CERTIFICATE-----{TOKEN}"),
+                1,
+            ),
+            invalid_pem,
+        ),
+        ("trailing text", format!("{ca}{TOKEN}\n"), invalid_pem),
+        (
+            "non-certificate block",
+            format!("{ca}{private_key}"),
+            invalid_pem,
+        ),
+        (
+            "unclosed block",
+            format!("{ca}-----BEGIN CERTIFICATE-----\nAA==\n"),
+            invalid_pem,
+        ),
+        (
+            "invalid base64",
+            format!("{ca}-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n"),
+            invalid_pem,
+        ),
+        (
+            "invalid DER",
+            format!("{ca}-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"),
+            "invalid certificate in GITHEARTH_CA_FILE",
+        ),
+        (
+            "full chain",
+            format!("{leaf}{issuer}"),
+            "GITHEARTH_CA_FILE certificate requires basicConstraints CA:TRUE",
+        ),
+    ];
+    let path = std::env::temp_dir().join(format!("githearth-ca-{}.pem", uuid::Uuid::new_v4()));
+    for (case, bundle, message) in cases {
+        fs::write(&path, bundle).unwrap();
         let output = remote_command(&["read", "https://127.0.0.1:1", "acme/w", BASE, "a"])
-            .env("GITHEARTH_CA_FILE", path)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert_eq!(stderr(&output), format!("githearth: {message}\n"));
-        assert!(output.stdout.is_empty());
+            .env("GITHEARTH_CA_FILE", &path)
+            .output();
+        fs::remove_file(&path).unwrap();
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(1), "{case}");
+        assert_eq!(stderr(&output), format!("githearth: {message}\n"), "{case}");
+        assert!(output.stdout.is_empty(), "{case}");
     }
 }
 

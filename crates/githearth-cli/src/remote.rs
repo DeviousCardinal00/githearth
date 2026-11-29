@@ -19,7 +19,7 @@ use hyper::{
 };
 // outbound-exempt: HTTP adapter for the CLI's explicitly selected server
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+use rustls::pki_types::{CertificateDer, ServerName};
 use serde::Deserialize;
 use std::{
     convert::Infallible,
@@ -37,6 +37,11 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
+use x509_cert::{
+    Certificate,
+    der::Decode,
+    ext::pkix::{BasicConstraints, KeyUsage},
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -564,17 +569,11 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = std::env::var_os(CA_FILE_VAR) {
-        let certificates =
-            CertificateDer::pem_file_iter(path).map_err(|_| "cannot open GITHEARTH_CA_FILE")?;
-        let public_roots = roots.len();
-        for certificate in certificates {
-            let certificate = certificate.map_err(|_| "invalid PEM in GITHEARTH_CA_FILE")?;
+        let bundle = std::fs::read(path).map_err(|_| "cannot open GITHEARTH_CA_FILE")?;
+        for certificate in parse_ca_bundle(&bundle)? {
             roots
                 .add(certificate)
                 .map_err(|_| "invalid certificate in GITHEARTH_CA_FILE")?;
-        }
-        if roots.len() == public_roots {
-            return Err("GITHEARTH_CA_FILE contains no PEM certificates".into());
         }
     }
     Ok(Arc::new(
@@ -584,9 +583,110 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     ))
 }
 
+fn parse_ca_bundle(bundle: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    const INVALID_PEM: &str = "invalid PEM in GITHEARTH_CA_FILE; expected only CERTIFICATE blocks";
+    let mut lines = std::str::from_utf8(bundle)
+        .map_err(|_| INVALID_PEM)?
+        .lines();
+    let mut certificates = Vec::new();
+    while let Some(line) = lines.find(|line| !line.trim_ascii().is_empty()) {
+        if line != BEGIN {
+            return Err(INVALID_PEM.into());
+        }
+        let mut base64 = String::new();
+        loop {
+            let line = lines.next().ok_or(INVALID_PEM)?;
+            if line == END {
+                break;
+            }
+            base64.push_str(line);
+        }
+        if base64.is_empty() {
+            return Err(INVALID_PEM.into());
+        }
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(base64)
+            .map_err(|_| INVALID_PEM)?;
+        validate_ca_certificate(&der)?;
+        certificates.push(CertificateDer::from(der));
+    }
+    if certificates.is_empty() {
+        return Err("GITHEARTH_CA_FILE contains no PEM certificates".into());
+    }
+    Ok(certificates)
+}
+
+fn validate_ca_certificate(der: &[u8]) -> Result<()> {
+    let invalid = |_| "invalid certificate in GITHEARTH_CA_FILE";
+    let certificate = Certificate::from_der(der).map_err(invalid)?;
+    let tbs = certificate.tbs_certificate;
+    if !tbs
+        .get::<BasicConstraints>()
+        .map_err(invalid)?
+        .is_some_and(|(_, constraints)| constraints.ca)
+    {
+        return Err("GITHEARTH_CA_FILE certificate requires basicConstraints CA:TRUE".into());
+    }
+    if tbs
+        .get::<KeyUsage>()
+        .map_err(invalid)?
+        .is_some_and(|(_, usage)| !usage.key_cert_sign())
+    {
+        return Err("GITHEARTH_CA_FILE certificate Key Usage requires keyCertSign".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ca_certificate_requires_basic_constraints_and_honors_optional_key_usage() {
+        use x509_cert::{
+            der::{Encode, asn1::OctetString, oid::AssociatedOid},
+            ext::pkix::KeyUsages,
+        };
+
+        let bundle = include_str!("../tests/fixtures/remote-tls/ca-bundle.pem");
+        let bundle = bundle.trim_end().replace('\n', "\r\n");
+        let certificates = parse_ca_bundle(bundle.as_bytes()).unwrap();
+        assert_eq!(certificates.len(), 2);
+        let mut certificate = Certificate::from_der(certificates[0].as_ref()).unwrap();
+        let extensions = certificate.tbs_certificate.extensions.as_mut().unwrap();
+        let key_usage = extensions
+            .iter_mut()
+            .find(|extension| extension.extn_id == KeyUsage::OID)
+            .unwrap();
+        // Trust anchor loading does not use the certificate's signature.
+        key_usage.extn_value = OctetString::new(
+            KeyUsage(KeyUsages::DigitalSignature.into())
+                .to_der()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_ca_certificate(&certificate.to_der().unwrap())
+                .unwrap_err()
+                .to_string(),
+            "GITHEARTH_CA_FILE certificate Key Usage requires keyCertSign"
+        );
+
+        let extensions = certificate.tbs_certificate.extensions.as_mut().unwrap();
+        extensions.retain(|extension| extension.extn_id != KeyUsage::OID);
+        validate_ca_certificate(&certificate.to_der().unwrap()).unwrap();
+
+        let extensions = certificate.tbs_certificate.extensions.as_mut().unwrap();
+        extensions.retain(|extension| extension.extn_id != BasicConstraints::OID);
+        assert_eq!(
+            validate_ca_certificate(&certificate.to_der().unwrap())
+                .unwrap_err()
+                .to_string(),
+            "GITHEARTH_CA_FILE certificate requires basicConstraints CA:TRUE"
+        );
+    }
 
     #[test]
     fn server_urls_parse() {

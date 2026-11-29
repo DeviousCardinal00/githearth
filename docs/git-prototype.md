@@ -35,10 +35,13 @@ The `blob` command takes the storage root, repository ID and full object ID. It 
 `githearth remote read` and `githearth remote diff` use the server API
 with full commit IDs. Set `GITHEARTH_TOKEN` to the bearer credential.
 For a server using a private CA, set `GITHEARTH_CA_FILE` to a file containing one
-or more PEM-encoded CA certificates. The CLI adds these certificates to its
-built-in public roots and verifies the server certificate and hostname over
-HTTPS. Plain HTTP requires a literal loopback IP address and explicit opt-in
-with `GITHEARTH_ALLOW_LOOPBACK_HTTP=1`.
+or more PEM-encoded CA certificates. Each certificate must have
+`basicConstraints` with `CA:TRUE` and, if Key Usage is present, `keyCertSign`.
+A configured missing, empty, or invalid bundle aborts HTTPS requests. A bundle
+containing any leaf certificate is invalid. The CLI adds the validated CA
+certificates to its built-in public roots and verifies the server certificate
+and hostname over HTTPS. Plain HTTP requires a literal loopback IP address and
+explicit opt-in with `GITHEARTH_ALLOW_LOOPBACK_HTTP=1`.
 
 ## Direct storage access limits
 
