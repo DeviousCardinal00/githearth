@@ -105,16 +105,6 @@ pub fn verify(repo_path: &Path) -> Result<u64, JournalError> {
     if let Some(offset) = torn {
         return Err(JournalError::TornTail { offset });
     }
-    let mut prev = 0u64;
-    for r in &records {
-        if r.sequence <= prev {
-            return Err(JournalError::OutOfOrder {
-                sequence: r.sequence,
-                after: prev,
-            });
-        }
-        prev = r.sequence;
-    }
     Ok(records.last().map(|r| r.sequence).unwrap_or(0))
 }
 
@@ -187,6 +177,13 @@ fn read_frames(file: &mut fs::File) -> Result<(Vec<Record>, Option<u64>), Journa
         }
         let record: Record =
             serde_json::from_slice(&payload).map_err(|_| JournalError::Corrupt { offset })?;
+        let previous = records.last().map_or(0, |r: &Record| r.sequence);
+        if record.sequence <= previous {
+            return Err(JournalError::OutOfOrder {
+                sequence: record.sequence,
+                after: previous,
+            });
+        }
         records.push(record);
     }
     Ok((records, torn))
@@ -241,7 +238,7 @@ impl Journal {
             file.set_len(offset)?;
             file.sync_data()?;
         }
-        let next_sequence = records.iter().map(|r| r.sequence + 1).max().unwrap_or(1);
+        let next_sequence = records.last().map_or(1, |r| r.sequence + 1);
         Ok(Self {
             path,
             file,

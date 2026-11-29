@@ -1213,13 +1213,12 @@ fn verify_journaled_refs(
         .collect();
     let mut expected: HashMap<String, githearth_core::ObjectId> = HashMap::new();
     let mut deleted: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let markers = crate::pushes::resolved_markers(&records);
-    for prepared in records
-        .iter()
-        .filter(|record| record.kind == githearth_git::journal::Kind::Prepared)
-    {
-        let marker = markers.get(&prepared.sequence).map(|record| record.kind);
-        match githearth_git::journal::classify(prepared, marker, refs_now) {
+    let outcomes = crate::pushes::journal_outcomes(&records, refs_now);
+    for (index, prepared) in records.iter().enumerate() {
+        let Some(&(outcome, _)) = outcomes.get(&index) else {
+            continue;
+        };
+        match outcome {
             githearth_git::journal::Outcome::Committed
             | githearth_git::journal::Outcome::CommittedMarkerLost => {
                 for update in &prepared.updates {

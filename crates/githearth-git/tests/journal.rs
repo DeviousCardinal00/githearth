@@ -698,6 +698,40 @@ fn verify_sequence_gap_is_corrupt() {
 }
 
 #[test]
+fn rejects_frames_in_order_one_three_two_four() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let mut journal = Journal::open(&repo).unwrap();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    journal.append_prepared(first, None, vec![], None).unwrap();
+    journal.append_marker(first, Kind::Committed).unwrap();
+    journal.append_prepared(second, None, vec![], None).unwrap();
+    journal.append_marker(second, Kind::Committed).unwrap();
+    drop(journal);
+
+    let bytes = journal_bytes(&repo);
+    let offsets = record_offsets(&bytes);
+    let reordered = [
+        &bytes[..offsets[1]],
+        &bytes[offsets[2]..offsets[3]],
+        &bytes[offsets[1]..offsets[2]],
+        &bytes[offsets[3]..],
+    ]
+    .concat();
+    fs::write(repo.join("githearth/journal"), &reordered).unwrap();
+
+    assert!(matches!(
+        Journal::open(&repo),
+        Err(JournalError::OutOfOrder {
+            sequence: 2,
+            after: 3
+        })
+    ));
+    assert_eq!(journal_bytes(&repo), reordered);
+}
+
+#[test]
 fn verify_rotated_journal_passes() {
     let fixture = Fixture::new();
     let repo = fixture.repo();

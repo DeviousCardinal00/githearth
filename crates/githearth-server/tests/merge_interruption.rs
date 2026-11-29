@@ -448,7 +448,7 @@ fn oid(candidate: &Value) -> &str {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn preparation_and_evidence_survive_lost_responses_and_restart() {
+async fn preparation_and_evidence_survive_restarts_after_successful_responses() {
     let mut f = Fixture::new(false).await;
     let candidate = f.prepare().await;
     let tree = f.tree(&candidate).await;
@@ -521,8 +521,79 @@ async fn published_candidate_is_reconciled_on_source_and_after_restore() {
     );
     f.sql("DROP TRIGGER interrupt_merge_commit ON outbox_events; DROP FUNCTION interrupt_merge_commit();").await;
 
+    let bare = f.bare();
+    let mut journal = Journal::open(&bare).unwrap();
+    let aborted = Uuid::new_v4();
+    let aborted_sequence = journal
+        .append_prepared(
+            aborted,
+            Some(f.owner),
+            vec![Update {
+                reference: "refs/heads/aborted".into(),
+                old: f.target.clone(),
+                new: f.head.clone(),
+            }],
+            None,
+        )
+        .unwrap();
+    let other = Uuid::new_v4();
+    journal
+        .append_prepared(
+            other,
+            Some(f.owner),
+            vec![Update {
+                reference: "refs/heads/other".into(),
+                old: "0".repeat(f.head.len()),
+                new: f.head.clone(),
+            }],
+            None,
+        )
+        .unwrap();
+    git(&bare, &["update-ref", "refs/heads/other", &f.head]);
+    journal.append_marker(other, Kind::Committed).unwrap();
+    journal.append_marker(aborted, Kind::Aborted).unwrap();
+    drop(journal);
+
     let archive = f.temp.path().join("recovery.backup");
     let passphrase = b"test backup passphrase";
+    // The live ref digest agrees with the snapshot even when the abort lies.
+    git(
+        &bare,
+        &["update-ref", "refs/heads/aborted", oid(&candidate)],
+    );
+    let Err(error) = run_backup(&f.config, None, passphrase, &archive).await else {
+        panic!("backup accepted a contradictory late abort");
+    };
+    assert!(
+        format!("{error:#}").contains(&format!("journal diverged at sequence {aborted_sequence}")),
+        "{error:#}"
+    );
+    assert!(!archive.exists());
+    git(&bare, &["update-ref", "refs/heads/aborted", &f.target]);
+
+    // A later legitimate update supplies the abort's boundary value even
+    // though the snapshot holds the new tip.
+    let mut journal = Journal::open(&bare).unwrap();
+    let follow_up = Uuid::new_v4();
+    let follow_up_sequence = journal
+        .append_prepared(
+            follow_up,
+            Some(f.owner),
+            vec![Update {
+                reference: "refs/heads/aborted".into(),
+                old: f.target.clone(),
+                new: f.head.clone(),
+            }],
+            None,
+        )
+        .unwrap();
+    git(
+        &bare,
+        &["update-ref", "refs/heads/aborted", &f.head, &f.target],
+    );
+    journal.append_marker(follow_up, Kind::Committed).unwrap();
+    drop(journal);
+
     run_backup(&f.config, None, passphrase, &archive)
         .await
         .unwrap();
@@ -568,6 +639,18 @@ async fn published_candidate_is_reconciled_on_source_and_after_restore() {
         }
     );
     f.assert_published(&candidate, op).await;
+    assert_eq!(
+        f.count("SELECT count(*) FROM ref_updates WHERE ref_name='refs/heads/other'")
+            .await,
+        1
+    );
+    let updates: Vec<i64> = sqlx::query_scalar(
+        "SELECT journal_sequence FROM ref_updates WHERE ref_name='refs/heads/aborted'",
+    )
+    .fetch_all(&f.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(updates, [follow_up_sequence as i64]);
     f.state.pool.close().await;
     sqlx::query(&format!("DROP DATABASE \"{destination}\" WITH (FORCE)"))
         .execute(&f.db.pool)
@@ -588,7 +671,7 @@ async fn interrupted_replay_reuses_a_recovered_marker_behind_another_record() {
     // ref transaction behind it. Recovery can only append markers at the tail.
     let bare = f.bare();
     let mut journal = Journal::open(&bare).unwrap();
-    journal
+    let prepared_sequence = journal
         .append_prepared(
             op,
             Some(f.owner),
@@ -641,8 +724,35 @@ async fn interrupted_replay_reuses_a_recovered_marker_behind_another_record() {
         tail + 1,
         "a retry must reuse the recovered marker"
     );
+    assert_eq!(f.count("SELECT journal_applied FROM repositories").await, 0);
+    assert_eq!(f.count("SELECT count(*) FROM ref_updates").await, 1);
 
-    f.sql("DROP TRIGGER interrupt_cursor ON repositories; DROP FUNCTION interrupt_cursor();")
+    git(&bare, &["update-ref", "refs/heads/main", &f.head]);
+    let guard = f.state.storage.repository_lock(f.repo).lock_owned().await;
+    assert!(matches!(
+        githearth_server::pushes::replay(&f.state, f.repo).await,
+        Err(githearth_server::pushes::ReplayError::Diverged { sequence, .. })
+            if sequence == prepared_sequence
+    ));
+    drop(guard);
+    assert_eq!(f.count("SELECT journal_applied FROM repositories").await, 0);
+    git(&bare, &["update-ref", "refs/heads/main", oid(&candidate)]);
+
+    f.sql(
+        "DROP TRIGGER interrupt_cursor ON repositories;
+         CREATE TRIGGER interrupt_other BEFORE INSERT ON ref_updates
+         FOR EACH ROW WHEN (NEW.ref_name='refs/heads/other')
+         EXECUTE FUNCTION interrupt_cursor();",
+    )
+    .await;
+    f.reconcile().await;
+    assert_eq!(
+        f.count("SELECT journal_applied FROM repositories").await as u64,
+        prepared_sequence,
+        "the cursor must stop at the merge preparation until the intervening transaction applies"
+    );
+    assert_eq!(f.count("SELECT count(*) FROM ref_updates").await, 1);
+    f.sql("DROP TRIGGER interrupt_other ON ref_updates; DROP FUNCTION interrupt_cursor();")
         .await;
     f.reconcile().await;
     f.reconcile().await;
