@@ -19,6 +19,10 @@ pub const KEY_CONFLICT: &str = "idempotency key conflict";
 /// A key reused with a different request body.
 pub const KEY_REUSED: &str = "idempotency key reused with different request";
 
+pub(crate) fn is_key_refusal(error: &ApiError) -> bool {
+    matches!(error.message(), KEY_CONFLICT | KEY_REUSED)
+}
+
 pub fn extract_key(headers: &HeaderMap) -> Option<Result<&str, ApiError>> {
     let key = headers.get("Idempotency-Key")?;
     let key = match key.to_str() {
@@ -82,11 +86,22 @@ impl Idem {
         status: StatusCode,
         body: &Value,
     ) -> Result<bool, sqlx::Error> {
+        self.store_response(conn, status, body, None).await
+    }
+
+    async fn store_response(
+        &self,
+        conn: &mut PgConnection,
+        status: StatusCode,
+        body: &Value,
+        repository_id: Option<Uuid>,
+    ) -> Result<bool, sqlx::Error> {
         let Some(key) = &self.key else {
             return Ok(true);
         };
         let result = sqlx::query(
-            "UPDATE operations SET status = 'done', response_status = $1, response_body = $2 \
+            "UPDATE operations SET status = 'done', response_status = $1, response_body = $2, \
+                    receipt_repository_id = $6 \
              WHERE actor_id = $3 AND key = $4 AND claim_id = $5 AND status = 'running'",
         )
         .bind(status.as_u16() as i32)
@@ -94,6 +109,7 @@ impl Idem {
         .bind(self.actor_id)
         .bind(key)
         .bind(self.claim_id)
+        .bind(repository_id)
         .execute(conn)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -120,6 +136,23 @@ impl Idem {
         .execute(conn)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+}
+
+/// A repository-scoped mutation must bind its receipt to the mutated row.
+pub(crate) struct RepositoryIdem(pub(crate) Idem);
+
+impl RepositoryIdem {
+    pub(crate) async fn store(
+        &self,
+        conn: &mut PgConnection,
+        repository_id: Uuid,
+        status: StatusCode,
+        body: &Value,
+    ) -> Result<bool, sqlx::Error> {
+        self.0
+            .store_response(conn, status, body, Some(repository_id))
+            .await
     }
 }
 
@@ -151,13 +184,14 @@ enum Outcome {
         claim_id: Uuid,
         prior_operation_id: Option<Uuid>,
     },
-    Reply(StatusCode, Value),
+    Reply(StatusCode, Value, Replay),
     Conflict,
     Unprocessable,
 }
 
+/// For callers that already authorized the resource addressed by the receipt.
 /// Holds no connection while `f` runs, so a request never needs two at once.
-pub async fn run<F, Fut>(
+pub(crate) async fn run_pre_authorized<F, Fut>(
     pool: &PgPool,
     actor_id: Uuid,
     method: &str,
@@ -170,6 +204,32 @@ where
     F: FnOnce(Idem) -> Fut,
     Fut: Future<Output = Result<(StatusCode, Value), ApiError>>,
 {
+    run_with_replay(pool, actor_id, method, path, raw_body, key, f)
+        .await
+        .map(|(status, body, _)| (status, body))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Replay {
+    pub(crate) operation_id: Option<Uuid>,
+    pub(crate) repository_id: Option<Uuid>,
+}
+
+/// Reports whether the result came from a stored reply so the caller can
+/// reauthorize any resources the reply discloses.
+pub(crate) async fn run_with_replay<F, Fut>(
+    pool: &PgPool,
+    actor_id: Uuid,
+    method: &str,
+    path: &str,
+    raw_body: &[u8],
+    key: Option<&str>,
+    f: F,
+) -> Result<(StatusCode, Value, Option<Replay>), ApiError>
+where
+    F: FnOnce(Idem) -> Fut,
+    Fut: Future<Output = Result<(StatusCode, Value), ApiError>>,
+{
     let Some(key) = key else {
         return f(Idem {
             actor_id,
@@ -177,7 +237,8 @@ where
             claim_id: Uuid::nil(),
             prior_operation_id: None,
         })
-        .await;
+        .await
+        .map(|(status, body)| (status, body, None));
     };
     let hash = request_hash(method, path, raw_body);
     let claimed = check(
@@ -189,7 +250,7 @@ where
     )
     .await?;
     match claimed {
-        Outcome::Reply(status, body) => Ok((status, body)),
+        Outcome::Reply(status, body, replay) => Ok((status, body, Some(replay))),
         Outcome::Conflict => Err(ApiError(StatusCode::CONFLICT, KEY_CONFLICT)),
         Outcome::Unprocessable => Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, KEY_REUSED)),
         Outcome::Run {
@@ -206,15 +267,17 @@ where
             match result {
                 Err(ApiError(StatusCode::CONFLICT, LOST_CLAIM)) => {
                     // Re-claimed from under us: do not release, do not corrupt.
-                    resolve_lost(pool, actor_id, key, &hash).await
+                    resolve_lost(pool, actor_id, key, &hash)
+                        .await
+                        .map(|(status, body, replay)| (status, body, Some(replay)))
                 }
-                Err(_) => {
+                Err(error) => {
                     // Failing handler still releases the key (fenced by ownership).
                     let mut conn = pool.acquire().await?;
                     let _ = release(&mut conn, actor_id, key, claim_id).await;
-                    result
+                    Err(error)
                 }
-                ok => ok,
+                Ok((status, body)) => Ok((status, body, None)),
             }
         }
     }
@@ -227,20 +290,29 @@ async fn resolve_lost(
     actor_id: Uuid,
     key: &str,
     hash: &[u8],
-) -> Result<(StatusCode, Value), ApiError> {
+) -> Result<(StatusCode, Value, Replay), ApiError> {
     let mut conn = pool.acquire().await?;
     let row: Option<StoredRow> = sqlx::query_as(
-        "SELECT request_hash, status, response_status, response_body, operation_id FROM operations WHERE actor_id = $1 AND key = $2",
+        "SELECT request_hash, status, response_status, response_body, operation_id, receipt_repository_id FROM operations WHERE actor_id = $1 AND key = $2",
     )
     .bind(actor_id)
     .bind(key)
     .fetch_optional(&mut *conn)
     .await?;
     match row {
-        Some((request_hash, status, Some(code), Some(body), _)) if status == "done" => {
+        Some((request_hash, status, Some(code), Some(body), operation_id, repository_id))
+            if status == "done" =>
+        {
             if request_hash.as_slice() == hash {
                 let code = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::OK);
-                Ok((code, body))
+                Ok((
+                    code,
+                    body,
+                    Replay {
+                        operation_id,
+                        repository_id,
+                    },
+                ))
             } else {
                 Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, KEY_REUSED))
             }
@@ -249,8 +321,15 @@ async fn resolve_lost(
     }
 }
 
-/// request_hash, status, response_status, response_body, operation_id
-type StoredRow = (Vec<u8>, String, Option<i32>, Option<Value>, Option<Uuid>);
+/// request_hash, status, response_status, response_body, operation_id, receipt_repository_id
+type StoredRow = (
+    Vec<u8>,
+    String,
+    Option<i32>,
+    Option<Value>,
+    Option<Uuid>,
+    Option<Uuid>,
+);
 
 #[derive(sqlx::FromRow)]
 struct ClaimRow {
@@ -259,6 +338,8 @@ struct ClaimRow {
     response_status: Option<i32>,
     response_body: Option<Value>,
     claim_id: Uuid,
+    operation_id: Option<Uuid>,
+    receipt_repository_id: Option<Uuid>,
     age_seconds: f64,
 }
 
@@ -296,7 +377,7 @@ async fn check(
     }
 
     let row: Option<ClaimRow> = sqlx::query_as(
-        "SELECT request_hash, status, response_status, response_body, claim_id, \
+        "SELECT request_hash, status, response_status, response_body, claim_id, operation_id, receipt_repository_id, \
                 EXTRACT(EPOCH FROM (clock_timestamp() - created_at))::float8 AS age_seconds \
          FROM operations WHERE actor_id = $1 AND key = $2",
     )
@@ -316,7 +397,14 @@ async fn check(
                 .and_then(|s| StatusCode::from_u16(s as u16).ok())
                 .unwrap_or(StatusCode::OK);
             let body = row.response_body.unwrap_or(Value::Null);
-            return Ok(Outcome::Reply(status, body));
+            return Ok(Outcome::Reply(
+                status,
+                body,
+                Replay {
+                    operation_id: row.operation_id,
+                    repository_id: row.receipt_repository_id,
+                },
+            ));
         }
         return Ok(Outcome::Unprocessable);
     }
@@ -577,7 +665,7 @@ mod tests {
                 "handed-off-running"
             };
             let pool = &pool;
-            let result = run(pool, actor, "POST", path, body, Some(key), async |stale| {
+            let result = run_pre_authorized(pool, actor, "POST", path, body, Some(key), async |stale| {
                 let mut conn = pool.acquire().await.unwrap();
                 sqlx::query("UPDATE operations SET created_at=clock_timestamp()-interval '1 hour' WHERE actor_id=$1 AND key=$2")
                     .bind(actor).bind(key).execute(&mut *conn).await.unwrap();

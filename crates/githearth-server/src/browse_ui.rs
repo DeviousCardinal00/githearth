@@ -82,6 +82,9 @@ async fn load_repo_ui(
             let loaded =
                 match repository_api::load_repo(state, account.id, auth_age, slug, name).await {
                     Ok(loaded) => loaded,
+                    Err(error) if repository_api::is_moved_away(&error) => {
+                        return Err(ui::moved_away_page(Some(&account.username)));
+                    }
                     Err(error) if error.status_code() == StatusCode::GONE => {
                         return Err(ui::repository_gone_page(
                             state,
@@ -109,24 +112,12 @@ async fn load_repo_ui(
             ))
         }
         Err(e) if e.status_code() == StatusCode::UNAUTHORIZED => {
-            // An anonymous visitor sees the same `410` a signed-in one does for
-            // a repository that moved away, before the public-only fallback
-            // turns the address into a sign-in prompt.
-            if ui::path_moved_away(state, slug, name).await {
-                return Err(ui::moved_away_page(None));
-            }
-            match repository_api::load_public_anonymous(state, slug, name).await {
-                Some(repo) => Ok((None, false, repo.id, repo.organization_id)),
-                None => {
-                    // Only a public deleted row justifies `410` for an
-                    // anonymous visitor; a private one (or a private live
-                    // replacement) gets the sign-in prompt.
-                    if crate::repository_restore::anonymous_gone(state, slug, name).await {
-                        Err(ui::gone_page(None))
-                    } else {
-                        Err(ui::auth_required())
-                    }
-                }
+            use crate::git_admission::{FetchAuth, anonymous_repository};
+            match anonymous_repository(state, slug, name).await {
+                FetchAuth::Admitted(repo) => Ok((None, false, repo.id, repo.organization_id)),
+                FetchAuth::Moved => Err(ui::moved_away_page(None)),
+                FetchAuth::Gone => Err(ui::gone_page(None)),
+                _ => Err(ui::auth_required()),
             }
         }
         Err(_) => Err(ui::unavailable_page(None)),

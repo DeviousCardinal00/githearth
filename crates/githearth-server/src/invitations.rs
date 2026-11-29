@@ -340,7 +340,7 @@ pub(crate) async fn revoke(
 ) -> Result<(), ApiError> {
     loaded.require(state, githearth_authz::Action::InvitationRevoke)?;
     let path = format!("/api/v1/organizations/{}/invitations/{id}", loaded.slug);
-    let (_, _) = idempotency::run(
+    let (_, _) = idempotency::run_pre_authorized(
         &state.pool,
         loaded.account.id,
         "DELETE",

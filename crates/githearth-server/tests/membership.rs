@@ -1169,17 +1169,15 @@ async fn member_can_leave_and_is_denied_on_api_ui_http_and_ssh_afterwards() {
     let ssh = ssh_client(&f, f.member.id).await;
     git_ok(ssh.ls_remote()).await;
 
-    // A plain member may remove their own membership.
-    let (status, body) = api(
-        &f.app,
-        "DELETE",
-        &member_path(&f, &f.member.username),
-        Some(&f.member.token),
-        None,
-        None,
-    )
-    .await;
+    // A plain member may remove their own membership. Once they have
+    // left, the stored receipt has the same response as a new attempt.
+    let member = member_path(&f, &f.member.username);
+    let remove = |key| api(&f.app, "DELETE", &member, Some(&f.member.token), key, None);
+    let (status, body) = remove(Some("leave")).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let missing = remove(Some("unused")).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(remove(Some("leave")).await, missing);
     assert_eq!(
         audit_kinds(&f.pool, f.org_id, "organization.member_left").await,
         1

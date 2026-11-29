@@ -118,8 +118,9 @@ pub async fn insert_creating_with_parent(
 /// transaction. A transfer's claim row is uncommitted, so visibility alone
 /// cannot reserve a name; the advisory lock is what makes a concurrent create
 /// or rename wait for the move instead of taking the name underneath it. The
-/// key is case-folded like the unique indexes.
-async fn lock_name(
+/// key is case-folded like the unique indexes. Take it before any repository
+/// row lock, including the parent lock implicit in a fork's foreign key.
+pub(crate) async fn lock_name(
     conn: &mut PgConnection,
     organization_id: Uuid,
     name: &str,
@@ -321,79 +322,75 @@ pub async fn find_by_operation(
     .map(|r| r.as_ref().map(row_to_repository))
 }
 
+pub(crate) enum PathLookup {
+    Moved(RepositoryRow, githearth_authz::Organization),
+    Repository { row: RepositoryRow, exact: bool },
+}
+
+/// Resolve the path in one statement snapshot. A transfer tombstone wins over
+/// every candidate. Live names and rename aliases take precedence over deleted
+/// rows, with the exact name winning within each status group.
+pub(crate) async fn lookup_path(
+    conn: &mut PgConnection,
+    organization_id: Uuid,
+    name: &str,
+) -> Result<Option<PathLookup>, sqlx::Error> {
+    sqlx::query(&format!(
+        "SELECT candidate.*, o.suspended \
+         FROM ( \
+             SELECT {REPO_COLS}, 1 AS priority FROM repositories \
+             WHERE organization_id = $1 AND lower(name) = lower($2) AND status <> 'deleted' \
+             UNION ALL \
+             SELECT * FROM ( \
+                 SELECT {REPO_COLS}, 3 AS priority FROM repositories \
+                 WHERE organization_id = $1 AND lower(name) = lower($2) AND status = 'deleted' \
+                 ORDER BY deleted_at DESC NULLS LAST, id LIMIT 1 \
+             ) deleted_name \
+             UNION ALL \
+             SELECT r.id, r.organization_id, r.name, r.description, r.visibility, r.archived, \
+                    r.status, r.operation_id, r.created_by, r.object_format, r.parent_repository_id, \
+                    CASE WHEN d.transferred_at IS NOT NULL THEN 0 \
+                         WHEN r.status = 'deleted' THEN 4 ELSE 2 END AS priority \
+             FROM repository_redirects d JOIN repositories r ON r.id = d.repository_id \
+             WHERE d.organization_id = $1 AND lower(d.name) = lower($2) \
+             ORDER BY priority LIMIT 1 \
+         ) candidate JOIN organizations o ON o.id = candidate.organization_id",
+    ))
+    .bind(organization_id)
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await
+    .map(|result| {
+        result.map(|result| {
+            let row = row_to_repository(&result);
+            match result.get::<i32, _>("priority") {
+                0 => {
+                    let organization = githearth_authz::Organization {
+                        id: row.organization_id,
+                        suspended: result.get("suspended"),
+                    };
+                    PathLookup::Moved(row, organization)
+                }
+                priority => PathLookup::Repository {
+                    row,
+                    exact: matches!(priority, 1 | 3),
+                },
+            }
+        })
+    })
+}
+
 pub async fn find_by_name(
     conn: &mut PgConnection,
     organization_id: Uuid,
     name: &str,
 ) -> Result<Option<RepositoryRow>, sqlx::Error> {
-    // ADR 0003: a path a repository left by a transfer is gone, not a redirect.
-    // It must be checked before the redirect fallback, and a name taken by a new
-    // repository retires the row (see `insert_creating_impl`), so the lookup can
-    // never answer a transferred name with a repository.
-    let retired: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM repository_redirects d WHERE d.organization_id=$1 \
-         AND lower(d.name)=lower($2) AND d.transferred_at IS NOT NULL)",
-    )
-    .bind(organization_id)
-    .bind(name)
-    .fetch_one(&mut *conn)
-    .await?;
-    if retired {
-        return Ok(None);
-    }
-    let row = sqlx::query(&format!(
-        "SELECT {REPO_COLS} FROM repositories WHERE organization_id=$1 AND lower(name)=lower($2) AND status <> 'deleted'"
-    ))
-    .bind(organization_id)
-    .bind(name)
-    .fetch_optional(&mut *conn)
-    .await?
-    .as_ref()
-    .map(row_to_repository);
-    if row.is_some() {
-        return Ok(row);
-    }
-    sqlx::query(
-        "SELECT r.id, r.organization_id, r.name, r.description, r.visibility, r.archived, r.status, r.operation_id, r.created_by, r.object_format, r.parent_repository_id \
-         FROM repository_redirects d JOIN repositories r ON r.id = d.repository_id WHERE d.organization_id=$1 AND lower(d.name)=lower($2) AND d.transferred_at IS NULL AND r.status <> 'deleted'",
-    )
-    .bind(organization_id)
-    .bind(name)
-    .fetch_optional(&mut *conn)
-    .await
-    .map(|r| r.as_ref().map(row_to_repository))
-}
-
-/// Find a repository by its current name whatever its status, and then any
-/// redirected name. Deleted and restoring rows are included so a caller can
-/// answer `410 Gone` for a path that still names one, instead of the `404` a
-/// never-existing name gets. Redirects stay a read convenience for a rename;
-/// the `410` rule is decided by the caller from the returned row.
-///
-/// A redirect row that represents a **transfer** tombstone
-/// (`transferred_at IS NOT NULL`) is never followed here, and its target lives
-/// in another organization by construction: resolving it would hand the caller
-/// a row from the target organization while the caller is authorized against
-/// the source one. Callers that must answer `410` for a moved-away path check
-/// [`path_moved_away`] **before** this lookup, so the tombstone wins over both
-/// the exact row and the redirect fallback; this filter is what keeps the
-/// fallback from resurrecting one.
-pub async fn find_by_name_any_status(
-    conn: &mut PgConnection,
-    organization_id: Uuid,
-    name: &str,
-) -> Result<Option<RepositoryRow>, sqlx::Error> {
-    if let Some(row) = find_exact_any_status(conn, organization_id, name).await? {
-        return Ok(Some(row));
-    }
-    sqlx::query(
-        "SELECT r.id, r.organization_id, r.name, r.description, r.visibility, r.archived, r.status, r.operation_id, r.created_by, r.object_format, r.parent_repository_id FROM repository_redirects d JOIN repositories r ON r.id = d.repository_id WHERE d.organization_id=$1 AND lower(d.name)=lower($2) AND d.transferred_at IS NULL",
-    )
-    .bind(organization_id)
-    .bind(name)
-    .fetch_optional(&mut *conn)
-    .await
-    .map(|r| r.as_ref().map(row_to_repository))
+    Ok(match lookup_path(conn, organization_id, name).await? {
+        Some(PathLookup::Repository { row, .. }) if row.status != RepositoryStatus::Deleted => {
+            Some(row)
+        }
+        _ => None,
+    })
 }
 
 /// The row with exactly this name, whatever its status, without following
@@ -414,13 +411,8 @@ pub async fn find_exact_any_status(
     .map(|r| r.as_ref().map(row_to_repository))
 }
 
-/// Whether `owner/name` used to be a repository that has since moved to another
-/// organization. The API, the browser and the Git transports answer such a path
-/// `410 Gone`, never a redirect and never whatever else may hold the name now.
-///
-/// This is the single transfer-tombstone test: a restore refuses to take the
-/// name back under it, `retire_redirect` leaves it alone, and the lookups in
-/// this module run it before their redirect fallback.
+/// Whether a transfer permanently retired this path. Git treats it as missing,
+/// and name claims and restores must honor the tombstone.
 pub async fn path_moved_away(
     conn: &mut PgConnection,
     organization_id: Uuid,
@@ -576,6 +568,26 @@ pub async fn lock_active(
     .is_some())
 }
 
+/// Lock a row for a lifecycle mutation so callers can verify its current path.
+pub(crate) async fn lock_row(
+    conn: &mut PgConnection,
+    id: Uuid,
+    writes_row: bool,
+) -> Result<Option<RepositoryRow>, sqlx::Error> {
+    let mode = if writes_row {
+        "FOR NO KEY UPDATE"
+    } else {
+        "FOR SHARE"
+    };
+    sqlx::query(&format!(
+        "SELECT {REPO_COLS} FROM repositories WHERE id = $1 {mode}"
+    ))
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+    .map(|row| row.as_ref().map(row_to_repository))
+}
+
 /// Starts its own transaction on `conn`, so inside a caller's transaction it acts as a savepoint.
 pub async fn rename(
     conn: &mut PgConnection,
@@ -595,52 +607,60 @@ pub async fn rename(
         return Ok(false);
     };
     lock_name(&mut tx, organization_id, new_name).await?;
-    let row = sqlx::query("SELECT organization_id, name FROM repositories WHERE id=$1 AND status <> 'deleted' FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(row) = row else {
+    let Some(row) = lock_row(&mut tx, id, true).await?.filter(|row| {
+        row.organization_id == organization_id && row.status != RepositoryStatus::Deleted
+    }) else {
         return Ok(false);
     };
-    let organization_id: Uuid = row.get("organization_id");
-    let old_name: String = row.get("name");
+    let renamed = rename_locked(&mut tx, &row, new_name).await?;
+    tx.commit().await?;
+    Ok(renamed)
+}
+
+/// Rename after locking the destination name and then validating the locked row.
+pub(crate) async fn rename_locked(
+    conn: &mut PgConnection,
+    row: &RepositoryRow,
+    new_name: &str,
+) -> Result<bool, sqlx::Error> {
+    let organization_id = row.organization_id;
+    let id = row.id;
+    let old_name = &row.name;
     // A name a transfer retired stays retired: renaming onto it would make the
     // old path resolve again, which ADR 0003 forbids. The caller reports the
     // same taken name a unique violation does.
-    if path_moved_away(&mut tx, organization_id, new_name).await? {
+    if path_moved_away(conn, organization_id, new_name).await? {
         return Err(sqlx::Error::RowNotFound);
     }
     sqlx::query(
         "DELETE FROM repository_redirects WHERE organization_id=$1 AND lower(name)=lower($2)",
     )
     .bind(organization_id)
-    .bind(&old_name)
-    .execute(&mut *tx)
+    .bind(old_name)
+    .execute(&mut *conn)
     .await?;
     sqlx::query(
         "INSERT INTO repository_redirects (organization_id, name, repository_id) VALUES ($1,$2,$3)",
     )
     .bind(organization_id)
-    .bind(&old_name)
+    .bind(old_name)
     .bind(id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     sqlx::query(
         "DELETE FROM repository_redirects WHERE organization_id=$1 AND lower(name)=lower($2) AND transferred_at IS NULL",
     )
     .bind(organization_id)
     .bind(new_name)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     let result = sqlx::query(
         "UPDATE repositories SET name=$1, updated_at=now() WHERE id=$2 AND status <> 'deleted'",
     )
     .bind(new_name)
     .bind(id)
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await?;
     // A rename only writes the same-organization redirect above; the row it
     // leaves behind after a move between organizations is a transfer's.
     Ok(result.rows_affected() > 0)
@@ -652,8 +672,8 @@ pub async fn rename(
 /// transaction on success and rolled back on a refusal, so it is only ever an
 /// in-transaction intent marker, never a committed reservation. The create path
 /// also refuses a claim it can see, which is a second line of defence if a
-/// future protocol commits claims first. Returns false when a repository
-/// already holds the name, in which case no claim is written.
+/// future protocol commits claims first. Returns false when the name is
+/// already taken, in which case no claim is written.
 ///
 /// Call it inside the transfer's transaction, before the source row is locked,
 /// so the name lock is held for the rest of the move.
@@ -665,19 +685,10 @@ pub async fn claim_name(
     // Held until the transfer's transaction ends, so a create or rename that
     // reaches the same name waits for the move's outcome.
     lock_name(conn, organization_id, name).await?;
-    let taken: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM repositories WHERE organization_id=$1 AND lower(name)=lower($2) AND status <> 'deleted')",
-    )
-    .bind(organization_id)
-    .bind(name)
-    .fetch_one(&mut *conn)
-    .await?;
-    if taken {
+    if name_taken(conn, organization_id, name).await? {
         return Ok(false);
     }
-    // The row commits with the caller's transaction. That is the point: until
-    // the transfer commits, the claim exists for every other transaction, so a
-    // concurrent create sees it; if the transfer refuses, it is gone.
+    // The advisory lock protects the name while this marker is uncommitted.
     sqlx::query(
         "INSERT INTO repository_claims (organization_id, name, expires_at) VALUES ($1,$2,clock_timestamp() + interval '5 minutes') \
          ON CONFLICT (organization_id, lower(name)) DO UPDATE SET expires_at = EXCLUDED.expires_at \
@@ -725,7 +736,7 @@ pub async fn transfer_name_free(
     Ok(!name_taken(conn, target_org, requested).await?)
 }
 
-/// Finish a transfer inside its transaction. The source row is assumed locked.
+/// Finish a transfer after claiming the target name and locking the source row.
 pub struct TransferRows {
     /// The name the repository had at the source, recorded as gone.
     pub old_name: String,
