@@ -575,11 +575,6 @@ async fn lost_acknowledgement_recovers_original_commit_after_branch_advance_and_
         publish(&fx, &replacement_token, Some(&key), &input).await.0,
         StatusCode::NOT_FOUND
     );
-    sqlx::query("UPDATE operations SET created_at=now()-interval '61 seconds' WHERE key=$1")
-        .bind(&key)
-        .execute(&fx.pool)
-        .await
-        .unwrap();
     let (status, recovered) = publish(&fx, &credential, Some(&key), &input).await;
     assert_eq!(status, StatusCode::CREATED, "{recovered}");
     assert_eq!(recovered["operation_id"], operation.to_string());

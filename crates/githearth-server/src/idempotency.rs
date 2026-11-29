@@ -302,6 +302,32 @@ where
     F: FnOnce(Idem) -> Fut,
     Fut: Future<Output = Result<(StatusCode, Value), ApiError>>,
 {
+    run_with_recovery_authorization(
+        pool,
+        actor_id,
+        key,
+        request_hash(method, path, raw_body),
+        async |_| Ok(()),
+        f,
+    )
+    .await
+}
+
+/// Authorize an abandoned claim's recorded resource before taking ownership.
+pub(crate) async fn run_with_recovery_authorization<F, Fut, Auth, AuthFut>(
+    pool: &PgPool,
+    actor_id: Uuid,
+    key: Option<&str>,
+    hash: Vec<u8>,
+    authorize_recovery: Auth,
+    f: F,
+) -> Result<(StatusCode, Value, Option<Replay>), ApiError>
+where
+    F: FnOnce(Idem) -> Fut,
+    Fut: Future<Output = Result<(StatusCode, Value), ApiError>>,
+    Auth: FnOnce(Replay) -> AuthFut,
+    AuthFut: Future<Output = Result<(), ApiError>>,
+{
     let Some(key) = key else {
         return f(Idem {
             actor_id,
@@ -313,13 +339,13 @@ where
         .await
         .map(|(status, body)| (status, body, None));
     };
-    let hash = request_hash(method, path, raw_body);
     let claimed = check(
-        &mut *pool.acquire().await?,
+        pool,
         actor_id,
         key,
         &hash,
         RUNNING_LEASE.as_secs() as f64,
+        authorize_recovery,
     )
     .await?;
     match claimed {
@@ -418,13 +444,15 @@ struct ClaimRow {
     age_seconds: f64,
 }
 
-async fn check(
-    conn: &mut PgConnection,
+async fn check<AuthFut: Future<Output = Result<(), ApiError>>>(
+    pool: &PgPool,
     actor_id: Uuid,
     key: &str,
     hash: &[u8],
     lease_seconds: f64,
+    authorize_recovery: impl FnOnce(Replay) -> AuthFut,
 ) -> Result<Outcome, ApiError> {
+    let mut conn = pool.acquire().await?;
     sqlx::query(
         "DELETE FROM operations WHERE actor_id = $1 AND key = $2 AND expires_at < clock_timestamp()",
     )
@@ -491,29 +519,39 @@ async fn check(
         return Ok(Outcome::Conflict);
     }
 
-    // Abandoned by the same request: take it over (compare-and-swap on the old
-    // ownership so two concurrent retries cannot both re-claim). The winning
-    // UPDATE's operation id is authoritative: a stale handler may have recorded
-    // one between our SELECT above and this UPDATE.
+    // Recovery authorization can use the same pool.
+    drop(conn);
+    authorize_recovery(Replay {
+        operation_id: row.operation_id,
+        repository_id: row.receipt_repository_id,
+    })
+    .await?;
+
+    // A concurrent retry can take ownership, and the old owner can change the
+    // operation binding while authorization runs. Reclaim only the claim and
+    // binding that were checked.
     let new_claim = Uuid::new_v4();
-    let reclaimed: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+    let reclaimed = sqlx::query(
         "UPDATE operations SET claim_id = $1, created_at = clock_timestamp(), expires_at = clock_timestamp() + interval '24 hours' \
          WHERE actor_id = $2 AND key = $3 AND status = 'running' AND claim_id = $4 \
-         RETURNING operation_id, receipt_repository_id",
+           AND operation_id IS NOT DISTINCT FROM $5 AND receipt_repository_id IS NOT DISTINCT FROM $6",
     )
     .bind(new_claim)
     .bind(actor_id)
     .bind(key)
     .bind(row.claim_id)
-    .fetch_optional(&mut *conn)
+    .bind(row.operation_id)
+    .bind(row.receipt_repository_id)
+    .execute(pool)
     .await?;
-    match reclaimed {
-        Some((operation_id, repository_id)) => Ok(Outcome::Run {
+    if reclaimed.rows_affected() > 0 {
+        Ok(Outcome::Run {
             claim_id: new_claim,
-            prior_operation_id: operation_id,
-            prior_repository_id: repository_id,
-        }),
-        None => Ok(Outcome::Conflict),
+            prior_operation_id: row.operation_id,
+            prior_repository_id: row.receipt_repository_id,
+        })
+    } else {
+        Ok(Outcome::Conflict)
     }
 }
 
@@ -583,16 +621,17 @@ mod tests {
         let h2 = vec![2u8; 32];
         insert_abandoned(&pool, actor, key, &h1, None).await;
 
-        let mut conn = pool.acquire().await.unwrap();
         // A different-body retry of an abandoned claim must not renew the lease.
-        let outcome = check(&mut conn, actor, key, &h2, 60.0).await.unwrap();
+        let outcome = check(&pool, actor, key, &h2, 60.0, async |_| Ok(()))
+            .await
+            .unwrap();
         assert!(matches!(outcome, Outcome::Conflict));
         let age: f64 = sqlx::query_scalar(
             "SELECT EXTRACT(EPOCH FROM (clock_timestamp() - created_at))::float8 FROM operations WHERE actor_id=$1 AND key=$2",
         )
         .bind(actor)
         .bind(key)
-        .fetch_one(&mut *conn)
+        .fetch_one(&pool)
         .await
         .unwrap();
         assert!(
@@ -601,9 +640,10 @@ mod tests {
         );
 
         // The rightful same-body retry still re-claims.
-        let outcome = check(&mut conn, actor, key, &h1, 60.0).await.unwrap();
+        let outcome = check(&pool, actor, key, &h1, 60.0, async |_| Ok(()))
+            .await
+            .unwrap();
         assert!(matches!(outcome, Outcome::Run { .. }));
-        drop(conn);
         pool.close().await;
     }
 
@@ -616,8 +656,10 @@ mod tests {
         let operation_id = Uuid::new_v4();
         let old_claim = insert_abandoned(&pool, actor, key, &hash, Some(operation_id)).await;
 
+        let outcome = check(&pool, actor, key, &hash, 60.0, async |_| Ok(()))
+            .await
+            .unwrap();
         let mut conn = pool.acquire().await.unwrap();
-        let outcome = check(&mut conn, actor, key, &hash, 60.0).await.unwrap();
         let Outcome::Run {
             claim_id: new_claim,
             prior_operation_id,
@@ -746,13 +788,13 @@ mod tests {
             };
             let pool = &pool;
             let result = run_pre_authorized(pool, actor, "POST", path, body, Some(key), async |stale| {
-                let mut conn = pool.acquire().await.unwrap();
                 sqlx::query("UPDATE operations SET created_at=clock_timestamp()-interval '1 hour' WHERE actor_id=$1 AND key=$2")
-                    .bind(actor).bind(key).execute(&mut *conn).await.unwrap();
+                    .bind(actor).bind(key).execute(pool).await.unwrap();
                 let lease = RUNNING_LEASE.as_secs() as f64;
-                let Outcome::Run { claim_id, .. } = check(&mut conn, actor, key, &hash, lease).await.unwrap() else {
+                let Outcome::Run { claim_id, .. } = check(pool, actor, key, &hash, lease, async |_| Ok(())).await.unwrap() else {
                     panic!("the replacement should own the expired lease");
                 };
+                let mut conn = pool.acquire().await.unwrap();
                 let replacement = idem(actor, key, claim_id);
                 if finished {
                     assert!(replacement.store(&mut conn, StatusCode::ACCEPTED, &reply).await.unwrap());

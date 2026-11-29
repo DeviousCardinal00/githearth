@@ -180,13 +180,17 @@ async fn publish(
     let keys = state.installation_keys.clone();
     // A disconnected API client cannot cancel an admitted ref transaction.
     let (status, response) = tokio::spawn(crate::secrets::scope(keys, async move {
-        let (status, response, replay) = idempotency::run_with_replay(
+        let (status, response, replay) = idempotency::run_with_recovery_authorization(
             &state.pool,
             actor_id,
-            "POST",
-            uri.path(),
-            &body,
             Some(&key),
+            idempotency::request_hash("POST", uri.path(), &body),
+            async |replay| {
+                if replay.operation_id.is_some() || replay.repository_id.is_some() {
+                    authorize_replay(&state, &actor, Some(replay)).await?;
+                }
+                Ok(())
+            },
             |idem| async {
                 let request: EditRequest = serde_json::from_slice(&body).map_err(|_| invalid())?;
                 let request = edits::Request::try_from(request)?;
@@ -194,7 +198,6 @@ async fn publish(
                 let prior = idem.0.prior_operation_id;
                 let (organization, repository) = if prior.is_some() {
                     let repository = idem.0.prior_repository_id.ok_or_else(not_found)?;
-                    authorize_replay(&state, &actor, Some(replay_for(repository))).await?;
                     let row =
                         crate::repositories::get(&mut *state.pool.acquire().await?, repository)
                             .await?

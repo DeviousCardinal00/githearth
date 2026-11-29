@@ -11,6 +11,35 @@ use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[test]
+fn git_hook_dispatches_without_tokio_workers() {
+    let server = env!("CARGO_BIN_EXE_githearth-server");
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#"ulimit -Sv 262144 || exit 125; exec "$@""#, "sh"])
+            .arg(server)
+            .env("TOKIO_WORKER_THREADS", "128")
+            .env("RUST_MIN_STACK", "2097152");
+        command
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut command = {
+        let mut command = Command::new(server);
+        // Tokio's default multi-threaded runtime rejects zero workers.
+        command.env("TOKIO_WORKER_THREADS", "0");
+        command
+    };
+    let output = command
+        .env_remove("GITHEARTH_HOOK_SOCKET")
+        .args(["git-hook", "pre-receive"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stderr, b"ref updates must go through GitHearth\n");
+}
+
 // ---------------------------------------------------------------------------
 // JSON API helpers (for token creation in push_credentials tests)
 // ---------------------------------------------------------------------------
