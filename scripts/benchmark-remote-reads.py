@@ -27,6 +27,9 @@ API_SAMPLE_REQUESTS = 2
 # Smart HTTP v2 uses info/refs, ls-refs, then fetch for these fixture histories.
 GIT_DISCOVERY_REQUESTS = 2
 GIT_TRANSFER_REQUESTS = 3
+# The documented hook can spend 15 seconds per SSH command. Allow for an
+# in-flight command, both recovery commands, and time to report failures.
+CACHE_RESET_MIN_GRACE = 50
 
 
 def require(condition, message):
@@ -141,7 +144,7 @@ def measured_worker(workload, timeout):
 
 def reset_server_cache(command, timeout, env):
     with subprocess.Popen(["/bin/sh", "-c", command], env=env, stdin=subprocess.DEVNULL,
-                          stdout=sys.stderr, start_new_session=True) as process:
+                          stdout=sys.stderr, stderr=sys.stderr, start_new_session=True) as process:
         try:
             status = process.wait(timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
@@ -150,7 +153,7 @@ def reset_server_cache(command, timeout, env):
             except ProcessLookupError:
                 pass
             try:
-                process.wait(timeout)
+                process.wait(max(timeout, CACHE_RESET_MIN_GRACE))
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -233,13 +236,16 @@ class Benchmark:
                     if key not in {"GITHEARTH_TOKEN", "BENCHMARK_GIT_USER", "BENCHMARK_GIT_TOKEN",
                                    "BENCHMARK_GIT_HEADER", "GIT_SSL_NO_VERIFY"}
                     and not key.startswith(("GIT_TRACE", "GIT_CONFIG"))}
+        proxy_bypass = {"no_proxy": "*", "NO_PROXY": "*"}
+        self.network_env = dict(self.env, **proxy_bypass)
         self.local_git_env = dict(self.env, GIT_TERMINAL_PROMPT="0",
                                   GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_ASKPASS"):
             self.local_git_env.pop(key, None)
         self.git_env = dict(self.local_git_env,
-                            GIT_CEILING_DIRECTORIES=str(workspace.resolve().parent))
+                            GIT_CEILING_DIRECTORIES=str(workspace.resolve().parent),
+                            **proxy_bypass)
         self.git_network_options = []
         self.git_budget = None
         self.api_budget = None
@@ -252,8 +258,6 @@ class Benchmark:
                         f"--git-requests-per-minute must be at least {GIT_TRANSFER_REQUESTS}")
                 self.git_budget = RequestBudget(args.git_requests_per_minute)
                 self.git_network_options = ["-c", "http.followRedirects=false"]
-                if scheme == "http":
-                    self.git_env.update(no_proxy="*", NO_PROXY="*")
                 user, secret = os.getenv("BENCHMARK_GIT_USER"), os.getenv("BENCHMARK_GIT_TOKEN")
                 require(bool(user) == bool(secret), "set both Git credential variables")
                 if user:
@@ -309,14 +313,12 @@ class Benchmark:
     def request(self, sample, path, payload=None):
         command = ["curl", "--disable", "--silent", "--fail", "--globoff", "--http1.1",
                    "--proto", f"={self.api_scheme}", "--header", "@-"]
-        if self.api_scheme == "http":
-            command += ["--noproxy", "*"]
         if payload is not None:
             command += ["--header", "Content-Type: application/json", "--data-binary",
                         json.dumps(payload, separators=(",", ":"))]
         auth = f"Authorization: Bearer {self.token}\n".encode()
         return json.loads(sample.run(f"API {path.split('/')[1]} request",
-                                     [*command, self.endpoint + path], self.env, stdin=auth))
+                                     [*command, self.endpoint + path], self.network_env, stdin=auth))
 
     def batch(self, sample, paths, blobs, *, measure_first=False):
         answer = self.request(sample, "/batch-read", {"commit": self.head, "paths": paths})
@@ -355,7 +357,7 @@ class Benchmark:
     def cli_workload(self, sample):
         command = [str(self.args.cli), "remote"]
         target = [self.args.server, self.args.repository]
-        env = dict(self.env, GITHEARTH_TOKEN=self.token)
+        env = dict(self.network_env, GITHEARTH_TOKEN=self.token)
         frames = []
         for path, (oid, data) in zip(self.paths, self.blobs):
             header = (f'### "{path}" ok id={oid} size={len(data)} returned={len(data)} '
@@ -540,6 +542,10 @@ def self_test(args, workspace):
     args.phases, args.network_interface = ("clone", "fetch"), None
     args.cache_reset_command = None
     args.prime_before_sample = False
+    reset_tests = Path(__file__).resolve().with_name("test_remote_read_benchmark.py")
+    subprocess.run([sys.executable, "-B", str(reset_tests),
+                    "StagingResetTests.test_stalled_db_recovery_still_attempts_app_restart"],
+                   check=True)
 
     remote = copy(args)
     remote.method, remote.repository = "all", "bench/read-small"
@@ -617,7 +623,9 @@ def check_untrusted_git_tls(args, workspace):
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            with patch.dict(os.environ, GIT_SSL_NO_VERIFY="1", no_proxy="*", NO_PROXY="*"):
+            with patch.dict(os.environ, GIT_SSL_NO_VERIFY="1", no_proxy="elsewhere.example",
+                            NO_PROXY="elsewhere.example", https_proxy="http://127.0.0.1:1",
+                            HTTPS_PROXY="http://127.0.0.1:1"):
                 bench = Benchmark(target, workspace)
                 try:
                     bench.git(Sample(10), ["ls-remote", target.git_url], network=True)

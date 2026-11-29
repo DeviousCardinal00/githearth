@@ -66,7 +66,8 @@ Use HTTPS for staging. For local HTTP development, export
 
 After this PR merges, run the self-test from main with OpenSSL installed. It
 checks URL admission, certificate rejection on loopback, request pacing,
-cache procedure ordering, worker resource accounting, and fixture determinism.
+cache procedure ordering and stalled recovery, worker resource accounting, and
+fixture determinism.
 It takes three measured samples per Git phase over Git's `file://` transport.
 
 ```sh
@@ -80,6 +81,10 @@ interface that routes traffic to the server. For a private run with a dedicated
 client, aggregate its RX and TX during each sample to capture request and response
 traffic at the same boundary for all methods. Select `lo` for Linux loopback dev
 runs or omit the option for latency and resource measurements alone.
+The harness sets both `NO_PROXY` and `no_proxy` for its Git, curl, and CLI
+subprocesses so they connect directly to staging even when the client shell
+sets `HTTPS_PROXY`. For manual checks on the dedicated client, include the
+staging hostname without a scheme or port in both bypass variables.
 
 ```sh
 cli=/path/to/release/githearth
@@ -157,8 +162,8 @@ For a cold-cache run, use `--warmups 0` and a distinct output file, and pass
 can wait for the script's cleanup on termination. The hook runs immediately
 before each measured workload, after preflight, seed setup, pacing and seed copying.
 A failing or timed-out hook aborts the run. On timeout the harness sends TERM
-and allows one more timeout interval for cleanup. JSON records
-`server_cache_state: reset-before-sample`.
+and allows the greater of 50 seconds or `--timeout` for cleanup before sending
+KILL. JSON records `server_cache_state: reset-before-sample`.
 
 On the dedicated staging VMs, create an executable reset script on the client.
 Use the actual SSH aliases, service units, and staging HTTPS origin in place
@@ -172,7 +177,21 @@ restarting the services.
 set -eu
 
 remote() {
-  ssh -o BatchMode=yes -o ConnectTimeout=5 "$@"
+  python3 -c '
+import subprocess
+import sys
+
+timeout = 15
+try:
+    result = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+         "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", *sys.argv[1:]],
+        stdin=subprocess.DEVNULL, timeout=timeout,
+    )
+except subprocess.TimeoutExpired:
+    sys.exit(f"SSH command on {sys.argv[1]} timed out after {timeout:g} seconds")
+sys.exit(result.returncode)
+' "$@"
 }
 
 restore() {
@@ -220,7 +239,7 @@ done
 restore
 attempt=0
 while [ "$attempt" -lt 30 ]; do
-  if curl --disable --fail --silent --max-time 2 --output /dev/null \
+  if curl --disable --noproxy '*' --fail --silent --max-time 2 --output /dev/null \
       https://staging.example/health/ready; then
     exit 0
   fi
@@ -231,9 +250,12 @@ echo 'GitHearth readiness check failed after service restore' >&2
 exit 1
 ```
 
-The cleanup attempts PostgreSQL startup before GitHearth startup and reports
-failed recovery commands. An SSH failure during a stop can leave the remote
-command's outcome unknown, so the cleanup also attempts to start that service.
+SSH keepalives detect a stalled connection, and each SSH invocation has a
+15-second wall-clock limit, including when a connected server keeps responding
+while the remote command stalls. Cleanup attempts PostgreSQL startup before
+GitHearth startup and reports each failed recovery command. An SSH failure
+during a stop can leave the remote command's outcome unknown, so cleanup also
+attempts to start that service.
 Verify the hook by running it once before the first benchmark. Keep fixture
 traffic idle after the reset and use only the readiness check while the
 services start. Service startup and readiness queries can repopulate some
