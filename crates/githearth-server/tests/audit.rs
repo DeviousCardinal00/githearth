@@ -7,7 +7,10 @@ use axum::{
 use githearth_server::{AppState, MIGRATOR, config::Config, connect, router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::{Connection, PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    Connection, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use std::path::PathBuf;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -642,7 +645,10 @@ fn violation(error: &sqlx::Error) -> bool {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn disposable_database_overrides_dbname_query_parameter() {
     let shared = DisposableDatabase::fresh("shared").await;
-    let shared_pool = PgPool::connect(&shared.url).await.unwrap();
+    let shared_pool = PgPoolOptions::new()
+        .connect_with(shared.options().clone())
+        .await
+        .unwrap();
     let mut base = url::Url::parse(&shared.url).unwrap();
     base.set_path("/unused_path");
     base.query_pairs_mut()
@@ -651,6 +657,12 @@ async fn disposable_database_overrides_dbname_query_parameter() {
 
     let name = format!("githearth_dbname_{}", Uuid::new_v4().simple());
     let database = DisposableDatabase::create(base.as_str(), name.clone()).await;
+    assert!(
+        !url::Url::parse(&database.url)
+            .unwrap()
+            .query_pairs()
+            .any(|(key, _)| key == "dbname")
+    );
     let db = TestDb::migrate(database, PgPoolOptions::new()).await;
     let account = fixture_account(&db.pool, "dbname-check", false).await;
 
@@ -674,6 +686,95 @@ async fn disposable_database_overrides_dbname_query_parameter() {
     .await
     .unwrap();
     assert!(shared_untouched);
+}
+
+#[tokio::test]
+#[ignore = "requires password-authenticated PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn disposable_database_reuses_scoped_pgpass_credentials() {
+    use std::{io::Write, process::Command};
+
+    const CHILD: &str = "GITHEARTH_SCOPED_PGPASS_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let database = DisposableDatabase::fresh("githearth_pgpass").await;
+        let name = database.name().to_owned();
+        let db = TestDb::migrate(database, PgPoolOptions::new()).await;
+        let migrated: bool = sqlx::query_scalar(
+            "SELECT current_database() = $1 AND to_regclass('public.accounts') IS NOT NULL",
+        )
+        .bind(&name)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(migrated);
+
+        let pool = connect(&Config {
+            database_url: db.url.clone(),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let current: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(current, name);
+        return;
+    }
+
+    let base = std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap();
+    let options: PgConnectOptions = base.parse().unwrap();
+    let password =
+        database::encoded_password(&options).expect("configure a test database password");
+    let (password, _) = url::form_urlencoded::parse(password.as_bytes())
+        .next()
+        .unwrap();
+    let database = options
+        .get_database()
+        .expect("configure a test database name");
+    let escape_field = |field: &str| field.replace('\\', "\\\\").replace(':', "\\:");
+    let mut pgpass = tempfile::NamedTempFile::new().unwrap();
+    writeln!(
+        pgpass,
+        "{}:{}:{}:{}:{}",
+        escape_field(options.get_host()),
+        options.get_port(),
+        escape_field(database),
+        escape_field(options.get_username()),
+        password,
+    )
+    .unwrap();
+
+    let mut base = url::Url::parse(&base).unwrap();
+    let _ = base.set_password(None);
+    let query: Vec<_> = base
+        .query_pairs()
+        .into_owned()
+        .filter(|(key, _)| key != "password")
+        .collect();
+    base.set_query(None);
+    if !query.is_empty() {
+        base.query_pairs_mut().extend_pairs(query);
+    }
+
+    // Give only the child a password file so parallel tests keep their environment.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "disposable_database_reuses_scoped_pgpass_credentials",
+        ])
+        .env(CHILD, "1")
+        .env("GITHEARTH_TEST_DATABASE_URL", base.as_str())
+        .env("PGPASSFILE", pgpass.path())
+        .env_remove("PGPASSWORD")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 #[tokio::test]

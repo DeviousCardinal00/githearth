@@ -1,9 +1,6 @@
 #![allow(dead_code)] // Binaries that customize the pool use migrated() directly.
 use super::database::DisposableDatabase;
-use sqlx::{
-    ConnectOptions, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{PgPool, postgres::PgPoolOptions};
 
 pub struct TestDb {
     pub pool: PgPool,
@@ -23,11 +20,10 @@ impl TestDb {
 
     pub async fn migrate(database: DisposableDatabase, pool_options: PgPoolOptions) -> Self {
         let url = database.url.clone();
-        let options = url
-            .parse::<PgConnectOptions>()
-            .unwrap()
-            .disable_statement_logging();
-        let pool = pool_options.connect_with(options).await.unwrap();
+        let pool = pool_options
+            .connect_with(database.options().clone())
+            .await
+            .unwrap();
         githearth_server::MIGRATOR.run(&pool).await.unwrap();
         Self {
             pool,

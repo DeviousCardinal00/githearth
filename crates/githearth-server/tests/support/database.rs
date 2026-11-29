@@ -9,6 +9,7 @@ use uuid::Uuid;
 /// Owns a database name on the test server and drops it before the fixture exits.
 pub struct DisposableDatabase {
     admin: PgConnectOptions,
+    options: PgConnectOptions,
     name: String,
     pub url: String,
     keep: bool,
@@ -33,11 +34,37 @@ impl DisposableDatabase {
 
     /// Own a unique name before a restore or setup command might create it.
     pub fn reserve(admin_url: &str, name: String) -> Self {
-        let (admin, url) = Self::connection_options(admin_url, &name);
+        // CREATE and DROP connect to the configured database. Resolve pgpass
+        // there before deriving the options for the disposable database.
+        let admin = admin_url
+            .parse::<PgConnectOptions>()
+            .unwrap()
+            .disable_statement_logging();
+        let options = admin.clone().database(&name);
+        let mut url = Url::parse(admin_url).expect("parse the test database URL");
+        replace_database(&mut url, &name);
+        // App and command-line entry points still need a URL. Preserve their
+        // connection parameters and carry over any password resolved by SQLx.
+        if url.password().is_none()
+            && !url.query_pairs().any(|(key, _)| key == "password")
+            && let Some(password) = encoded_password(&options)
+        {
+            if url.host_str().is_some() {
+                url.set_password(Some(&password))
+                    .expect("set the test database URL password");
+            } else {
+                let query = match url.query() {
+                    Some(query) => format!("{query}&password={password}"),
+                    None => format!("password={password}"),
+                };
+                url.set_query(Some(&query));
+            }
+        }
         Self {
             admin,
+            options,
             name,
-            url,
+            url: url.into(),
             keep: false,
             creation: None,
         }
@@ -80,6 +107,10 @@ impl DisposableDatabase {
         &self.name
     }
 
+    pub fn options(&self) -> &PgConnectOptions {
+        &self.options
+    }
+
     pub async fn exists(&self) -> bool {
         let mut connection = self.admin.connect().await.unwrap();
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
@@ -91,14 +122,6 @@ impl DisposableDatabase {
 
     pub fn keep(&mut self) {
         self.keep = true;
-    }
-
-    fn connection_options(admin_url: &str, name: &str) -> (PgConnectOptions, String) {
-        let admin = admin_url
-            .parse::<PgConnectOptions>()
-            .unwrap()
-            .disable_statement_logging();
-        (admin, with_database(admin_url, name))
     }
 
     async fn create_database(admin: &PgConnectOptions, name: &str) -> anyhow::Result<()> {
@@ -166,9 +189,26 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+pub fn encoded_password(options: &PgConnectOptions) -> Option<String> {
+    // SQLx exposes the password through URL serialization. Use a simple
+    // authority so connection-specific host and user values need no encoding.
+    options
+        .clone()
+        .host("localhost")
+        .username("fixture")
+        .to_url_lossy()
+        .password()
+        .map(str::to_owned)
+}
+
 /// Replaces the database name while preserving connection parameters.
 pub fn with_database(base: &str, database: &str) -> String {
     let mut url = Url::parse(base).expect("parse the test database URL");
+    replace_database(&mut url, database);
+    url.into()
+}
+
+fn replace_database(url: &mut Url, database: &str) {
     url.path_segments_mut()
         .expect("test database URL supports a path")
         .clear()
@@ -182,5 +222,4 @@ pub fn with_database(base: &str, database: &str) -> String {
             .join("&");
         url.set_query((!query.is_empty()).then_some(query.as_str()));
     }
-    url.into()
 }
