@@ -1,5 +1,9 @@
 //! End-to-end push pipeline tests: real Git clients pushing to the in-process
 //! server, plus journal replay into PostgreSQL (ADR 0003).
+#[path = "support/journal.rs"]
+mod journal_support;
+use journal_support::checkpoint_fixture;
+
 use axum::Router;
 use githearth_git::journal::{Journal, Kind, Origin, Record, Update};
 use githearth_git::layout::ObjectFormat;
@@ -1268,7 +1272,7 @@ async fn make_child(fx: &Fixture) -> (String, String) {
 
 async fn append_prepared(fx: &Fixture, actor: Uuid, old: &str, new: &str) -> u64 {
     let mut journal = Journal::open(&fx.repo_path).unwrap();
-    journal
+    let sequence = journal
         .append_prepared(
             Uuid::new_v4(),
             Some(actor),
@@ -1279,7 +1283,9 @@ async fn append_prepared(fx: &Fixture, actor: Uuid, old: &str, new: &str) -> u64
             }],
             None,
         )
-        .unwrap()
+        .unwrap();
+    checkpoint_fixture(&fx.pool, fx.repo_id, &fx.repo_path).await;
+    sequence
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1453,6 +1459,7 @@ async fn replay_marker_lost_does_not_skip_later_records() {
         )
         .unwrap();
     journal.append_marker(op_b, Kind::Committed).unwrap();
+    checkpoint_fixture(&fx.pool, fx.repo_id, &fx.repo_path).await;
 
     let summary = pushes::replay(&fx.state, fx.repo_id).await.unwrap();
     assert_eq!(summary.committed, 2, "both records applied");
@@ -1543,6 +1550,7 @@ async fn replay_diverged_then_next_push_409() {
         )
         .unwrap();
 
+    checkpoint_fixture(&fx.pool, fx.repo_id, &fx.repo_path).await;
     let err = pushes::replay(&fx.state, fx.repo_id).await.unwrap_err();
     assert!(matches!(err, pushes::ReplayError::Diverged { .. }));
 
@@ -1672,6 +1680,7 @@ async fn replay_prepared_plus_aborted_marker_skips() {
         )
         .unwrap();
     journal.append_marker(op, Kind::Aborted).unwrap();
+    checkpoint_fixture(&fx.pool, fx.repo_id, &fx.repo_path).await;
 
     let summary = pushes::replay(&fx.state, fx.repo_id).await.unwrap();
     assert_eq!((summary.committed, summary.aborted), (0, 1));
@@ -2752,6 +2761,7 @@ async fn replay_skips_merge_record_and_applies_following_push() {
         )
         .unwrap();
     journal.append_marker(push_op, Kind::Committed).unwrap();
+    checkpoint_fixture(&fx.pool, fx.repo_id, &fx.repo_path).await;
 
     let summary = pushes::replay(&fx.state, fx.repo_id).await.unwrap();
     assert_eq!(summary.committed, 2);
@@ -2875,8 +2885,8 @@ async fn update_ref_expected_journals_merge_origin_and_replay_records_merge_resu
     .await
     .unwrap();
 
-    let repo_path = fx.repo_path.clone();
-    let hooks_dir = fx.storage_root.join("hooks");
+    let state = fx.state.clone();
+    let repository = fx.repo_id;
     let expected_old = fx.base_commit.clone();
     let new_oid = child.clone();
     let guard = fx
@@ -2886,10 +2896,9 @@ async fn update_ref_expected_journals_merge_origin_and_replay_records_merge_resu
         .lock_owned()
         .await;
     let result = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        githearth_git::merge::update_ref_expected(
-            &repo_path,
-            &hooks_dir,
+        githearth_server::journal_auth::update_ref_expected(
+            &state,
+            repository,
             "refs/heads/main",
             &new_oid,
             &expected_old,
@@ -2897,6 +2906,7 @@ async fn update_ref_expected_journals_merge_origin_and_replay_records_merge_resu
             actor,
             githearth_git::journal::Origin::Merge,
             Duration::from_secs(30),
+            std::sync::Arc::new(guard),
         )
     })
     .await
@@ -3085,17 +3095,16 @@ async fn push_and_merge_serialize_on_the_repository_lock() {
     );
 
     // Move main to the merge commit while holding the lock.
-    let repo_path = fx.repo_path.clone();
-    let hooks_dir = fx.storage_root.join("hooks");
+    let state = fx.state.clone();
+    let repository = fx.repo_id;
     let expected_old = fx.base_commit.clone();
     let new_oid = merge_oid.clone();
     let op = Uuid::new_v4();
     let actor = Uuid::new_v4();
     let result = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        githearth_git::merge::update_ref_expected(
-            &repo_path,
-            &hooks_dir,
+        githearth_server::journal_auth::update_ref_expected(
+            &state,
+            repository,
             "refs/heads/main",
             &new_oid,
             &expected_old,
@@ -3103,6 +3112,7 @@ async fn push_and_merge_serialize_on_the_repository_lock() {
             actor,
             githearth_git::journal::Origin::Merge,
             Duration::from_secs(30),
+            std::sync::Arc::new(guard),
         )
     })
     .await

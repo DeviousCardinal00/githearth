@@ -343,28 +343,6 @@ async fn push_replay(state: &AppState) -> anyhow::Result<()> {
         // Lock BEFORE any pool connection (module-level lock ordering).
         let guard = state.storage.lock_repository(id).await?;
 
-        let mut conn = state.pool.acquire().await?;
-        let applied = pushes::applied_through(&mut conn, id).await?;
-        drop(conn);
-
-        let storage = state.storage.clone();
-        let pending = tokio::task::spawn_blocking(move || {
-            let path = storage.repository_path(id);
-            match githearth_git::journal::Journal::open(&path) {
-                Ok(journal) => journal.records_after(applied).next().is_some(),
-                Err(e) => {
-                    tracing::warn!(repository_id = %id, error = %e, "cannot open journal; skipped");
-                    false
-                }
-            }
-        })
-        .await
-        .unwrap_or(false);
-        if !pending {
-            drop(guard);
-            continue;
-        }
-
         match pushes::replay(state, id).await {
             Ok(s) => {
                 committed += s.committed;

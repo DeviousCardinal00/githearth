@@ -1026,6 +1026,12 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let archive = installation.path.join("reproduce.ghbackup");
     installation.maintenance("POST", githearth_server::maintenance::START_PATH);
     wait_drained(&installation);
+    let bare = repo_path(&installation.storage(), repo_id);
+    githearth_git::journal::Journal::open(&bare)
+        .unwrap()
+        .rotate(0, 1)
+        .unwrap();
+    assert!(bare.join("githearth/journal.1").is_file());
     let output = installation.backup(&archive, &key);
     assert!(output.status.success(), "{}", both(&output));
     installation.stop();
@@ -1552,7 +1558,7 @@ fn backup_refuses_a_database_and_repository_tree_that_disagree() {
     let output = source.backup(&archive, &key);
     assert!(!output.status.success());
     assert!(
-        both(&output).contains("past the storage journal position 0"),
+        both(&output).contains("journal authentication failed"),
         "{}",
         both(&output)
     );
@@ -2020,7 +2026,7 @@ fn manifest_checksums_catch_a_flipped_byte_in_every_part_and_never_hold_the_key(
 
     let (root, header) = open_archive(&archive, secret);
     let manifest = githearth_server::backup::read_manifest(&root).unwrap();
-    assert_eq!(manifest.format_version, 4);
+    assert_eq!(manifest.format_version, 5);
     assert_eq!(
         manifest.installation_mode,
         Some(githearth_server::config::InstallationMode::Hybrid)

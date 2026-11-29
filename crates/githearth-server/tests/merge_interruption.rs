@@ -3,6 +3,10 @@
 #[path = "support/database.rs"]
 mod database;
 
+#[path = "support/journal.rs"]
+mod journal_support;
+use journal_support::checkpoint_fixture;
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -553,6 +557,7 @@ async fn published_candidate_is_reconciled_on_source_and_after_restore() {
     journal.append_marker(other, Kind::Committed).unwrap();
     journal.append_marker(aborted, Kind::Aborted).unwrap();
     drop(journal);
+    checkpoint_fixture(&f.state.pool, f.repo, &bare).await;
 
     let archive = f.temp.path().join("recovery.backup");
     let passphrase = b"test backup passphrase";
@@ -593,7 +598,15 @@ async fn published_candidate_is_reconciled_on_source_and_after_restore() {
     );
     journal.append_marker(follow_up, Kind::Committed).unwrap();
     drop(journal);
+    checkpoint_fixture(&f.state.pool, f.repo, &bare).await;
 
+    let source_checkpoint: (i64, Vec<u8>) = sqlx::query_as(
+        "SELECT sequence, digest FROM repository_journal_heads WHERE repository_id = $1",
+    )
+    .bind(f.repo)
+    .fetch_one(&f.state.pool)
+    .await
+    .unwrap();
     run_backup(&f.config, None, passphrase, &archive)
         .await
         .unwrap();
@@ -639,6 +652,24 @@ async fn published_candidate_is_reconciled_on_source_and_after_restore() {
         }
     );
     f.assert_published(&candidate, op).await;
+    let actual_checkpoint: (i64, Vec<u8>) = sqlx::query_as(
+        "SELECT sequence, digest FROM repository_journal_heads WHERE repository_id = $1",
+    )
+    .bind(f.repo)
+    .fetch_one(&f.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(actual_checkpoint, source_checkpoint);
+    Journal::open(&f.bare())
+        .unwrap()
+        .rotate(0, source_checkpoint.0 as u64)
+        .unwrap();
+    {
+        let _guard = f.state.storage.lock_repository(f.repo).await.unwrap();
+        githearth_server::pushes::replay(&f.state, f.repo)
+            .await
+            .unwrap();
+    }
     assert_eq!(
         f.count("SELECT count(*) FROM ref_updates WHERE ref_name='refs/heads/other'")
             .await,
@@ -700,6 +731,7 @@ async fn replay_and_backup_reject_contradictory_recovery_markers() {
         git(&bare, &["update-ref", REF, &f.target]);
         let applied = journal.append_marker(operation, Kind::Committed).unwrap();
         drop(journal);
+        checkpoint_fixture(&f.state.pool, f.repo, &bare).await;
         f.reconcile().await;
         assert_eq!(
             f.count("SELECT journal_applied FROM repositories").await as u64,
@@ -741,6 +773,7 @@ async fn replay_and_backup_reject_contradictory_recovery_markers() {
             }
         };
         drop(journal);
+        checkpoint_fixture(&f.state.pool, f.repo, &bare).await;
 
         let guard = f.state.storage.repository_lock(f.repo).lock_owned().await;
         assert!(matches!(
@@ -811,6 +844,7 @@ async fn interrupted_replay_reuses_a_recovered_marker_behind_another_record() {
     git(&bare, &["update-ref", "refs/heads/other", &f.head]);
     journal.append_marker(other, Kind::Committed).unwrap();
     drop(journal);
+    checkpoint_fixture(&f.state.pool, f.repo, &bare).await;
 
     // The merge metadata commits, but the replay cursor cannot advance.
     f.sql(
@@ -901,6 +935,7 @@ async fn non_atomic_push_reuses_the_first_recovered_marker_across_cursor_failure
     git(&bare, &["update-ref", "refs/heads/second", &f.head]);
     let tail = journal.append_marker(operation, Kind::Committed).unwrap();
     drop(journal);
+    checkpoint_fixture(&f.state.pool, f.repo, &bare).await;
 
     f.sql(
         "CREATE FUNCTION interrupt_cursor() RETURNS trigger LANGUAGE plpgsql AS
@@ -1021,5 +1056,60 @@ async fn auto_merge_recovers_the_trigger_and_rechecks_evidence_after_a_worker_st
         1
     );
     f.assert_published(&candidate, merged).await;
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and pg_dump/pg_restore"]
+async fn replay_and_backup_reject_a_checksum_valid_ref_cycle() {
+    let f = Fixture::new(false).await;
+    let bare = f.bare();
+    assert_eq!(f.tip(), f.target);
+
+    let mut journal = Journal::open(&bare).unwrap();
+    for (old, new) in [(&f.target, &f.head), (&f.head, &f.target)] {
+        let operation = Uuid::new_v4();
+        let prepared = journal
+            .append_prepared(
+                operation,
+                Some(f.owner),
+                vec![Update {
+                    reference: "refs/heads/main".into(),
+                    old: old.clone(),
+                    new: new.clone(),
+                }],
+                None,
+            )
+            .unwrap();
+        journal
+            .append_recovered_marker(operation, Kind::Committed, prepared)
+            .unwrap();
+    }
+    drop(journal);
+    assert_eq!(journal::verify(&bare).unwrap(), 4);
+    assert_eq!(f.tip(), f.target);
+
+    {
+        let _guard = f.state.storage.lock_repository(f.repo).await.unwrap();
+        let error = githearth_server::pushes::replay(&f.state, f.repo)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("journal authentication failed"),
+            "{error}"
+        );
+    }
+    assert_eq!(f.count("SELECT journal_applied FROM repositories").await, 0);
+    assert_eq!(f.count("SELECT count(*) FROM ref_updates").await, 0);
+
+    let archive = f.temp.path().join("forged-cycle.backup");
+    let Err(error) = run_backup(&f.config, None, b"test passphrase", &archive).await else {
+        panic!("backup accepted an unanchored ref cycle");
+    };
+    assert!(
+        format!("{error:#}").contains("journal authentication failed"),
+        "{error:#}"
+    );
+    assert!(!archive.exists());
     f.finish().await;
 }

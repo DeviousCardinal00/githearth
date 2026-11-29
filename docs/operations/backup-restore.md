@@ -6,6 +6,12 @@ only proven by restoring it. The M4 manual dump/tar procedure did not stop
 writes and is replaced by these commands (see the correction in
 [m4-qualification.md](../verification/m4-qualification.md)).
 
+Backup format 5 records PostgreSQL journal checkpoints in the encrypted
+manifest. Restore checks them against the database dump and verifies the complete
+journal chains. The checkpoints and recovery bytes travel with PostgreSQL.
+For legacy installations, follow the first-start upgrade procedure before
+taking a format 5 backup. [Journal checkpoint ADR](../decisions/0017-journal-checkpoints.md)
+
 Backup format 4 records the installation mode in the manifest and the
 configuration inside the encrypted archive. Restore reads older Git-backed
 archives as Hybrid and records the mode in the restored configuration and
@@ -18,9 +24,9 @@ before upgrading.
 writes anything. On a filesystem that supports it, the **online** path is used:
 the command briefly gates the running server, drains the writers already in
 flight, records a PostgreSQL snapshot position and one journal position per
-repository, clones the storage root, verifies every journaled client-visible
-ref, and releases the gate. The database dump, storage tar, encryption and
-archive verification then run while writers continue. There is no operator
+repository, clones the storage root, and releases the gate. Journal and ref
+verification, the database dump, storage tar, encryption and archive verification
+then run while writers continue. There is no operator
 maintenance window.
 
 On a filesystem without copy-on-write (or with `backup_snapshot_mode =
@@ -324,10 +330,9 @@ old audit keys still exist inside older encrypted archives — see
   Other filesystems use the stopped-server or maintenance fence.
 - **Key custody.** Restore encrypted installation data using the key files
   held outside the archive. Follow the [key custody rules](secrets-at-rest.md).
-- **Rotated/archived journals** (`journal.<first>`): backup and restore
-  verification read archived frames when a live recovery marker names a rotated
-  preparation. Missing frames needed to verify that outcome fail verification.
-  Search indexes are rebuilt after restore.
+- **Rotated journals** (`journal.<first>`): format 5 backup and restore verify the
+  complete chain across archived and live frames. Retain every segment with the
+  corresponding database checkpoint. Search indexes are rebuilt after restore.
 - **The advisory PostgreSQL LSN.** It is recorded, not compared.
 - **Original macOS drill.** On 2026-11-16, with Docker
   Desktop 4.97.0 (Engine 29.9.2) on macOS 26.6 arm64, both harnesses ran to

@@ -1,3 +1,6 @@
+#[cfg(test)]
+extern crate self as githearth_server;
+
 pub mod account_admin;
 mod account_admin_ui;
 pub mod audit;
@@ -32,6 +35,8 @@ mod invitations_ui;
 pub mod issues;
 mod issues_ui;
 pub mod jobs;
+#[doc(hidden)]
+pub mod journal_auth;
 pub mod limits;
 mod login_throttle;
 pub mod mail;
@@ -165,7 +170,7 @@ pub struct AppState {
     /// `<storage_root>/objects`, so the storage backup carries it.
     pub objects: Arc<dyn githearth_git::object_store::ObjectStore + Send + Sync>,
     // pub so the disconnect integration test can assert the token is released.
-    pub hook_tokens: Arc<std::sync::Mutex<HashMap<String, git_admission::Admitted>>>,
+    pub hook_tokens: Arc<std::sync::Mutex<HashMap<String, git_http::HookCapability>>>,
     pub(crate) hook_socket_path: std::path::PathBuf,
     pub(crate) trusted_proxies: Vec<TrustedProxy>,
     /// Outbound mail. `DisabledTransport` unless SMTP is configured; tests

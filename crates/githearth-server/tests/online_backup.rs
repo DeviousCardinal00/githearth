@@ -1848,6 +1848,17 @@ fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
     manifest.repositories.clear();
     reject(&manifest, "manifest has no journal position for it");
     let mut manifest = original.clone();
+    manifest.repositories[0]
+        .journal_checkpoint
+        .as_mut()
+        .unwrap()
+        .digest[0] ^= 1;
+    reject(
+        &manifest,
+        "restored PostgreSQL journal checkpoint disagrees with the manifest",
+    );
+
+    let mut manifest = original.clone();
     let unexpected = manifest.repositories[0].journal_position + 1;
     manifest.repositories[0].journal_position = unexpected;
     reject(
@@ -1902,6 +1913,7 @@ fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
             object_format: "sha1".into(),
             journal_position: 0,
             journal_applied: 0,
+            journal_checkpoint: Some(Default::default()),
             refs_digest: None,
         });
     reject(

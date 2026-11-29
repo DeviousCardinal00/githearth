@@ -358,7 +358,7 @@ impl russh::server::Handler for SshHandler {
                     "githearth: repository not found\n".as_bytes(),
                 );
             }
-            Some(guard)
+            Some(std::sync::Arc::new(guard))
         } else {
             None
         };
@@ -396,7 +396,10 @@ impl russh::server::Handler for SshHandler {
                 .hook_tokens
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(token.clone(), admitted.clone());
+                .insert(
+                    token.clone(),
+                    crate::git_http::HookCapability::Admission(Box::new(admitted.clone())),
+                );
             Some(token)
         } else {
             None
@@ -410,11 +413,25 @@ impl russh::server::Handler for SshHandler {
             .clone()
             .map(|token| crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token));
 
+        let journal_guard = operation.zip(repo_guard.as_ref()).map(|(op_id, guard)| {
+            crate::journal_auth::Publication::register(
+                &state,
+                repo_id,
+                op_id,
+                admitted.account,
+                None,
+                None,
+                guard.clone(),
+            )
+        });
         let mut hook_cmd = tokio::process::Command::from(cmd);
-        if let (Some(token), Some(op_id), Some(storage)) = (&hook_token, operation, storage) {
+        if let (Some(token), Some(op_id), Some(storage), Some(journal)) =
+            (&hook_token, operation, storage, &journal_guard)
+        {
             hook_cmd
                 .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
                 .env("GITHEARTH_HOOK_TOKEN", token)
+                .env("GITHEARTH_JOURNAL_TOKEN", journal.token())
                 .env("GITHEARTH_OPERATION", op_id.to_string())
                 .env("GITHEARTH_ACTOR", admitted.account.to_string())
                 .env(
@@ -514,6 +531,7 @@ impl russh::server::Handler for SshHandler {
             tokio::spawn(async move {
                 // The hook token must outlive git, which runs the hooks.
                 let _token_guard = token_guard;
+                let _repo_guard = repo_guard;
                 let _maintenance_permit = maintenance_permit;
                 let exit_code = stream_git_io(
                     channel,
@@ -526,13 +544,15 @@ impl russh::server::Handler for SshHandler {
                 .await;
 
                 if want == Want::Push {
-                    drop(repo_guard);
+                    if let Some(journal) = journal_guard {
+                        journal.finish().await;
+                    }
                     // Only a replayed journal proves the push was accepted (and
                     // then a `repository_pushes` row exists). On a replay error
                     // the reconciler will apply it later, so keeping the
                     // credential preserves provenance; removing it here would
                     // strip the credential from a push that did land.
-                    match pushes::replay(&state, repo_id).await {
+                    match pushes::replay_with_deferred_auto_merge(&state, repo_id).await {
                         Ok(_) => {
                             // A refused push leaves no `repository_pushes` row;
                             // remove the credential recorded before spawning so

@@ -1,0 +1,551 @@
+//! PostgreSQL is the trust root for journal bytes. Git must wait for the
+//! preparation checkpoint before publishing refs.
+
+use crate::AppState;
+use crate::pushes::ReplayError;
+use githearth_git::journal::{Frame, Journal, JournalError, Record};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const LIVE_JOURNAL_LIMIT: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub sequence: u64,
+    pub digest: [u8; 32],
+}
+
+impl Checkpoint {
+    fn add(&mut self, repository: Uuid, frame: &Frame) -> Result<(), JournalError> {
+        if self.sequence.checked_add(1) != Some(frame.record().sequence) {
+            return Err(unauthenticated(frame.record().sequence));
+        }
+        self.sequence = frame.record().sequence;
+        self.digest = frame.chain_digest(repository, self.digest);
+        Ok(())
+    }
+}
+
+fn unauthenticated(sequence: u64) -> JournalError {
+    JournalError::Unauthenticated { sequence }
+}
+
+impl From<JournalError> for ReplayError {
+    fn from(error: JournalError) -> Self {
+        Self::Journal(error)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct Head {
+    pub legacy: bool,
+    sequence: i64,
+    digest: Vec<u8>,
+    last_frame: Option<Vec<u8>>,
+}
+
+impl Head {
+    pub(crate) fn checkpoint(&self) -> Result<Checkpoint, ReplayError> {
+        Ok(Checkpoint {
+            sequence: self.sequence as u64,
+            digest: self
+                .digest
+                .as_slice()
+                .try_into()
+                .map_err(|_| ReplayError::Invalid("invalid PostgreSQL checkpoint digest"))?,
+        })
+    }
+}
+
+pub(crate) async fn read_head(
+    conn: &mut PgConnection,
+    repository: Uuid,
+    lock: bool,
+) -> Result<Head, ReplayError> {
+    let query = if lock {
+        "SELECT legacy, sequence, digest, last_frame FROM repository_journal_heads \
+         WHERE repository_id = $1 FOR UPDATE"
+    } else {
+        "SELECT legacy, sequence, digest, last_frame FROM repository_journal_heads \
+         WHERE repository_id = $1"
+    };
+    Ok(sqlx::query_as(query)
+        .bind(repository)
+        .fetch_one(conn)
+        .await?)
+}
+
+async fn prefix(
+    conn: &mut PgConnection,
+    repository: Uuid,
+    sequence: u64,
+) -> Result<Checkpoint, ReplayError> {
+    if sequence == 0 {
+        return Ok(Checkpoint::default());
+    }
+    let digest: Vec<u8> = sqlx::query_scalar(
+        "SELECT digest FROM repository_journal_prefixes WHERE repository_id = $1 AND sequence = $2",
+    )
+    .bind(repository)
+    .bind(sequence as i64)
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(|| unauthenticated(sequence))?;
+    Ok(Checkpoint {
+        sequence,
+        digest: digest
+            .try_into()
+            .map_err(|_| ReplayError::Invalid("invalid PostgreSQL prefix digest"))?,
+    })
+}
+
+fn verify_chain<'a>(
+    repository: Uuid,
+    frames: impl IntoIterator<Item = &'a Frame>,
+    mut checkpoint: Checkpoint,
+    expected: Checkpoint,
+) -> Result<(), JournalError> {
+    for frame in frames {
+        checkpoint.add(repository, frame)?;
+    }
+    if checkpoint != expected {
+        return Err(unauthenticated(expected.sequence.max(checkpoint.sequence)));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_snapshot(
+    path: &Path,
+    repository: Uuid,
+    checkpoint: Checkpoint,
+) -> Result<Journal, JournalError> {
+    let mut journal = Journal::inspect(path, false)?;
+    if let Some(offset) = journal.torn_tail() {
+        return Err(JournalError::TornTail { offset });
+    }
+    let archives = journal.all_archived_frames()?;
+    verify_chain(
+        repository,
+        archives.iter().chain(journal.live_frames()),
+        Checkpoint::default(),
+        checkpoint,
+    )?;
+    journal.use_verified_archive(archives);
+    Ok(journal)
+}
+
+async fn inspect(path: PathBuf) -> Result<Journal, ReplayError> {
+    tokio::task::spawn_blocking(move || {
+        if !path.join("githearth").is_dir() {
+            return Err(JournalError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "repository journal directory is missing",
+            )));
+        }
+        Journal::inspect(&path, true)
+    })
+    .await
+    .map_err(|_| ReplayError::Invalid("journal read task panicked"))?
+    .map_err(Into::into)
+}
+
+async fn open_locked(
+    mut tx: Transaction<'static, Postgres>,
+    path: PathBuf,
+    repository: Uuid,
+    head: &Head,
+    applied: u64,
+    include_marker_targets: bool,
+) -> Result<(Transaction<'static, Postgres>, Journal), ReplayError> {
+    if head.legacy {
+        return Err(ReplayError::Invalid(
+            "legacy journal requires first-start re-anchoring",
+        ));
+    }
+    let checkpoint = head.checkpoint()?;
+    let journal = inspect(path).await?;
+    let last = journal.last_sequence();
+    if last > checkpoint.sequence || applied > checkpoint.sequence {
+        return Err(unauthenticated(last.max(applied)).into());
+    }
+    let missing = if last < checkpoint.sequence {
+        if last + 1 != checkpoint.sequence {
+            return Err(unauthenticated(checkpoint.sequence).into());
+        }
+        Some(Frame::decode(
+            head.last_frame
+                .as_deref()
+                .ok_or_else(|| unauthenticated(checkpoint.sequence))?,
+        )?)
+    } else {
+        None
+    };
+    let live = journal.live_frames().iter().chain(missing.as_ref());
+    let first = live
+        .clone()
+        .next()
+        .map_or(1, |frame| frame.record().sequence);
+    if first > applied + 1 {
+        return Err(unauthenticated(applied + 1).into());
+    }
+    let start = if include_marker_targets {
+        live.filter(|frame| frame.record().sequence > applied)
+            .filter_map(|frame| frame.record().prepared_sequence)
+            .filter(|&sequence| sequence > 0 && sequence < first)
+            .min()
+            .unwrap_or(first)
+    } else {
+        first
+    };
+    let prior = prefix(&mut tx, repository, start - 1).await?;
+    // Finish filesystem writes before releasing the row lock, even if the
+    // request that initiated the hook is no longer waiting for the response.
+    let (tx, journal, result) = tokio::task::spawn_blocking(move || {
+        let mut journal = journal;
+        let result = (|| {
+            let archives = journal.archived_frames_from(start)?;
+            verify_chain(
+                repository,
+                archives
+                    .iter()
+                    .chain(journal.live_frames())
+                    .chain(missing.as_ref()),
+                prior,
+                checkpoint,
+            )?;
+            journal.use_verified_archive(archives);
+            journal.discard_torn_tail()?;
+            if let Some(frame) = missing {
+                journal.append_frame(frame)?;
+            }
+            if !include_marker_targets {
+                journal.rotate(LIVE_JOURNAL_LIMIT, applied)?;
+            }
+            Ok::<_, JournalError>(())
+        })();
+        (tx, journal, result)
+    })
+    .await
+    .map_err(|_| ReplayError::Invalid("journal recovery task panicked"))?;
+    result?;
+    Ok((tx, journal))
+}
+
+pub(crate) async fn open_replay(
+    state: &AppState,
+    repository: Uuid,
+) -> Result<(u64, Journal), ReplayError> {
+    let path = state.storage.repository_path(repository);
+    let mut tx = state.pool.begin().await?;
+    let head = read_head(&mut tx, repository, true).await?;
+    let applied = crate::pushes::applied_through(&mut tx, repository).await?;
+    let (tx, journal) = open_locked(tx, path, repository, &head, applied, true).await?;
+    tx.commit().await?;
+    Ok((applied, journal))
+}
+
+pub(crate) async fn append(
+    pool: &PgPool,
+    path: PathBuf,
+    repository: Uuid,
+    mut record: Record,
+) -> Result<u64, ReplayError> {
+    let mut tx = pool.begin().await?;
+    let head = read_head(&mut tx, repository, true).await?;
+    let applied = crate::pushes::applied_through(&mut tx, repository).await?;
+    let (mut tx, _) = open_locked(tx, path.clone(), repository, &head, applied, false).await?;
+    let mut checkpoint = head.checkpoint()?;
+    record.sequence = checkpoint.sequence + 1;
+    let sequence = i64::try_from(record.sequence)
+        .map_err(|_| ReplayError::Invalid("journal sequence exhausted"))?;
+    let frame = Frame::encode(record)?;
+    checkpoint.add(repository, &frame)?;
+    sqlx::query(
+        "INSERT INTO repository_journal_prefixes (repository_id, sequence, digest) VALUES ($1, $2, $3)",
+    )
+    .bind(repository)
+    .bind(sequence)
+    .bind(checkpoint.digest.as_slice())
+    .execute(&mut *tx)
+    .await?;
+    write_head(&mut tx, repository, checkpoint, Some(&frame)).await?;
+    tx.commit().await?;
+
+    // The checkpoint is durable before writing bytes. Recovery can recreate
+    // this exact frame if the process or disk write is interrupted here.
+    let mut tx = pool.begin().await?;
+    let head = read_head(&mut tx, repository, true).await?;
+    let (tx, _) = open_locked(tx, path, repository, &head, applied, false).await?;
+    tx.commit().await?;
+    Ok(sequence as u64)
+}
+
+async fn write_head(
+    conn: &mut PgConnection,
+    repository: Uuid,
+    checkpoint: Checkpoint,
+    last: Option<&Frame>,
+) -> Result<(), ReplayError> {
+    sqlx::query(
+        "UPDATE repository_journal_heads SET legacy = false, sequence = $2, digest = $3, last_frame = $4 \
+         WHERE repository_id = $1",
+    )
+    .bind(repository)
+    .bind(checkpoint.sequence as i64)
+    .bind(checkpoint.digest.as_slice())
+    .bind(last.map(Frame::bytes))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Trusts the legacy bytes once, before the first upgraded server accepts
+/// traffic. The database flag cannot be created by modifying a journal.
+pub async fn anchor_legacy_journals(state: &AppState) -> anyhow::Result<()> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT repository_id FROM repository_journal_heads WHERE legacy ORDER BY repository_id",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    for repository in ids {
+        let _guard = state.storage.lock_repository(repository).await?;
+        let path = state.storage.repository_path(repository);
+        let path = if path.is_dir() {
+            Some(path)
+        } else {
+            state
+                .storage
+                .find_trash(repository)?
+                .map(|entry| entry.path)
+        };
+        let mut tx = state.pool.begin().await?;
+        let head = read_head(&mut tx, repository, true).await?;
+        if !head.legacy {
+            continue;
+        }
+        let (status, applied, max_push): (String, i64, i64) = sqlx::query_as(
+            "SELECT status, journal_applied, COALESCE((
+                SELECT max(journal_sequence) FROM repository_pushes WHERE repository_id = $1
+            ), 0) FROM repositories WHERE id = $1",
+        )
+        .bind(repository)
+        .fetch_one(&mut *tx)
+        .await?;
+        if status == "active" && !state.storage.repository_path(repository).is_dir() {
+            anyhow::bail!("cannot re-anchor active repository {repository}: storage missing");
+        }
+        if let Some(path) = path {
+            anchor_legacy(&mut tx, path, repository, applied, max_push)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("cannot re-anchor repository {repository}: {error}")
+                })?;
+        } else {
+            write_head(&mut tx, repository, Checkpoint::default(), None).await?;
+        }
+        tx.commit().await?;
+        tracing::info!(repository_id = %repository, "anchored legacy push journal");
+    }
+    Ok(())
+}
+
+async fn anchor_legacy(
+    conn: &mut PgConnection,
+    path: PathBuf,
+    repository: Uuid,
+    applied: i64,
+    max_push: i64,
+) -> Result<(), ReplayError> {
+    let (journal, sequences, digests, checkpoint) = tokio::task::spawn_blocking(move || {
+        let mut journal = Journal::inspect(&path, true)?;
+        let first = journal
+            .live_frames()
+            .first()
+            .map_or(1, |frame| frame.record().sequence);
+        if first > applied as u64 + 1 || journal.last_sequence() < applied.max(max_push) as u64 {
+            return Err(unauthenticated(journal.last_sequence()));
+        }
+        let archives = journal.all_archived_frames()?;
+        let mut checkpoint = Checkpoint::default();
+        let mut sequences = Vec::new();
+        let mut digests = Vec::new();
+        for frame in archives.iter().chain(journal.live_frames()) {
+            checkpoint.add(repository, frame)?;
+            sequences.push(checkpoint.sequence as i64);
+            digests.push(checkpoint.digest.to_vec());
+        }
+        journal.discard_torn_tail()?;
+        Ok((journal, sequences, digests, checkpoint))
+    })
+    .await
+    .map_err(|_| ReplayError::Invalid("journal upgrade task panicked"))??;
+    for (sequences, digests) in sequences.chunks(4096).zip(digests.chunks(4096)) {
+        sqlx::query(
+            "INSERT INTO repository_journal_prefixes (repository_id, sequence, digest) \
+             SELECT $1, sequence, digest FROM unnest($2::bigint[], $3::bytea[]) AS frames(sequence, digest)",
+        )
+        .bind(repository)
+        .bind(sequences)
+        .bind(digests)
+        .execute(&mut *conn)
+        .await?;
+    }
+    write_head(conn, repository, checkpoint, journal.live_frames().last()).await
+}
+
+/// An unguessable, operation-scoped capability held by the Git child.
+#[doc(hidden)]
+pub struct Publication {
+    repository: Uuid,
+    operation: Uuid,
+    actor: Uuid,
+    principal: Option<githearth_git::journal::Principal>,
+    origin: Option<githearth_git::journal::Origin>,
+    transaction: tokio::sync::Mutex<TransactionState>,
+    // An in-flight hook can outlive its Git child on timeout. Keep its
+    // repository lock until no pending callback can write a checkpoint.
+    _repository_guard: Arc<dyn Send + Sync>,
+}
+
+#[derive(Default)]
+struct TransactionState {
+    closed: bool,
+    pending: Option<Vec<githearth_git::journal::Update>>,
+}
+
+impl Publication {
+    pub(crate) fn register(
+        state: &AppState,
+        repository: Uuid,
+        operation: Uuid,
+        actor: Uuid,
+        principal: Option<githearth_git::journal::Principal>,
+        origin: Option<githearth_git::journal::Origin>,
+        repository_guard: Arc<dyn Send + Sync>,
+    ) -> crate::git_http::HookTokenGuard {
+        let token = crate::git_http::new_hook_token();
+        state
+            .hook_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                token.clone(),
+                crate::git_http::HookCapability::Journal(Arc::new(Self {
+                    repository,
+                    operation,
+                    actor,
+                    principal,
+                    origin,
+                    transaction: tokio::sync::Mutex::default(),
+                    _repository_guard: repository_guard,
+                })),
+            );
+        crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token)
+    }
+
+    pub(crate) async fn close(&self) {
+        self.transaction.lock().await.closed = true;
+    }
+
+    pub(crate) async fn journal(
+        &self,
+        state: &AppState,
+        kind: githearth_git::journal::Kind,
+        updates: Vec<githearth_git::journal::Update>,
+    ) -> Result<(), String> {
+        use githearth_git::journal::Kind;
+        if updates.is_empty()
+            || updates.iter().any(|update| {
+                !crate::pushes::valid_ref_name(&update.reference)
+                    || !crate::pushes::valid_oid(&update.old)
+                    || !crate::pushes::valid_oid(&update.new)
+            })
+        {
+            return Err("invalid journal ref updates".into());
+        }
+        let mut transaction = self.transaction.lock().await;
+        if transaction.closed {
+            return Err("expired journal token".into());
+        }
+        let (actor, principal, origin, record_updates) = if kind == Kind::Prepared {
+            if transaction.pending.is_some() {
+                return Err("previous ref transaction has no outcome".into());
+            }
+            (
+                Some(self.actor),
+                self.principal,
+                self.origin,
+                updates.clone(),
+            )
+        } else {
+            match transaction.pending.as_ref() {
+                Some(prepared) if prepared == &updates => {}
+                None if kind == Kind::Aborted => return Ok(()),
+                _ => return Err("outcome does not match the prepared ref transaction".into()),
+            }
+            (None, None, None, Vec::new())
+        };
+        append(
+            &state.pool,
+            state.storage.repository_path(self.repository),
+            self.repository,
+            Record {
+                sequence: 0,
+                operation: self.operation,
+                kind,
+                prepared_sequence: None,
+                actor,
+                principal,
+                origin,
+                updates: record_updates,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        transaction.pending = (kind == Kind::Prepared).then_some(updates);
+        Ok(())
+    }
+}
+
+/// Publish a server-created ref update through the same checkpointed Git hook
+/// as receive-pack. Run on a blocking worker and supply the held repository lock.
+#[allow(clippy::too_many_arguments)]
+pub fn update_ref_expected(
+    state: &AppState,
+    repository: Uuid,
+    reference: &str,
+    new_oid: &str,
+    expected_old_oid: &str,
+    operation: Uuid,
+    actor: Uuid,
+    origin: githearth_git::journal::Origin,
+    timeout: std::time::Duration,
+    repository_guard: Arc<dyn Send + Sync>,
+) -> Result<(), githearth_git::StorageError> {
+    let journal = Publication::register(
+        state,
+        repository,
+        operation,
+        actor,
+        None,
+        Some(origin),
+        repository_guard,
+    );
+    let result = githearth_git::merge::update_ref_expected_with_journal(
+        &state.storage.repository_path(repository),
+        &state.config.storage_root.join("hooks"),
+        reference,
+        new_oid,
+        expected_old_oid,
+        operation,
+        actor,
+        origin,
+        timeout,
+        Some((&state.hook_socket_path, journal.token())),
+    );
+    tokio::runtime::Handle::current().block_on(journal.finish());
+    result
+}

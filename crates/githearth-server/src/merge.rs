@@ -370,7 +370,6 @@ pub async fn execute_intent(
     let guards = Arc::new((source_guard, target_guard));
 
     let repo_path = state.storage.repository_path(repository_id);
-    let hooks_dir = state.config.storage_root.join("hooks");
     let timeout = Duration::from_secs(state.config.git_timeout_seconds);
 
     // 3. Journal lookup: apply any committed-but-unapplied record first (a
@@ -720,7 +719,15 @@ pub async fn execute_intent(
     // guards still fence ref movement, candidate replacement and push policy.
     // Keep the transaction alive in the blocking task through the Git CAS,
     // even if the worker awaiting it is cancelled.
-    let mut publication = state.pool.begin().await?;
+    // Keep the fence on its own connection. The Git hook needs a pool slot
+    // to commit the preparation even when the configured pool size is one.
+    let mut publication = state.pool.acquire().await?.detach();
+    sqlx::query("BEGIN").execute(&mut publication).await?;
+    // Git's deadline bounds the publication. An idle session timeout must
+    // not release the evidence fence while the prepared hook waits on I/O.
+    sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
+        .execute(&mut publication)
+        .await?;
     lock_publication(&mut publication, repository_id).await?;
     if crate::protection::current_generation(&mut publication, repository_id).await?
         != intent.policy_generation
@@ -745,18 +752,17 @@ pub async fn execute_intent(
         });
     }
 
-    let repo = repo_path.clone();
     let target_ref_for_update = target_ref.clone();
     let expected_old = intent.expected_target_oid.clone();
     let new_oid_for_update = new_oid.clone();
     let actor_id = intent.actor_id;
     let publication_guards = guards.clone();
+    let state_for_update = state.clone();
     let update = tokio::task::spawn_blocking(move || {
-        let _guards = publication_guards;
         let _publication = publication;
-        githearth_git::merge::update_ref_expected(
-            &repo,
-            &hooks_dir,
+        crate::journal_auth::update_ref_expected(
+            &state_for_update,
+            repository_id,
             &target_ref_for_update,
             &new_oid_for_update,
             &expected_old,
@@ -764,6 +770,7 @@ pub async fn execute_intent(
             actor_id,
             githearth_git::journal::Origin::Merge,
             timeout,
+            publication_guards,
         )
     })
     .await?;

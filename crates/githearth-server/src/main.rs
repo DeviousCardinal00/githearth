@@ -482,6 +482,9 @@ async fn run(args: Args) -> Result<()> {
             let mut state = AppState::new(pool, config.clone())
                 .await
                 .context("cannot initialize authentication")?;
+            githearth_server::journal_auth::anchor_legacy_journals(&state)
+                .await
+                .context("cannot initialize journal checkpoints")?;
             // The one pin 0046 cannot write (a base is not stored in
             // PostgreSQL) is backfilled before any housekeeping run can be
             // scheduled, so no prune ever races it.

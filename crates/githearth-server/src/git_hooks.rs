@@ -9,21 +9,17 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
-use uuid::Uuid;
 
-use githearth_git::journal::{Journal, Kind, Origin, Principal, Update};
+use githearth_git::journal::Update;
 
 const HOOK_SOCKET: &str = "GITHEARTH_HOOK_SOCKET";
+const JOURNAL_TOKEN: &str = "GITHEARTH_JOURNAL_TOKEN";
 const HOOK_TOKEN: &str = "GITHEARTH_HOOK_TOKEN";
 const HOOK_OPERATION: &str = "GITHEARTH_OPERATION";
 const HOOK_ACTOR: &str = "GITHEARTH_ACTOR";
-const HOOK_ACTOR_KIND: &str = "GITHEARTH_ACTOR_KIND";
-const HOOK_ACTOR_ACCOUNT: &str = "GITHEARTH_ACTOR_ACCOUNT";
-const HOOK_MERGE: &str = "GITHEARTH_MERGE";
-const HOOK_SUGGESTION: &str = "GITHEARTH_SUGGESTION";
 const HOOK_QUOTA_BYTES: &str = "GITHEARTH_QUOTA_BYTES";
 const HOOK_ORGANIZATION_QUOTA_BYTES: &str = "GITHEARTH_ORGANIZATION_QUOTA_BYTES";
 const HOOK_ORGANIZATION_OTHER_BYTES: &str = "GITHEARTH_ORGANIZATION_OTHER_BYTES";
@@ -71,10 +67,6 @@ fn has_hook_env(env: &HashMap<String, String>) -> bool {
         && env.contains_key(HOOK_TOKEN)
         && env.contains_key(HOOK_OPERATION)
         && env.contains_key(HOOK_ACTOR)
-}
-
-fn has_journal_env(env: &HashMap<String, String>) -> bool {
-    env.contains_key(HOOK_OPERATION) && env.contains_key(HOOK_ACTOR)
 }
 
 fn is_zero(oid: &str) -> bool {
@@ -208,18 +200,6 @@ fn query_policy(
     object_dir: &str,
     updates: &[(String, String, String, bool)],
 ) -> Result<(), String> {
-    use std::io::ErrorKind;
-    use std::os::unix::net::UnixStream;
-
-    let mut stream =
-        UnixStream::connect(socket).map_err(|e| format!("cannot reach the push service: {e}"))?;
-    stream
-        .set_read_timeout(Some(SOCKET_TIMEOUT))
-        .map_err(|e| format!("cannot reach the push service: {e}"))?;
-    stream
-        .set_write_timeout(Some(SOCKET_TIMEOUT))
-        .map_err(|e| format!("cannot reach the push service: {e}"))?;
-
     let mut request = String::with_capacity(64 + 64 * updates.len());
     request.push_str(token);
     request.push('\n');
@@ -235,6 +215,22 @@ fn query_policy(
         request.push_str(if *ff { "1" } else { "0" });
         request.push('\n');
     }
+    query_service(socket, &request)
+}
+
+fn query_service(socket: &str, request: &str) -> Result<(), String> {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+
+    let mut stream =
+        UnixStream::connect(socket).map_err(|e| format!("cannot reach the push service: {e}"))?;
+    stream
+        .set_read_timeout(Some(SOCKET_TIMEOUT))
+        .map_err(|e| format!("cannot reach the push service: {e}"))?;
+    stream
+        .set_write_timeout(Some(SOCKET_TIMEOUT))
+        .map_err(|e| format!("cannot reach the push service: {e}"))?;
+
     stream
         .write_all(request.as_bytes())
         .map_err(|e| format!("cannot reach the push service: {e}"))?;
@@ -255,16 +251,6 @@ fn query_policy(
         Err(reason.to_owned())
     } else {
         Err(response.to_owned())
-    }
-}
-
-fn repo_path(env: &HashMap<String, String>) -> Option<PathBuf> {
-    let dir = env.get("GIT_DIR")?;
-    let path = PathBuf::from(dir);
-    if path.is_absolute() {
-        Some(path)
-    } else {
-        std::env::current_dir().ok().map(|cwd| cwd.join(path))
     }
 }
 
@@ -315,12 +301,8 @@ fn reference_transaction(
     if !matches!(state, "prepared" | "committed" | "aborted") {
         return 0;
     }
-    if !has_journal_env(env) {
+    let (Some(socket), Some(token)) = (env.get(HOOK_SOCKET), env.get(JOURNAL_TOKEN)) else {
         let _ = writeln!(stderr, "{REFUSE}");
-        return 1;
-    }
-    let Some(repo) = repo_path(env) else {
-        let _ = writeln!(stderr, "cannot determine repository directory");
         return 1;
     };
     let updates = match parse_updates(stdin) {
@@ -330,101 +312,34 @@ fn reference_transaction(
             return 1;
         }
     };
-    match state {
-        "prepared" => {
-            if updates.is_empty() {
-                return 0;
-            }
-            match append_prepared(&repo, env, updates) {
-                Ok(()) => 0,
-                Err(msg) => {
-                    let _ = writeln!(stderr, "cannot record ref transaction: {msg}");
-                    1
-                }
-            }
-        }
-        "committed" | "aborted" => {
-            if updates.is_empty() {
-                return 0;
-            }
-            let kind = if state == "committed" {
-                Kind::Committed
-            } else {
-                Kind::Aborted
-            };
-            match append_marker(&repo, env, kind) {
-                Ok(()) => 0,
-                Err(msg) => {
-                    let _ = writeln!(stderr, "cannot record ref transaction marker: {msg}");
-                    0
-                }
-            }
-        }
-        _ => unreachable!("unknown states returned above"),
+    if updates.is_empty() {
+        return 0;
     }
-}
-
-fn append_prepared(
-    repo: &Path,
-    env: &HashMap<String, String>,
-    updates: Vec<Update>,
-) -> Result<(), String> {
-    let operation =
-        Uuid::parse_str(&env[HOOK_OPERATION]).map_err(|e| format!("invalid operation: {e}"))?;
-    let actor = Uuid::parse_str(&env[HOOK_ACTOR]).map_err(|e| format!("invalid actor: {e}"))?;
-    let principal = match env.get(HOOK_ACTOR_KIND).map(String::as_str) {
-        None | Some("account") => None,
-        Some("service_account") => Some(Principal::ServiceAccount),
-        Some("run") => Some(Principal::Run {
-            account: env
-                .get(HOOK_ACTOR_ACCOUNT)
-                .and_then(|value| Uuid::parse_str(value).ok())
-                .ok_or("invalid run account")?,
-        }),
-        Some(_) => return Err("invalid actor kind".into()),
-    };
-    let origin = if env.get(HOOK_MERGE).is_some_and(|v| v == "1") {
-        Some(Origin::Merge)
-    } else if env.get(HOOK_SUGGESTION).is_some_and(|v| v == "1") {
-        Some(Origin::Suggestion)
-    } else {
-        None
-    };
-    let mut journal = Journal::open(repo).map_err(|e| e.to_string())?;
-    journal
-        .append_prepared_as(operation, Some(actor), principal, updates, origin)
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn append_marker(repo: &Path, env: &HashMap<String, String>, kind: Kind) -> Result<(), String> {
-    let operation =
-        Uuid::parse_str(&env[HOOK_OPERATION]).map_err(|e| format!("invalid operation: {e}"))?;
-    let mut journal = Journal::open(repo).map_err(|e| e.to_string())?;
-    journal
-        .append_marker(operation, kind)
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    let payload = serde_json::to_string(&updates).expect("journal updates serialize");
+    match query_service(socket, &format!("journal {token}\n{state}\n{payload}")) {
+        Ok(()) => 0,
+        Err(message) if state == "prepared" => {
+            let _ = writeln!(stderr, "cannot record ref transaction: {message}");
+            1
+        }
+        Err(message) => {
+            let _ = writeln!(stderr, "cannot record ref transaction marker: {message}");
+            0
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use uuid::Uuid;
 
     fn env_with(extra: &[(&str, &str)]) -> HashMap<String, String> {
         let mut env = HashMap::new();
         env.insert(HOOK_SOCKET.into(), "/nonexistent/hook.sock".into());
         env.insert(HOOK_TOKEN.into(), "a".repeat(64));
-        env.insert(HOOK_OPERATION.into(), Uuid::new_v4().to_string());
-        env.insert(HOOK_ACTOR.into(), Uuid::new_v4().to_string());
-        for (k, v) in extra {
-            env.insert((*k).into(), (*v).into());
-        }
-        env
-    }
-
-    fn journal_env(extra: &[(&str, &str)]) -> HashMap<String, String> {
-        let mut env = HashMap::new();
+        env.insert(JOURNAL_TOKEN.into(), "b".repeat(64));
         env.insert(HOOK_OPERATION.into(), Uuid::new_v4().to_string());
         env.insert(HOOK_ACTOR.into(), Uuid::new_v4().to_string());
         for (k, v) in extra {
@@ -458,14 +373,6 @@ mod tests {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
             Err(std::io::Error::other("boom"))
         }
-    }
-
-    /// A temp directory with the `githearth/` subdirectory a repository would
-    /// have, so `Journal::open` can create its journal file.
-    fn temp_repo() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("githearth-hooks-r-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("githearth")).unwrap();
-        dir
     }
 
     const ZERO: &str = "0000000000000000000000000000000000000000";
@@ -504,20 +411,14 @@ mod tests {
     }
 
     #[test]
-    fn reference_transaction_requires_only_operation_and_actor() {
-        for missing in [HOOK_OPERATION, HOOK_ACTOR] {
-            let mut env = journal_env(&[]);
+    fn reference_transaction_requires_socket_and_capability() {
+        for missing in [HOOK_SOCKET, JOURNAL_TOKEN] {
+            let mut env = env_with(&[]);
             env.remove(missing);
             let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
             assert_eq!(code, 1, "missing {missing}");
             assert!(err.contains(REFUSE), "missing {missing}: {err}");
         }
-        // The socket and token are not required for journaling.
-        let repo = temp_repo();
-        let env = journal_env(&[("GIT_DIR", repo.to_str().unwrap())]);
-        let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-        assert_eq!(code, 0, "{err}");
-        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -648,40 +549,14 @@ mod tests {
     }
 
     #[test]
-    fn repo_path_resolves_absolute_and_relative() {
-        let abs = env_with(&[("GIT_DIR", "/tmp/repo")]);
-        assert_eq!(repo_path(&abs), Some(PathBuf::from("/tmp/repo")));
-        let rel = env_with(&[("GIT_DIR", "rel")]);
-        assert_eq!(
-            repo_path(&rel),
-            Some(std::env::current_dir().unwrap().join("rel"))
-        );
-        let none = env_with(&[]);
-        assert_eq!(repo_path(&none), None);
-    }
-
-    #[test]
     fn unknown_reference_transaction_state_does_nothing() {
         let (code, _err) = run_with("reference-transaction", &["preparing"], &env_with(&[]), "");
         assert_eq!(code, 0);
     }
 
     #[test]
-    fn reference_transaction_missing_git_dir_fails() {
-        let mut env = env_with(&[]);
-        env.remove("GIT_DIR");
-        let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-        assert_eq!(code, 1);
-        assert!(
-            err.contains("cannot determine repository directory"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn reference_transaction_stdin_error_fails() {
-        let repo = temp_repo();
-        let env = env_with(&[("GIT_DIR", repo.to_str().unwrap())]);
+        let env = env_with(&[]);
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run(
@@ -698,131 +573,38 @@ mod tests {
                 .unwrap()
                 .contains("cannot read ref updates")
         );
-        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
     fn reference_transaction_empty_updates_do_nothing() {
-        let repo = temp_repo();
-        let env = env_with(&[("GIT_DIR", repo.to_str().unwrap())]);
+        let env = env_with(&[]);
         for state in ["prepared", "committed", "aborted"] {
             let (code, _err) = run_with("reference-transaction", &[state], &env, "");
             assert_eq!(code, 0, "{state}");
         }
-        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
-    fn reference_transaction_prepared_journals_updates() {
-        let repo = temp_repo();
-        let env = env_with(&[("GIT_DIR", repo.to_str().unwrap())]);
-        let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-        assert_eq!(code, 0, "{err}");
-        let journal = Journal::open(&repo).unwrap();
-        let records: Vec<_> = journal.records_after(0).cloned().collect();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].kind, Kind::Prepared);
-        assert_eq!(records[0].updates.len(), 1);
-        assert_eq!(records[0].updates[0].reference, "refs/heads/main");
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    #[test]
-    fn merge_env_sets_origin_on_the_prepared_record() {
-        let repo = temp_repo();
-        let env = journal_env(&[("GIT_DIR", repo.to_str().unwrap()), (HOOK_MERGE, "1")]);
-        let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-        assert_eq!(code, 0, "{err}");
-        let journal = Journal::open(&repo).unwrap();
-        let records: Vec<_> = journal.records_after(0).cloned().collect();
-        assert_eq!(records[0].origin, Some(Origin::Merge));
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    #[test]
-    fn without_merge_env_origin_is_none() {
-        let repo = temp_repo();
-        let env = journal_env(&[("GIT_DIR", repo.to_str().unwrap())]);
-        let (_code, _err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-        let journal = Journal::open(&repo).unwrap();
-        let records: Vec<_> = journal.records_after(0).cloned().collect();
-        assert_eq!(records[0].origin, None);
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    #[test]
-    fn reference_transaction_marker_states_append_marker() {
-        for state in ["committed", "aborted"] {
-            let repo = temp_repo();
-            let env = env_with(&[("GIT_DIR", repo.to_str().unwrap())]);
-            let (code, err) = run_with("reference-transaction", &[state], &env, UPDATE);
-            assert_eq!(code, 0, "{state}: {err}");
-            let journal = Journal::open(&repo).unwrap();
-            let records: Vec<_> = journal.records_after(0).cloned().collect();
-            assert_eq!(records.len(), 1);
-            assert_eq!(
-                records[0].kind,
-                if state == "committed" {
-                    Kind::Committed
-                } else {
-                    Kind::Aborted
-                }
-            );
-            let _ = std::fs::remove_dir_all(&repo);
+    fn reference_transaction_sends_each_stage_to_the_journal_service() {
+        for stage in ["prepared", "committed", "aborted"] {
+            let (path, handle) = mock_server("OK\n");
+            let env = env_with(&[(HOOK_SOCKET, &path)]);
+            let (code, err) = run_with("reference-transaction", &[stage], &env, UPDATE);
+            assert_eq!(code, 0, "{stage}: {err}");
+            handle.join().unwrap();
         }
     }
 
     #[test]
-    fn reference_transaction_bad_operation_or_actor_fails() {
-        for (key, value, msg) in [
-            (HOOK_OPERATION, "not-a-uuid", "invalid operation"),
-            (HOOK_ACTOR, "not-a-uuid", "invalid actor"),
-        ] {
-            let repo = temp_repo();
-            let env = env_with(&[(key, value), ("GIT_DIR", repo.to_str().unwrap())]);
-            let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-            assert_eq!(code, 1, "{key}");
-            assert!(err.contains(msg), "{key}: {err}");
-            let _ = std::fs::remove_dir_all(&repo);
+    fn journal_service_failure_refuses_prepared_and_leaves_markers_best_effort() {
+        for (stage, expected) in [("prepared", 1), ("committed", 0), ("aborted", 0)] {
+            let (path, handle) = mock_server("DENIED checkpoint unavailable\n");
+            let env = env_with(&[(HOOK_SOCKET, &path)]);
+            let (code, err) = run_with("reference-transaction", &[stage], &env, UPDATE);
+            assert_eq!(code, expected, "{stage}");
+            assert!(err.contains("checkpoint unavailable"), "{err}");
+            handle.join().unwrap();
         }
-    }
-
-    #[test]
-    fn reference_transaction_marker_failure_is_best_effort() {
-        // GIT_DIR inside a regular file: the marker append fails but the hook
-        // must still exit 0 (best-effort).
-        let dir = std::env::temp_dir().join(format!("githearth-hooks-m-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let blocker = dir.join("blocker");
-        std::fs::write(&blocker, b"x").unwrap();
-        let env = env_with(&[("GIT_DIR", blocker.join("sub").to_str().unwrap())]);
-        let (code, err) = run_with("reference-transaction", &["committed"], &env, UPDATE);
-        assert_eq!(code, 0);
-        assert!(
-            err.contains("cannot record ref transaction marker"),
-            "{err}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn journal_append_failure_exits_nonzero() {
-        // GIT_DIR points inside a regular file, so Journal::open cannot create
-        // the journal and the prepared append must fail the hook.
-        let dir = std::env::temp_dir().join(format!("githearth-hooks-j-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let blocker = dir.join("blocker");
-        std::fs::write(&blocker, b"x").unwrap();
-        let env = env_with(&[("GIT_DIR", blocker.join("sub").to_str().unwrap())]);
-        let (code, err) = run_with(
-            "reference-transaction",
-            &["prepared"],
-            &env,
-            &format!("{ZERO} {SHA} refs/heads/main\n"),
-        );
-        assert_eq!(code, 1);
-        assert!(err.contains("cannot record ref transaction"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -946,7 +728,6 @@ mod tests {
                     assert_eq!(code, 0, "{objects}/{incoming}: {err}");
                 }
             }
-            let _ = std::fs::remove_dir_all(&repo);
         }
     }
 
@@ -996,7 +777,6 @@ mod tests {
                     assert_eq!(code, 0, "{objects}/{incoming}/{other}: {err}");
                 }
             }
-            let _ = std::fs::remove_dir_all(&repo);
         }
     }
 }

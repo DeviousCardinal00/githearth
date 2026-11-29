@@ -597,27 +597,17 @@ async fn replay_metadata(
     state: &crate::AppState,
     repository: Uuid,
 ) -> Result<(ReplaySummary, Vec<Uuid>), ReplayError> {
-    let mut conn = state.pool.acquire().await?;
-    let applied = applied_through(&mut conn, repository).await?;
-    drop(conn);
-
-    let storage = state.storage.clone();
-    let repo_path = storage.repository_path(repository);
+    let (applied, journal) = crate::journal_auth::open_replay(state, repository).await?;
+    if journal.last_sequence() <= applied {
+        return Ok((ReplaySummary::default(), Vec::new()));
+    }
+    let repo_path = state.storage.repository_path(repository);
 
     let (records, outcomes) = tokio::task::spawn_blocking(move || {
-        let journal =
-            githearth_git::journal::Journal::open(&repo_path).map_err(ReplayError::Journal)?;
         let records: Vec<Record> = journal.records_after(0).cloned().collect();
         let refs_now =
             githearth_git::layout::read_refs(&repo_path).map_err(ReplayError::Storage)?;
-        let outcomes = if records
-            .last()
-            .is_some_and(|record| record.sequence > applied)
-        {
-            journal_outcomes(&journal, &records, &refs_now, repository, applied)?
-        } else {
-            HashMap::new()
-        };
+        let outcomes = journal_outcomes(&journal, &records, &refs_now, repository, applied)?;
         Ok::<_, ReplayError>((records, outcomes))
     })
     .await
@@ -626,15 +616,16 @@ async fn replay_metadata(
     let mut summary = ReplaySummary::default();
     let mut retargeted = Vec::new();
     let mut i = records.partition_point(|record| record.sequence <= applied);
-    if i == records.len() {
-        return Ok((summary, retargeted));
-    }
-    let mut conn = state.pool.acquire().await?;
     while i < records.len() {
         let prepared = records[i].clone();
         if prepared.kind != Kind::Prepared {
             // A resolved marker with no preceding prepared record: skip past it.
-            advance(&mut conn, repository, prepared.sequence).await?;
+            advance(
+                &mut *state.pool.acquire().await?,
+                repository,
+                prepared.sequence,
+            )
+            .await?;
             i += 1;
             continue;
         }
@@ -645,15 +636,24 @@ async fn replay_metadata(
             _ => None,
         };
         if let Some(kind) = recovered_kind {
-            append_recovered_marker(
-                &state.storage,
+            crate::journal_auth::append(
+                &state.pool,
+                state.storage.repository_path(repository),
                 repository,
-                prepared.operation,
-                prepared.sequence,
-                kind,
+                Record {
+                    sequence: 0,
+                    operation: prepared.operation,
+                    kind,
+                    prepared_sequence: Some(prepared.sequence),
+                    actor: None,
+                    principal: None,
+                    origin: None,
+                    updates: Vec::new(),
+                },
             )
             .await?;
         }
+        let mut conn = state.pool.acquire().await?;
         match outcome {
             Outcome::Committed | Outcome::CommittedMarkerLost => {
                 match prepared.origin {
@@ -706,26 +706,6 @@ async fn redrive_auto_merges(state: &crate::AppState, retargeted: Vec<Uuid>) {
     for pull_request_id in retargeted {
         crate::merge_worker::recheck_pull(state, pull_request_id).await;
     }
-}
-
-async fn append_recovered_marker(
-    storage: &std::sync::Arc<githearth_git::layout::Storage>,
-    repository: Uuid,
-    operation: Uuid,
-    prepared_sequence: u64,
-    kind: Kind,
-) -> Result<u64, ReplayError> {
-    let storage = storage.clone();
-    let repo_path = storage.repository_path(repository);
-    tokio::task::spawn_blocking(move || {
-        let mut journal =
-            githearth_git::journal::Journal::open(&repo_path).map_err(ReplayError::Journal)?;
-        journal
-            .append_recovered_marker(operation, kind, prepared_sequence)
-            .map_err(ReplayError::Journal)
-    })
-    .await
-    .map_err(|_| ReplayError::Invalid("journal task panicked"))?
 }
 
 #[cfg(test)]
