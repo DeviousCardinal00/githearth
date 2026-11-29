@@ -161,7 +161,7 @@ impl<'a> BrowseCommands<'a> {
         if self.legacy_timeout.is_none() {
             return lookup_failed(result);
         }
-        if result.truncated && !result.success && !result.terminated_by_runner {
+        if result.truncated && result.failed() {
             return Err(legacy_stderr_error(&result.stderr));
         }
         Ok(!result.success && !result.terminated_by_runner)
@@ -199,6 +199,18 @@ pub(crate) struct RunResult {
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
     pub(crate) truncated: bool,
+}
+
+impl RunResult {
+    fn failed(&self) -> bool {
+        !self.success && (!self.terminated_by_runner || self.has_fatal_diagnostic())
+    }
+
+    fn has_fatal_diagnostic(&self) -> bool {
+        self.stderr
+            .split(|&byte| byte == b'\n')
+            .any(|line| line.starts_with(b"fatal:"))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -386,7 +398,11 @@ fn run_bounded_impl(
 }
 
 fn read_prefix(command: Command, bytes: usize, deadline: Instant) -> Result<Vec<u8>, StorageError> {
-    Ok(run_bounded_impl(command, None, bytes, deadline, OutputMode::Prefix)?.stdout)
+    let result = run_bounded_impl(command, None, bytes, deadline, OutputMode::Prefix)?;
+    if result.failed() {
+        return Err(stderr_error(&result.stderr));
+    }
+    Ok(result.stdout)
 }
 
 /// Run a command that must succeed and fit within `max_output`.
@@ -413,7 +429,7 @@ fn checked_output(
     max_output: usize,
     memory_limited: bool,
 ) -> Result<Vec<u8>, StorageError> {
-    if !result.success && !result.terminated_by_runner {
+    if result.failed() {
         return Err(if memory_limited {
             stderr_error(&result.stderr)
         } else {
@@ -864,15 +880,10 @@ fn legacy_blob(
         .parse()
         .map_err(|_| StorageError::Invalid("invalid blob size".into()))?;
 
-    let mut command = make_command();
-    command.args(["cat-file", "blob", &id]);
-    // The type and size were verified above, so this read cannot fail.
-    let result = run_bounded(command, max_bytes, timeout)?;
+    let result = read_legacy_blob(make_command(), &id, size, max_bytes, timeout)?;
+    let truncated = size > max_bytes as u64 || result.truncated;
     let mut content = result.stdout;
-    let truncated = content.len() > max_bytes;
-    if truncated {
-        content.truncate(max_bytes);
-    }
+    content.truncate(max_bytes);
     let binary = content.contains(&0);
     Ok(Some(Blob {
         id,
@@ -881,6 +892,27 @@ fn legacy_blob(
         truncated,
         content,
     }))
+}
+
+fn read_legacy_blob(
+    mut command: Command,
+    id: &str,
+    size: u64,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<RunResult, StorageError> {
+    let mode = if size > max_bytes as u64 {
+        command.args(["-c", "core.bigFileThreshold=1m"]);
+        OutputMode::Prefix
+    } else {
+        OutputMode::Capped
+    };
+    command.args(["cat-file", "blob", id]);
+    let result = run_bounded_impl(command, None, max_bytes, Instant::now() + timeout, mode)?;
+    if result.failed() {
+        return Err(legacy_stderr_error(&result.stderr));
+    }
+    Ok(result)
 }
 
 fn blob_impl(
@@ -1288,6 +1320,52 @@ fn commit_impl(
     }))
 }
 
+fn run_diff(
+    commands: BrowseCommands<'_>,
+    left: Option<&str>,
+    right: &str,
+    flags: &[&str],
+    cap: usize,
+) -> Result<RunResult, StorageError> {
+    let mut command = commands.command();
+    command.arg("-c").arg("core.quotePath=false");
+    command.args(["diff-tree", "-r", "-M"]);
+    if commands.local.is_some() {
+        command.args(["--no-ext-diff", "--no-textconv"]);
+    }
+    command.args(flags);
+    command.arg("--no-commit-id");
+    match left {
+        None => {
+            command.arg("--root").arg(right);
+        }
+        Some(left) => {
+            command.arg(left).arg(right);
+        }
+    }
+    let mut result = commands.run(command, cap, OutputMode::Capped)?;
+    if commands.local.is_some() && !result.success {
+        return Err(stderr_error(&result.stderr));
+    }
+    if commands.legacy_timeout.is_some() && result.truncated {
+        if result.failed() {
+            return Err(legacy_stderr_error(&result.stderr));
+        }
+        // Discard the overflow probe before parsing. NUL-delimited listings
+        // can also end in the middle of a field.
+        result.stdout.truncate(cap);
+        if flags.contains(&"-z") {
+            let complete = result
+                .stdout
+                .iter()
+                .rposition(|&byte| byte == 0)
+                .map_or(0, |end| end + 1);
+            result.stdout.truncate(complete);
+        }
+    }
+    Ok(result)
+}
+
 /// Diff two trees (the empty tree when `left` is `None`), rename-aware, with
 /// the same per-file shape, bounds and truncation flags as `commit`. Shared by
 /// [`commit_impl`] and [`compare`].
@@ -1300,30 +1378,7 @@ fn diff_between(
     if let Some(local) = commands.local {
         local.prepare_diff(left, right)?;
     }
-    // Runs one of the three diff-tree listings against `left..right`.
-    let diff = |flags: &[&str], cap| -> Result<RunResult, StorageError> {
-        let mut command = commands.command();
-        command.arg("-c").arg("core.quotePath=false");
-        command.args(["diff-tree", "-r", "-M"]);
-        if commands.local.is_some() {
-            command.args(["--no-ext-diff", "--no-textconv"]);
-        }
-        command.args(flags);
-        command.arg("--no-commit-id");
-        match left {
-            None => {
-                command.arg("--root").arg(right);
-            }
-            Some(left) => {
-                command.arg(left).arg(right);
-            }
-        }
-        let result = commands.run(command, cap, OutputMode::Drain)?;
-        if commands.local.is_some() && !result.success {
-            return Err(stderr_error(&result.stderr));
-        }
-        Ok(result)
-    };
+    let diff = |flags: &[&str], cap| run_diff(commands, left, right, flags, cap);
 
     // Status + paths for every changed file. A listing larger than
     // `max_output` is truncated: only complete records are kept and the
@@ -2806,6 +2861,111 @@ mod tests {
             checked_output(result, 1, false),
             Err(StorageError::Git(message)) if message == "fatal: test failure"
         ));
+    }
+
+    #[test]
+    fn capped_listing_preserves_fatal_stderr_when_git_is_killed() {
+        let mut commands = BrowseCommands::legacy(Path::new("."), Duration::from_secs(5));
+        commands.command = |_| {
+            let mut command = Command::new("/bin/sh");
+            // Emit stderr before making the overflow byte available so the
+            // diagnostic is captured even if the runner kills immediately.
+            command.args([
+                "-c",
+                "printf x; echo 'fatal: test failure' >&2; printf y; exec sleep 30",
+            ]);
+            command
+        };
+        let result = commands
+            .run(commands.command(), 1, OutputMode::Capped)
+            .unwrap();
+        assert!(result.truncated && result.terminated_by_runner);
+        assert!(matches!(
+            tree_impl(commands, "HEAD", None, 1),
+            Err(StorageError::Git(message)) if message == "fatal: test failure"
+        ));
+        assert!(matches!(
+            checked_output(result, 1, false),
+            Err(StorageError::Git(message)) if message == "fatal: test failure"
+        ));
+    }
+
+    #[test]
+    fn legacy_blob_and_patch_stop_at_their_caps() {
+        let (dir, repo, base) = make_repo();
+        let work = dir.to_str().unwrap();
+        let contents = b"new line for the large patch\n".repeat(MAX_BLOB_BYTES / 8);
+        fs::write(dir.join("a.txt"), &contents).unwrap();
+        run_git(&[
+            "-C",
+            work,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qam",
+            "large",
+        ]);
+        let head = run_git(&["-C", work, "rev-parse", "HEAD"]);
+        let timeout = Duration::from_secs(5);
+        let commands = BrowseCommands::legacy(&repo, timeout);
+        let patch_flags = ["-p", "--no-ext-diff", "--no-textconv"];
+
+        for (left, commit, oversized) in [(None, &base, false), (Some(base.as_str()), &head, true)]
+        {
+            let id = run_git(&["-C", work, "rev-parse", &format!("{commit}:a.txt")]);
+            // Reproduce main's drained stdout with the same Git commands.
+            let mut cat = cmd(&repo);
+            cat.args(["cat-file", "blob", &id]);
+            let drained_blob = run_bounded(cat, MAX_BLOB_BYTES, timeout).unwrap();
+            assert!(drained_blob.success);
+            let size = if oversized {
+                contents.len()
+            } else {
+                b"hello\n".len()
+            } as u64;
+            let result = read_legacy_blob(cmd(&repo), &id, size, MAX_BLOB_BYTES, timeout).unwrap();
+            assert_eq!(result.terminated_by_runner, oversized);
+            let expected_blob = Blob {
+                id,
+                size,
+                binary: false,
+                truncated: oversized,
+                content: drained_blob.stdout[..drained_blob.stdout.len().min(MAX_BLOB_BYTES)]
+                    .to_vec(),
+            };
+            assert_eq!(
+                blob(&repo, commit, "a.txt", MAX_BLOB_BYTES, timeout).unwrap(),
+                Some(expected_blob)
+            );
+
+            let result = run_diff(commands, left, commit, &patch_flags, MAX_PATCH_BYTES).unwrap();
+            assert_eq!(result.terminated_by_runner, oversized);
+            let mut patch = cmd(&repo);
+            patch
+                .args(["-c", "core.quotePath=false", "diff-tree", "-r", "-M"])
+                .args(patch_flags)
+                .arg("--no-commit-id")
+                .arg(left.unwrap_or("--root"))
+                .arg(commit);
+            let drained_patch = run_bounded(patch, MAX_PATCH_BYTES, timeout).unwrap();
+            assert!(drained_patch.success);
+            let expected_patches = split_patch(&String::from_utf8_lossy(
+                &drained_patch.stdout[..drained_patch.stdout.len().min(MAX_PATCH_BYTES)],
+            ));
+            let detail = super::commit(&repo, commit, timeout).unwrap().unwrap();
+            assert_eq!(detail.truncated, oversized);
+            assert_eq!(
+                detail
+                    .files
+                    .iter()
+                    .map(|file| &file.patch)
+                    .collect::<Vec<_>>(),
+                expected_patches.iter().collect::<Vec<_>>()
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
