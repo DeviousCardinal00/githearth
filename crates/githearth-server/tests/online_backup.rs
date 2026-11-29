@@ -2408,7 +2408,7 @@ fn expired_push_trash_reclaims_objects_and_round_trips_journal_evidence() {
         assert_eq!(githearth_git::journal::verify(&evidence).unwrap(), 2);
     }
     source.stop();
-    // Simulate startup after migration 0072 on an older format 5 installation.
+    // Simulate startup after migration 0074 on an older format 5 installation.
     rt.block_on(
         sqlx::query("UPDATE repository_journal_heads SET journal_bytes = NULL").execute(&pool),
     )

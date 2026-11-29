@@ -1308,7 +1308,7 @@ fn charge_git_request(
     }
 }
 
-async fn acquire_git_permit(
+pub(crate) async fn acquire_git_permit(
     state: &AppState,
     organization: Uuid,
 ) -> Result<crate::fairness::GitPermit, GitHttpError> {

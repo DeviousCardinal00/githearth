@@ -29,7 +29,7 @@ general pool.
 
 Each online checkpoint transaction sets `SET LOCAL synchronous_commit = on` and updates the head, the prefix index and the exact bytes of the new final frame in one SQL statement. The server authenticates the live segment once per frame, commits the checkpoint, then appends and syncs the frame using the same open journal under the repository guard. The prepared hook must receive success before Git publishes the refs. The committed or aborted callback runs after Git decides the outcome. PostgreSQL and Git use separate transactions. An authenticated preparation is the durable intent across that boundary, and replay can infer its outcome from the refs and checkpoint a recovery marker. The transaction uses a five-second PostgreSQL statement timeout, a three-second lock timeout, a ten-second idle transaction timeout and an eight-second client deadline. The client discards the connection if checkpointing fails. After an ambiguous commit, the next attempt locks the PostgreSQL head and repairs the final frame before assigning a new sequence. Replay resolves a preparation whose hook could not acknowledge it using the observed refs.
 
-The merge worker keeps the full lease backoff on database errors. Migration 0071 separates the monotonic lease claim counter from the budget for recorded execution failures and retargets. Existing intents start with a fresh failure budget because historical lease claims do not identify which failures were chargeable. The worker removes stale Git ref locks under the repository guard before replay.
+The merge worker keeps the full lease backoff on database errors. Migration 0073 separates the monotonic lease claim counter from the budget for recorded execution failures and retargets. Existing intents start with a fresh failure budget because historical lease claims do not identify which failures were chargeable. The worker removes stale Git ref locks under the repository guard before replay.
 
 If PostgreSQL commits before the disk write finishes, replay verifies the preceding chain and reconstructs the final frame from PostgreSQL. Replay can discard a torn suffix after authenticating the surviving prefix. An unexpected complete frame, a modified frame, a gap in required history or the loss of more than the final frame fails closed. Restore storage and metadata from a matching backup if the required bytes cannot be recovered.
 
@@ -54,7 +54,7 @@ records expiry if the purge stops partway through. Journal frames count
 toward repository and organization quotas throughout the live, trash and
 retained stages. Rotation and expiry preserve the charge.
 
-Migration 0072 adds incremental byte counts to checkpoint heads. Startup
+Migration 0074 adds incremental byte counts to checkpoint heads. Startup
 initializes older authenticated journals from the verified chain and counts
 legacy journals during re-anchoring. Each new checkpoint charges the exact
 encoded frame size, including a final frame recoverable from PostgreSQL.
@@ -70,7 +70,7 @@ Backup format 5 records the PostgreSQL head from the exported dump snapshot in t
 ### Upgrade
 
 1. Take the installation offline on every host that can write its storage. Disable automatic restarts for old services and drain or stop every writer, including SSH sessions, merge workers, standalone writers and their Git and hook children. A Git child that already passed the legacy prepared hook can still publish, so verify all such children have exited. Take a backup with the old version under this fence and verify the integrity and provenance of its journals and archives.
-2. Run the new binary's migration against the database while keeping the offline fence. Migration 0070 marks only existing repositories as eligible for re-anchoring. New repositories get an empty trusted checkpoint. Older servers reject the migrated schema on startup.
+2. Run the new binary's migration against the database while keeping the offline fence. Migration 0072 marks only existing repositories as eligible for re-anchoring. New repositories get an empty trusted checkpoint. Older servers reject the migrated schema on startup.
 3. Run `githearth-server serve --legacy-writers-stopped`. The flag confirms the offline checks, including on hosts that share storage but expose no local socket. Startup rejects active legacy hook sockets even with the flag. It atomically replaces the shared hook wrappers, strips the variables required by legacy file-only hooks, and uses a versioned checkpoint request and a capability from the upgraded service. A legacy Git child that has yet to prepare cannot pass the upgraded hook.
 4. Before accepting traffic, the server reads each eligible repository's live and archived frames, checks sequence continuity and the metadata high-water mark, and removes a torn live tail. It removes a redundant legacy rotation archive only when its surviving bytes match the intact live prefix. It stores the chain head and prefix index and clears eligibility in the same durable transaction. Reuse the flag on restart if eligible repositories remain. Complete legacy frames are trusted at this boundary because earlier versions recorded no independent proof.
 5. Take a format 5 backup after startup. For a rollback to the old binary, restore the pre-upgrade backup as a matched database and storage pair.

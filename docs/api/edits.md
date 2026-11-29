@@ -1,4 +1,4 @@
-# Publish base-relative Git edits
+# Publish base-relative edits
 
 Use `POST /api/v1/organizations/{org}/repositories/{repo}/edits` to publish
 one commit to a branch. Send `Content-Type: application/json`,
@@ -98,3 +98,32 @@ policy, the ref transaction journal, and push audit and outbox events. Generated
 commits are unsigned, so a signed-commit rule can refuse them. To propose a
 change to a branch that requires review, publish to a source branch and open a
 pull request through the existing review API. [Push transaction and recovery](../decisions/0003-git-push-and-repository-lifecycle.md)
+
+## Scion-only preview
+
+The same endpoint and scoped-token rules apply to a provisioned
+Scion-only preview. Use full `scion:sha256:<64 lowercase hex digits>`
+IDs for the base and expected target. An existing branch requires the
+same ID in both fields. To create a branch, set `expected_target` to
+null and supply its base. For a root changeset, set both fields to null.
+
+Use a non-nil UUID as `Idempotency-Key`. It becomes the operation ID.
+HTTP 201 returns `operation_id`, `ref`, and the typed Scion `revision`.
+Replay the same edit and key in the same repository as the original
+subject. A replay checks current read and push access and recovers the
+original receipt after the branch advances. A changed publication under
+the same operation ID returns 422. A new operation with a stale expected
+tip returns 409. Protected refs refuse new preview writes.
+
+Paths are literal case-sensitive UTF-8. The Scion path limit is 2,048
+bytes and 128 components. Renames count as two paths toward the 100-path
+limit and preserve bytes and executable mode. The API body limit applies.
+Decoded and renamed contents together are limited to the smaller of the
+configured push limit and 8 MiB.
+
+Use `githearth remote edit <server-url> <org>/<repo> <operation-uuid>
+<edit-json-file>` with the JSON request above adapted to the Scion ID
+format. It prints the published revision. Review it with
+`githearth remote diff <server-url> <org>/<repo> <base> <revision> [path...]`
+or read selected files with `githearth remote read`.
+[Immutable reads](batch-read.md#scion-only-preview)

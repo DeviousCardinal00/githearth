@@ -280,7 +280,7 @@ start-up and refuses to listen with unreadable secrets.
 After restoring a format 4 or earlier archive, keep all legacy writers and
 their Git and hook children stopped. Run `githearth-server --config <path> migrate`
 with the published configuration to apply the current migrations, including
-0070 and 0071. Then run
+0072 through 0074. Then run
 `githearth-server --config <path> serve --legacy-writers-stopped` to anchor the
 restored journals before accepting traffic. [Journal checkpoint ADR](../decisions/0017-journal-checkpoints.md#upgrade)
 

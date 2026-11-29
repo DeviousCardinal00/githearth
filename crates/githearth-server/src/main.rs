@@ -2,8 +2,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use githearth_server::audit_retention::{self, DEFAULT_BATCH_SIZE};
 use githearth_server::{
-    AppState, MIGRATOR, bootstrap_admin, config::Config, connect, doctor, jobs, reconcile,
-    reset_admin, router, setup, ssh,
+    AppState, MIGRATOR, bootstrap_admin, config::Config, connect, connect_scion_preview, doctor,
+    jobs, reconcile, reset_admin, router, setup, ssh,
 };
 use std::{
     io::{self, BufRead, IsTerminal, Read},
@@ -25,6 +25,13 @@ enum Command {
         /// Confirm that all legacy writers and their Git children are stopped.
         #[arg(long)]
         legacy_writers_stopped: bool,
+    },
+    /// Serve sparse Scion APIs on a provisioned preview installation.
+    ServeScionPreview,
+    /// Reconstruct one preview repository's derived indexes from its manifests.
+    RebuildScionIndex {
+        #[arg(long)]
+        repository: uuid::Uuid,
     },
     Migrate,
     /// Run read-only preflight checks against configuration, storage, database, and Git.
@@ -333,6 +340,45 @@ async fn run(args: Args) -> Result<()> {
         }
         return Ok(());
     }
+    if matches!(
+        args.command,
+        Command::ServeScionPreview | Command::RebuildScionIndex { .. }
+    ) {
+        let config = Config::load_scion_preview(args.config.as_deref())?;
+        let pool = connect_scion_preview(&config).await?;
+        if let Err(message) = doctor::schema_check(&pool).await {
+            bail!("database schema does not match this binary: {message}");
+        }
+        if let Command::RebuildScionIndex { repository } = args.command {
+            let store = githearth_server::changesets::ChangesetStore::open(
+                pool,
+                config.installation_mode,
+                &config.storage_root,
+            )?;
+            let revisions = store.rebuild_index(repository).await.map_err(|error| {
+                anyhow::anyhow!("Scion index rebuild failed ({})", error.status_code())
+            })?;
+            println!("rebuilt {revisions} Scion revisions in {repository}");
+            return Ok(());
+        }
+        let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
+        githearth_server::secrets::startup_with_data_keys(
+            &pool,
+            keys.as_ref(),
+            Some(&config.data_key_directory()),
+            githearth_server::secrets::BACKFILL_BATCH,
+        )
+        .await?;
+        let listener = tokio::net::TcpListener::bind(config.bind).await?;
+        let state = AppState::for_scion_preview(pool, config).await?;
+        axum::serve(
+            listener,
+            router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown())
+        .await?;
+        return Ok(());
+    }
     let config = Config::load(args.config.as_deref())?;
     if let Command::Export {
         archive,
@@ -367,7 +413,9 @@ async fn run(args: Args) -> Result<()> {
     }
     let pool = connect(&config).await?;
     match args.command {
-        Command::Doctor => unreachable!("handled above"),
+        Command::Doctor | Command::ServeScionPreview | Command::RebuildScionIndex { .. } => {
+            unreachable!("handled above")
+        }
         Command::Setup { .. } => unreachable!("handled above"),
         Command::Backup { .. }
         | Command::Restore { .. }

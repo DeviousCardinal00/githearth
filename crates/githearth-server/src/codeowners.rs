@@ -1171,6 +1171,7 @@ mod tests {
             .unwrap();
         let state = AppState {
             checkpoint_pool: crate::journal_auth::checkpoint_pool(&pool),
+            scion: None,
             pool,
             ssh_listeners: Arc::default(),
             config: crate::config::Config {
