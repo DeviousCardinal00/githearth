@@ -1776,11 +1776,40 @@ async fn scion_edit_replays_rename_after_lowering_upload_limits() {
         .request("POST", &path, &session, Some(edit.clone()), Some(operation))
         .await;
     assert_eq!(status, 201, "{receipt}");
+    let second = create_repo(
+        &f.db.pool,
+        f.organization,
+        f.actor.account_id().unwrap(),
+        "second",
+    )
+    .await;
+    let outside = http
+        .token(&session, second, &["repo:read", "repo:write"])
+        .await;
+    let reader = http.token(&session, f.repository, &["repo:read"]).await;
     drop(http);
     config.git_push_limit_bytes = 1024;
     for body_limit in [config.body_limit_bytes, 1024] {
         config.body_limit_bytes = body_limit;
         let http = Http::start_with_config(config.clone(), &f).await;
+        let oversized = edit.to_string().len() > body_limit;
+        for (token, status, error) in [
+            (&outside, 404, "not found"),
+            (&reader, 403, "not permitted"),
+        ] {
+            let expected = if oversized {
+                (413, json!({"error": "edit request exceeds limit"}))
+            } else {
+                (status, json!({"error": error}))
+            };
+            for key in [operation, Uuid::new_v4()] {
+                let (status, body, _, _) = http
+                    .request("POST", &path, token, Some(edit.clone()), Some(key))
+                    .await;
+                assert_eq!((status, body), expected);
+            }
+        }
+
         let (status, replay, _, _) = http
             .request("POST", &path, &session, Some(edit.clone()), Some(operation))
             .await;

@@ -218,14 +218,27 @@ impl ChangesetStore {
             .await
     }
 
-    pub(crate) async fn has_edit_receipt(
+    pub(crate) async fn has_authorized_edit_receipt(
         &self,
         actor: &Actor,
+        credential: &Credential,
         repository: Uuid,
         operation: Uuid,
     ) -> ApiResult<bool> {
+        // Check repository-level admission in the same snapshot as the receipt.
+        // Publication still checks the actual ref and fingerprint under lock.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let repo = repositories::get(&mut tx, repository)
+            .await?
+            .ok_or(NOT_FOUND)?;
+        let branch = publication_branch(repository, None, true);
+        self.authorize_publication(&mut tx, actor, Some(credential), &repo, &branch)
+            .await?;
         let author = actor.audit_actor();
-        Ok(sqlx::query_scalar(
+        let exists = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM scion_operations
              WHERE repository_id = $1 AND operation_id = $2 AND actor_kind = $3 AND actor_id = $4)",
         )
@@ -233,8 +246,10 @@ impl ChangesetStore {
         .bind(operation)
         .bind(author.kind)
         .bind(author.id)
-        .fetch_one(&self.pool)
-        .await?)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(exists)
     }
 
     async fn publish_inner(

@@ -65,23 +65,25 @@ pub(super) async fn publish(
                 error
             }
         })?;
+    let credential = bearer_credential(&headers)?;
     let store = state.scion.as_ref().expect("Scion preview");
     let load_repo =
         || crate::repository_api::load_repo_actor(&state, &actor, auth_age, &org, &repo);
     let oversized_repo = if body_over_limit {
-        let loaded = match load_repo().await {
-            Err(error) if error.status_code().is_client_error() => return Err(EDIT_TOO_LARGE),
-            result => result?,
+        let preflight = async {
+            let loaded = load_repo().await?;
+            if !store
+                .has_authorized_edit_receipt(&actor, &credential, loaded.repo.id, operation_id)
+                .await?
+            {
+                return Err(EDIT_TOO_LARGE);
+            }
+            Ok(loaded)
         };
-        // An oversized body can only replay a receipt. Leave fingerprint and
-        // authorization checks to the locked publication transaction.
-        if !store
-            .has_edit_receipt(&actor, loaded.repo.id, operation_id)
-            .await?
-        {
-            return Err(EDIT_TOO_LARGE);
+        match preflight.await {
+            Err(error) if error.status_code().is_client_error() => return Err(EDIT_TOO_LARGE),
+            result => Some(result?),
         }
-        Some(loaded)
     } else {
         None
     };
@@ -173,7 +175,6 @@ pub(super) async fn publish(
     if fresh.audit_actor().id != actor.audit_actor().id || fresh_repo.repo.id != repository {
         return Err(not_found());
     }
-    let credential = bearer_credential(&headers)?;
     store
         .authorize_edit(
             &fresh,
