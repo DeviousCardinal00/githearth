@@ -572,7 +572,7 @@ pub(crate) async fn create_intent(
     body: &[u8],
     key: Option<&str>,
     input: &NewMerge,
-    auto_merge_generation: Option<Uuid>,
+    auto_merge: Option<AutoMergeClaim>,
 ) -> Result<(StatusCode, MergeIntentJson), ApiError> {
     let path_str =
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls/{number}/merge");
@@ -747,7 +747,12 @@ pub(crate) async fn create_intent(
                         return Err(issues::not_active());
                     }
                     pulls::require_open(&mut tx, pull.id).await?;
-                    check_auto_merge_generation(&mut tx, pull.id, auto_merge_generation).await?;
+                    check_auto_merge_generation(
+                        &mut tx,
+                        pull.id,
+                        auto_merge.map(|claim| claim.generation),
+                    )
+                    .await?;
                     // A repeated trigger on a permanently conflicting pull
                     // request reuses the recorded conflict instead of piling up
                     // duplicate rows and audit events (issue #141).
@@ -834,7 +839,8 @@ pub(crate) async fn create_intent(
             // Re-check under the pull request row lock that a concurrent close
             // could not slip in between the earlier read and this insert.
             pulls::require_ready(&mut tx, pull.id).await?;
-            check_auto_merge_generation(&mut tx, pull.id, auto_merge_generation).await?;
+            check_auto_merge_generation(&mut tx, pull.id, auto_merge.map(|claim| claim.generation))
+                .await?;
             // A push by the enabler re-targets the auto-merge row and re-drives
             // the intent; a queued intent recorded for the previous head is
             // obsolete, so cancel it instead of refusing "already queued"
@@ -880,6 +886,22 @@ pub(crate) async fn create_intent(
                 return Err(e.into());
             }
 
+            if let Some(claim) = auto_merge {
+                // Commit the trigger acknowledgment with the queued intent.
+                // If a newer evaluation owns the trigger, roll back this insert.
+                let consumed = sqlx::query(
+                    "DELETE FROM auto_merge_triggers WHERE pull_request_id = $1 AND version = $2",
+                )
+                .bind(pull.id)
+                .bind(claim.trigger_version)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if consumed == 0 {
+                    return Err(auto_merge_changed());
+                }
+            }
+
             crate::event(
                 &mut tx,
                 Some(loaded.org_id),
@@ -905,6 +927,12 @@ pub(crate) async fn create_intent(
     )
     .await?;
     Ok((status, serde_json::from_value(value).unwrap()))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AutoMergeClaim {
+    pub(crate) generation: Uuid,
+    pub(crate) trigger_version: Uuid,
 }
 
 pub(crate) async fn find_intent_json(

@@ -292,6 +292,7 @@ async fn run_intent(state: &AppState, claim: &Claim) -> Result<(), MergeError> {
 async fn run_auto_merge_trigger(
     state: &AppState,
     repository: Option<Uuid>,
+    pull_request: Option<Uuid>,
     lease: Duration,
 ) -> Result<bool, sqlx::Error> {
     let trigger: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
@@ -301,6 +302,7 @@ async fn run_auto_merge_trigger(
            SELECT q.pull_request_id FROM auto_merge_triggers q
            JOIN pull_requests p ON p.id = q.pull_request_id
            WHERE ($1::uuid IS NULL OR p.repository_id = $1) AND q.run_after <= now()
+             AND ($3::uuid IS NULL OR q.pull_request_id = $3)
            ORDER BY q.run_after, q.pull_request_id
            LIMIT 1 FOR UPDATE OF q SKIP LOCKED
          )
@@ -308,14 +310,19 @@ async fn run_auto_merge_trigger(
     )
     .bind(repository)
     .bind(lease.as_secs_f64())
+    .bind(pull_request)
     .fetch_optional(&state.pool)
     .await?;
     let Some((pull_id, actor, version)) = trigger else {
         return Ok(false);
     };
 
-    let waiting_generation = match crate::auto_merge::maybe_auto_merge(state, actor, pull_id).await
+    let waiting_generation = match crate::auto_merge::maybe_auto_merge(
+        state, actor, pull_id, version,
+    )
+    .await
     {
+        Ok(crate::auto_merge::Recheck::Queued) => return Ok(true),
         Ok(crate::auto_merge::Recheck::Done) => {
             let consumed = sqlx::query(
                 "DELETE FROM auto_merge_triggers WHERE pull_request_id = $1 AND version = $2
@@ -354,6 +361,14 @@ async fn run_auto_merge_trigger(
     Ok(true)
 }
 
+/// Best-effort immediate evaluation after a request or journal replay.
+pub(crate) async fn recheck_pull(state: &AppState, pull_request_id: Uuid) {
+    let lease = Duration::from_secs(state.config.git_timeout_seconds * 6);
+    if let Err(error) = run_auto_merge_trigger(state, None, Some(pull_request_id), lease).await {
+        tracing::warn!(%pull_request_id, %error, "auto-merge recheck failed");
+    }
+}
+
 /// Claims and runs intents until none is claimable, returning how many ran.
 /// `repository` scopes the pass to one repository (tests pass their own);
 /// `spawn` passes `None` to claim from every repository.
@@ -372,7 +387,7 @@ pub async fn run_once(state: &AppState, repository: Option<Uuid>) -> Result<usiz
             tracing::debug!("merge worker paused; maintenance fence is up");
             break;
         };
-        let triggered = run_auto_merge_trigger(state, repository, lease).await?;
+        let triggered = run_auto_merge_trigger(state, repository, None, lease).await?;
         let mut conn = state.pool.acquire().await?;
         let claim = claim_intent(&mut conn, holder, lease, repository).await?;
         drop(conn);

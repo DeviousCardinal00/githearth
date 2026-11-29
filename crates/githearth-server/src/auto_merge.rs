@@ -324,7 +324,7 @@ pub(crate) async fn enable_auto_merge(
     .await?;
     let am: AutoMergeJson = serde_json::from_value(value).unwrap();
     // If the pull request is already mergeable, raise the intent right away.
-    let _ = maybe_auto_merge(state, actor_id, am.pull_request_id).await;
+    crate::merge_worker::recheck_pull(state, am.pull_request_id).await;
     Ok((status, am))
 }
 
@@ -469,6 +469,7 @@ pub(crate) async fn cancel_in_tx(
 
 pub(crate) enum Recheck {
     Done,
+    Queued,
     Waiting(Uuid),
     Retry,
 }
@@ -479,6 +480,7 @@ pub(crate) async fn maybe_auto_merge(
     state: &AppState,
     actor: Uuid,
     pull_request_id: Uuid,
+    trigger_version: Uuid,
 ) -> Result<Recheck, ApiError> {
     let mut conn = state.pool.acquire().await?;
     let am: Option<(String, String, Uuid, Uuid)> = sqlx::query_as(
@@ -587,11 +589,14 @@ pub(crate) async fn maybe_auto_merge(
         body.as_bytes(),
         None,
         &input,
-        Some(generation),
+        Some(merge_intents::AutoMergeClaim {
+            generation,
+            trigger_version,
+        }),
     )
     .await
     {
-        Ok((StatusCode::CREATED, _)) => Ok(Recheck::Retry),
+        Ok((StatusCode::CREATED, _)) => Ok(Recheck::Queued),
         Err(error) if merge_intents::retry_auto_merge(&error) => Ok(Recheck::Retry),
         Err(error)
             if error.status_code().is_server_error()

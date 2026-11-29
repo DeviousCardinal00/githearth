@@ -198,6 +198,10 @@ fn auto_merge_href(org: &str, repo: &str, number: i64) -> String {
 }
 
 async fn build_fixture() -> Fixture {
+    build_fixture_with_quota(Config::default().repository_quota_bytes).await
+}
+
+async fn build_fixture_with_quota(repository_quota_bytes: u64) -> Fixture {
     let storage_root = std::env::temp_dir().join(format!("githearth-am-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&storage_root).unwrap();
     let config = Config {
@@ -206,6 +210,7 @@ async fn build_fixture() -> Fixture {
         database_max_connections: 4,
         database_timeout_seconds: 3,
         storage_root: storage_root.clone(),
+        repository_quota_bytes,
         // The journaling hook execs the server binary; without it the merge
         // ref update is not journaled, so the worker can never complete one.
         hook_program: PathBuf::from(env!("CARGO_BIN_EXE_githearth-server")),
@@ -557,6 +562,69 @@ async fn enable_immediately_raises_a_merge_intent_when_mergeable() {
             .unwrap();
     assert!(!in_queue, "no queue required by default");
 
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn repository_quota_failure_does_not_requeue_auto_merge() {
+    const QUOTA: u64 = 1024 * 1024;
+    let f = build_fixture_with_quota(QUOTA).await;
+    let objects = state_repo_path(&f.storage_root, f.repo_id).join("objects");
+    // Leave eight bytes free so building the merge commit exceeds the quota.
+    let used = githearth_git::layout::dir_size(&objects, None).unwrap();
+    std::fs::write(
+        objects.join("pack/ballast.pack"),
+        vec![0; usize::try_from(QUOTA - used - 8).unwrap()],
+    )
+    .unwrap();
+
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &auto_merge_href(&f.org_slug, &f.repo_name, f.number),
+        Some(&f.token),
+        None,
+        json!({"method": "merge"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        merge_worker::run_once(&f.state, Some(f.repo_id))
+            .await
+            .unwrap(),
+        1
+    );
+
+    for _ in 0..3 {
+        // Make any retained trigger due without waiting out its backoff.
+        sqlx::query(
+            "UPDATE auto_merge_triggers SET run_after = now()
+             WHERE pull_request_id IN (SELECT id FROM pull_requests WHERE repository_id = $1)",
+        )
+        .bind(f.repo_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        merge_worker::run_once(&f.state, Some(f.repo_id))
+            .await
+            .unwrap();
+    }
+
+    let intents: Vec<(String, String)> =
+        sqlx::query_as("SELECT state, failure_reason FROM merge_intents WHERE repository_id = $1")
+            .bind(f.repo_id)
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(intents.len(), 1, "{intents:?}");
+    assert_eq!(intents[0].0, "failed");
+    assert!(
+        intents[0]
+            .1
+            .starts_with("repository storage quota exceeded")
+    );
+    assert_eq!(auto_merge_count(&f).await, 1);
     finish(f).await;
 }
 

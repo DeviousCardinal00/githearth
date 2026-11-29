@@ -2433,6 +2433,7 @@ pub(crate) async fn create_pull_review(
                 serde_json::json!({ "review_id": id, "pull_request_id": pull.id }),
             )
             .await?;
+            crate::auto_merge::enqueue_recheck(&mut tx, pull.id, actor_id, 0).await?;
 
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&review).unwrap();
@@ -2441,7 +2442,7 @@ pub(crate) async fn create_pull_review(
             }
             tx.commit().await?;
             // A new review may have just satisfied a pending auto-merge.
-            let _ = crate::auto_merge::maybe_auto_merge(state, actor_id, pull.id).await;
+            crate::merge_worker::recheck_pull(state, pull.id).await;
             Ok((status, body))
         },
     )

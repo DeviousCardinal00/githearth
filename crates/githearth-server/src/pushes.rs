@@ -361,7 +361,7 @@ pub(crate) async fn replay_with_deferred_auto_merge(
 async fn replay_metadata(
     state: &crate::AppState,
     repository: Uuid,
-) -> Result<(ReplaySummary, Vec<(Uuid, Uuid)>), ReplayError> {
+) -> Result<(ReplaySummary, Vec<Uuid>), ReplayError> {
     let mut conn = state.pool.acquire().await?;
     let applied = applied_through(&mut conn, repository).await?;
     drop(conn);
@@ -381,7 +381,7 @@ async fn replay_metadata(
     .map_err(|_| ReplayError::Invalid("journal task panicked"))??;
 
     let mut summary = ReplaySummary::default();
-    let mut retargeted: Vec<(Uuid, Uuid)> = Vec::new();
+    let mut retargeted = Vec::new();
     let mut conn = state.pool.acquire().await?;
     let mut i = 0;
     while i < records.len() {
@@ -415,11 +415,8 @@ async fn replay_metadata(
                             .await?;
                     }
                     None => {
-                        collect_retargeted(
-                            &mut retargeted,
-                            prepared.actor,
-                            apply_committed(&mut conn, repository, &prepared).await?,
-                        );
+                        retargeted
+                            .extend(apply_committed(&mut conn, repository, &prepared).await?.1);
                     }
                 }
                 let seq = marker
@@ -456,11 +453,8 @@ async fn replay_metadata(
                             .await?;
                     }
                     None => {
-                        collect_retargeted(
-                            &mut retargeted,
-                            prepared.actor,
-                            apply_committed(&mut conn, repository, &prepared).await?,
-                        );
+                        retargeted
+                            .extend(apply_committed(&mut conn, repository, &prepared).await?.1);
                     }
                 }
                 advance(&mut conn, repository, prepared.sequence).await?;
@@ -500,26 +494,12 @@ async fn replay_metadata(
     Ok((summary, retargeted))
 }
 
-async fn redrive_auto_merges(state: &crate::AppState, retargeted: Vec<(Uuid, Uuid)>) {
+async fn redrive_auto_merges(state: &crate::AppState, retargeted: Vec<Uuid>) {
     // A push that re-targeted an auto-merge (the enabler's own push) must
     // re-drive it so a now-mergeable pull request raises its intent right away
-    // instead of waiting for the next review or manual re-enable. Best-effort:
-    // the merge worker re-checks everything anyway.
-    for (actor, pull_request_id) in retargeted {
-        let _ = crate::auto_merge::maybe_auto_merge(state, actor, pull_request_id).await;
-    }
-}
-
-/// Folds the pull request ids re-targeted by one applied push into `out`,
-/// paired with the push's actor (validated by [`apply_committed`]).
-fn collect_retargeted(
-    out: &mut Vec<(Uuid, Uuid)>,
-    actor: Option<Uuid>,
-    applied: (bool, Vec<Uuid>),
-) {
-    let (_inserted, ids) = applied;
-    if let Some(actor) = actor {
-        out.extend(ids.into_iter().map(|id| (actor, id)));
+    // instead of waiting for a merge worker pass.
+    for pull_request_id in retargeted {
+        crate::merge_worker::recheck_pull(state, pull_request_id).await;
     }
 }
 
