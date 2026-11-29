@@ -1,0 +1,7 @@
+version: 1
+on: workflow_dispatch
+jobs:
+  check:
+    runs-on: dedicated
+    steps:
+      - uses: https://github.com/tools/verify/check@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb

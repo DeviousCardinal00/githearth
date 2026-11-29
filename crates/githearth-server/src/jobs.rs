@@ -256,12 +256,35 @@ pub async fn enqueue_with(
     delay: Option<Duration>,
     options: EnqueueOptions,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    enqueue_job(
+        conn,
+        organization_id,
+        kind,
+        payload,
+        dedupe_key,
+        delay,
+        options,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn enqueue_job(
+    conn: &mut PgConnection,
+    organization_id: Option<Uuid>,
+    kind: &str,
+    payload: serde_json::Value,
+    dedupe_key: &str,
+    delay: Option<Duration>,
+    options: EnqueueOptions,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
         "INSERT INTO jobs (id, organization_id, kind, payload, dedupe_key, not_before, \
                            max_attempts, backoff_cap_seconds) \
          VALUES ($1, $2, $3, $4, $5, now() + make_interval(secs => $6), \
                  COALESCE($7, 5), $8) \
-         ON CONFLICT (kind, dedupe_key) WHERE state IN ('pending','running') DO NOTHING",
+         ON CONFLICT (kind, dedupe_key) WHERE state IN ('pending','running') DO NOTHING
+         RETURNING id",
     )
     .bind(Uuid::new_v4())
     .bind(organization_id)
@@ -271,9 +294,8 @@ pub async fn enqueue_with(
     .bind(delay.unwrap_or_default().as_secs_f64())
     .bind(options.max_attempts.map(|n| n.max(1)))
     .bind(options.backoff_cap.as_secs().clamp(1, 86_400) as i32)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
+    .fetch_optional(conn)
+    .await
 }
 
 /// `base × 2^(attempt−1)`, capped, with ±25% jitter (ADR 0006).
@@ -301,13 +323,13 @@ fn backoff_delay(attempt: i32, after: Option<Duration>, cap: Duration) -> Durati
 async fn recover_leases(state: &AppState) {
     let _ = sqlx::query(
         "UPDATE jobs SET state = 'pending', updated_at = now() \
-         WHERE state = 'running' AND lease_expires_at < now() AND attempt < max_attempts",
+         WHERE kind <> 'ci.workflow' AND state = 'running' AND lease_expires_at < now() AND attempt < max_attempts",
     )
     .execute(&state.pool)
     .await;
     let _ = sqlx::query(
         "UPDATE jobs SET state = 'dead', last_error = 'lease expired', updated_at = now() \
-         WHERE state = 'running' AND lease_expires_at < now() AND attempt >= max_attempts",
+         WHERE kind <> 'ci.workflow' AND state = 'running' AND lease_expires_at < now() AND attempt >= max_attempts",
     )
     .execute(&state.pool)
     .await;
@@ -342,10 +364,10 @@ async fn claim_one(
     // charged to a tenant.
     let selected = sqlx::query(
         "SELECT j.id, j.kind FROM jobs j \
-         WHERE j.state = 'pending' AND j.not_before <= now() \
+         WHERE j.kind <> 'ci.workflow' AND j.state = 'pending' AND j.not_before <= now() \
            AND (j.organization_id IS NULL OR \
                 (SELECT count(*) FROM jobs r \
-                  WHERE r.state = 'running' AND r.organization_id = j.organization_id) < $1) \
+                  WHERE r.kind <> 'ci.workflow' AND r.state = 'running' AND r.organization_id = j.organization_id) < $1) \
          ORDER BY j.not_before FOR UPDATE SKIP LOCKED LIMIT 1",
     )
     .bind(state.config.job_organization_share as i64)
@@ -596,7 +618,7 @@ async fn sync_delivery(state: &AppState, job_id: Uuid) {
 
 async fn retention_sweep(state: &AppState, retention_days: u64) {
     let _ = sqlx::query(
-        "DELETE FROM jobs WHERE state = 'done' AND updated_at < now() - make_interval(days => $1)",
+        "DELETE FROM jobs WHERE kind <> 'ci.workflow' AND state = 'done' AND updated_at < now() - make_interval(days => $1)",
     )
     .bind(retention_days as i32)
     .execute(&state.pool)
@@ -672,7 +694,7 @@ pub fn spawn(
         .await;
         let _ = sqlx::query(
             "UPDATE jobs SET state = 'pending', lease_holder = NULL, lease_expires_at = NULL, \
-             updated_at = now() WHERE state = 'running' AND lease_holder = $1",
+             updated_at = now() WHERE kind <> 'ci.workflow' AND state = 'running' AND lease_holder = $1",
         )
         .bind(holder)
         .execute(&state.pool)

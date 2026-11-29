@@ -1,0 +1,20 @@
+version: 1
+name: Fixture
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+jobs:
+  build:
+    runs-on: dedicated
+    steps:
+      - run: echo fixture
+  verify:
+    runs-on: dedicated
+    needs: build
+    timeout-minutes: 1
+    steps:
+      - uses: tools/verify/check@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

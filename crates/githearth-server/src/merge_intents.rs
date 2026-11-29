@@ -1133,6 +1133,16 @@ pub async fn record_merge_result(
         .execute(&mut *tx)
         .await?;
 
+        let merged_pull: Option<Uuid> =
+            sqlx::query_scalar("SELECT pull_request_id FROM merge_intents WHERE operation_id = $1")
+                .bind(operation_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let branch = ref_name.strip_prefix("refs/heads/");
+        let locked_pulls =
+            crate::workflows::source_pushed(&mut tx, repository_id, branch.as_slice(), merged_pull)
+                .await?;
+
         // The ref has moved, so Git won: a close that committed after
         // execute_intent revalidated still ends with the pull request merged.
         // Capture the pull request id and whether it actually transitioned to
@@ -1140,11 +1150,10 @@ pub async fn record_merge_result(
         // merged notification comes from the outbox event, not from here.
         let merged_pr: Option<Uuid> = sqlx::query_scalar(
             "UPDATE pull_requests SET state = 'merged', merged_at = now(), merged_by = $1, \
-             updated_at = now() WHERE id = (SELECT pull_request_id FROM merge_intents \
-             WHERE operation_id = $2) AND state IN ('open', 'closed') RETURNING id",
+             updated_at = now() WHERE id = $2 AND state IN ('open', 'closed') RETURNING id",
         )
         .bind(actor)
-        .bind(operation_id)
+        .bind(merged_pull)
         .fetch_optional(&mut *tx)
         .await?;
         sqlx::query(
@@ -1177,11 +1186,9 @@ pub async fn record_merge_result(
         // completion so the auto-merge audit trail ends with an event rather
         // than a silently vanished row.
         let completed_auto_merge: Option<Uuid> = sqlx::query_scalar(
-            "DELETE FROM auto_merges WHERE pull_request_id = \
-             (SELECT pull_request_id FROM merge_intents WHERE operation_id = $1) \
-             RETURNING pull_request_id",
+            "DELETE FROM auto_merges WHERE pull_request_id = $1 RETURNING pull_request_id",
         )
-        .bind(operation_id)
+        .bind(merged_pull)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(pull_request_id) = completed_auto_merge {
@@ -1197,6 +1204,7 @@ pub async fn record_merge_result(
 
         crate::auto_merge::apply_source_update(
             &mut tx,
+            &locked_pulls,
             repository_id,
             ref_name,
             old_oid,
