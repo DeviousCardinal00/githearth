@@ -610,7 +610,7 @@ async fn login_submit(
         return Err(forbidden_page());
     }
     // Only a definite mismatch is reported as bad credentials; an outage must not look like one.
-    let id = match crate::sign_in(
+    let verified = match crate::sign_in(
         &state,
         &input.username,
         &input.password,
@@ -618,7 +618,7 @@ async fn login_submit(
     )
     .await
     {
-        Ok(Some(id)) => id,
+        Ok(Some(verified)) => verified,
         Ok(None) => return Ok(Redirect::to("/login?error=1").into_response()),
         Err(e) if e.status_code() == StatusCode::TOO_MANY_REQUESTS => {
             // A failed-sign-in throttle and an overloaded hasher are different
@@ -631,37 +631,11 @@ async fn login_submit(
         }
         Err(_) => return Err(unavailable_page(None)),
     };
-    let mut bytes = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
-    let token = hex::encode(bytes);
-    use sha2::{Digest, Sha256};
-    let token_hash = Sha256::digest(token.as_bytes()).to_vec();
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(|_| unavailable_page(None))?;
-    if sqlx::query(
-        "INSERT INTO sessions (token_hash, account_id, expires_at) VALUES ($1,$2,clock_timestamp() + $3 * interval '1 second')",
-    )
-    .bind(&token_hash)
-    .bind(id)
-    .bind(state.config.token_ttl_seconds as f64)
-    .execute(&mut *tx)
-    .await
-    .is_err()
-    {
-        return Err(unavailable_page(None));
-    }
-    if crate::event(&mut tx, None, id, "session.created")
-        .await
-        .is_err()
-    {
-        return Err(unavailable_page(None));
-    }
-    if tx.commit().await.is_err() {
-        return Err(unavailable_page(None));
-    }
+    let token = match crate::create_session(&state, verified).await {
+        Ok(Some(token)) => token,
+        Ok(None) => return Ok(Redirect::to("/login?error=1").into_response()),
+        Err(_) => return Err(unavailable_page(None)),
+    };
     let mut response = Redirect::to("/").into_response();
     for cookie in [
         set_session_cookie(&state, &token),
