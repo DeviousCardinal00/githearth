@@ -7,15 +7,15 @@ const MANIFEST_PAGE_BYTES: i64 = 2 * 1024 * 1024;
 const MANIFEST_PAGE_ROWS: i64 = 64;
 
 #[derive(Deserialize)]
-struct IndexManifest {
+pub(super) struct IndexManifest {
     version: u8,
     repository: Uuid,
-    parents: Vec<String>,
-    changes: PathChanges,
+    pub(super) parents: Vec<String>,
+    pub(super) changes: PathChanges,
 }
 
 impl IndexManifest {
-    fn decode(repository: Uuid, revision: &str, bytes: &[u8]) -> ApiResult<Self> {
+    pub(super) fn decode(repository: Uuid, revision: &str, bytes: &[u8]) -> ApiResult<Self> {
         let manifest: Self = serde_json::from_slice(bytes).map_err(storage_error)?;
         if manifest.version != 1
             || manifest.repository != repository
