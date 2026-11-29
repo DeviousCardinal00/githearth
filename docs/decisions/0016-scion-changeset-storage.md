@@ -25,7 +25,8 @@ path. The byte limit leaves room for the other columns in PostgreSQL's
 default B-tree index tuple. Publication rejects either limit before writing
 objects.
 
-Metadata stores the manifest, ordered parent edges, resolved file entries,
+Migration [0069_scion_changesets.sql](../../crates/githearth-server/migrations/0069_scion_changesets.sql)
+creates the tables for manifests, ordered parent edges, resolved file entries,
 named refs and operation receipts. Composite foreign keys keep parents,
 ref tips and receipts within the named repository. A receipt binds the
 operation UUID to the actor and revision digest, which also fingerprints the
