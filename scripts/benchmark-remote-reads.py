@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import pickle
 import re
 import shutil
 import signal
@@ -50,8 +51,6 @@ def deadline(seconds):
 class Sample:
     def __init__(self, timeout):
         self.timeout = timeout
-        self.cpu_seconds = 0
-        self.peak_rss_bytes = 0
         self.started = time.perf_counter()
         self.first_file_ms = None
 
@@ -77,8 +76,7 @@ class Sample:
                         if len(prefix) == first_bytes:
                             self.first_file()
                     output = prefix + process.stdout.read()
-                    _, status, usage = os.wait4(process.pid, 0)
-                    process.returncode = os.waitstatus_to_exitcode(status)
+                    process.wait()
             except BaseException:
                 if process.returncode is None:
                     try:
@@ -88,10 +86,81 @@ class Sample:
                     process.wait()
                 raise
         require(process.returncode == 0, f"{label} failed (exit {process.returncode})")
-        self.cpu_seconds += usage.ru_utime + usage.ru_stime
-        self.peak_rss_bytes = max(self.peak_rss_bytes,
-                                  usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
         return output
+
+
+def measured_worker(workload, timeout):
+    # Inherit the prepared fixture in a single-threaded coordinator. wait4
+    # charges this worker and the commands it reaps to the same sample.
+    sample = Sample(timeout)
+    reader, writer = os.pipe()
+    try:
+        pid = os.fork()
+    except OSError:
+        os.close(reader)
+        os.close(writer)
+        raise
+    if pid == 0:
+        os.close(reader)
+
+        def terminate(signum, frame):
+            raise InterruptedError("workload worker terminated")
+
+        try:
+            signal.signal(signal.SIGTERM, terminate)
+            with os.fdopen(writer, "wb") as output:
+                try:
+                    patch = workload(sample)
+                    result = (sample.first_file_ms, sample.elapsed_ms(), patch)
+                    error = None
+                except Exception as failure:
+                    result, error = None, str(failure)
+                pickle.dump((result, error), output)
+        finally:
+            os._exit(0)
+
+    os.close(writer)
+    try:
+        with os.fdopen(reader, "rb") as output:
+            try:
+                result, error = pickle.load(output)
+            except EOFError:
+                raise ValueError("workload worker exited without a result") from None
+    except BaseException:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        raise
+    finally:
+        _, _, usage = os.wait4(pid, 0)
+    require(error is None, error)
+    return (*result, (usage.ru_utime + usage.ru_stime) * 1000,
+            usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
+
+
+def reset_server_cache(command, timeout, env):
+    with subprocess.Popen(["/bin/sh", "-c", command], env=env, stdin=subprocess.DEVNULL,
+                          stdout=sys.stderr, start_new_session=True) as process:
+        try:
+            status = process.wait(timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise ValueError("cache reset command did not exit after termination") from None
+            if isinstance(error, KeyboardInterrupt):
+                raise
+            raise ValueError("cache reset command timed out") from None
+    require(status == 0, f"cache reset command failed (exit {status})")
 
 
 def interface_bytes(interface):
@@ -162,7 +231,7 @@ class Benchmark:
         self.methods = ["git", "api", "cli"] if args.method == "all" else [args.method]
         self.env = {key: value for key, value in os.environ.items()
                     if key not in {"GITHEARTH_TOKEN", "BENCHMARK_GIT_USER", "BENCHMARK_GIT_TOKEN",
-                                   "BENCHMARK_GIT_HEADER"}
+                                   "BENCHMARK_GIT_HEADER", "GIT_SSL_NO_VERIFY"}
                     and not key.startswith(("GIT_TRACE", "GIT_CONFIG"))}
         self.local_git_env = dict(self.env, GIT_TERMINAL_PROMPT="0",
                                   GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
@@ -347,41 +416,43 @@ class Benchmark:
             with budget.reserve(requests):
                 yield
 
-    def measure(self, method, phase, *, reset_cache=False):
-        checkout = self.workspace / "checkout"
-        if method == "git" and phase == "fetch":
-            shutil.copytree(self.seed, checkout)
-        try:
-            if reset_cache:
-                try:
-                    subprocess.run(["/bin/sh", "-c", self.args.cache_reset_command],
-                                   env=self.env, stdin=subprocess.DEVNULL, stdout=sys.stderr,
-                                   check=True, timeout=self.args.timeout)
-                except subprocess.CalledProcessError as error:
-                    raise ValueError(f"cache reset command failed (exit {error.returncode})") from None
-                except subprocess.TimeoutExpired:
-                    raise ValueError("cache reset command timed out") from None
-            before = interface_bytes(self.args.network_interface)
-            sample = Sample(self.args.timeout)
+    def measure_workload(self, method, phase, checkout):
+        def workload(sample):
             if method == "git":
-                patch = self.git_workload(sample, phase, checkout)
-            elif method == "api":
-                patch = self.api_workload(sample)
-            else:
-                patch = self.cli_workload(sample)
-            elapsed_ms = sample.elapsed_ms()
-            after = interface_bytes(self.args.network_interface)
-            require(sample.first_file_ms is not None, "no first-file observation")
-            require(normalized_patch(patch) == self.patch, f"{method} patch differs from Git")
-            network = [end - start for start, end in zip(before, after)] if before else [None, None]
-            require(not before or min(network) >= 0, "interface counters reset during sample")
-            return {"first_file_ms": sample.first_file_ms, "elapsed_ms": elapsed_ms,
-                    "client_cpu_ms": sample.cpu_seconds * 1000,
-                    "client_peak_rss_bytes": sample.peak_rss_bytes,
-                    "rx_bytes": network[0], "tx_bytes": network[1]}
+                return self.git_workload(sample, phase, checkout)
+            if method == "api":
+                return self.api_workload(sample)
+            return self.cli_workload(sample)
+
+        before = interface_bytes(self.args.network_interface)
+        first_file_ms, elapsed_ms, patch, cpu_ms, rss_bytes = measured_worker(
+            workload, self.args.timeout)
+        after = interface_bytes(self.args.network_interface)
+        require(first_file_ms is not None, "no first-file observation")
+        require(normalized_patch(patch) == self.patch, f"{method} patch differs from Git")
+        network = [end - start for start, end in zip(before, after)] if before else [None, None]
+        require(not before or min(network) >= 0, "interface counters reset during sample")
+        return {"first_file_ms": first_file_ms, "elapsed_ms": elapsed_ms,
+                "client_cpu_ms": cpu_ms, "client_peak_rss_bytes": rss_bytes,
+                "rx_bytes": network[0], "tx_bytes": network[1]}
+
+    def measure(self, method, phase, *, reset_cache=False, prime=False):
+        checkout = self.workspace / "checkout"
+        prime_checkout = self.workspace / "prime-checkout"
+        checkouts = (checkout, prime_checkout) if prime else (checkout,)
+        try:
+            if method == "git" and phase == "fetch":
+                for path in checkouts:
+                    shutil.copytree(self.seed, path)
+            if reset_cache:
+                reset_server_cache(self.args.cache_reset_command, self.args.timeout, self.env)
+            if prime:
+                self.measure_workload(method, phase, prime_checkout)
+            return self.measure_workload(method, phase, checkout)
         finally:
-            if checkout.exists():
-                shutil.rmtree(checkout)
+            for path in checkouts:
+                if path.exists():
+                    shutil.rmtree(path)
 
 
 def summarize(samples):
@@ -404,6 +475,13 @@ def run(args, workspace):
                 and args.network_interface not in {".", ".."}, "invalid interface name")
         interface_bytes(args.network_interface)
     bench = Benchmark(args, workspace)
+    if args.prime_before_sample:
+        for budget, requests, flag in (
+            (bench.git_budget, GIT_TRANSFER_REQUESTS, "--git-requests-per-minute"),
+            (bench.api_budget, API_SAMPLE_REQUESTS, "--api-requests-per-minute"),
+        ):
+            require(budget is None or budget.per_minute >= requests * 2,
+                    f"{flag} must be at least {requests * 2} with --prime-before-sample")
     bench.prepare()
     groups = {(phase, method): [] for phase in args.phases for method in bench.methods}
     for index in range(args.warmups + args.samples):
@@ -413,10 +491,12 @@ def run(args, workspace):
             for method in order:
                 try:
                     requests = GIT_TRANSFER_REQUESTS if method == "git" else API_SAMPLE_REQUESTS
-                    with bench.pace(method, requests):
+                    measured = index >= args.warmups
+                    prime = args.prime_before_sample and measured
+                    with bench.pace(method, requests * (2 if prime else 1)):
                         result = bench.measure(
-                            method, phase,
-                            reset_cache=bool(args.cache_reset_command and index >= args.warmups))
+                            method, phase, prime=prime,
+                            reset_cache=bool(args.cache_reset_command and measured))
                 except (OSError, ValueError, KeyError) as error:
                     kind = "warmup" if index < args.warmups else "sample"
                     raise ValueError(f"{phase}/{method} {kind} {index + 1}: {error}") from None
@@ -425,7 +505,8 @@ def run(args, workspace):
     return {
         "fixture": bench.fixture,
         "warmups_per_cell": args.warmups,
-        "server_cache_state": "reset-before-sample" if args.cache_reset_command else "uncontrolled",
+        "server_cache_state": ("prime-before-sample" if args.prime_before_sample else
+                               "reset-before-sample" if args.cache_reset_command else "uncontrolled"),
         "request_budgets_per_minute": {
             "api": args.api_requests_per_minute if bench.api_budget else None,
             "git": args.git_requests_per_minute if bench.git_budget else None,
@@ -458,6 +539,7 @@ def self_test(args, workspace):
     args.method, args.samples, args.warmups = "git", 3, 1
     args.phases, args.network_interface = ("clone", "fetch"), None
     args.cache_reset_command = None
+    args.prime_before_sample = False
 
     remote = copy(args)
     remote.method, remote.repository = "all", "bench/read-small"
@@ -484,8 +566,98 @@ def self_test(args, workspace):
                         require(allowed, f"cleartext URL accepted for {field}: {host}")
         simulation = workspace / "simulation"
         simulation.mkdir()
+        check_untrusted_git_tls(remote, simulation)
+        check_worker_accounting(remote, simulation)
         check_pacing_and_resets(remote, simulation, args.git_url)
     return run(args, workspace)
+
+
+def check_untrusted_git_tls(args, workspace):
+    from copy import copy
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import ssl
+    from threading import Event, Thread
+    from unittest.mock import patch
+
+    tls_rejected = Event()
+    http_received = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            http_received.set()
+            self.send_error(404)
+
+        def log_message(self, *args):
+            pass
+
+    class Server(HTTPServer):
+        def get_request(self):
+            connection, address = super().get_request()
+            try:
+                connection.settimeout(5)
+                return context.wrap_socket(connection, server_side=True), address
+            except ssl.SSLError:
+                tls_rejected.set()
+                connection.close()
+                raise
+
+    key, cert, config = (workspace / name for name in ("tls.key", "tls.crt", "tls.cnf"))
+    config.write_text("[req]\ndistinguished_name=dn\n[dn]\n[ext]\n"
+                      "subjectAltName=IP:127.0.0.1\n")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-days", "1", "-subj", "/CN=127.0.0.1", "-config", str(config),
+                    "-extensions", "ext", "-keyout", str(key), "-out", str(cert)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    with Server(("127.0.0.1", 0), Handler) as server:
+        target = copy(args)
+        target.method = "git"
+        target.git_url = f"https://127.0.0.1:{server.server_port}/fixture.git"
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with patch.dict(os.environ, GIT_SSL_NO_VERIFY="1", no_proxy="*", NO_PROXY="*"):
+                bench = Benchmark(target, workspace)
+                try:
+                    bench.git(Sample(10), ["ls-remote", target.git_url], network=True)
+                except ValueError as error:
+                    require(str(error).startswith("Git ls-remote failed"),
+                            "unexpected Git TLS test failure")
+                else:
+                    raise ValueError("Git accepted the untrusted HTTPS peer")
+        finally:
+            server.shutdown()
+            thread.join()
+    require(tls_rejected.is_set() and not http_received.is_set(),
+            "Git did not reject the untrusted TLS handshake before sending HTTP")
+
+
+def check_worker_accounting(args, workspace):
+    from unittest.mock import patch
+
+    coordinator = os.getpid()
+    bench = Benchmark(args, workspace)
+    spin = "import time; end = time.process_time() + 0.08\nwhile time.process_time() < end: pass"
+
+    def workload(bench, sample, *args):
+        require(os.getpid() != coordinator, "workload ran in the coordinator")
+        data = bytearray(b"x") * (64 * CAP)
+        end = time.process_time() + 0.08
+        while time.process_time() < end:
+            pass
+        sample.first_file()
+        sample.run("accounting probe", [sys.executable, "-c", spin], bench.env)
+        require(data[-1] == ord("x"), "worker RSS probe did not allocate its buffer")
+        return bench.patch
+
+    with patch.object(Benchmark, "git_workload", workload), \
+         patch.object(Benchmark, "api_workload", workload), \
+         patch.object(Benchmark, "cli_workload", workload):
+        for method in bench.methods:
+            row = bench.measure(method, "clone")
+            require(row["client_cpu_ms"] >= 150 and row["client_peak_rss_bytes"] >= 64 * CAP,
+                    f"{method} accounting omitted worker CPU/RSS or subprocess CPU")
 
 
 def check_pacing_and_resets(args, workspace, fixture_url):
@@ -530,33 +702,56 @@ def check_pacing_and_resets(args, workspace, fixture_url):
         sleep(0.25)
         return bench.patch
 
-    def reset(command, **kwargs):
-        require(command == ["/bin/sh", "-c", args.cache_reset_command],
-                "wrong cache reset command")
+    def reset(command, timeout, env):
+        require(command == args.cache_reset_command, "wrong cache reset command")
         events.append("reset")
         sleep(5)
 
+    def inline_worker(workload, timeout):
+        sample = Sample(timeout)
+        patch_bytes = workload(sample)
+        return sample.first_file_ms, sample.elapsed_ms(), patch_bytes, 0, 0
+
     with patch.object(time, "monotonic", clock), patch.object(time, "perf_counter", clock), \
          patch.object(time, "sleep", sleep), patch.object(Benchmark, "git", local_git), \
-         patch.object(Benchmark, "batch", preflight), patch.object(subprocess, "run", reset), \
+         patch.object(Benchmark, "batch", preflight), \
+         patch.dict(globals(), measured_worker=inline_worker, reset_server_cache=reset), \
          patch.object(Benchmark, "api_workload", lambda b, s: workload(b, s, "api")), \
          patch.object(Benchmark, "cli_workload", lambda b, s: workload(b, s, "cli")), \
          patch.object(Benchmark, "git_workload", lambda b, s, p, c: workload(b, s, "git")):
         report = run(args, workspace)
-    require(events[:6] == ["git", "api", "cli"] * 2
-            and events[6:] == ["reset", "api", "reset", "cli", "reset", "git"] * 2,
+        cold_events, cold_charges = events[:], {kind: rows[:] for kind, rows in charges.items()}
+        events.clear()
+        for rows in charges.values():
+            rows.clear()
+        shutil.rmtree(workspace / "seed")
+        args.samples, args.warmups = 2, 0
+        args.cache_reset_command, args.prime_before_sample = None, True
+        args.api_requests_per_minute, args.git_requests_per_minute = 4, 6
+        warm_report = run(args, workspace)
+    require(cold_events[:6] == ["git", "api", "cli"] * 2
+            and cold_events[6:] == ["reset", "api", "reset", "cli", "reset", "git"] * 2,
             "cache resets must run immediately before each measured workload")
+    require(events == (["git", "git", "api", "api", "cli", "cli"] * 2
+                       + ["api", "api", "cli", "cli", "git", "git"] * 2),
+            "each measured workload must follow a matching prime")
     require(report["server_cache_state"] == "reset-before-sample", "cache reset state missing")
+    require(warm_report["server_cache_state"] == "prime-before-sample", "primed state missing")
     require(report["request_budgets_per_minute"] == {"api": 3, "git": 5},
             "configured request budgets missing from report")
-    for cell in report["cells"]:
-        sample, = cell["samples"]
-        require((sample["first_file_ms"], sample["elapsed_ms"]) == (250, 500),
-                "pacing or cache reset entered sample timing")
-    for kind, limit in (("api", 3), ("git", 5)):
-        for end, _ in charges[kind]:
-            require(sum(count for start, count in charges[kind] if end - 60 < start <= end)
-                    <= limit, f"{kind} pacing exceeded the configured request budget")
+    for trial, samples in ((report, 1), (warm_report, 2)):
+        for cell in trial["cells"]:
+            require(len(cell["samples"]) == samples, "unexpected measured sample count")
+            for sample in cell["samples"]:
+                require((sample["first_file_ms"], sample["elapsed_ms"]) == (250, 500),
+                        "pacing, reset or priming entered sample timing")
+    for kind, cold_limit, warm_limit, setup in (("api", 3, 4, 1), ("git", 5, 6, 2)):
+        for rows, limit in ((cold_charges[kind], cold_limit), (charges[kind], warm_limit)):
+            for end, _ in rows:
+                require(sum(count for start, count in rows if end - 60 < start <= end)
+                        <= limit, f"{kind} pacing exceeded the configured request budget")
+        for prime, measured in zip(charges[kind][setup::2], charges[kind][setup + 1::2]):
+            require(measured[0] - prime[0] == 0.5, "pacing separated a prime from its sample")
 
 
 def main():
@@ -575,8 +770,11 @@ def main():
                         help="shared API and CLI request budget (default: 60)")
     parser.add_argument("--git-requests-per-minute", type=int, default=120,
                         help="Smart HTTP(S) request budget (default: 120)")
-    parser.add_argument("--cache-reset-command",
-                        help="shell command run before each measured sample, outside timing")
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument("--cache-reset-command",
+                       help="shell command run before each measured sample, outside timing")
+    cache.add_argument("--prime-before-sample", action="store_true",
+                       help="prime with the same workload after pacing each measured sample")
     parser.add_argument("--timeout", type=float, default=120, help="seconds allowed per command")
     parser.add_argument("--self-test", action="store_true", help="run the offline benchmark checks")
     args = parser.parse_args()

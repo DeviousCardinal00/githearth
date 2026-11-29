@@ -25,8 +25,8 @@ and local pack bytes.
 The generated content and commit IDs are deterministic. History includes a
 distinct 32 KiB binary per commit so depth adds real Git transfer cost. Each
 sample reads `README.md` and `src/lib.rs`. The large blob adds to clone cost and
-exercises the API cap during preflight. The harness keeps one base seed and one
-sample clone at a time and deletes both on exit.
+exercises the API cap during preflight. The harness keeps one base seed and up
+to two workload checkouts at a time and deletes them on exit.
 
 ```sh
 scratch=$(mktemp -d)
@@ -64,9 +64,10 @@ Use HTTPS for staging. For local HTTP development, export
 
 ## Run
 
-After this PR merges, run the self-test from main. It checks URL admission,
-request pacing, cache-reset ordering and fixture determinism offline, and takes
-three measured samples per Git phase over Git's `file://` transport.
+After this PR merges, run the self-test from main with OpenSSL installed. It
+checks URL admission, certificate rejection on loopback, request pacing,
+cache procedure ordering, worker resource accounting, and fixture determinism.
+It takes three measured samples per Git phase over Git's `file://` transport.
 
 ```sh
 python3 scripts/benchmark-remote-reads.py --self-test
@@ -129,8 +130,8 @@ default to 120/minute per address and 2,000 installation-wide. Git over
 Set the two flags to the available share of the smallest limit that applies
 to each transport. The harness reserves the full workload before starting it
 and holds that reservation for a minute after completion. It paces preflight,
-seed setup, warmups, and measured workloads. All pacing waits occur outside
-sample timing and network counters. Leave headroom for shared traffic and
+seed setup, warmups, primes, and measured workloads. All pacing waits occur
+outside sample timing and network counters. Leave headroom for shared traffic and
 allow a minute between runs that share a budget, including after fixture
 publishing if it uses the same Git budget.
 
@@ -138,11 +139,25 @@ publishing if it uses the same Git budget.
 
 Run both checkout phases with the cache procedure you intend to compare.
 The default result records `server_cache_state: uncontrolled`. Preflight and
-warmups can populate caches in that run. For a cold-cache run, repeat the
-command with `--warmups 0 --cache-reset-command "$scratch/reset-staging.sh"`
-and a distinct output file. The hook runs after preflight and seed setup,
-after pacing and seed copying, and immediately before each measured workload.
-A failing or timed-out hook aborts the run. JSON records
+initial warmups can populate caches in that run. For a warm baseline, repeat the
+command with `--warmups 0 --prime-before-sample` and a distinct output file.
+For each measured sample the harness reserves both workloads' requests before
+starting the prime. It runs a full, untimed prime using the same method, phase,
+commit and paths, then starts the measured workload without another wait for
+the request budget. Both fetch checkouts start from their own copy of the seed.
+The paired workload needs at least four API or six Smart HTTP requests per
+minute in the applicable budget. With 30 samples and no initial warmups, the
+all-method, both-phase run uses 481 API requests and reserves up to 365 Smart
+HTTP requests per fixture, including setup. JSON records
+`server_cache_state: prime-before-sample`. Keep other fixture traffic idle
+and record any cache layers or competing activity that can affect these runs.
+
+For a cold-cache run, use `--warmups 0` and a distinct output file, and pass
+`--cache-reset-command "exec \"$scratch/reset-staging.sh\""` so the harness
+can wait for the script's cleanup on termination. The hook runs immediately
+before each measured workload, after preflight, seed setup, pacing and seed copying.
+A failing or timed-out hook aborts the run. On timeout the harness sends TERM
+and allows one more timeout interval for cleanup. JSON records
 `server_cache_state: reset-before-sample`.
 
 On the dedicated staging VMs, create an executable reset script on the client.
@@ -155,19 +170,70 @@ restarting the services.
 ```sh
 #!/bin/sh
 set -eu
-ssh -o BatchMode=yes bench-app 'sudo -n systemctl stop githearth-server'
-ssh -o BatchMode=yes bench-db 'sudo -n systemctl stop postgresql'
+
+remote() {
+  ssh -o BatchMode=yes -o ConnectTimeout=5 "$@"
+}
+
+restore() {
+  failed=0
+  if [ "$db_stop_attempted" -eq 1 ]; then
+    if remote bench-db 'sudo -n systemctl start postgresql'; then
+      db_stop_attempted=0
+    else
+      echo 'Failed to restore PostgreSQL on bench-db' >&2
+      failed=1
+    fi
+  fi
+  if [ "$app_stop_attempted" -eq 1 ]; then
+    if remote bench-app 'sudo -n systemctl start githearth-server'; then
+      app_stop_attempted=0
+    else
+      echo 'Failed to restore GitHearth on bench-app' >&2
+      failed=1
+    fi
+  fi
+  return "$failed"
+}
+
+on_exit() {
+  status=$?
+  trap - 0
+  trap '' HUP INT TERM
+  if ! restore && [ "$status" -eq 0 ]; then
+    status=1
+  fi
+  exit "$status"
+}
+
+app_stop_attempted=0
+db_stop_attempted=0
+trap on_exit 0
+trap 'exit 1' HUP INT TERM
+app_stop_attempted=1
+remote bench-app 'sudo -n systemctl stop githearth-server'
+db_stop_attempted=1
+remote bench-db 'sudo -n systemctl stop postgresql'
 for host in bench-app bench-db; do
-  ssh -o BatchMode=yes "$host" "sudo -n sh -c 'sync && echo 3 > /proc/sys/vm/drop_caches'"
+  remote "$host" "sudo -n sh -c 'sync && echo 3 > /proc/sys/vm/drop_caches'"
 done
-ssh -o BatchMode=yes bench-db 'sudo -n systemctl start postgresql'
-ssh -o BatchMode=yes bench-app 'sudo -n systemctl start githearth-server'
-until curl --disable --fail --silent --max-time 2 --output /dev/null \
-    https://staging.example/health/ready; do
+restore
+attempt=0
+while [ "$attempt" -lt 30 ]; do
+  if curl --disable --fail --silent --max-time 2 --output /dev/null \
+      https://staging.example/health/ready; then
+    exit 0
+  fi
+  attempt=$((attempt + 1))
   sleep 1
 done
+echo 'GitHearth readiness check failed after service restore' >&2
+exit 1
 ```
 
+The cleanup attempts PostgreSQL startup before GitHearth startup and reports
+failed recovery commands. An SSH failure during a stop can leave the remote
+command's outcome unknown, so the cleanup also attempts to start that service.
 Verify the hook by running it once before the first benchmark. Keep fixture
 traffic idle after the reset and use only the readiness check while the
 services start. Service startup and readiness queries can repopulate some
@@ -186,9 +252,11 @@ layers outside those VMs, and unusual load or route changes with the results.
   clone removal, and the common patch check. p95 is the nearest-rank value
   across measured samples in each cell.
 - **Client CPU and peak RSS** are the sum of user and system CPU and the maximum
-  OS-reported RSS across the workload commands, respectively. This follows
-  `wait4` accounting for each command and its reaped children. RSS is a
-  per-process high-water mark.
+  OS-reported RSS for one workload worker and its reaped descendants,
+  respectively, using `wait4` for all methods. This includes worker-side
+  JSON parsing, decoding, and patch assembly for the API, along with curl.
+  RSS is a per-process high-water mark. Priming runs outside the measured
+  latency, resource and network counters.
 - **Transferred bytes** are the client interface RX and TX deltas, including
   protocol overhead and any other traffic on that interface during the sample.
   Keep the selected interface quiet and record the idle counters over a
@@ -200,8 +268,8 @@ For whole-run server cost, isolate one method and phase per run and keep the
 service cgroup alive throughout. On the app VM, bracket that run with the
 staging service's cgroup v2 `cpu.stat`
 (`usage_usec`) and sample `memory.current` at a fixed interval. Record the
-baseline, interval, and observed peak. That collection includes warmups, setup
-requests, service children and unrelated work in the same cgroup. Keep it
+baseline, interval, and observed peak. That collection includes warmups,
+primes, setup requests, service children and unrelated work in the same cgroup. Keep it
 separate from per-sample client metrics.
 
 ## Result template
