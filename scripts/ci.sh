@@ -41,6 +41,12 @@ cargo fetch --locked
 step "third-party notices"
 python3 scripts/generate-third-party-notices.py --check
 python3 scripts/test_generate_third_party_notices.py
+step "build the CLI for remote read and diff checks"
+cargo build --locked -p githearth-cli --bin githearth
+target_dir="$(cargo metadata --locked --no-deps --format-version 1 | \
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+export GITHEARTH_TEST_CLI="$target_dir/debug/githearth"
+export GITHEARTH_REQUIRE_TEST_CLI=1
 step "tests with coverage (including PostgreSQL)"
 cargo llvm-cov --workspace --locked --summary-only --fail-under-lines "$min_lines" -- --include-ignored
 step "container image"

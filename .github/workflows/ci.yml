@@ -84,8 +84,15 @@ jobs:
           sudo mkdir -p /mnt/btrfs
           sudo mount -o loop /btrfs.img /mnt/btrfs
           sudo chown "$(id -u):$(id -g)" /mnt/btrfs
+      - name: Build the CLI for remote read and diff checks
+        run: |
+          cargo build --locked -p githearth-cli --bin githearth
+          target_dir="$(cargo metadata --locked --no-deps --format-version 1 | \
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+          echo "GITHEARTH_TEST_CLI=$target_dir/debug/githearth" >> "$GITHUB_ENV"
       - name: Tests with coverage, including PostgreSQL contract tests
         env:
+          GITHEARTH_REQUIRE_TEST_CLI: 1
           GITHEARTH_TEST_REFLINK_TMPDIR: /mnt/btrfs
         run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info -- --include-ignored
       - name: Coverage gate
