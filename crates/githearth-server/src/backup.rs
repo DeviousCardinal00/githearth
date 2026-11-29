@@ -1213,23 +1213,21 @@ fn verify_journaled_refs(
         .collect();
     let mut expected: HashMap<String, githearth_core::ObjectId> = HashMap::new();
     let mut deleted: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut index = 0;
-    while index < records.len() {
-        let prepared = &records[index];
-        if prepared.kind != githearth_git::journal::Kind::Prepared {
-            index += 1;
+    // Verify every live marker and its binding, regardless of the replay cursor.
+    let outcomes = crate::pushes::journal_outcomes(&journal, &records, refs_now, position.id, 0).map_err(
+        |error| match error {
+            crate::pushes::ReplayError::Diverged { sequence, .. } => anyhow::anyhow!(
+                "repository {} journal diverged at sequence {sequence}; the snapshot cannot be verified",
+                position.id
+            ),
+            _ => anyhow::anyhow!("repository {} journal in the snapshot: {error}", position.id),
+        },
+    )?;
+    for (index, prepared) in records.iter().enumerate() {
+        let Some(&(outcome, _)) = outcomes.get(&index) else {
             continue;
-        }
-        let marker = match records.get(index + 1) {
-            Some(next)
-                if next.kind != githearth_git::journal::Kind::Prepared
-                    && next.operation == prepared.operation =>
-            {
-                Some(next.kind)
-            }
-            _ => None,
         };
-        match githearth_git::journal::classify(prepared, marker, refs_now) {
+        match outcome {
             githearth_git::journal::Outcome::Committed
             | githearth_git::journal::Outcome::CommittedMarkerLost => {
                 for update in &prepared.updates {
@@ -1258,7 +1256,6 @@ fn verify_journaled_refs(
                 prepared.sequence
             ),
         }
-        index += if marker.is_some() { 2 } else { 1 };
     }
     for (reference, oid) in &expected {
         if refs_now.get(reference) != Some(oid) {
@@ -3445,6 +3442,166 @@ esac > "$archive"
             .unwrap_err()
             .to_string();
         assert!(error.contains("journal diverged at sequence"), "{error}");
+    }
+
+    #[test]
+    fn snapshot_rejects_invalid_recovery_markers_after_journal_rotation() {
+        for (target, remove_archive, reason) in [
+            (2, false, "prepared sequence does not match the marker"),
+            (1, false, "multiple markers name the same preparation"),
+            (2, true, "archived journal sequence 2 is missing"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = Storage::open(directory.path()).unwrap();
+            let repository = Uuid::new_v4();
+            let operation = Uuid::new_v4();
+            let bare = storage
+                .create(
+                    repository,
+                    operation,
+                    githearth_git::layout::ObjectFormat::Sha1,
+                )
+                .unwrap();
+            let mut journal = journal::Journal::open(&bare).unwrap();
+            let retained = Uuid::new_v4();
+            for operation in [operation, retained] {
+                journal
+                    .append_prepared(operation, None, vec![], None)
+                    .unwrap();
+                journal
+                    .append_marker(operation, journal::Kind::Committed)
+                    .unwrap();
+            }
+            journal.rotate(0, 2).unwrap();
+            let forged = journal
+                .append_recovered_marker(operation, journal::Kind::Aborted, target)
+                .unwrap();
+            drop(journal);
+            if remove_archive {
+                fs::remove_file(bare.join("githearth/journal.1")).unwrap();
+            }
+            let position = RepositoryPosition {
+                id: repository,
+                status: "active".into(),
+                object_format: "sha1".into(),
+                journal_position: forged,
+                journal_applied: forged - 1,
+                refs_digest: None,
+            };
+            let error = verify_snapshot_refs(directory.path(), &[position])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn snapshot_checks_the_ref_of_a_marker_for_an_archived_preparation() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let repository = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let bare = storage
+            .create(
+                repository,
+                operation,
+                githearth_git::layout::ObjectFormat::Sha1,
+            )
+            .unwrap();
+        let reference = "refs/heads/main";
+        let old = "a".repeat(40);
+        let new = "b".repeat(40);
+        let mut journal = journal::Journal::open(&bare).unwrap();
+        let prepared = journal
+            .append_prepared(
+                operation,
+                None,
+                vec![journal::Update {
+                    reference: reference.into(),
+                    old: old.clone(),
+                    new: new.clone(),
+                }],
+                None,
+            )
+            .unwrap();
+        let marker = journal
+            .append_recovered_marker(operation, journal::Kind::Committed, prepared)
+            .unwrap();
+        journal.rotate(0, prepared).unwrap();
+        let mut position = RepositoryPosition {
+            id: repository,
+            status: "active".into(),
+            object_format: "sha1".into(),
+            journal_position: marker,
+            journal_applied: prepared,
+            refs_digest: None,
+        };
+        fs::write(bare.join(reference), format!("{old}\n")).unwrap();
+        let error = verify_snapshot_refs(directory.path(), std::slice::from_ref(&position))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("journal diverged at sequence 1"), "{error}");
+
+        fs::write(bare.join(reference), format!("{new}\n")).unwrap();
+        position.journal_applied = marker;
+        verify_snapshot_refs(directory.path(), std::slice::from_ref(&position)).unwrap();
+        fs::remove_file(bare.join(format!("githearth/journal.{prepared}"))).unwrap();
+        let error = verify_snapshot_refs(directory.path(), &[position])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("archived journal sequence 1 is missing"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn snapshot_accepts_a_recovery_marker_split_from_its_preparation_by_rotation() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let repository = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let bare = storage
+            .create(
+                repository,
+                operation,
+                githearth_git::layout::ObjectFormat::Sha1,
+            )
+            .unwrap();
+        let mut journal = journal::Journal::open(&bare).unwrap();
+        let prepared = journal
+            .append_prepared(operation, None, vec![], None)
+            .unwrap();
+        let retained = Uuid::new_v4();
+        journal
+            .append_prepared(retained, None, vec![], None)
+            .unwrap();
+        let committed = journal
+            .append_marker(retained, journal::Kind::Committed)
+            .unwrap();
+        let tail = journal
+            .append_recovered_marker(operation, journal::Kind::Aborted, prepared)
+            .unwrap();
+        journal.rotate(0, prepared).unwrap();
+        journal.rotate(0, committed).unwrap();
+        drop(journal);
+        let position = RepositoryPosition {
+            id: repository,
+            status: "active".into(),
+            object_format: "sha1".into(),
+            journal_position: tail,
+            journal_applied: committed,
+            refs_digest: None,
+        };
+        verify_snapshot_refs(directory.path(), std::slice::from_ref(&position)).unwrap();
+        fs::remove_file(bare.join("githearth/journal.2")).unwrap();
+        let error = verify_snapshot_refs(directory.path(), &[position])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("archived journal sequence 2 is missing"),
+            "{error}"
+        );
     }
 
     #[test]

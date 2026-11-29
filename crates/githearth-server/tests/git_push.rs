@@ -3630,6 +3630,7 @@ async fn apply_record(pool: &PgPool, repo_id: Uuid, operation: Uuid, actor: Uuid
         sequence: 1,
         operation,
         kind: Kind::Prepared,
+        prepared_sequence: None,
         actor: Some(actor),
         principal: None,
         origin: None,

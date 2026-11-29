@@ -1060,6 +1060,7 @@ async fn a_push_by_someone_else_cancels_auto_merge() {
         sequence: 1,
         operation: Uuid::new_v4(),
         kind: Kind::Prepared,
+        prepared_sequence: None,
         actor: Some(other),
         principal: None,
         origin: None,

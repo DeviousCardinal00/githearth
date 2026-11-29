@@ -949,6 +949,7 @@ async fn a_push_to_a_draft_does_not_request_code_owners() {
         sequence: 1,
         operation: Uuid::new_v4(),
         kind: Kind::Prepared,
+        prepared_sequence: None,
         actor: Some(author_id),
         principal: None,
         origin: None,

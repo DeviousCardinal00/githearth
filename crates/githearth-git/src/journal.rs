@@ -83,6 +83,8 @@ pub struct Record {
     pub operation: Uuid,
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<Principal>,
@@ -105,26 +107,36 @@ pub fn verify(repo_path: &Path) -> Result<u64, JournalError> {
     if let Some(offset) = torn {
         return Err(JournalError::TornTail { offset });
     }
-    let mut prev = 0u64;
-    for r in &records {
-        if r.sequence <= prev {
-            return Err(JournalError::OutOfOrder {
-                sequence: r.sequence,
-                after: prev,
-            });
-        }
-        prev = r.sequence;
-    }
     Ok(records.last().map(|r| r.sequence).unwrap_or(0))
 }
 
 #[derive(Debug)]
 pub enum JournalError {
     Io(io::Error),
-    Corrupt { offset: u64 },
-    TornTail { offset: u64 },
-    OutOfOrder { sequence: u64, after: u64 },
-    TooLarge { size: usize },
+    Corrupt {
+        offset: u64,
+    },
+    TornTail {
+        offset: u64,
+    },
+    OutOfOrder {
+        sequence: u64,
+        after: u64,
+    },
+    InvalidMarker {
+        sequence: u64,
+        reason: &'static str,
+    },
+    MissingArchivedSequence {
+        sequence: u64,
+    },
+    Archive {
+        path: PathBuf,
+        source: Box<JournalError>,
+    },
+    TooLarge {
+        size: usize,
+    },
 }
 
 impl fmt::Display for JournalError {
@@ -135,6 +147,22 @@ impl fmt::Display for JournalError {
             Self::TornTail { offset } => write!(f, "journal torn tail at byte offset {offset}"),
             Self::OutOfOrder { sequence, after } => {
                 write!(f, "journal sequence {sequence} follows {after}")
+            }
+            Self::InvalidMarker { sequence, reason } => {
+                write!(
+                    f,
+                    "invalid journal outcome at sequence {sequence}: {reason}"
+                )
+            }
+            Self::MissingArchivedSequence { sequence } => {
+                write!(f, "archived journal sequence {sequence} is missing")
+            }
+            Self::Archive { path, source } => {
+                write!(
+                    f,
+                    "cannot verify journal archive {}: {source}",
+                    path.display()
+                )
             }
             Self::TooLarge { size } => write!(
                 f,
@@ -187,6 +215,13 @@ fn read_frames(file: &mut fs::File) -> Result<(Vec<Record>, Option<u64>), Journa
         }
         let record: Record =
             serde_json::from_slice(&payload).map_err(|_| JournalError::Corrupt { offset })?;
+        let previous = records.last().map_or(0, |r: &Record| r.sequence);
+        if record.sequence <= previous {
+            return Err(JournalError::OutOfOrder {
+                sequence: record.sequence,
+                after: previous,
+            });
+        }
         records.push(record);
     }
     Ok((records, torn))
@@ -241,7 +276,7 @@ impl Journal {
             file.set_len(offset)?;
             file.sync_data()?;
         }
-        let next_sequence = records.iter().map(|r| r.sequence + 1).max().unwrap_or(1);
+        let next_sequence = records.last().map_or(1, |r| r.sequence + 1);
         Ok(Self {
             path,
             file,
@@ -293,6 +328,7 @@ impl Journal {
             sequence: 0,
             operation,
             kind: Kind::Prepared,
+            prepared_sequence: None,
             actor,
             principal,
             updates,
@@ -301,11 +337,31 @@ impl Journal {
     }
 
     pub fn append_marker(&mut self, operation: Uuid, kind: Kind) -> Result<u64, JournalError> {
+        self.append_outcome(operation, kind, None)
+    }
+
+    /// Records a recovered outcome for the particular prepared transaction.
+    pub fn append_recovered_marker(
+        &mut self,
+        operation: Uuid,
+        kind: Kind,
+        prepared_sequence: u64,
+    ) -> Result<u64, JournalError> {
+        self.append_outcome(operation, kind, Some(prepared_sequence))
+    }
+
+    fn append_outcome(
+        &mut self,
+        operation: Uuid,
+        kind: Kind,
+        prepared_sequence: Option<u64>,
+    ) -> Result<u64, JournalError> {
         debug_assert!(matches!(kind, Kind::Committed | Kind::Aborted));
         self.append(Record {
             sequence: 0,
             operation,
             kind,
+            prepared_sequence,
             actor: None,
             principal: None,
             updates: Vec::new(),
@@ -315,6 +371,68 @@ impl Journal {
 
     pub fn records_after(&self, sequence: u64) -> impl Iterator<Item = &Record> {
         self.records.iter().filter(move |r| r.sequence > sequence)
+    }
+
+    /// Read the archived suffix needed to bind a live marker. Any gap could
+    /// hide an earlier outcome for the named preparation.
+    pub fn archived_records_from(&self, first: u64) -> Result<Vec<Record>, JournalError> {
+        let Some(live) = self.records.first() else {
+            return Ok(Vec::new());
+        };
+        if first >= live.sequence {
+            return Ok(Vec::new());
+        }
+        let dir = self.path.parent().expect("journal path has a parent");
+        let mut segments = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(sequence) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("journal."))
+                .and_then(|suffix| suffix.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            // An interrupted rotation can leave an archive for frames that
+            // are all still live.
+            if sequence < live.sequence && name == format!("journal.{sequence}").as_str() {
+                segments.push((sequence, entry.path()));
+            }
+        }
+        segments.sort_unstable_by_key(|(sequence, _)| *sequence);
+        let start = segments
+            .partition_point(|(sequence, _)| *sequence <= first)
+            .saturating_sub(1);
+        let mut records = Vec::new();
+        let mut expected = first;
+        for (start, path) in &segments[start..] {
+            let read = || {
+                let (frames, torn) = read_frames(&mut fs::File::open(path)?)?;
+                if let Some(offset) = torn {
+                    return Err(JournalError::TornTail { offset });
+                }
+                if frames.first().map(|record| record.sequence) != Some(*start) {
+                    return Err(JournalError::MissingArchivedSequence { sequence: *start });
+                }
+                Ok(frames)
+            };
+            let frames = read().map_err(|source| JournalError::Archive {
+                path: path.clone(),
+                source: Box::new(source),
+            })?;
+            for record in frames.into_iter().filter(|record| record.sequence >= first) {
+                if record.sequence != expected || expected >= live.sequence {
+                    return Err(JournalError::MissingArchivedSequence { sequence: expected });
+                }
+                expected += 1;
+                records.push(record);
+            }
+        }
+        if expected != live.sequence {
+            return Err(JournalError::MissingArchivedSequence { sequence: expected });
+        }
+        Ok(records)
     }
 
     pub fn rotate(&mut self, max_bytes: u64, applied_through: u64) -> Result<(), JournalError> {

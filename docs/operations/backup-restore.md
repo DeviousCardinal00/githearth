@@ -324,8 +324,10 @@ old audit keys still exist inside older encrypted archives — see
   Other filesystems use the stopped-server or maintenance fence.
 - **Key custody.** Restore encrypted installation data using the key files
   held outside the archive. Follow the [key custody rules](secrets-at-rest.md).
-- **Rotated/archived journals** (`journal.<first>`): the storage check reads the
-  live `journal` file. Search indexes are rebuilt after restore.
+- **Rotated/archived journals** (`journal.<first>`): backup and restore
+  verification read archived frames when a live recovery marker names a rotated
+  preparation. Missing frames needed to verify that outcome fail verification.
+  Search indexes are rebuilt after restore.
 - **The advisory PostgreSQL LSN.** It is recorded, not compared.
 - **Original macOS drill.** On 2026-11-16, with Docker
   Desktop 4.97.0 (Engine 29.9.2) on macOS 26.6 arm64, both harnesses ran to
