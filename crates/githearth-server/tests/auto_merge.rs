@@ -381,11 +381,11 @@ async fn set_required_approvals(f: &Fixture, approvals: i32) {
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
-/// Adds a commit on the feature branch and pushes it straight to storage,
+/// Adds a non-conflicting commit on a branch and pushes it straight to storage,
 /// bypassing the hooks.
-async fn advance_feature(f: &Fixture) -> String {
+async fn advance_branch(f: &Fixture, branch: &str) -> String {
     let tw = f.work.to_str().unwrap();
-    git_ok(git_cmd(&["-C", tw, "checkout", "-q", "feature"])).await;
+    git_ok(git_cmd(&["-C", tw, "checkout", "-q", branch])).await;
     std::fs::write(f.work.join("feat2.txt"), "feat2\n").unwrap();
     git_ok(git_cmd(&["-C", tw, "add", "feat2.txt"])).await;
     git_ok(git_cmd(&[
@@ -397,7 +397,7 @@ async fn advance_feature(f: &Fixture) -> String {
         "user.email=t@t",
         "commit",
         "-m",
-        "advance feature",
+        "advance branch",
     ]))
     .await;
     let oid = git_output(git_cmd(&["-C", tw, "rev-parse", "HEAD"])).await;
@@ -410,7 +410,7 @@ async fn advance_feature(f: &Fixture) -> String {
         "push",
         "--",
         repo_path.to_str().unwrap(),
-        "feature",
+        branch,
     ]))
     .await;
     oid
@@ -728,7 +728,7 @@ async fn a_head_change_by_the_reviewer_cancels_auto_merge() {
     assert_eq!(status, StatusCode::CREATED);
 
     // Someone other than the enabler pushes a new commit to the source branch.
-    let new_head = advance_feature(&f).await;
+    let new_head = advance_branch(&f, "feature").await;
     assert_ne!(new_head, f.feature_head);
 
     // The next review triggers re-validation, which sees the moved head and
@@ -875,7 +875,7 @@ async fn losing_merge_permission_cancels_auto_merge() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn enablers_own_push_re_raises_the_merge_intent() {
+async fn enablers_own_push_is_redriven_after_the_executing_intent_goes_stale() {
     let f = build_fixture().await;
 
     // Enable auto-merge (no approvals required): the intent is raised at once.
@@ -891,16 +891,19 @@ async fn enablers_own_push_re_raises_the_merge_intent() {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(intent_count(&f).await, 1, "intent raised on enable");
 
-    // Simulate the worker consuming that intent (a stale merge), leaving the
-    // auto-merge pending with no live intent.
-    sqlx::query("UPDATE merge_intents SET state = 'stale' WHERE repository_id = $1")
-        .bind(f.repo_id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    // The executing intent still occupies the slot when the push triggers
+    // auto-merge. Expire its lease so run_once can reclaim it.
+    sqlx::query(
+        "UPDATE merge_intents SET state = 'executing', lease_expires_at = now()
+                 WHERE repository_id = $1",
+    )
+    .bind(f.repo_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
 
     // The enabler pushes a fresh commit to the source branch.
-    let new_head = advance_feature(&f).await;
+    let new_head = advance_branch(&f, "feature").await;
     assert_ne!(new_head, f.feature_head);
 
     // Journal that push and replay it, exactly as the server does after a push.
@@ -936,17 +939,37 @@ async fn enablers_own_push_re_raises_the_merge_intent() {
         "auto-merge re-targeted to the new head"
     );
 
-    // ...and re-raised a fresh intent at that head.
-    let live_oid: String = sqlx::query_scalar(
+    assert_eq!(
+        intent_count(&f).await,
+        1,
+        "the executing intent occupied the slot"
+    );
+    assert_eq!(
+        merge_worker::run_once(&f.state, Some(f.repo_id))
+            .await
+            .unwrap(),
+        2
+    );
+    let reason: String = sqlx::query_scalar(
+        "SELECT failure_reason FROM merge_intents WHERE repository_id = $1 AND state = 'stale'",
+    )
+    .bind(f.repo_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "source moved");
+
+    // The stale outcome re-raises the intent without another push.
+    let merged_head: String = sqlx::query_scalar(
         "SELECT source_oid FROM merge_intents WHERE repository_id = $1 \
-         AND state IN ('queued', 'validating', 'executing')",
+         AND state = 'merged'",
     )
     .bind(f.repo_id)
     .fetch_one(&f.pool)
     .await
     .unwrap();
     assert_eq!(
-        live_oid, new_head,
+        merged_head, new_head,
         "enabler's own push re-raises the merge intent"
     );
 
@@ -1060,5 +1083,165 @@ async fn a_permanently_conflicting_pull_keeps_auto_merge_without_accumulating_in
         "auto-merge stays enabled for a conflict-resolving push"
     );
 
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn fresh_checks_are_redriven_after_a_legacy_intent_goes_stale() {
+    let f = build_fixture().await;
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &auto_merge_href(&f.org_slug, &f.repo_name, f.number),
+        Some(&f.token),
+        None,
+        json!({"method": "merge"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    sqlx::query(
+        "UPDATE merge_intents SET state = 'executing', lease_expires_at = now()
+         WHERE repository_id = $1 AND candidate_id IS NULL",
+    )
+    .bind(f.repo_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (status, rule) = request(
+        &f.app,
+        "POST",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{}/protection",
+            f.org_slug, f.repo_name
+        ),
+        Some(&f.token),
+        None,
+        json!({"pattern": "main", "required_status_checks": ["ci"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+    // Model an intent queued under this policy by a pre-candidate server.
+    sqlx::query(
+        "UPDATE merge_intents SET policy_generation =
+           (SELECT generation FROM protection_generations WHERE repository_id = $1)
+         WHERE repository_id = $1",
+    )
+    .bind(f.repo_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let candidate = prepare_test_candidate(&f).await;
+    let oid = candidate["candidate_oid"].as_str().unwrap();
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{}/commits/{oid}/statuses",
+            f.org_slug, f.repo_name
+        ),
+        Some(&f.token),
+        None,
+        json!({"context": "ci", "state": "success", "candidate_id": candidate["id"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        intent_count(&f).await,
+        1,
+        "the executing intent occupied the slot"
+    );
+
+    assert_eq!(
+        merge_worker::run_once(&f.state, Some(f.repo_id))
+            .await
+            .unwrap(),
+        2
+    );
+    let reason: String = sqlx::query_scalar(
+        "SELECT failure_reason FROM merge_intents WHERE repository_id = $1 AND state = 'stale'",
+    )
+    .bind(f.repo_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "prepared candidate required or changed");
+    let merged: String = sqlx::query_scalar(
+        "SELECT candidate_id::text FROM merge_intents WHERE repository_id = $1 AND state = 'merged'",
+    )
+    .bind(f.repo_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(merged, candidate["id"]);
+    assert_eq!(auto_merge_count(&f).await, 0);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn pending_auto_merge_is_redriven_when_the_executing_target_moves() {
+    let f = build_fixture().await;
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &auto_merge_href(&f.org_slug, &f.repo_name, f.number),
+        Some(&f.token),
+        None,
+        json!({"method": "merge"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    sqlx::query(
+        "UPDATE merge_intents SET state = 'executing', lease_expires_at = now()
+         WHERE repository_id = $1",
+    )
+    .bind(f.repo_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let target = advance_branch(&f, "main").await;
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{}/commits/{}/statuses",
+            f.org_slug, f.repo_name, f.feature_head
+        ),
+        Some(&f.token),
+        None,
+        json!({"context": "ci", "state": "success"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        intent_count(&f).await,
+        1,
+        "the executing intent occupied the slot"
+    );
+
+    assert_eq!(
+        merge_worker::run_once(&f.state, Some(f.repo_id))
+            .await
+            .unwrap(),
+        2
+    );
+    let reason: String = sqlx::query_scalar(
+        "SELECT failure_reason FROM merge_intents WHERE repository_id = $1 AND state = 'stale'",
+    )
+    .bind(f.repo_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "target moved");
+    let merged: String = sqlx::query_scalar(
+        "SELECT expected_target_oid FROM merge_intents WHERE repository_id = $1 AND state = 'merged'",
+    )
+    .bind(f.repo_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(merged, target);
     finish(f).await;
 }

@@ -2341,6 +2341,12 @@ pub(crate) async fn create_pull_review(
             if pull.state != "open" {
                 return Err(not_open());
             }
+            // The worker holds this lock from review validation through publication.
+            let guard = state
+                .storage
+                .lock_repository(loaded.repo.id)
+                .await
+                .map_err(|_| storage_error())?;
             let reviewed_repository = if let Some(candidate_id) = input.candidate_id {
                 let (head, target) =
                     crate::merge_candidates::tips(state, loaded.org_id, loaded.repo.id, &pull)
@@ -2434,7 +2440,7 @@ pub(crate) async fn create_pull_review(
             if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
-            tx.commit().await?;
+            repositories::commit_with_repository_lock(tx, guard).await?;
             // A new review may have just satisfied a pending auto-merge.
             let _ = crate::auto_merge::maybe_auto_merge(state, actor_id, pull.id).await;
             Ok((status, body))

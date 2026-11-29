@@ -140,8 +140,11 @@ async fn apply_outcome(
         return Ok(());
     }
 
-    let retry_candidate = matches!(&outcome, MergeOutcome::Stale { reason }
-        if matches!(reason.as_str(), "target moved" | "prepared candidate required or changed" | "approvals or checks changed"));
+    let redrive = matches!(&outcome, MergeOutcome::Stale { reason }
+        if matches!(reason.as_str(),
+            "source moved" | "target moved" | "branch protection changed" |
+            "prepared candidate required or changed" | "approvals or checks changed" |
+            "an outstanding change request blocks the merge"));
     let (new_state, failure_reason, kind) = match outcome {
         MergeOutcome::Merged { .. } | MergeOutcome::AlreadyMerged { .. } => {
             // No transition: `record_merge_result` owns `merged`. If replay
@@ -163,10 +166,10 @@ async fn apply_outcome(
     };
 
     let mut tx = state.pool.begin().await?;
-    let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+    let pull_id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE merge_intents SET state = $1, failure_reason = $2, updated_at = now() \
          WHERE operation_id = $3 AND state = 'executing' \
-         AND lease_holder = $4 AND lease_attempt = $5 RETURNING pull_request_id, candidate_id",
+         AND lease_holder = $4 AND lease_attempt = $5 RETURNING pull_request_id",
     )
     .bind(new_state)
     .bind(failure_reason)
@@ -176,13 +179,13 @@ async fn apply_outcome(
     .fetch_optional(&mut *tx)
     .await?;
 
-    if row.is_some() {
+    if pull_id.is_some() {
         crate::event(&mut tx, Some(claim.organization_id), claim.actor_id, kind).await?;
     }
     tx.commit().await?;
-    // A new candidate may have satisfied auto-merge while the old intent
-    // still occupied the queue slot. Recheck after freeing it.
-    if retry_candidate && let Some((pull_id, Some(_))) = row {
+    // A trigger can find the slot occupied by the executing intent. Recheck
+    // after the fenced transition frees it, including for pre-candidate intents.
+    if redrive && let Some(pull_id) = pull_id {
         let _ = crate::auto_merge::maybe_auto_merge(state, claim.actor_id, pull_id).await;
     }
     Ok(())

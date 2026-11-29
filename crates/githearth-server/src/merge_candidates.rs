@@ -91,7 +91,7 @@ pub(crate) async fn for_tips(
     target: &str,
 ) -> Result<Vec<Prepared>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM pull_request_merge_candidates          WHERE pull_request_id = $1 AND source_oid = $2 AND target_oid = $3 ORDER BY method"
+        "SELECT {COLUMNS} FROM current_pull_request_merge_candidates WHERE pull_request_id = $1 AND source_oid = $2 AND target_oid = $3 ORDER BY method"
     ))
     .bind(pull_id)
     .bind(head)
@@ -236,6 +236,15 @@ pub(crate) async fn prepare_candidate(
             {
                 return Err(moved());
             }
+            // Reconcile committed ref updates before capturing either generation.
+            if pull.source_repository_id != repo_id {
+                crate::pushes::replay_with_deferred_auto_merge(state, pull.source_repository_id)
+                    .await
+                    .map_err(|_| storage())?;
+            }
+            crate::pushes::replay_with_deferred_auto_merge(state, repo_id)
+                .await
+                .map_err(|_| storage())?;
             let head = &input.expected_head_oid;
             let target = &input.expected_target_oid;
             let mut conn = state.pool.acquire().await?;
@@ -335,11 +344,15 @@ pub(crate) async fn prepare_candidate(
             pulls::require_ready(&mut tx, pull.id).await?;
             sqlx::query(
                 "INSERT INTO pull_request_merge_candidates
-                    (id, pull_request_id, method, source_oid, target_oid, candidate_oid)
-                 VALUES ($1, $2, $3, $4, $5, $6)
+                    (id, pull_request_id, method, source_oid, target_oid, candidate_oid,
+                     source_generation, target_generation)
+                 SELECT $1, $2, $3, $4, $5, $6, source_generation, target_generation
+                 FROM pull_request_ref_generations WHERE pull_request_id = $2
                  ON CONFLICT (pull_request_id, method) DO UPDATE
                  SET id = EXCLUDED.id, source_oid = EXCLUDED.source_oid,
-                     target_oid = EXCLUDED.target_oid, candidate_oid = EXCLUDED.candidate_oid
+                     target_oid = EXCLUDED.target_oid, candidate_oid = EXCLUDED.candidate_oid,
+                     source_generation = EXCLUDED.source_generation,
+                     target_generation = EXCLUDED.target_generation
                  WHERE pull_request_merge_candidates.id <> EXCLUDED.id",
             )
             .bind(candidate.id)
@@ -355,8 +368,7 @@ pub(crate) async fn prepare_candidate(
             if !idem.store(&mut tx, repo_id, status, &value).await? {
                 return Err(idempotency::claim_lost());
             }
-            tx.commit().await?;
-            drop(guards);
+            repositories::commit_with_repository_lock(tx, guards).await?;
             Ok((status, value))
         },
     )

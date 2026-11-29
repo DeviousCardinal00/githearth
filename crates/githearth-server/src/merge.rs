@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -345,12 +345,13 @@ pub async fn execute_intent(
     // The lock order matches fork creation (fork before parent); the target
     // lock is held to the end.
     let cross_repo = source_repository_id != repository_id;
-    let _source_guard = if cross_repo {
+    let source_guard = if cross_repo {
         Some(state.storage.lock_repository(source_repository_id).await?)
     } else {
         None
     };
-    let _guard = state.storage.lock_repository(repository_id).await?;
+    let target_guard = state.storage.lock_repository(repository_id).await?;
+    let guards = Arc::new((source_guard, target_guard));
 
     let repo_path = state.storage.repository_path(repository_id);
     let hooks_dir = state.config.storage_root.join("hooks");
@@ -358,7 +359,7 @@ pub async fn execute_intent(
 
     // 3. Journal lookup: apply any committed-but-unapplied record first (a
     // crash, or an earlier worker), then re-read the intent.
-    crate::pushes::replay(state, repository_id).await?;
+    crate::pushes::replay_with_deferred_auto_merge(state, repository_id).await?;
     let intent = match load_intent(&state.pool, operation_id).await? {
         Some(intent) => intent,
         None => {
@@ -378,6 +379,12 @@ pub async fn execute_intent(
         return Ok(MergeOutcome::Stale {
             reason: format!("intent is {}", intent.state),
         });
+    }
+
+    // A fork's journal supplies its source generation and applies any push
+    // that retargeted auto-merge before a stale intent frees the queue slot.
+    if cross_repo && state.storage.has_repository(source_repository_id) {
+        crate::pushes::replay_with_deferred_auto_merge(state, source_repository_id).await?;
     }
 
     // 5. Revalidate every fact the intent recorded. The row is written here
@@ -700,7 +707,9 @@ pub async fn execute_intent(
     let expected_old = intent.expected_target_oid.clone();
     let new_oid_for_update = new_oid.clone();
     let actor_id = intent.actor_id;
+    let publication_guards = guards.clone();
     let update = tokio::task::spawn_blocking(move || {
+        let _guards = publication_guards;
         githearth_git::merge::update_ref_expected(
             &repo,
             &hooks_dir,
@@ -726,7 +735,7 @@ pub async fn execute_intent(
 
     // 8. Apply the journaled merge to metadata. A replay failure after the ref
     // moved never turns a merge into a failure; the reconciler converges it.
-    if let Err(error) = crate::pushes::replay(state, repository_id).await {
+    if let Err(error) = crate::pushes::replay_with_deferred_auto_merge(state, repository_id).await {
         tracing::warn!(
             repository_id = %repository_id,
             operation_id = %operation_id,

@@ -184,13 +184,19 @@ async fn create(
                 return Err(issues::not_active());
             }
 
+            // Take the merge publication lock before any database row locks.
+            let guard = state
+                .storage
+                .lock_repository(loaded.repo.id)
+                .await
+                .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage operation failed"))?;
             let mut tx = state.pool.begin().await?;
             if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
                 return Err(issues::not_active());
             }
             if let Some(candidate_id) = input.candidate_id {
                 let matches: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pull_request_merge_candidates c
+                    "SELECT EXISTS (SELECT 1 FROM current_pull_request_merge_candidates c
                      JOIN pull_requests p ON p.id = c.pull_request_id
                      WHERE c.id = $1 AND p.repository_id = $2 AND c.candidate_oid = $3
                        AND p.state = 'open' AND NOT p.draft)",
@@ -253,7 +259,7 @@ async fn create(
             if !idem.store(&mut tx, loaded.repo.id, created, &response).await? {
                 return Err(idempotency::claim_lost());
             }
-            tx.commit().await?;
+            repositories::commit_with_repository_lock(tx, guard).await?;
             // A status may have just satisfied the last required check on a
             // pull request with a pending auto-merge: re-drive it now so the
             // intent is raised without waiting for another review or push.

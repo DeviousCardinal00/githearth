@@ -332,6 +332,29 @@ pub async fn replay(
     state: &crate::AppState,
     repository: Uuid,
 ) -> Result<ReplaySummary, ReplayError> {
+    let (summary, retargeted) = replay_metadata(state, repository).await?;
+    redrive_auto_merges(state, retargeted).await;
+    Ok(summary)
+}
+
+/// Use when the caller may hold the target repository lock needed to fetch
+/// a fork head during auto-merge.
+pub(crate) async fn replay_with_deferred_auto_merge(
+    state: &crate::AppState,
+    repository: Uuid,
+) -> Result<ReplaySummary, ReplayError> {
+    let (summary, retargeted) = replay_metadata(state, repository).await?;
+    if !retargeted.is_empty() {
+        let state = state.clone();
+        tokio::spawn(async move { redrive_auto_merges(&state, retargeted).await });
+    }
+    Ok(summary)
+}
+
+async fn replay_metadata(
+    state: &crate::AppState,
+    repository: Uuid,
+) -> Result<(ReplaySummary, Vec<(Uuid, Uuid)>), ReplayError> {
     let mut conn = state.pool.acquire().await?;
     let applied = applied_through(&mut conn, repository).await?;
     drop(conn);
@@ -467,8 +490,10 @@ pub async fn replay(
             }
         }
     }
-    drop(conn);
+    Ok((summary, retargeted))
+}
 
+async fn redrive_auto_merges(state: &crate::AppState, retargeted: Vec<(Uuid, Uuid)>) {
     // A push that re-targeted an auto-merge (the enabler's own push) must
     // re-drive it so a now-mergeable pull request raises its intent right away
     // instead of waiting for the next review or manual re-enable. Best-effort:
@@ -476,8 +501,6 @@ pub async fn replay(
     for (actor, pull_request_id) in retargeted {
         let _ = crate::auto_merge::maybe_auto_merge(state, actor, pull_request_id).await;
     }
-
-    Ok(summary)
 }
 
 /// Folds the pull request ids re-targeted by one applied push into `out`,

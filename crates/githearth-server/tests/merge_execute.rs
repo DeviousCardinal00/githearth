@@ -526,8 +526,13 @@ async fn prepare_candidate(
 }
 
 async fn candidate_status(f: &Fixture, candidate: &Value, state: &str) {
+    let (status, body) = post_candidate_status(f, candidate, state).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+async fn post_candidate_status(f: &Fixture, candidate: &Value, state: &str) -> (StatusCode, Value) {
     let oid = candidate["candidate_oid"].as_str().unwrap();
-    let (status, body) = request(
+    request(
         &f.app,
         "POST",
         &format!(
@@ -538,8 +543,7 @@ async fn candidate_status(f: &Fixture, candidate: &Value, state: &str) {
         None,
         json!({"context": "ci", "state": state, "candidate_id": candidate["id"]}),
     )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    .await
 }
 
 async fn review_candidate(f: &Fixture, candidate: &Value, reviewer: &str) -> StatusCode {
@@ -908,7 +912,7 @@ async fn stale_cases_return_stale_and_leave_the_ref() {
             ),
             Some(&f.token),
             None,
-            json!({"pattern": "main"}),
+            json!({"pattern": "main", "required_status_checks": ["ci"]}),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
@@ -1408,5 +1412,220 @@ async fn u39_fast_forward_requires_fresh_checks_even_when_the_commit_oid_is_the_
         1
     );
     assert_eq!(main_tip(&f).await, head);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn enabling_required_checks_waits_for_validated_merge_publication() {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let f = build_fixture(false).await;
+    let (status, intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
+    assert_eq!(status, StatusCode::CREATED, "{intent}");
+    let op = intent["operation_id"].as_str().unwrap().parse().unwrap();
+    set_intent_executing(&f.pool, op).await;
+    let target = main_tip(&f).await;
+
+    // Pause the worker at candidate persistence, after validation and before
+    // publication, by holding the intent row it needs to update.
+    let mut pause = f.pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *pause)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM merge_intents WHERE operation_id = $1 FOR UPDATE")
+        .bind(op)
+        .execute(&mut *pause)
+        .await
+        .unwrap();
+    let state = f.state.clone();
+    let merge = tokio::spawn(async move { execute_intent(&state, op).await.unwrap() });
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE query LIKE 'UPDATE merge_intents SET candidate_oid = %'
+                   AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("merge reached candidate persistence");
+
+    let protection = format!(
+        "/api/v1/organizations/{}/repositories/{}/protection",
+        f.org_slug, f.repo_name
+    );
+    let (status, rule) = {
+        let enable_checks = request(
+            &f.app,
+            "POST",
+            &protection,
+            Some(&f.token),
+            None,
+            json!({"pattern": "main", "required_status_checks": ["ci"]}),
+        );
+        tokio::pin!(enable_checks);
+        assert!(
+            timeout(Duration::from_millis(300), &mut enable_checks)
+                .await
+                .is_err(),
+            "the policy must wait while the validated merge is publishing"
+        );
+        assert_eq!(main_tip(&f).await, target);
+        pause.commit().await.unwrap();
+
+        timeout(Duration::from_secs(10), &mut enable_checks)
+            .await
+            .unwrap()
+    };
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+    let oid = expect_merged(merge.await.unwrap());
+    assert_eq!(main_tip(&f).await, oid);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn branch_round_trips_invalidate_candidate_checks_and_code_owner_reviews() {
+    use githearth_git::journal::{Journal, Kind, Update};
+
+    let f = build_fixture(false).await;
+    let owner = add_member(&f.pool, f.org_id, "write").await;
+    let owner_name: String = sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1")
+        .bind(owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let owner_token = fixture_session(&f.pool, owner).await;
+    let reviewer = add_member(&f.pool, f.org_id, "write").await;
+    let reviewer_token = fixture_session(&f.pool, reviewer).await;
+    let target = advance_branch(&f, "main", "CODEOWNERS", &format!("* @{owner_name}\n")).await;
+    let head = &f.feature_head;
+    let (status, rule) = request(
+        &f.app,
+        "POST",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{}/protection",
+            f.org_slug, f.repo_name
+        ),
+        Some(&f.token),
+        None,
+        json!({"pattern": "main", "required_approvals": 1,
+               "require_code_owner_review": true, "required_status_checks": ["ci"],
+               "dismiss_stale_approvals": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+
+    let mut candidate = prepare_candidate(&f, "merge", head, &target, None).await;
+    assert_eq!(
+        review_candidate(&f, &candidate, &owner_token).await,
+        StatusCode::CREATED
+    );
+    candidate_status(&f, &candidate, "success").await;
+
+    for (branch, original, alternate) in [
+        ("feature", head.as_str(), target.as_str()),
+        ("main", target.as_str(), head.as_str()),
+    ] {
+        let (status, intent) = create_merge_intent(&f, "merge", head).await;
+        assert_eq!(status, StatusCode::CREATED, "{intent}");
+        let operation_id: Uuid = intent["operation_id"].as_str().unwrap().parse().unwrap();
+        let reference = format!("refs/heads/{branch}");
+
+        // Record two committed ref transactions without replaying between
+        // them, so intent execution sees the same pair of OIDs as before.
+        let mut journal = Journal::open(&f.repo_path).unwrap();
+        for (old, new) in [(original, alternate), (alternate, original)] {
+            let operation = Uuid::new_v4();
+            journal
+                .append_prepared(
+                    operation,
+                    Some(f.owner_id),
+                    vec![Update {
+                        old: old.into(),
+                        new: new.into(),
+                        reference: reference.clone(),
+                    }],
+                    None,
+                )
+                .unwrap();
+            git_ok(git_cmd(&[
+                "--git-dir",
+                f.repo_path_str(),
+                "-c",
+                "core.hooksPath=/dev/null",
+                "update-ref",
+                &reference,
+                new,
+                old,
+            ]))
+            .await;
+            journal.append_marker(operation, Kind::Committed).unwrap();
+        }
+        drop(journal);
+
+        assert_eq!(
+            githearth_server::merge_worker::run_once(&f.state, Some(f.repo_id))
+                .await
+                .unwrap(),
+            1
+        );
+        let reason: String =
+            sqlx::query_scalar("SELECT failure_reason FROM merge_intents WHERE operation_id = $1")
+                .bind(operation_id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(reason, "prepared candidate required or changed", "{branch}");
+        assert_eq!(main_tip(&f).await, target);
+        assert_eq!(
+            review_candidate(&f, &candidate, &owner_token).await,
+            StatusCode::CONFLICT,
+            "{branch}"
+        );
+        assert_eq!(
+            create_merge_intent(&f, "merge", head).await.0,
+            StatusCode::FORBIDDEN,
+            "{branch}"
+        );
+
+        assert_eq!(
+            post_candidate_status(&f, &candidate, "success").await.0,
+            StatusCode::CONFLICT,
+            "{branch}"
+        );
+
+        let fresh = prepare_candidate(&f, "merge", head, &target, None).await;
+        assert_ne!(fresh["id"], candidate["id"], "{branch}");
+        assert_eq!(
+            review_candidate(&f, &fresh, &reviewer_token).await,
+            StatusCode::CREATED
+        );
+        candidate_status(&f, &fresh, "success").await;
+        assert_eq!(
+            create_merge_intent(&f, "merge", head).await.0,
+            StatusCode::FORBIDDEN,
+            "a fresh check and non-owner approval cannot revive the old owner vote after the {branch} round-trip"
+        );
+        assert_eq!(
+            review_candidate(&f, &fresh, &owner_token).await,
+            StatusCode::CREATED
+        );
+        candidate = fresh;
+    }
+    let (status, intent) = create_merge_intent(&f, "merge", head).await;
+    assert_eq!(status, StatusCode::CREATED, "{intent}");
     finish(f).await;
 }
