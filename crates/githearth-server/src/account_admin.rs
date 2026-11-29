@@ -48,7 +48,6 @@ pub(crate) fn router() -> Router<AppState> {
             post(reset_password),
         )
         .route("/api/v1/me/reauthenticate", post(reauthenticate))
-        .route("/api/v1/password-reset/redeem", post(redeem_password_reset))
         .route("/api/v1/user/password", post(change_own_password))
 }
 
@@ -895,7 +894,7 @@ pub struct RedeemReset {
 /// The only action a `must_change_password` account may take: redeem its
 /// administrator-issued code and store a new password. The code is single-use
 /// and expiring, and the plaintext is only ever held in memory.
-async fn redeem_password_reset(
+pub(crate) async fn redeem_password_reset(
     State(state): State<AppState>,
     Json(input): Json<RedeemReset>,
 ) -> ApiResult<StatusCode> {

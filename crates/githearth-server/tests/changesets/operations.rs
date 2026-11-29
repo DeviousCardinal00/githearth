@@ -752,7 +752,9 @@ async fn scion_quotas_count_unique_objects_and_serialize_tenant_writes() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn scion_native_portable_export_preserves_history_and_refuses_git_conversion() {
-    use githearth_server::export;
+    use githearth_server::{config::Config, export};
+    use serde_json::json;
+    use std::process::Stdio;
 
     let f = Fixture::new().await;
     f.mark("scion_only");
@@ -879,10 +881,122 @@ async fn scion_native_portable_export_preserves_history_and_refuses_git_conversi
     assert!(!dest.exists().await);
     fs::write(&payload, b"review bytes").unwrap();
 
-    export::run_import_for_mode(&options, Some(InstallationMode::ScionOnly))
+    let output = server_command(&config)
+        .arg("import")
+        .arg("--archive")
+        .arg(&options.archive)
+        .arg("--storage-root")
+        .arg(&restored_root)
+        .args(["--installation-mode", "scion_only"])
+        .env("GITHEARTH_DATABASE_URL", &dest.url)
+        .output()
         .await
         .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let restored_config = Config {
+        bind: addr,
+        database_url: dest.url.clone(),
+        storage_root: restored_root.clone(),
+        installation_mode: InstallationMode::ScionOnly,
+        installation_key_file: f.keys.path().join("key"),
+        ..Config::default()
+    };
+    let restored_config_path = client.path().join("restored.toml");
+    fs::write(
+        &restored_config_path,
+        toml::to_string(&restored_config).unwrap(),
+    )
+    .unwrap();
+    let reset = server_command(&restored_config_path)
+        .args(["reset-admin", "--username", "owner"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        reset.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+    let stdout = String::from_utf8(reset.stdout).unwrap();
+    let code = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("single-use credential (shown once): "))
+        .expect("reset-admin should print a recovery code");
+
+    drop(listener);
+    let mut preview = server_command(&restored_config_path)
+        .arg("serve-scion-preview")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while tokio::net::TcpStream::connect(addr).await.is_err() {
+            assert!(
+                preview.try_wait().unwrap().is_none(),
+                "Scion preview exited"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let path = format!("{SOURCE}/blob/{}?path=binary", tip.revision);
+    let (status, _, _, _) = Http::request_at(addr, "GET", &path, "", None, None).await;
+    assert_eq!(status, 401);
+    let password = "recovered owner password";
+    let redeem_path = "/api/v1/password-reset/redeem";
+    let redemption = json!({"username": "owner", "code": code, "new_password": password});
+    let (status, body, _, _) = Http::request_at(
+        addr,
+        "POST",
+        redeem_path,
+        "",
+        Some(redemption.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(status, 204, "{body}");
+    let (status, body, _, _) =
+        Http::request_at(addr, "POST", redeem_path, "", Some(redemption), None).await;
+    assert_eq!(status, 401, "{body}");
+    let (status, login, _, _) = Http::request_at(
+        addr,
+        "POST",
+        "/api/v1/login",
+        "",
+        Some(json!({"username": "owner", "password": password})),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{login}");
+    let session = login["token"].as_str().unwrap();
+    let (status, body, _, _) = Http::request_at(addr, "GET", &path, session, None, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["base64"], "AP8=");
+    preview.kill().await.unwrap();
+
     let pool = sqlx::PgPool::connect(&dest.url).await.unwrap();
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM audit_events
+         WHERE actor_id = $1 AND kind IN ('administrator.reset', 'account.password_reset_redeemed')
+         ORDER BY kind",
+    )
+    .bind(f.actor.account_id().unwrap())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit,
+        ["account.password_reset_redeemed", "administrator.reset"]
+    );
     let recovered =
         ChangesetStore::open(pool.clone(), InstallationMode::ScionOnly, &restored_root).unwrap();
     let restored_tip = recovered

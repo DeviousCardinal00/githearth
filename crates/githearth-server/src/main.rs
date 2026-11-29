@@ -400,6 +400,7 @@ async fn run(args: Args) -> Result<()> {
             | Command::Maintenance { .. }
             | Command::Housekeeping { .. }
             | Command::Export { .. }
+            | Command::ResetAdmin { .. }
     ) {
         Config::load_operations(args.config.as_deref())?
     } else {
@@ -463,8 +464,14 @@ async fn run(args: Args) -> Result<()> {
         }
         return Ok(());
     }
-    config.check_storage_mode()?;
-    let pool = connect(&config).await?;
+    let scion_reset = matches!(args.command, Command::ResetAdmin { .. })
+        && config.installation_mode == githearth_server::config::InstallationMode::ScionOnly;
+    let pool = if scion_reset {
+        connect_scion_preview(&config).await?
+    } else {
+        config.check_storage_mode()?;
+        connect(&config).await?
+    };
     match args.command {
         Command::Doctor | Command::ServeScionPreview | Command::RebuildScionIndex { .. } => {
             unreachable!("handled above")
@@ -543,10 +550,14 @@ async fn run(args: Args) -> Result<()> {
                     tracing::info!(id = %credential.id, "administrator reset");
                     println!("single-use credential (shown once): {}", credential.code);
                     println!("redeem before: {}", credential.expires_at);
+                    let browser = if scion_reset {
+                        ""
+                    } else {
+                        " or /reset in the browser"
+                    };
                     println!(
                         "redeem with: POST /api/v1/password-reset/redeem \
-                         {{\"username\":\"{username}\",\"code\":\"<credential>\",\"new_password\":\"…\"}} \
-                         or /reset in the browser"
+                         {{\"username\":\"{username}\",\"code\":\"<credential>\",\"new_password\":\"…\"}}{browser}"
                     );
                 }
                 Err(error) => {

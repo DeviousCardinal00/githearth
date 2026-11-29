@@ -917,8 +917,13 @@ impl Http {
         let operation = operation
             .map(|id| format!("Idempotency-Key: {id}\r\n"))
             .unwrap_or_default();
+        let authorization = if token.is_empty() {
+            String::new()
+        } else {
+            format!("Authorization: Bearer {token}\r\n")
+        };
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{authorization}\
              Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{operation}\r\n{body}",
             body.len()
         );
