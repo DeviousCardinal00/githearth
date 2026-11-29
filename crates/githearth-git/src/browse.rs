@@ -140,8 +140,8 @@ impl<'a> BrowseCommands<'a> {
 
     fn run(self, command: Command, cap: usize) -> Result<RunResult, StorageError> {
         match self.legacy_timeout {
-            Some(timeout) => run_bounded(command, cap, timeout),
-            None => run_bounded_impl(command, None, cap, self.deadline, false),
+            Some(timeout) => run_capped(command, cap, timeout),
+            None => run_bounded_impl(command, None, cap, self.deadline, OutputMode::Drain),
         }
     }
 
@@ -191,12 +191,39 @@ pub(crate) struct RunResult {
     pub(crate) truncated: bool,
 }
 
+#[derive(Clone, Copy)]
+enum OutputMode {
+    Drain,
+    Capped,
+    Prefix,
+}
+
 pub(crate) fn run_bounded(
     command: Command,
     max_output: usize,
     timeout: Duration,
 ) -> Result<RunResult, StorageError> {
-    run_bounded_impl(command, None, max_output, Instant::now() + timeout, false)
+    run_bounded_impl(
+        command,
+        None,
+        max_output,
+        Instant::now() + timeout,
+        OutputMode::Drain,
+    )
+}
+
+fn run_capped(
+    command: Command,
+    max_output: usize,
+    timeout: Duration,
+) -> Result<RunResult, StorageError> {
+    run_bounded_impl(
+        command,
+        None,
+        max_output,
+        Instant::now() + timeout,
+        OutputMode::Capped,
+    )
 }
 
 pub(crate) fn run_bounded_input(
@@ -210,7 +237,7 @@ pub(crate) fn run_bounded_input(
         Some(input),
         max_output,
         Instant::now() + timeout,
-        false,
+        OutputMode::Drain,
     )
 }
 
@@ -219,7 +246,7 @@ fn run_bounded_impl(
     input: Option<&[u8]>,
     max_output: usize,
     deadline: Instant,
-    prefix: bool,
+    mode: OutputMode,
 ) -> Result<RunResult, StorageError> {
     remaining(deadline)?;
     command.stdin(if input.is_some() {
@@ -241,12 +268,20 @@ fn run_bounded_impl(
         .take()
         .ok_or_else(|| StorageError::Invalid("git stderr unavailable".into()))?;
     let stdout_thread = std::thread::spawn(move || -> std::io::Result<_> {
-        if prefix {
-            let mut bytes = vec![0; max_output];
-            stdout.read_exact(&mut bytes)?;
-            Ok(bytes)
-        } else {
-            Ok(read_capped(stdout, max_output))
+        match mode {
+            OutputMode::Prefix => {
+                let mut bytes = vec![0; max_output];
+                stdout.read_exact(&mut bytes)?;
+                Ok(bytes)
+            }
+            OutputMode::Capped => {
+                let mut bytes = Vec::new();
+                stdout
+                    .take(max_output.saturating_add(1) as u64)
+                    .read_to_end(&mut bytes)?;
+                Ok(bytes)
+            }
+            OutputMode::Drain => Ok(read_capped(stdout, max_output)),
         }
     });
     let stderr_thread = std::thread::spawn(move || read_capped(stderr, 64 * 1024));
@@ -265,23 +300,37 @@ fn run_bounded_impl(
     };
 
     let group = Pid::from_child(&child);
-    let mut exited = None;
-    let status = loop {
+    let timeout = |child: &mut std::process::Child| {
+        let _ = kill_process_group(group, Signal::KILL);
+        let _ = child.wait();
+        StorageError::Timeout
+    };
+    // Read stdout before reaping Git so its process group can still be
+    // signalled if Git exits while a helper holds the pipes open.
+    while !stdout_thread.is_finished() {
         let Ok(left) = remaining(deadline) else {
-            let _ = kill_process_group(group, Signal::KILL);
-            let _ = child.wait();
-            return Err(StorageError::Timeout);
+            return Err(timeout(&mut child));
         };
+        std::thread::sleep(left.min(Duration::from_millis(5)));
+    }
+    let stdout = stdout_thread
+        .join()
+        .map_err(|_| StorageError::Invalid("git reader panicked".into()))?;
+    let capped = matches!(mode, OutputMode::Capped)
+        && stdout.as_ref().is_ok_and(|bytes| bytes.len() > max_output);
+    let prefix = matches!(mode, OutputMode::Prefix);
+    let mut exited = if capped || prefix {
+        let _ = kill_process_group(group, Signal::KILL);
+        Some(child.wait()?)
+    } else {
+        None
+    };
+    let status = loop {
         if exited.is_none() {
             exited = child.try_wait()?;
-            if exited.is_none() && prefix && stdout_thread.is_finished() {
-                let _ = kill_process_group(group, Signal::KILL);
-                exited = Some(child.wait()?);
-            }
         }
         // A Git helper may inherit the pipes and outlive Git itself.
         if let Some(status) = exited
-            && stdout_thread.is_finished()
             && stderr_thread.is_finished()
             && stdin_thread
                 .as_ref()
@@ -289,6 +338,9 @@ fn run_bounded_impl(
         {
             break status;
         }
+        let Ok(left) = remaining(deadline) else {
+            return Err(timeout(&mut child));
+        };
         std::thread::sleep(left.min(Duration::from_millis(5)));
     };
     if let Some(writer) = stdin_thread {
@@ -296,9 +348,6 @@ fn run_bounded_impl(
             .join()
             .map_err(|_| StorageError::Invalid("git writer panicked".into()))?;
     }
-    let stdout = stdout_thread
-        .join()
-        .map_err(|_| StorageError::Invalid("git reader panicked".into()))?;
     let stderr = stderr_thread
         .join()
         .map_err(|_| StorageError::Invalid("git reader panicked".into()))?;
@@ -309,11 +358,13 @@ fn run_bounded_impl(
             stderr_error(&stderr)
         }
     })?;
-    remaining(deadline)?;
+    if !capped {
+        remaining(deadline)?;
+    }
     Ok(RunResult {
-        // In prefix mode, reading the exact number of bytes succeeds even
+        // A completed prefix or capped read supplies usable output even
         // when we stopped Git before it could exit normally.
-        success: prefix || status.success(),
+        success: capped || prefix || status.success(),
         code: status.code(),
         truncated: stdout.len() > max_output,
         stdout,
@@ -322,7 +373,7 @@ fn run_bounded_impl(
 }
 
 fn read_prefix(command: Command, bytes: usize, deadline: Instant) -> Result<Vec<u8>, StorageError> {
-    Ok(run_bounded_impl(command, None, bytes, deadline, true)?.stdout)
+    Ok(run_bounded_impl(command, None, bytes, deadline, OutputMode::Prefix)?.stdout)
 }
 
 /// Run a command that must succeed and fit within `max_output`.
@@ -340,7 +391,7 @@ fn run_until(
     max_output: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, StorageError> {
-    let result = run_bounded_impl(command, input, max_output, deadline, false)?;
+    let result = run_bounded_impl(command, input, max_output, deadline, OutputMode::Drain)?;
     checked_output(result, max_output, true)
 }
 
@@ -413,7 +464,7 @@ fn resolve_commit_until(
     resolve_commit_impl(
         command,
         rev,
-        |command| run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, false),
+        |command| run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, OutputMode::Drain),
         true,
     )
 }
@@ -803,7 +854,7 @@ fn legacy_blob(
     let mut command = make_command();
     command.args(["cat-file", "blob", &id]);
     // The type and size were verified above, so this read cannot fail.
-    let result = run_bounded(command, max_bytes, timeout)?;
+    let result = run_capped(command, max_bytes, timeout)?;
     let mut content = result.stdout;
     let truncated = content.len() > max_bytes;
     if truncated {
@@ -834,7 +885,7 @@ fn blob_impl(
     command
         .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
         .arg(format!("{commit}:{path}"));
-    let result = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, false)?;
+    let result = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, OutputMode::Drain)?;
     if lookup_failed(&result)? {
         return Ok(None);
     }
@@ -842,7 +893,7 @@ fn blob_impl(
 
     let mut command = bounded_immutable_cmd(repo);
     command.args(["cat-file", "-t", &id]);
-    let kind = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, false)?;
+    let kind = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, OutputMode::Drain)?;
     // A gitlink points at a commit object that need not exist in this
     // repository; a missing or non-blob object is "not found", not an error.
     if lookup_failed(&kind)? || String::from_utf8_lossy(&kind.stdout).trim() != "blob" {
@@ -1540,6 +1591,12 @@ fn run_merge_tree(
             commands.repo.join("objects"),
         );
     let result = commands.run(command, MAX_OUTPUT_BYTES)?;
+    if commands.legacy_timeout.is_some() && result.truncated {
+        return Err(StorageError::TooLarge {
+            size: result.stdout.len() as u64,
+            limit: MAX_OUTPUT_BYTES,
+        });
+    }
     if commands.legacy_timeout.is_none()
         && !result.success
         && matches!(stderr_error(&result.stderr), StorageError::MemoryLimit)
@@ -2673,6 +2730,25 @@ mod tests {
             Err(StorageError::TooLarge { .. })
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capped_tree_listing_stops_the_git_process_group() {
+        let mut commands = BrowseCommands::legacy(Path::new("."), Duration::from_secs(5));
+        commands.command = |_| {
+            let mut command = Command::new("sh");
+            // The helper inherits stderr, so killing only the shell leaves
+            // the runner waiting on that pipe until the deadline.
+            command.args(["-c", "sleep 30 >/dev/null & printf xy; wait"]);
+            command
+        };
+
+        let started = Instant::now();
+        assert!(matches!(
+            tree_impl(commands, "HEAD", None, 1),
+            Err(StorageError::TooLarge { size: 2, limit: 1 })
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
