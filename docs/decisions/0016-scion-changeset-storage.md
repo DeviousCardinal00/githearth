@@ -1,10 +1,11 @@
 # ADR 0016 — Scion-only changeset publication
 
-Accepted for the Phase 11.1 internal preview. The backend opens only with
+Accepted for the Phase 11 internal preview. The backend opens only with
 the Scion-only mode and a matching installation marker on a provisioned data
 root. It uses active forge repository UUIDs and the existing authorization
 engine. Public setup and capability discovery remain at the Hybrid delivery
-gate. Sparse source API wiring and index rebuild belong to 11.2.
+gate. Phase 11.2 adds a separately invoked sparse preview server and a
+staging index rebuild command.
 [Phase 11](../plan/08-delivery-backlog.md#delivery-11) ·
 [Installation modes](../plan/09-milestone-decisions.md#installation-modes-and-delivery-order)
 
@@ -82,3 +83,47 @@ reachable before the next sweep can classify them. This protocol covers one
 local filesystem plus its PostgreSQL database. Retention of published
 revisions, quotas, backup and restore, and distributed durability have
 separate qualification gates. [Phase 12](../plan/08-delivery-backlog.md#delivery-12)
+
+## Derived source index and staging reconstruction
+
+The manifest bytes and immutable file objects define source history. The
+publication transaction materializes two projections, ordered parent edges
+and resolved file entries keyed by repository, revision, and path.
+[Migration 0070](../../crates/githearth-server/migrations/0070_scion_source_indexes.sql)
+adds bytewise path lookups for directory prefixes and reverse parent lookups
+for ancestry queries. Batch reads fetch selected entries and verify only the
+corresponding objects. Tree listings group immediate children. Path history
+walks all reachable parents and selects revisions whose snapshot differs
+from their first parent at the requested path or below it. Comparison reads
+both snapshots and computes ancestry from the same database position.
+Both endpoints reject a history page above the 1 MiB metadata budget,
+including its pagination lookahead.
+
+Provision a dedicated staging database with the current migrations and
+active repository metadata. Set `installation_mode = "scion_only"` and
+place a file named `.githearth-installation-mode` containing `scion_only`
+and a newline in the provisioned storage root. Start the sparse source API
+with `githearth-server --config preview.toml serve-scion-preview`. The
+preview exposes sparse source, authentication and token APIs.
+
+Run this command to drop and reconstruct one repository's projections.
+
+```sh
+githearth-server --config preview.toml rebuild-scion-index --repository <repository-uuid>
+```
+
+The command takes the repository's publication lock and commits the removal
+of projection rows together with a durable rebuild marker. A second transaction
+checks each manifest's digest, version and repository binding in pages bounded
+by row count and bytes. It restores the rows in parent-first order and clears
+the marker on commit. Publication, receipt replay and object collection are
+fenced while the marker is present. HTTP edits use the shared publication
+scheduler and stop waiting for the lock at the request deadline. Source reads
+that start during this window receive 503. A source read with an existing
+repeatable-read snapshot can still use its original projection. After an
+interruption, rerun the same command to resume recovery. Use the command for the
+staging drop so the projection removal and marker are committed together.
+
+To audit parity, capture branch tips and compare the same immutable IDs, history
+cursor, selected paths and scoped credentials before and after. Publication
+validates path collisions against the first parent's fenced projection.

@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) const MAX_JSON_BODY_BYTES: usize = 1 << 20;
+
 /// The source storage format for an entire GitHearth installation.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -865,6 +867,30 @@ impl Config {
     }
 
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        let config = Self::read(path)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn load_scion_preview(path: Option<&Path>) -> Result<Self> {
+        let config = Self::read(path)?;
+        config.validate_scion_preview()?;
+        Ok(config)
+    }
+
+    pub(crate) fn validate_scion_preview(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.installation_mode == InstallationMode::ScionOnly,
+            "Scion preview requires installation_mode = \"scion_only\""
+        );
+        anyhow::ensure!(
+            self.installation_mode.check_storage(&self.storage_root)?,
+            "Scion-only storage requires an installation marker"
+        );
+        self.validate_values()
+    }
+
+    fn read(path: Option<&Path>) -> Result<Self> {
         let mut c: Self = match path {
             Some(path) => toml::from_str(
                 &std::fs::read_to_string(path).context("cannot read configuration file")?,
@@ -1167,7 +1193,6 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
-        c.validate()?;
         Ok(c)
     }
 
@@ -1193,6 +1218,10 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.installation_mode.require_supported()?;
+        self.validate_values()
+    }
+
+    fn validate_values(&self) -> Result<()> {
         let housekeeping_budget = self.housekeeping_job_timeout_seconds();
         if !(self.database_url.starts_with("postgres://")
             || self.database_url.starts_with("postgresql://"))
@@ -1210,7 +1239,7 @@ impl Config {
             || !(1..=30).contains(&self.database_timeout_seconds)
             || !(1..=120).contains(&self.request_timeout_seconds)
             || !(1..=86400).contains(&self.token_ttl_seconds)
-            || !(1024..=1048576).contains(&self.body_limit_bytes)
+            || !(1024..=MAX_JSON_BODY_BYTES).contains(&self.body_limit_bytes)
             || !(1..=16).contains(&self.auth_concurrency)
             || !(5..=3600).contains(&self.reconcile_interval_seconds)
             || !(30..=86400).contains(&self.reconcile_grace_seconds)

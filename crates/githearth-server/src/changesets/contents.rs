@@ -104,11 +104,11 @@ pub(super) fn lock(root: &File, repository: Uuid, mode: LockMode) -> io::Result<
 }
 
 impl RepositoryDir {
-    fn read_object(&self, id: &str) -> io::Result<(File, Vec<u8>)> {
+    fn open_object(&self, id: &str) -> io::Result<File> {
         if id.parse::<githearth_core::ChangesetId>().is_err() {
             return Err(io::Error::other("invalid Scion object digest"));
         }
-        let mut file = File::from(openat(
+        let file = File::from(openat(
             &self.dir,
             id,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -117,6 +117,11 @@ impl RepositoryDir {
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("Scion object is not a regular file"));
         }
+        Ok(file)
+    }
+
+    fn read_object(&self, id: &str) -> io::Result<(File, Vec<u8>)> {
+        let mut file = self.open_object(id)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         if digest(&bytes) != id {
@@ -127,6 +132,40 @@ impl RepositoryDir {
 
     pub(super) fn read(&self, id: &str) -> io::Result<Vec<u8>> {
         self.read_object(id).map(|(_, bytes)| bytes)
+    }
+
+    // Verify the full object while retaining only the requested prefix.
+    pub(super) fn read_prefix(
+        &self,
+        id: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> io::Result<(u64, Vec<u8>)> {
+        let mut file = self.open_object(id)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0; 32 * 1024];
+        let mut bytes = Vec::new();
+        let mut size = 0;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Scion read deadline",
+                ));
+            }
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            size += count as u64;
+            hasher.update(&buffer[..count]);
+            let keep = count.min(limit - bytes.len());
+            bytes.extend_from_slice(&buffer[..keep]);
+        }
+        if hex::encode(hasher.finalize()) != id {
+            return Err(io::Error::other("Scion file digest mismatch"));
+        }
+        Ok((size, bytes))
     }
 
     pub(super) fn publish(

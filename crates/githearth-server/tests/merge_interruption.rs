@@ -2,12 +2,13 @@
 
 #[path = "support/database.rs"]
 mod database;
+#[path = "support/migrated_database.rs"]
+mod migrated_database;
 
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use database::TestDb;
 use githearth_git::journal::{self, Journal, Kind, Origin, Update};
 use githearth_server::{
     AppState,
@@ -18,6 +19,7 @@ use githearth_server::{
     merge_worker, reconcile, router,
 };
 use http_body_util::BodyExt;
+use migrated_database::TestDb;
 use serde_json::{Value, json};
 use sqlx::{ConnectOptions, PgPool, postgres::PgConnectOptions};
 use std::{
@@ -434,7 +436,7 @@ impl Fixture {
 
     async fn finish(self) {
         drop(self.state);
-        self.db.drop_db().await;
+        self.db.pool.close().await;
     }
 }
 

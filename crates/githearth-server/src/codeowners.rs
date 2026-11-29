@@ -1170,6 +1170,7 @@ mod tests {
             .connect_lazy("postgres://localhost/unused")
             .unwrap();
         let state = AppState {
+            scion: None,
             pool,
             ssh_listeners: Arc::default(),
             config: crate::config::Config {

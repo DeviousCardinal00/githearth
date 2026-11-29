@@ -140,6 +140,7 @@ tokio::task_local! {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) scion: Option<Arc<changesets::ChangesetStore>>,
     pub pool: PgPool,
     pub(crate) config: Config,
     /// Bound SSH listeners shared by the HTTP and SSH tasks.
@@ -235,9 +236,28 @@ impl AppState {
         Self::build(pool, config, false).await
     }
 
+    pub async fn for_scion_preview(pool: PgPool, config: Config) -> anyhow::Result<Self> {
+        config.validate_scion_preview()?;
+        let store = changesets::ChangesetStore::open(
+            pool.clone(),
+            config.installation_mode,
+            &config.storage_root,
+        )?;
+        Self::build_with_store(pool, config, true, Some(Arc::new(store))).await
+    }
+
     async fn build(pool: PgPool, config: Config, write_token: bool) -> anyhow::Result<Self> {
         config.validate()?;
         config.check_storage_mode()?;
+        Self::build_with_store(pool, config, write_token, None).await
+    }
+
+    async fn build_with_store(
+        pool: PgPool,
+        config: Config,
+        write_token: bool,
+        scion: Option<Arc<changesets::ChangesetStore>>,
+    ) -> anyhow::Result<Self> {
         // Pin the operator's legacy deprecation date onto every legacy token.
         // The stored instant is the first instant of the UTC day after that
         // date, so the date the operator reads (config, `doctor`, the docs) is
@@ -276,33 +296,36 @@ impl AppState {
 
         let objects = open_object_store(&config.storage_root, &config).await?;
 
-        // The hook scripts exec the server binary so the hooks talk to this
-        // process's admission socket; tests point this at the real binary.
-        let hook_program = if config.hook_program.as_os_str().is_empty() {
-            std::env::current_exe().context("cannot resolve the server executable for hooks")?
-        } else {
-            config.hook_program.clone()
-        };
-        let hooks_path = config.storage_root.join("hooks");
-        tokio::task::spawn_blocking(move || write_hooks(&hooks_path, &hook_program)).await??;
-
-        // One admission socket per AppState.  A unique, short name lets tests
-        // create several states on one storage root without bind conflicts or
-        // exceeding the Unix socket path limit.
         let run_dir = config.storage_root.join("run");
-        tokio::task::spawn_blocking(move || {
-            create_run_dir(&run_dir)?;
-            clean_stale_sockets(&run_dir)
-        })
-        .await??;
-        let mut bytes = [0u8; 4];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
-        let socket_path = config
-            .storage_root
-            .join("run")
-            .join(format!("hook-{}.sock", hex::encode(bytes)));
-        let listener = tokio::net::UnixListener::bind(&socket_path)
-            .with_context(|| format!("cannot bind hook socket {}", socket_path.display()))?;
+        tokio::task::spawn_blocking(move || create_run_dir(&run_dir)).await??;
+        let (socket_path, listener) = if scion.is_some() {
+            (std::path::PathBuf::new(), None)
+        } else {
+            // The hook scripts exec the server binary so the hooks talk to this
+            // process's admission socket; tests point this at the real binary.
+            let hook_program = if config.hook_program.as_os_str().is_empty() {
+                std::env::current_exe().context("cannot resolve the server executable for hooks")?
+            } else {
+                config.hook_program.clone()
+            };
+            let hooks_path = config.storage_root.join("hooks");
+            tokio::task::spawn_blocking(move || write_hooks(&hooks_path, &hook_program)).await??;
+
+            // One admission socket per AppState.  A unique, short name lets tests
+            // create several states on one storage root without bind conflicts or
+            // exceeding the Unix socket path limit.
+            let run_dir = config.storage_root.join("run");
+            tokio::task::spawn_blocking(move || clean_stale_sockets(&run_dir)).await??;
+            let mut bytes = [0u8; 4];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+            let socket_path = config
+                .storage_root
+                .join("run")
+                .join(format!("hook-{}.sock", hex::encode(bytes)));
+            let listener = tokio::net::UnixListener::bind(&socket_path)
+                .with_context(|| format!("cannot bind hook socket {}", socket_path.display()))?;
+            (socket_path, Some(listener))
+        };
 
         let trusted_proxies = config
             .trusted_proxies
@@ -342,6 +365,7 @@ impl AppState {
         );
         let request_limits = Arc::new(limits::Limits::from_config(&config));
         let state = Self {
+            scion,
             pool,
             auth_slots: Arc::new(Semaphore::new(config.auth_concurrency)),
             git_slots,
@@ -365,7 +389,9 @@ impl AppState {
             maintenance_token: Arc::from(maintenance_token),
             installation_keys,
         };
-        tokio::spawn(crate::git_http::hook_accept_loop(listener, state.clone()));
+        if let Some(listener) = listener {
+            tokio::spawn(crate::git_http::hook_accept_loop(listener, state.clone()));
+        }
         Ok(state)
     }
 
@@ -455,6 +481,15 @@ fn clean_stale_sockets(run_dir: &std::path::Path) -> anyhow::Result<()> {
 
 pub async fn connect(config: &Config) -> anyhow::Result<PgPool> {
     config.validate()?;
+    connect_validated(config).await
+}
+
+pub async fn connect_scion_preview(config: &Config) -> anyhow::Result<PgPool> {
+    config.validate_scion_preview()?;
+    connect_validated(config).await
+}
+
+async fn connect_validated(config: &Config) -> anyhow::Result<PgPool> {
     let options = PgConnectOptions::from_str(&config.database_url)
         .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection URL"))?
         .disable_statement_logging();
@@ -486,80 +521,93 @@ pub async fn connect(config: &Config) -> anyhow::Result<PgPool> {
 }
 
 pub fn router(state: AppState) -> Router {
-    let json = Router::new()
-        .route("/health/live", get(|| async { StatusCode::OK }))
-        .route("/health/ready", get(ready))
-        .route("/api/v1/capabilities", get(capabilities::discover))
-        // The team and invitation API and pages. They are merged deliberately,
-        // not appended as empty nested routers: axum 0.8 routes by path shape
-        // and method, so each route below is registered like every other one.
-        .merge(teams::router())
-        .merge(transfer::router())
-        .merge(transfer_ui::router())
-        .merge(invitations::router())
-        .merge(teams_ui::router())
-        .merge(invitations_ui::router())
-        .merge(invitations_ui::accept_router())
+    let preview = state.scion.is_some();
+    let base = Router::new()
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/me", get(me))
-        .route(
-            "/api/v1/organizations",
-            post(create_organization).get(list_organizations),
-        )
-        .route("/api/v1/organizations/{id}", get(read_organization))
-        .merge(issues::router())
-        .merge(forks::router())
-        .merge(pulls::router())
-        .merge(merge_intents::router())
-        .merge(merge_candidates::router())
-        .merge(auto_merge::router())
-        .merge(membership::router())
-        .merge(protection::router())
-        .merge(tag_protection::router())
-        .merge(statuses::router())
-        .merge(audit::router())
-        .merge(ui::router())
         .merge(browse::router())
-        .merge(edits::router())
-        .merge(tokens::router())
-        .merge(account_admin::router())
-        .merge(email_verification::router())
-        .merge(identity::router())
-        .merge(notification_email::router())
-        .merge(ssh_keys::router())
-        .merge(notifications::router())
-        .route(
-            "/api/v1/organizations/{org}/repositories",
-            post(repository_api::create).get(repository_api::list),
-        )
-        .route(
-            "/api/v1/organizations/{org}/repositories/{name}",
-            get(repository_api::read)
-                .patch(repository_api::update)
-                .delete(repository_api::delete),
-        )
-        .route(
-            "/api/v1/organizations/{org}/repositories/{name}/archive",
-            post(repository_api::archive),
-        )
-        .route(
-            "/api/v1/organizations/{org}/repositories/{name}/unarchive",
-            post(repository_api::unarchive),
-        )
-        .route(
-            "/api/v1/organizations/{org}/repositories/{name}/restore",
-            post(repository_api::restore),
-        )
-        .route(
-            "/api/v1/organizations/{org}/repositories/{name}/access",
-            get(repository_api::list_access).post(repository_api::grant_access),
-        )
-        .route(
-            "/api/v1/organizations/{org}/repositories/{name}/access/{grant_id}",
-            delete(repository_api::revoke_access),
-        )
-        .layer(RequestBodyLimitLayer::new(state.config.body_limit_bytes))
+        .merge(tokens::router());
+    let json = if preview {
+        base
+    } else {
+        base.route("/health/live", get(|| async { StatusCode::OK }))
+            .route("/health/ready", get(ready))
+            .route("/api/v1/capabilities", get(capabilities::discover))
+            // The team and invitation API and pages. They are merged deliberately,
+            // not appended as empty nested routers: axum 0.8 routes by path shape
+            // and method, so each route below is registered like every other one.
+            .merge(teams::router())
+            .merge(transfer::router())
+            .merge(transfer_ui::router())
+            .merge(invitations::router())
+            .merge(teams_ui::router())
+            .merge(invitations_ui::router())
+            .merge(invitations_ui::accept_router())
+            .route(
+                "/api/v1/organizations",
+                post(create_organization).get(list_organizations),
+            )
+            .route("/api/v1/organizations/{id}", get(read_organization))
+            .merge(issues::router())
+            .merge(forks::router())
+            .merge(pulls::router())
+            .merge(merge_intents::router())
+            .merge(merge_candidates::router())
+            .merge(auto_merge::router())
+            .merge(membership::router())
+            .merge(protection::router())
+            .merge(tag_protection::router())
+            .merge(statuses::router())
+            .merge(audit::router())
+            .merge(ui::router())
+            .merge(account_admin::router())
+            .merge(email_verification::router())
+            .merge(identity::router())
+            .merge(notification_email::router())
+            .merge(ssh_keys::router())
+            .merge(notifications::router())
+            .route(
+                "/api/v1/organizations/{org}/repositories",
+                post(repository_api::create).get(repository_api::list),
+            )
+            .route(
+                "/api/v1/organizations/{org}/repositories/{name}",
+                get(repository_api::read)
+                    .patch(repository_api::update)
+                    .delete(repository_api::delete),
+            )
+            .route(
+                "/api/v1/organizations/{org}/repositories/{name}/archive",
+                post(repository_api::archive),
+            )
+            .route(
+                "/api/v1/organizations/{org}/repositories/{name}/unarchive",
+                post(repository_api::unarchive),
+            )
+            .route(
+                "/api/v1/organizations/{org}/repositories/{name}/restore",
+                post(repository_api::restore),
+            )
+            .route(
+                "/api/v1/organizations/{org}/repositories/{name}/access",
+                get(repository_api::list_access).post(repository_api::grant_access),
+            )
+            .route(
+                "/api/v1/organizations/{org}/repositories/{name}/access/{grant_id}",
+                delete(repository_api::revoke_access),
+            )
+    };
+    let json = if preview {
+        // Scion verifies receipts before applying the configured write limits.
+        // Bound the request body at the largest supported JSON size for replay.
+        json.layer(RequestBodyLimitLayer::new(state.config.body_limit_bytes))
+            .merge(edits::router().layer(RequestBodyLimitLayer::new(config::MAX_JSON_BODY_BYTES)))
+    } else {
+        json.merge(edits::router())
+            .layer(RequestBodyLimitLayer::new(state.config.body_limit_bytes))
+    };
+    let json = json
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(state.config.request_timeout_seconds),
@@ -569,7 +617,11 @@ pub fn router(state: AppState) -> Router {
             enforce_read_only_boundary,
         ));
 
-    let git = git_http::router(&state.config);
+    let git = if preview {
+        Router::new()
+    } else {
+        git_http::router(&state.config)
+    };
     // Its own router, not part of `json`: a scrape is a plain `GET` with no
     // body, and the JSON API's read-only boundary, body limit and JSON
     // rejection rewriting have nothing to say about it. The handler refuses a
@@ -615,8 +667,8 @@ async fn enforce_read_only_boundary(
     let method = request.method().clone();
     let is_api = request.uri().path().starts_with("/api/v1");
     let reads_only = browse::is_batch_read(&method, request.uri().path());
-    // Carry the HTTP budget into blocking browse workers, including time spent
-    // in authentication and body parsing.
+    // Carry the HTTP budget into source reads and edit admission, including
+    // time spent in authentication and body parsing.
     let deadline =
         std::time::Instant::now() + Duration::from_secs(state.config.request_timeout_seconds);
     request
@@ -1350,11 +1402,18 @@ pub(crate) async fn authenticate_token_hash(
     pool: &PgPool,
     token_hash: Vec<u8>,
 ) -> ApiResult<(Account, u64)> {
+    lookup_session(pool, &token_hash).await
+}
+
+async fn lookup_session<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    token_hash: &[u8],
+) -> ApiResult<(Account, u64)> {
     let row = sqlx::query_as::<_, (Uuid, String, bool, i64)>(
         "SELECT a.id, a.username, a.is_admin, EXTRACT(EPOCH FROM clock_timestamp() - s.authenticated_at)::bigint AS auth_age FROM accounts a JOIN sessions s ON s.account_id=a.id WHERE s.token_hash=$1 AND s.expires_at > clock_timestamp() AND NOT a.suspended AND NOT a.must_change_password",
     )
     .bind(token_hash)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?
     .ok_or_else(unauthorized)?;
     Ok((
@@ -1529,6 +1588,38 @@ pub async fn authenticate_access_token_actor(
     token_hash: Vec<u8>,
     transport: Transport,
 ) -> ApiResult<(Actor, Uuid)> {
+    let result = lookup_access_token_actor(pool, &token_hash, transport).await?;
+    touch_token(pool, &token_hash).await;
+    Ok(result)
+}
+
+// Use the publication transaction's connection and bypass request-local
+// authentication and token usage bookkeeping.
+pub(crate) async fn revalidate_api_credential(
+    conn: &mut sqlx::PgConnection,
+    credential: &Credential,
+) -> ApiResult<Actor> {
+    match credential {
+        Credential::Session { token_hash } => {
+            let (account, _) = lookup_session(conn, token_hash).await?;
+            Ok(Actor::Account {
+                account,
+                confinement: None,
+            })
+        }
+        Credential::AccessToken { token_hash } => {
+            lookup_access_token_actor(conn, token_hash, Transport::Api)
+                .await
+                .map(|(actor, _)| actor)
+        }
+    }
+}
+
+async fn lookup_access_token_actor<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    token_hash: &[u8],
+    transport: Transport,
+) -> ApiResult<(Actor, Uuid)> {
     let row = sqlx::query(
         "SELECT t.id, t.subject_kind, t.account_id, t.service_account_id, t.run_id, \
                 t.scopes, t.resource_set, t.audience, t.legacy, \
@@ -1547,8 +1638,8 @@ pub async fn authenticate_access_token_actor(
          LEFT JOIN accounts ar ON ar.id = r.triggered_by \
          WHERE t.token_hash = $1 AND t.revoked_at IS NULL",
     )
-    .bind(&token_hash)
-    .fetch_optional(pool)
+    .bind(token_hash)
+    .fetch_optional(executor)
     .await?
     .ok_or_else(unauthorized)?;
     if row.get::<Option<bool>, _>("expired").unwrap_or(false) {
@@ -1612,7 +1703,6 @@ pub async fn authenticate_access_token_actor(
         }
         _ => return Err(unauthorized()),
     };
-    touch_token(pool, &token_hash).await;
     Ok((actor, token_id))
 }
 
