@@ -1,0 +1,124 @@
+# Rehearse a Hybrid to Scion cutover
+
+`githearth-server --config <file> cutover <action>` switches the source backend
+for one installation. Both configurations use the **same PostgreSQL database,
+storage root, and key custody**. The forge rows stay in place, including tenant
+IDs, credentials, permissions, forks, pull requests, reviews, and audit history.
+Git history stays on disk with its original object IDs. Scion serves a projection
+of the commit graph with repository-scoped revision IDs.
+
+Run the rehearsal on a disposable restore of an encrypted Hybrid backup. Use
+the current server binary for both modes and apply all migrations with
+`migrate` before starting. Use local storage and run service and cutover commands
+as the same service account. Use the canonical absolute storage path in both
+configurations. Keep direct Git filesystem writers, direct
+database writers, other deployments, and older binaries out of the rehearsal.
+
+Copy the Hybrid configuration for Scion. Set `installation_mode = "scion_only"`
+and `ssh_enabled = false`. Keep key paths outside the storage root. Prepare the
+service and routing changes ahead of time. Hybrid uses `serve`, and Scion uses
+`serve-scion-preview`. Use the effective source listener settings when running
+a cutover action.
+
+## Dry run and catch-up
+
+1. Stop the rehearsal service. Run `cutover dry-run` with the Hybrid configuration
+   and save the JSON output. It imports into a rollback-only transaction with
+   private scratch payload storage. Compare organization and repository UUIDs,
+   fork edges, pull source and target branches, review anchors, revision mappings,
+   and signed object digests. Resolve review anchors using the mapping for the
+   repository that owns the anchor.
+2. Run `cutover catch-up` while Hybrid is stopped to persist the Scion projection.
+   Restart Hybrid to exercise more writes. Repeat the stopped catch-up as needed.
+   Catch-up scans the current Git refs and retained links and imports unmapped
+   commits. It refreshes Scion branch tips from Git each time, including after
+   a ref moves or disappears. Hybrid remains the writer until the marker flips.
+3. Investigate a failed Git integrity check, missing live pin, unreconciled
+   journal, or unrepresentable tree before proceeding. Scion v1 supports regular
+   files, their executable bit, and ordered commit parents. Symlinks, gitlinks,
+   empty subtrees, incompatible paths, and manifests larger than the Scion
+   index rebuild budget block conversion. An expired historical
+   anchor whose Git object is already gone is listed in the report. Original
+   Git tags, signature bytes, author identities, timestamps, and encodings stay
+   in Git. Scion projects UTF-8 commit messages and retains a Git OID mapping.
+   Signed-object digests establish byte preservation. Use your Git trust
+   configuration to verify the signatures themselves.
+
+## Fence and switch
+
+1. Run `cutover fence` with the Hybrid configuration. It arms an on-disk fence,
+   refuses late HTTP and SSH writes through maintenance, and waits for admitted
+   writes to drain. Probe the old writer before proceeding. A late HTTP mutation
+   should return 503. The fence survives a service restart and overrides
+   `maintenance stop` for that mode.
+2. Stop the whole Hybrid service and wait for it to exit. Keep it stopped.
+   Take an [encrypted backup](backup-restore.md) from the fenced installation
+   and keep its key under separate custody.
+3. Run `cutover switch` with the Hybrid configuration. The command requires the
+   armed fence, exclusive access to the installation, and stopped listeners. It
+   captures the final Git journal positions and refs, verifies native content,
+   persists the report, then atomically changes the storage mode marker. The
+   older mode configuration fails startup after the flip. Start Scion with
+   its configuration, update routing, and verify a sparse read at a mapped
+   revision before directing writers there.
+4. Publish a test edit in Scion and save its operation ID and revision. Scion
+   preview supports its current sparse and edit APIs. In a converted site,
+   new branch names must support replay into Git and cannot overlap an existing
+   branch by case or path prefix. The shared database retains forge relationships
+   and policy rows. Scion refuses edits to branches with matching protection
+   rules. Hybrid-only routes and Git-specific policy enforcement require Hybrid.
+
+## Reverse and verify
+
+1. Run `cutover fence` with the Scion configuration. Verify a late write is
+   refused, stop Scion, and take an encrypted Scion backup before reversal.
+2. Run `cutover reverse` with the Scion configuration. It verifies the native
+   manifests and payloads, checks the retained signed Git objects, then replays
+   Scion changesets as Git commits with ordered parents and equivalent trees.
+   Original mapped parents keep their Git IDs. The Git journal records branch
+   updates and its normal recovery resolves an interrupted ref update. Native
+   receipts and audit records remain in PostgreSQL. Journaled ref moves use
+   the repository creator for the Git push record. The native receipt records
+   the actual principal.
+3. Compare the final Scion refs and receipt IDs against the replay mappings.
+   For a detached publication, verify the Git commit at
+   `refs/githearth/cutover/<raw-scion-revision>`. The replay retains these
+   recovery refs even when a later publication superseded the revision. A
+   deletion during the Scion window stays deleted, with replayed history in
+   Hybrid trash and native history retained. Scion housekeeping keeps deleted
+   history for converted installations so it remains available for reversal.
+4. Start Hybrid only after the reverse command succeeds. Verify the Git branch
+   tips, a checkout of the test edit, and the fork review links, then restore
+   Hybrid client routing. Retain the reports and both encrypted backups.
+
+The storage mode marker is the authority after a crash. A failed handoff leaves
+the old mode fenced if its marker is still present. Resolve the reported
+failure and rerun the same action, keeping the service stopped. If the marker
+already changed, use the report stored in the root and start the corresponding
+mode. To abandon a forward rehearsal before the marker changes, stop the
+service and preserve the evidence before removing
+`.githearth-cutover-fence` and restarting Hybrid. During an interrupted
+reversal, finish the replay before starting Hybrid.
+
+## JSON report version 1
+
+All successful actions print JSON on stdout. Switch and reverse also publish
+`.githearth-cutover-switch.json` and `.githearth-cutover-reverse.json` in the
+storage root before changing the mode marker. Keep the reports private.
+
+| Field | Interpretation |
+| --- | --- |
+| `version`, `action`, `authority` | Schema version, operation performed, and authoritative mode after success. |
+| `late_write_handling` | Fence or listener result. An operator can verify enforcement by probing a write. |
+| `metadata_matches`, `metadata` | Before/after equality of the canonical tenant, repository, fork, pull, review, review comment and pin records. Relationship arrays keep their database IDs and original Git anchors. |
+| `postgres_lsn`, `scion_revisions_sha256` | Observed PostgreSQL WAL position and digest of the native revision inventory. |
+| `repositories[].journal_position`, `git_refs`, `scion_refs` | Git journal high-water mark and named tips in both modes. |
+| `repositories[].revisions`, `imported` | Git OID to raw Scion digest mapping and number of newly projected commits in this pass. Prefix a Scion digest with `scion:sha256:` for the source API. |
+| `repositories[].signed_git_objects`, `native_signed_objects` | Git OIDs and SHA-256 digests of original signed object bytes, and whether the native projection has signature fields. |
+| `repositories[].historical_links_without_revision` | Expired anchors without a recoverable Git commit at the point of capture. |
+| `repositories[].replayed_operations`, `replayed_revisions` | Retained native operation IDs to Scion revision IDs, and Scion revision IDs to Git OIDs, including detached publications. |
+
+A fence-only report has no snapshot positions. Use the switch or reverse report
+with the corresponding backup to record the final position. Portable export
+and import remain same-mode interchange and do not carry the retained source
+needed for reversal. [Interchange fidelity](interchange-fidelity.md)

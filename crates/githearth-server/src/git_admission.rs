@@ -1027,6 +1027,7 @@ mod tests {
         let git_slots = Arc::new(tokio::sync::Semaphore::new(10));
         let limits = Arc::new(crate::limits::Limits::from_config(&config));
         AppState {
+            serve_lease: None,
             scion: None,
             pool,
             ssh_listeners: Arc::default(),

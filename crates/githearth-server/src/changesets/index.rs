@@ -3,7 +3,7 @@
 use super::*;
 
 // Enough for a maximum-sized publication even with JSON string escaping.
-const MANIFEST_PAGE_BYTES: i64 = 2 * 1024 * 1024;
+pub(super) const MANIFEST_PAGE_BYTES: i64 = 2 * 1024 * 1024;
 const MANIFEST_PAGE_ROWS: i64 = 64;
 
 #[derive(Deserialize)]

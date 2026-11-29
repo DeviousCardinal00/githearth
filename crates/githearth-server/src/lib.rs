@@ -12,6 +12,7 @@ pub mod changesets;
 pub mod client_ip;
 pub mod codeowners;
 pub mod config;
+pub mod cutover;
 pub mod data_keys;
 pub mod dns;
 pub mod doctor;
@@ -140,6 +141,9 @@ tokio::task_local! {
 
 #[derive(Clone)]
 pub struct AppState {
+    // Background tasks share the lease so shutdown cannot race a mode change.
+    serve_lease: Option<Arc<(std::fs::File, std::fs::File)>>,
+
     pub(crate) scion: Option<Arc<changesets::ChangesetStore>>,
     pub pool: PgPool,
     pub(crate) config: Config,
@@ -359,6 +363,9 @@ impl AppState {
                 .join("run")
                 .join(maintenance::STATE_FILE),
         );
+        if write_token && cutover::fenced(&config)? {
+            maintenance.start();
+        }
         let installation_keys = secrets::InstallationKeySet::from_config(&config)?.map(Arc::new);
         let git_slots = Arc::new(Semaphore::new(config.git_concurrency));
         let git_scheduler = fairness::GitScheduler::new(
@@ -369,6 +376,7 @@ impl AppState {
         );
         let request_limits = Arc::new(limits::Limits::from_config(&config));
         let state = Self {
+            serve_lease: None,
             scion,
             pool,
             auth_slots: Arc::new(Semaphore::new(config.auth_concurrency)),
@@ -397,6 +405,11 @@ impl AppState {
             tokio::spawn(crate::git_http::hook_accept_loop(listener, state.clone()));
         }
         Ok(state)
+    }
+
+    pub fn with_serve_lease(mut self, lease: (std::fs::File, std::fs::File)) -> Self {
+        self.serve_lease = Some(Arc::new(lease));
+        self
     }
 
     /// Records the job kinds the runner registered, for

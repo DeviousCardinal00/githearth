@@ -1,6 +1,7 @@
 //! Authoritative history for the Scion-only preview storage backend.
 
 mod contents;
+pub(crate) mod cutover;
 mod index;
 pub mod operations;
 pub(crate) mod source;
@@ -157,7 +158,7 @@ pub(crate) fn valid_edit_path(path: &str) -> bool {
         && valid_path(path)
 }
 
-fn valid_ref(name: &str) -> bool {
+pub(crate) fn valid_ref(name: &str) -> bool {
     name.len() <= 1024
         && name
             .strip_prefix("refs/heads/")
@@ -497,6 +498,9 @@ impl ChangesetStore {
             if tip.as_deref() != expected {
                 return Err(STALE);
             }
+            if tip.is_none() {
+                crate::cutover::check_new_scion_branch(&mut tx, repository, name).await?;
+            }
             if expected.is_some() && parents.first().map(String::as_str) != expected {
                 return Err(crate::invalid());
             }
@@ -760,6 +764,12 @@ impl ChangesetStore {
             .await?
             .ok_or(NOT_FOUND)?;
         let (live, grace) = if repo.status == RepositoryStatus::Deleted {
+            let retained: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cutover_site)")
+                .fetch_one(&mut *tx)
+                .await?;
+            if retained {
+                return Ok(Sweep::Removed(0));
+            }
             let expired: bool = sqlx::query_scalar(
                 "SELECT coalesce(deleted_at <= clock_timestamp() - make_interval(secs => $2), false)
                  FROM repositories WHERE id = $1",

@@ -104,6 +104,11 @@ enum Command {
         #[command(subcommand)]
         action: MaintenanceCommand,
     },
+    /// Rehearse a reversible whole-site Hybrid to Scion handoff.
+    Cutover {
+        #[arg(value_enum)]
+        action: githearth_server::cutover::Action,
+    },
     /// Write an encrypted backup after proving no writer can acknowledge a
     /// commit. The key is read from --key-file or stdin, never an argument.
     Backup {
@@ -294,6 +299,12 @@ async fn run(args: Args) -> Result<()> {
         )
         .await;
     }
+    if let Command::Cutover { action } = args.command {
+        let config = Config::load_operations(args.config.as_deref())?;
+        let report = githearth_server::cutover::run(&config, action).await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     if let Command::Import {
         archive,
         storage_root,
@@ -348,6 +359,16 @@ async fn run(args: Args) -> Result<()> {
         Command::ServeScionPreview | Command::RebuildScionIndex { .. }
     ) {
         let config = Config::load_scion_preview(args.config.as_deref())?;
+        let _command_lease;
+        let serve_lease = if matches!(args.command, Command::ServeScionPreview) {
+            Some(githearth_server::cutover::serve_lease(&config)?)
+        } else {
+            _command_lease = githearth_server::cutover::command_lease(&config)?;
+            if githearth_server::cutover::require_unfenced(&config).is_err() {
+                githearth_server::maintenance::prove(&config).await?;
+            }
+            None
+        };
         let pool = connect_scion_preview(&config).await?;
         if let Err(message) = doctor::schema_check(&pool).await {
             bail!("database schema does not match this binary: {message}");
@@ -377,7 +398,9 @@ async fn run(args: Args) -> Result<()> {
         )
         .await?;
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
-        let state = AppState::for_scion_preview(pool, config).await?;
+        let state = AppState::for_scion_preview(pool, config)
+            .await?
+            .with_serve_lease(serve_lease.expect("Scion serve lease"));
         let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
         let housekeeping = githearth_server::housekeeping::spawn_scion(
             state.clone(),
@@ -420,6 +443,7 @@ async fn run(args: Args) -> Result<()> {
         key_stdin,
     } = args.command
     {
+        let _lease = githearth_server::cutover::command_lease(&config)?;
         return run_backup(args.config, config, output, key_file, key_stdin).await;
     }
     if let Command::Doctor = args.command {
@@ -435,11 +459,24 @@ async fn run(args: Args) -> Result<()> {
         return ssh::generate_host_key(&config.ssh_host_key_path);
     }
     if let Command::Maintenance { action } = args.command {
+        let _lease = githearth_server::cutover::command_lease(&config)?;
         if config.installation_mode == githearth_server::config::InstallationMode::Hybrid {
             config.check_storage_mode()?;
         }
         return run_maintenance(&config, action).await;
     }
+    let _command_lease;
+    let serve_lease = if matches!(args.command, Command::Serve) {
+        Some(githearth_server::cutover::serve_lease(&config)?)
+    } else {
+        if config.storage_root.join("repositories").is_dir()
+            || config.installation_mode == githearth_server::config::InstallationMode::ScionOnly
+        {
+            _command_lease = githearth_server::cutover::command_lease(&config)?;
+            githearth_server::cutover::require_unfenced(&config)?;
+        }
+        None
+    };
     if let Command::Housekeeping { repository } = args.command
         && config.installation_mode == githearth_server::config::InstallationMode::ScionOnly
     {
@@ -481,7 +518,8 @@ async fn run(args: Args) -> Result<()> {
         | Command::Restore { .. }
         | Command::Export { .. }
         | Command::Import { .. }
-        | Command::Maintenance { .. } => unreachable!("handled above"),
+        | Command::Maintenance { .. }
+        | Command::Cutover { .. } => unreachable!("handled above"),
         Command::Migrate => {
             MIGRATOR.run(&pool).await.map_err(|_| {
                 anyhow::anyhow!(
@@ -597,7 +635,8 @@ async fn run(args: Args) -> Result<()> {
             }
             let mut state = AppState::new(pool, config.clone())
                 .await
-                .context("cannot initialize authentication")?;
+                .context("cannot initialize authentication")?
+                .with_serve_lease(serve_lease.expect("Hybrid serve lease"));
             // The one pin 0046 cannot write (a base is not stored in
             // PostgreSQL) is backfilled before any housekeeping run can be
             // scheduled, so no prune ever races it.

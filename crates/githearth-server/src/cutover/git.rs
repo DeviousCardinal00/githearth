@@ -1,0 +1,311 @@
+use crate::changesets::{FileEntry, cutover::Payloads, valid_edit_path};
+use anyhow::{Context, Result, bail, ensure};
+use githearth_core::ObjectId;
+use githearth_git::layout;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    io::{Seek, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
+
+pub(super) struct Repository<'a>(&'a Path);
+
+pub(super) struct Commit {
+    pub parents: Vec<String>,
+    pub message: String,
+    pub signature_digest: Option<String>,
+}
+
+impl<'a> Repository<'a> {
+    pub fn new(path: &'a Path) -> Self {
+        Self(path)
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new("git");
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .arg("--git-dir")
+            .arg(self.0)
+            .args(["-c", "core.fsync=all", "-c", "core.hooksPath=/dev/null"]);
+        command
+    }
+
+    fn run(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+        let mut command = self.command();
+        command.args(args);
+        if input.is_empty() {
+            command.stdin(Stdio::null());
+        } else {
+            // A file keeps large ref/tree lists from filling both pipes.
+            let mut file = tempfile::tempfile()?;
+            file.write_all(input)?;
+            file.rewind()?;
+            command.stdin(file);
+        }
+        let output = command.output()?;
+        ensure!(
+            output.status.success(),
+            "{}: git {} failed: {}",
+            self.0.display(),
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(output.stdout)
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        self.run(&["fsck", "--full", "--no-reflogs", "--no-dangling"], b"")?;
+        Ok(())
+    }
+
+    pub fn refs(&self) -> Result<HashMap<String, ObjectId>> {
+        Ok(layout::read_refs(self.0)?)
+    }
+
+    pub fn has_commit(&self, oid: &str) -> Result<bool> {
+        ensure!(
+            crate::pushes::valid_oid(oid),
+            "invalid linked Git object ID"
+        );
+        let kind = self.run(&["cat-file", "--batch-check=%(objecttype)"], oid.as_bytes())?;
+        Ok(kind == b"commit\n")
+    }
+
+    pub fn peel(&self, oid: &str, signed: &mut BTreeMap<String, String>) -> Result<Option<String>> {
+        let mut oid = oid.to_owned();
+        loop {
+            let kind = self.run(&["cat-file", "-t", &oid], b"")?;
+            match kind.as_slice() {
+                b"commit\n" => return Ok(Some(oid)),
+                b"blob\n" | b"tree\n" => return Ok(None),
+                b"tag\n" => {
+                    let bytes = self.run(&["cat-file", "tag", &oid], b"")?;
+                    if bytes.split(|byte| *byte == b'\n').any(|line| {
+                        matches!(
+                            line,
+                            b"-----BEGIN PGP SIGNATURE-----"
+                                | b"-----BEGIN SSH SIGNATURE-----"
+                                | b"-----BEGIN SIGNED MESSAGE-----"
+                                | b"-----BEGIN PGP MESSAGE-----"
+                        )
+                    }) {
+                        signed.insert(oid.clone(), hex::encode(Sha256::digest(&bytes)));
+                    }
+                    oid = std::str::from_utf8(
+                        bytes
+                            .split(|byte| *byte == b'\n')
+                            .next()
+                            .unwrap_or_default(),
+                    )?
+                    .strip_prefix("object ")
+                    .filter(|value| crate::pushes::valid_oid(value))
+                    .context("invalid annotated tag target")?
+                    .to_owned();
+                }
+                _ => bail!("unsupported Git object type"),
+            }
+        }
+    }
+
+    pub fn object_digest(&self, oid: &str) -> Result<String> {
+        let bytes = self.run(&["cat-file", "-p", oid], b"")?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
+
+    pub fn ancestry(&self, tips: &BTreeSet<String>) -> Result<Vec<String>> {
+        if tips.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = Vec::new();
+        for tip in tips {
+            writeln!(input, "{tip}")?;
+        }
+        Ok(String::from_utf8(self.run(
+            &["rev-list", "--topo-order", "--reverse", "--stdin"],
+            &input,
+        )?)?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+    }
+
+    pub fn commit(&self, oid: &str) -> Result<Commit> {
+        let raw = self.run(&["cat-file", "commit", oid], b"")?;
+        let boundary = raw
+            .windows(2)
+            .position(|pair| pair == b"\n\n")
+            .context("Git commit has no header terminator")?;
+        let mut parents = Vec::new();
+        let mut signed = false;
+        for line in raw[..boundary].split(|byte| *byte == b'\n') {
+            if let Some(parent) = line.strip_prefix(b"parent ") {
+                parents.push(std::str::from_utf8(parent)?.to_owned());
+            }
+            signed |= line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 ");
+        }
+        Ok(Commit {
+            parents,
+            message: String::from_utf8_lossy(&raw[boundary + 2..]).into_owned(),
+            signature_digest: signed.then(|| hex::encode(Sha256::digest(&raw))),
+        })
+    }
+
+    pub fn snapshot(
+        &self,
+        oid: &str,
+        payloads: &Payloads,
+        blobs: &mut BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, FileEntry>> {
+        let listing = self.run(&["ls-tree", "-r", "-t", "-z", oid], b"")?;
+        let mut directories = Vec::new();
+        let mut files = BTreeMap::new();
+        if listing.is_empty() {
+            return Ok(files);
+        }
+        let listing = listing
+            .strip_suffix(&[0])
+            .context("unterminated Git tree listing")?;
+        for record in listing.split(|byte| *byte == 0) {
+            let (header, path) = std::str::from_utf8(record)?
+                .split_once('\t')
+                .context("invalid Git tree entry")?;
+            let (mode_and_type, blob) =
+                header.rsplit_once(' ').context("invalid Git tree object")?;
+            let executable = match mode_and_type {
+                "040000 tree" => {
+                    directories.push(format!("{path}/"));
+                    continue;
+                }
+                "100644 blob" => false,
+                "100755 blob" => true,
+                _ => bail!("Git commit {oid} has an unsupported {mode_and_type} entry at {path}"),
+            };
+            ensure!(
+                valid_edit_path(path),
+                "Git commit {oid} has an unsupported path {path:?}"
+            );
+            let digest = match blobs.entry(blob.to_owned()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(payloads.put(self.run(&["cat-file", "blob", blob], b"")?)?)
+                }
+            };
+            files.insert(
+                path.to_owned(),
+                FileEntry {
+                    sha256: digest.clone(),
+                    executable,
+                },
+            );
+        }
+        for directory in directories {
+            ensure!(
+                files
+                    .range(directory.clone()..)
+                    .next()
+                    .is_some_and(|(path, _)| path.starts_with(&directory)),
+                "Git commit {oid} has an empty directory at {directory}"
+            );
+        }
+        Ok(files)
+    }
+
+    pub fn replay_commit(
+        &self,
+        revision: &str,
+        parents: &[String],
+        message: &str,
+        files: BTreeMap<String, FileEntry>,
+        payloads: &Payloads,
+        blobs: &mut BTreeMap<String, String>,
+    ) -> Result<String> {
+        let staging = tempfile::tempdir()?;
+        let index = staging.path().join("index");
+        let mut entries = Vec::new();
+        for (path, entry) in files {
+            let oid = match blobs.entry(entry.sha256.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(blob) => {
+                    let bytes = payloads.read(&entry.sha256)?;
+                    blob.insert(
+                        String::from_utf8(self.run(&["hash-object", "-w", "--stdin"], &bytes)?)?
+                            .trim_end()
+                            .to_owned(),
+                    )
+                }
+            };
+            let mode = if entry.executable { "100755" } else { "100644" };
+            write!(entries, "{mode} {oid}\t{path}\0")?;
+        }
+        let mut input = tempfile::tempfile()?;
+        input.write_all(&entries)?;
+        input.rewind()?;
+        let updated = self
+            .command()
+            .env("GIT_INDEX_FILE", &index)
+            .args(["update-index", "-z", "--index-info"])
+            .stdin(input)
+            .output()?;
+        ensure!(
+            updated.status.success(),
+            "cannot build Git replay index: {}",
+            String::from_utf8_lossy(&updated.stderr)
+        );
+        let tree = self
+            .command()
+            .env("GIT_INDEX_FILE", &index)
+            .arg("write-tree")
+            .output()?;
+        ensure!(
+            tree.status.success(),
+            "cannot write Git replay tree: {}",
+            String::from_utf8_lossy(&tree.stderr)
+        );
+        let mut raw = Vec::new();
+        writeln!(
+            raw,
+            "tree {}",
+            std::str::from_utf8(&tree.stdout)?.trim_end()
+        )?;
+        for parent in parents {
+            writeln!(raw, "parent {parent}")?;
+        }
+        write!(
+            raw,
+            "author GitHearth Cutover <cutover@githearth.invalid> 0 +0000\ncommitter GitHearth Cutover <cutover@githearth.invalid> 0 +0000\n\n{message}\n\nScion-Revision: {revision}\n"
+        )?;
+        Ok(
+            String::from_utf8(self.run(&["hash-object", "-w", "-t", "commit", "--stdin"], &raw)?)?
+                .trim_end()
+                .to_owned(),
+        )
+    }
+
+    pub fn retain<'b>(
+        &self,
+        revisions: impl IntoIterator<Item = (&'b str, &'b str)>,
+    ) -> Result<()> {
+        let mut updates = Vec::new();
+        for (revision, oid) in revisions {
+            writeln!(updates, "update refs/githearth/cutover/{revision} {oid}")?;
+        }
+        if !updates.is_empty() {
+            self.run(&["update-ref", "--stdin"], &updates)?;
+        }
+        Ok(())
+    }
+
+    pub fn update(&self, reference: &str, old: &str, new: &str) -> Result<()> {
+        self.run(&["update-ref", reference, new, old], b"")?;
+        Ok(())
+    }
+}

@@ -1263,6 +1263,7 @@ mod tests {
             .unwrap();
         let git_slots = Arc::new(Semaphore::new(git_concurrency));
         let state = AppState {
+            serve_lease: None,
             scion: None,
             pool,
             ssh_listeners: Arc::default(),

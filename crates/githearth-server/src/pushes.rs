@@ -574,7 +574,8 @@ pub async fn replay(
     state: &crate::AppState,
     repository: Uuid,
 ) -> Result<ReplaySummary, ReplayError> {
-    let (summary, retargeted) = replay_metadata(state, repository).await?;
+    let (summary, retargeted) =
+        replay_metadata(&state.pool, &state.storage, &state.config, repository).await?;
     redrive_auto_merges(state, retargeted).await;
     Ok(summary)
 }
@@ -585,7 +586,8 @@ pub(crate) async fn replay_with_deferred_auto_merge(
     state: &crate::AppState,
     repository: Uuid,
 ) -> Result<ReplaySummary, ReplayError> {
-    let (summary, retargeted) = replay_metadata(state, repository).await?;
+    let (summary, retargeted) =
+        replay_metadata(&state.pool, &state.storage, &state.config, repository).await?;
     if !retargeted.is_empty() {
         let state = state.clone();
         tokio::spawn(async move { redrive_auto_merges(&state, retargeted).await });
@@ -593,15 +595,16 @@ pub(crate) async fn replay_with_deferred_auto_merge(
     Ok(summary)
 }
 
-async fn replay_metadata(
-    state: &crate::AppState,
+pub(crate) async fn replay_metadata(
+    pool: &sqlx::PgPool,
+    storage: &std::sync::Arc<githearth_git::layout::Storage>,
+    config: &crate::config::Config,
     repository: Uuid,
 ) -> Result<(ReplaySummary, Vec<Uuid>), ReplayError> {
-    let mut conn = state.pool.acquire().await?;
+    let mut conn = pool.acquire().await?;
     let applied = applied_through(&mut conn, repository).await?;
     drop(conn);
 
-    let storage = state.storage.clone();
     let repo_path = storage.repository_path(repository);
 
     let (records, outcomes) = tokio::task::spawn_blocking(move || {
@@ -629,7 +632,7 @@ async fn replay_metadata(
     if i == records.len() {
         return Ok((summary, retargeted));
     }
-    let mut conn = state.pool.acquire().await?;
+    let mut conn = pool.acquire().await?;
     while i < records.len() {
         let prepared = records[i].clone();
         if prepared.kind != Kind::Prepared {
@@ -646,7 +649,7 @@ async fn replay_metadata(
         };
         if let Some(kind) = recovered_kind {
             append_recovered_marker(
-                &state.storage,
+                storage,
                 repository,
                 prepared.operation,
                 prepared.sequence,
@@ -662,7 +665,7 @@ async fn replay_metadata(
                             &mut conn,
                             repository,
                             &prepared,
-                            state.config.housekeeping_pin_retention_days,
+                            config.housekeeping_pin_retention_days,
                         )
                         .await?;
                     }

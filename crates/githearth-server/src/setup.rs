@@ -230,6 +230,11 @@ pub async fn run(options: &Options, password: &mut dyn PasswordSource) -> Result
         }
     };
     report.step("configuration", configuration)?;
+    let _lease;
+    if config.storage_root.join("repositories").is_dir() {
+        _lease = crate::cutover::command_lease(&config)?;
+        crate::cutover::require_unfenced(&config)?;
+    }
     report.step(
         "installation key",
         installation_key(&config.installation_key_file),

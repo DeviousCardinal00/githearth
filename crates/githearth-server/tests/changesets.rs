@@ -1,3 +1,5 @@
+#[path = "changesets/cutover.rs"]
+mod cutover;
 #[path = "support/database.rs"]
 mod database;
 #[path = "support/migrated_database.rs"]

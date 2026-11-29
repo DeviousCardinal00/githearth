@@ -1200,7 +1200,7 @@ fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -
 
 /// Replays one repository's journal up to its recorded position and requires
 /// every committed update, including deletion, to be the value in `refs_now`.
-fn verify_journaled_refs(
+pub(crate) fn verify_journaled_refs(
     position: &RepositoryPosition,
     path: &Path,
     refs_now: &HashMap<String, githearth_core::ObjectId>,
@@ -2243,7 +2243,7 @@ fn archived_configuration(root: &Path, storage: &Path, manifest: &Manifest) -> R
     Ok(archived)
 }
 
-async fn repository_positions(
+pub(crate) async fn repository_positions(
     config: &Config,
     conn: &mut sqlx::PgConnection,
 ) -> Result<Vec<RepositoryPosition>> {
