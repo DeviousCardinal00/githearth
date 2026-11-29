@@ -1,6 +1,6 @@
 use githearth_git::journal::{Journal, Kind, Record, Update};
 use githearth_git::layout::ObjectFormat;
-use githearth_server::{MIGRATOR, pushes};
+use githearth_server::{AppState, MIGRATOR, pushes};
 use sqlx::{ConnectOptions, PgPool};
 use std::str::FromStr;
 use uuid::Uuid;
@@ -416,19 +416,21 @@ async fn applied_through() {
     pool.close().await;
 }
 
-#[tokio::test]
-#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn replay_rejects_invalid_recovery_markers_after_journal_rotation() {
-    let pool = pool().await;
-    let storage = tempfile::tempdir().unwrap();
+async fn replay_state(pool: &PgPool, storage: &tempfile::TempDir) -> AppState {
     let config = githearth_server::config::Config {
         database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap(),
         storage_root: storage.path().canonicalize().unwrap(),
         ..Default::default()
     };
-    let state = githearth_server::AppState::new(pool.clone(), config)
-        .await
-        .unwrap();
+    AppState::new(pool.clone(), config).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn replay_rejects_invalid_recovery_markers_after_journal_rotation() {
+    let pool = pool().await;
+    let storage = tempfile::tempdir().unwrap();
+    let state = replay_state(&pool, &storage).await;
 
     for (remove_archive, reason) in [
         (false, "prepared sequence does not match the marker"),
@@ -473,6 +475,156 @@ async fn replay_rejects_invalid_recovery_markers_after_journal_rotation() {
             "replay advanced past invalid outcome {forged}"
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn replay_checks_the_ref_of_a_pending_marker_for_an_archived_preparation() {
+    let pool = pool().await;
+    let storage = tempfile::tempdir().unwrap();
+    let state = replay_state(&pool, &storage).await;
+    let (_, actor, repository) = fixture(&pool).await;
+    let operation = Uuid::new_v4();
+    let repo = state
+        .storage
+        .create(repository, operation, ObjectFormat::Sha1)
+        .unwrap();
+    let _lock = state.storage.lock_repository(repository).await.unwrap();
+    let reference = "refs/heads/main";
+    let mut journal = Journal::open(&repo).unwrap();
+    let prepared = journal
+        .append_prepared(
+            operation,
+            Some(actor),
+            vec![Update {
+                old: sha1('a'),
+                new: sha1('b'),
+                reference: reference.into(),
+            }],
+            None,
+        )
+        .unwrap();
+    journal
+        .append_recovered_marker(operation, Kind::Committed, prepared)
+        .unwrap();
+    journal.rotate(0, prepared).unwrap();
+    std::fs::write(repo.join(reference), format!("{}\n", sha1('a'))).unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    pushes::advance(&mut conn, repository, prepared)
+        .await
+        .unwrap();
+
+    let error = pushes::replay(&state, repository).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            pushes::ReplayError::Diverged { sequence, .. } if sequence == prepared
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        pushes::applied_through(&mut conn, repository)
+            .await
+            .unwrap(),
+        prepared
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn replay_skips_missing_archives_for_applied_recovery_markers() {
+    let pool = pool().await;
+    let storage = tempfile::tempdir().unwrap();
+    let state = replay_state(&pool, &storage).await;
+    let (_, actor, repository) = fixture(&pool).await;
+    let operation = Uuid::new_v4();
+    let repo = state
+        .storage
+        .create(repository, operation, ObjectFormat::Sha1)
+        .unwrap();
+    let _lock = state.storage.lock_repository(repository).await.unwrap();
+    let reference = "refs/heads/main";
+    let prepared = Journal::open(&repo)
+        .unwrap()
+        .append_prepared(
+            operation,
+            Some(actor),
+            vec![Update {
+                old: sha1('0'),
+                new: sha1('a'),
+                reference: reference.into(),
+            }],
+            None,
+        )
+        .unwrap();
+    std::fs::write(repo.join(reference), format!("{}\n", sha1('a'))).unwrap();
+    assert_eq!(
+        pushes::replay(&state, repository).await.unwrap().committed,
+        1
+    );
+
+    let mut journal = Journal::open(&repo).unwrap();
+    let marker = journal.records_after(prepared).next().unwrap();
+    assert_eq!(marker.kind, Kind::Committed);
+    assert_eq!(marker.prepared_sequence, Some(prepared));
+    let marker_sequence = marker.sequence;
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        pushes::applied_through(&mut conn, repository)
+            .await
+            .unwrap(),
+        prepared
+    );
+    journal.rotate(0, prepared).unwrap();
+    // The first replay appended the marker after reading the journal. A
+    // second pass verifies it against the archive and advances the cursor.
+    assert_eq!(
+        pushes::replay(&state, repository).await.unwrap().committed,
+        0
+    );
+    assert_eq!(
+        pushes::applied_through(&mut conn, repository)
+            .await
+            .unwrap(),
+        marker_sequence
+    );
+    std::fs::remove_file(repo.join(format!("githearth/journal.{prepared}"))).unwrap();
+
+    let ordinary = Uuid::new_v4();
+    let ordinary_prepared = journal
+        .append_prepared(
+            ordinary,
+            Some(actor),
+            vec![Update {
+                old: sha1('a'),
+                new: sha1('b'),
+                reference: reference.into(),
+            }],
+            None,
+        )
+        .unwrap();
+    std::fs::write(repo.join(reference), format!("{}\n", sha1('b'))).unwrap();
+    let tail = journal.append_marker(ordinary, Kind::Committed).unwrap();
+    drop(journal);
+
+    assert_eq!(
+        pushes::replay(&state, repository).await.unwrap().committed,
+        1
+    );
+    assert_eq!(
+        pushes::applied_through(&mut conn, repository)
+            .await
+            .unwrap(),
+        tail
+    );
+    let sequences: Vec<i64> = sqlx::query_scalar(
+        "SELECT journal_sequence FROM repository_pushes WHERE repository_id=$1 ORDER BY journal_sequence",
+    )
+    .bind(repository)
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(sequences, [prepared as i64, ordinary_prepared as i64]);
 }
 
 #[tokio::test]

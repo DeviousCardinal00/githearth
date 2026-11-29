@@ -279,6 +279,7 @@ pub async fn sweep_credentials(conn: &mut PgConnection) -> Result<u64, sqlx::Err
 fn journal_markers(
     records: &[Record],
     archived: usize,
+    applied_through: u64,
 ) -> Result<HashMap<usize, usize>, githearth_git::journal::JournalError> {
     use githearth_git::journal::JournalError::InvalidMarker;
 
@@ -301,9 +302,9 @@ fn journal_markers(
                 return Err(invalid("invalid prepared sequence"));
             }
             if sequence < records[0].sequence {
-                if index < archived {
-                    // This archived marker names a preparation before the
-                    // suffix needed to verify the live markers.
+                if index < archived || record.sequence <= applied_through {
+                    // The preparation is before the suffix needed to verify
+                    // the live markers that are still pending.
                     continue;
                 }
                 return Err(invalid("prepared sequence is missing"));
@@ -404,11 +405,13 @@ pub(crate) fn journal_outcomes(
     records: &[Record],
     refs_now: &HashMap<String, ObjectId>,
     repository: Uuid,
+    applied_through: u64,
 ) -> Result<JournalOutcomes, ReplayError> {
     let mut archived = Vec::new();
     if let Some(first) = records.first()
         && let Some(target) = records
             .iter()
+            .filter(|record| record.sequence > applied_through)
             .filter_map(|record| record.prepared_sequence)
             .filter(|&sequence| sequence > 0 && sequence < first.sequence)
             .min()
@@ -424,24 +427,28 @@ pub(crate) fn journal_outcomes(
         archived.extend_from_slice(records);
         &archived
     };
-    let markers = journal_markers(history, live_start).map_err(ReplayError::Journal)?;
+    let markers =
+        journal_markers(history, live_start, applied_through).map_err(ReplayError::Journal)?;
     let mut outcomes = HashMap::new();
+    let mut history_outcomes = Vec::new();
     let mut history_refs = HashMap::new();
-    for (index, record) in records.iter().enumerate() {
+    for (index, record) in history.iter().enumerate() {
         if record.kind != Kind::Prepared {
             continue;
         }
-        let marker = markers
-            .get(&(index + live_start))
-            .map(|&position| position - live_start);
+        let marker = markers.get(&index).copied();
+        if index < live_start && marker.is_none() {
+            continue;
+        }
         let adjacent = marker.filter(|&position| position == index + 1);
         let outcome = classify(
             record,
-            marker.map(|position| records[position].kind),
+            marker.map(|position| history[position].kind),
             refs_now,
         );
         if marker.is_some_and(|position| {
-            position != index + 1 || records[position].prepared_sequence.is_some()
+            position >= live_start
+                && (position != index + 1 || history[position].prepared_sequence.is_some())
         }) || matches!(
             outcome,
             Outcome::CommittedMarkerLost | Outcome::AbortedMarkerLost
@@ -452,16 +459,19 @@ pub(crate) fn journal_outcomes(
                     .or_insert((record.sequence, None));
             }
         }
-        outcomes.insert(index, (outcome, adjacent));
+        history_outcomes.push((record, outcome));
+        if index >= live_start {
+            outcomes.insert(
+                index - live_start,
+                (outcome, adjacent.map(|position| position - live_start)),
+            );
+        }
     }
 
     if history_refs.is_empty() {
         return Ok(outcomes);
     }
-    for (index, record) in records.iter().enumerate() {
-        let Some(&(outcome, _)) = outcomes.get(&index) else {
-            continue;
-        };
+    for (record, outcome) in history_outcomes {
         for update in &record.updates {
             let Some((sequence, tip)) = history_refs.get_mut(update.reference.as_str()) else {
                 continue;
@@ -604,7 +614,7 @@ async fn replay_metadata(
             .last()
             .is_some_and(|record| record.sequence > applied)
         {
-            journal_outcomes(&journal, &records, &refs_now, repository)?
+            journal_outcomes(&journal, &records, &refs_now, repository, applied)?
         } else {
             HashMap::new()
         };
@@ -748,11 +758,11 @@ mod tests {
             journal.append_marker(operation, Kind::Aborted).unwrap();
             let records: Vec<_> = journal.records_after(0).cloned().collect();
             if sibling_has_marker {
-                let markers = journal_markers(&records, 0).unwrap();
+                let markers = journal_markers(&records, 0, 0).unwrap();
                 assert_eq!(records[markers[&0]].sequence, sequence);
                 assert_eq!(markers[&1], 2);
             } else {
-                let error = journal_markers(&records, 0).unwrap_err();
+                let error = journal_markers(&records, 0, 0).unwrap_err();
                 assert!(matches!(
                     error,
                     JournalError::InvalidMarker { sequence: rejected, .. } if rejected == sequence
@@ -803,7 +813,7 @@ mod tests {
         journal.rotate(0, legacy).unwrap();
         let records: Vec<_> = journal.records_after(0).cloned().collect();
         assert!(matches!(
-            journal_outcomes(&journal, &records, &HashMap::new(), Uuid::new_v4()),
+            journal_outcomes(&journal, &records, &HashMap::new(), Uuid::new_v4(), 0),
             Err(ReplayError::Journal(JournalError::InvalidMarker {
                 sequence,
                 reason: "multiple markers name the same preparation",
