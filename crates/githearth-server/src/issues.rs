@@ -226,13 +226,15 @@ pub(crate) async fn create_issue(
     let input = new_issue(body)?;
     let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/issues");
 
-    idempotency::run(
-        &state.pool,
+    repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
         key,
+        repository_api::LegacyRepositoryReceipt::Issue,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -265,7 +267,7 @@ pub(crate) async fn create_issue(
             let issue = fetch_issue(&mut tx, id).await?.unwrap();
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&issue).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;
@@ -453,13 +455,15 @@ pub(crate) async fn update_issue(
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/issues/{number}");
     let raw_body = serde_json::to_vec(&input).map_err(|_| invalid())?;
 
-    let (_, value) = idempotency::run(
-        &state.pool,
+    let (_, value) = repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "PATCH",
         &path_str,
         &raw_body,
         key,
+        repository_api::LegacyRepositoryReceipt::Issue,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -510,7 +514,7 @@ pub(crate) async fn update_issue(
             let updated = fetch_issue(&mut tx, issue.id).await?.unwrap();
             let status = StatusCode::OK;
             let body = serde_json::to_value(&updated).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;
@@ -593,13 +597,15 @@ pub(crate) async fn create_issue_comment(
         "/api/v1/organizations/{org_slug}/repositories/{repo_name}/issues/{number}/comments"
     );
 
-    idempotency::run(
-        &state.pool,
+    repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
         key,
+        repository_api::LegacyRepositoryReceipt::IssueComment,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -646,7 +652,7 @@ pub(crate) async fn create_issue_comment(
             .await?;
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&comment).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;

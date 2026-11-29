@@ -529,7 +529,7 @@ pub(crate) async fn add(
         return Err(invalid());
     }
     let path = format!("/api/v1/organizations/{}/members", loaded.slug);
-    let (_, value) = idempotency::run(
+    let (_, value) = idempotency::run_pre_authorized(
         &state.pool,
         loaded.account.id,
         "POST",
@@ -670,7 +670,7 @@ pub(crate) async fn set_role(
     let path = format!("/api/v1/organizations/{}/members/{username}", loaded.slug);
     // The request body is the new role, so a retry of the same flip reuses the
     // key while a different flip is a different request.
-    let (_, value) = idempotency::run(
+    let (_, value) = idempotency::run_pre_authorized(
         &state.pool,
         loaded.account.id,
         "PATCH",
@@ -784,7 +784,7 @@ pub(crate) async fn remove(
     allow_self: bool,
 ) -> Result<(), ApiError> {
     let path = format!("/api/v1/organizations/{}/members/{username}", loaded.slug);
-    let (_, _) = idempotency::run(
+    let result = idempotency::run_with_replay(
         &state.pool,
         loaded.account.id,
         "DELETE",
@@ -852,7 +852,18 @@ pub(crate) async fn remove(
             Ok((status, body))
         },
     )
-    .await?;
+    .await;
+    // Leaving is allowed even when the organization cannot be read. Once
+    // the caller has left, a replay or key refusal must not reveal it.
+    if (matches!(&result, Ok((_, _, Some(_))))
+        || result.as_ref().is_err_and(idempotency::is_key_refusal))
+        && allow_self
+        && username == loaded.account.username
+        && !loaded.may_read(state)
+    {
+        return Err(no_such_member());
+    }
+    result?;
     Ok(())
 }
 

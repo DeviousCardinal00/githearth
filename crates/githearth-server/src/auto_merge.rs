@@ -217,13 +217,15 @@ pub(crate) async fn enable_auto_merge(
     let path_str = format!(
         "/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls/{number}/auto_merge"
     );
-    let (status, value) = idempotency::run(
-        &state.pool,
+    let (status, value) = repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
         key,
+        repository_api::LegacyRepositoryReceipt::AutoMerge,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -298,7 +300,7 @@ pub(crate) async fn enable_auto_merge(
             .await?;
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&row).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;
@@ -361,13 +363,15 @@ pub(crate) async fn cancel_auto_merge(
     let path_str = format!(
         "/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls/{number}/auto_merge"
     );
-    let (_, value) = idempotency::run(
-        &state.pool,
+    let (_, value) = repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "DELETE",
         &path_str,
         b"",
         key,
+        repository_api::LegacyRepositoryReceipt::AutoMerge,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -398,7 +402,7 @@ pub(crate) async fn cancel_auto_merge(
 
             let status = StatusCode::OK;
             let body = serde_json::to_value(&row).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;

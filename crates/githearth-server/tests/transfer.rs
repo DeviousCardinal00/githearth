@@ -737,6 +737,7 @@ async fn fixture(label: &str) -> Fixture {
         storage_root: storage_root.clone(),
         hook_program: PathBuf::from(env!("CARGO_BIN_EXE_githearth-server")),
         git_timeout_seconds: 60,
+        api_requests_per_account: 120,
         ssh_enabled: true,
         ssh_bind: "127.0.0.1:0".parse().unwrap(),
         ssh_host_key_path: host_key,
@@ -850,6 +851,24 @@ impl Fixture {
             Some(token),
             Some(&Uuid::new_v4().simple().to_string()),
             Some(&json!({"organization": target, "fork_pull_requests": policy})),
+        )
+        .await
+    }
+
+    async fn owner_request(
+        &self,
+        method: &str,
+        path: &str,
+        key: &str,
+        body: Option<&Value>,
+    ) -> (StatusCode, Value, HeaderMap) {
+        api_response(
+            &self.app,
+            method,
+            path,
+            Some(&self.owner.token),
+            Some(key),
+            body,
         )
         .await
     }
@@ -2994,6 +3013,7 @@ async fn repository_lifecycle_receipts_follow_the_repository_across_a_transfer()
     assert_eq!(missing.0, StatusCode::NOT_FOUND);
     for (method, path, key, body) in [
         ("POST", collection.as_str(), "creation", Some(&create_body)),
+        ("POST", collection.as_str(), "update", Some(&create_body)),
         ("PATCH", path.as_str(), "update", Some(&update_body)),
         ("POST", archive.as_str(), "archive", None),
         ("POST", unarchive.as_str(), "unarchive", None),
@@ -3014,9 +3034,332 @@ async fn repository_lifecycle_receipts_follow_the_repository_across_a_transfer()
             "{method} {path} {key}"
         );
     }
-    let rename_from = format!("{collection}/{}", f.repo_name);
+    let parent = format!("{collection}/{}", f.repo_name);
+    let forks = format!("{parent}/forks");
+    let fork_body = json!({"name": name, "organization": f.org_slug});
+    for key in ["new-fork", "update"] {
+        assert_eq!(
+            request("POST", &forks, key, Some(&fork_body)).await,
+            missing
+        );
+    }
     assert_eq!(
-        request("PATCH", &rename_from, "rename", Some(&create_body)).await,
+        request("PATCH", &parent, "rename", Some(&create_body)).await,
         missing,
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn repository_mutation_receipts_require_current_read_access() {
+    let f = fixture("mutation-replay").await;
+    let repo = f.path(f.repo_id);
+    let base = rev_parse(&repo, "main").await;
+    add_commit(&f.state, f.repo_id).await;
+    let head = rev_parse(&repo, "main").await;
+    let repo = repo.to_str().unwrap();
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/feature",
+        &head,
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/main",
+        &base,
+    ]))
+    .await;
+
+    let collection = format!("/api/v1/organizations/{}/repositories", f.org_slug);
+    let path = format!("{collection}/{}", f.repo_name);
+    let missing = format!("{collection}/missing");
+
+    let pull_body =
+        json!({"title": "Private pull", "source_branch": "feature", "target_branch": "main"});
+    let pull = f
+        .owner_request("POST", &format!("{path}/pulls"), "pull", Some(&pull_body))
+        .await;
+    assert_eq!(pull.0, StatusCode::CREATED, "{pull:?}");
+    let pull_path = format!("/pulls/{}", pull.1["number"]);
+    let issue_body = json!({"title": "Private issue"});
+    let issue = f
+        .owner_request(
+            "POST",
+            &format!("{path}/issues"),
+            "issue",
+            Some(&issue_body),
+        )
+        .await;
+    assert_eq!(issue.0, StatusCode::CREATED, "{issue:?}");
+
+    let protection_body = json!({"pattern": "release/*"});
+    let protection = f
+        .owner_request(
+            "POST",
+            &format!("{path}/protection"),
+            "rule",
+            Some(&protection_body),
+        )
+        .await;
+    assert_eq!(protection.0, StatusCode::CREATED, "{protection:?}");
+    let rule_id = protection.1["id"].as_str().unwrap();
+    let issue_comments = format!("/issues/{}/comments", issue.1["number"]);
+    let cases = [
+        (
+            "POST",
+            "/pulls".to_owned(),
+            "pull",
+            Some(pull_body),
+            StatusCode::CREATED,
+        ),
+        (
+            "POST",
+            "/issues".to_owned(),
+            "issue",
+            Some(issue_body),
+            StatusCode::CREATED,
+        ),
+        (
+            "POST",
+            "/protection".to_owned(),
+            "rule",
+            Some(protection_body),
+            StatusCode::CREATED,
+        ),
+        (
+            "POST",
+            format!("{pull_path}/comments"),
+            "pull-comment",
+            Some(json!({"body": "Private PR comment"})),
+            StatusCode::CREATED,
+        ),
+        (
+            "POST",
+            format!("{pull_path}/reviews"),
+            "review",
+            Some(json!({"verdict": "commented", "commit_id": head, "body": "Private review"})),
+            StatusCode::CREATED,
+        ),
+        (
+            "POST",
+            issue_comments,
+            "issue-comment",
+            Some(json!({"body": "Private issue comment"})),
+            StatusCode::CREATED,
+        ),
+        (
+            "DELETE",
+            format!("/protection/{rule_id}"),
+            "rule-delete",
+            None,
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "POST",
+            "/tag-protection".to_owned(),
+            "tag-rule",
+            Some(json!({"pattern": "v*"})),
+            StatusCode::CREATED,
+        ),
+        (
+            "POST",
+            format!("/commits/{head}/statuses"),
+            "status",
+            Some(json!({"context": "build", "state": "success"})),
+            StatusCode::CREATED,
+        ),
+        (
+            "POST",
+            format!("{pull_path}/merge"),
+            "merge",
+            Some(json!({"method": "ff_only", "expected_head_oid": head})),
+            StatusCode::CREATED,
+        ),
+        (
+            "POST",
+            format!("{pull_path}/auto_merge"),
+            "auto-merge",
+            Some(json!({"method": "ff_only"})),
+            StatusCode::CREATED,
+        ),
+    ];
+    // Exercise both newly stored identities and the legacy PR receipt lookup.
+    sqlx::query(
+        "UPDATE operations SET receipt_repository_id = NULL WHERE actor_id = $1 AND key = 'pull'",
+    )
+    .bind(f.owner.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO operations (actor_id, key, request_hash, status, claim_id, expires_at) \
+         VALUES ($1, 'in-flight', $2, 'running', $3, now() + interval '24 hours')",
+    )
+    .bind(f.owner.id)
+    .bind(vec![0_u8; 32])
+    .bind(Uuid::new_v4())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let mut receipts = Vec::new();
+    for (method, suffix, key, body, status) in &cases {
+        let path = format!("{path}{suffix}");
+        let response = f.owner_request(method, &path, key, body.as_ref()).await;
+        assert_eq!(response.0, *status, "{method} {suffix} {response:?}");
+        assert_eq!(
+            f.owner_request(method, &path, key, body.as_ref()).await,
+            response
+        );
+        receipts.push(response);
+    }
+
+    let (status, body) = f
+        .transfer(
+            &f.owner.token,
+            &f.org_slug,
+            &f.repo_name,
+            &f.other_slug,
+            "refuse",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for ((method, suffix, key, body, _), receipt) in cases.iter().zip(receipts) {
+        assert_eq!(
+            f.owner_request(method, &format!("{path}{suffix}"), key, body.as_ref())
+                .await,
+            receipt
+        );
+    }
+
+    add_membership(&f.pool, f.other_id, f.outsider.id, "owner").await;
+    let (status, body) = api(
+        &f.app,
+        "DELETE",
+        &format!(
+            "/api/v1/organizations/{}/members/{}",
+            f.other_slug, f.owner.username
+        ),
+        Some(&f.outsider.token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    for (method, suffix, key, body, _) in &cases {
+        let baseline = f
+            .owner_request(
+                method,
+                &format!("{missing}{suffix}"),
+                "unused",
+                body.as_ref(),
+            )
+            .await;
+        assert_eq!(baseline.0, StatusCode::NOT_FOUND, "{baseline:?}");
+        let completed_collision = if *key == "issue" { "pull" } else { "issue" };
+        for key in [*key, completed_collision, "in-flight"] {
+            assert_eq!(
+                f.owner_request(method, &format!("{path}{suffix}"), key, body.as_ref())
+                    .await,
+                baseline,
+                "{method} {suffix} {key}",
+            );
+        }
+    }
+
+    let collision =
+        json!({"title": "Changed title", "source_branch": "feature", "target_branch": "main"});
+    assert_eq!(
+        f.owner_request("POST", &format!("{path}/pulls"), "pull", Some(&collision))
+            .await,
+        f.owner_request(
+            "POST",
+            &format!("{missing}/pulls"),
+            "unused",
+            Some(&collision)
+        )
+        .await,
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn team_repository_grant_receipts_require_current_repository_read_access() {
+    let f = fixture("team-replay").await;
+    let teams = format!("/api/v1/organizations/{}/teams", f.org_slug);
+    let grants = format!("{teams}/developers/grants");
+    let created = f
+        .owner_request(
+            "POST",
+            &teams,
+            "team",
+            Some(&json!({"slug": "developers", "name": "Developers"})),
+        )
+        .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
+    let grant_body = json!({"repository": f.repo_name, "role": "write"});
+    let added = f
+        .owner_request("POST", &grants, "grant", Some(&grant_body))
+        .await;
+    assert_eq!(added.0, StatusCode::CREATED, "{added:?}");
+    let grant = format!("{grants}/{}", added.1["id"].as_str().unwrap());
+    let revoked = f.owner_request("DELETE", &grant, "revoke", None).await;
+    assert_eq!(revoked.0, StatusCode::NO_CONTENT, "{revoked:?}");
+    assert_eq!(
+        f.owner_request("POST", &grants, "grant", Some(&grant_body))
+            .await,
+        added
+    );
+    assert_eq!(
+        f.owner_request("DELETE", &grant, "revoke", None).await,
+        revoked
+    );
+
+    let (status, body) = f
+        .transfer(
+            &f.owner.token,
+            &f.org_slug,
+            &f.repo_name,
+            &f.other_slug,
+            "refuse",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    add_membership(&f.pool, f.other_id, f.outsider.id, "owner").await;
+    let (status, body) = api(
+        &f.app,
+        "DELETE",
+        &format!(
+            "/api/v1/organizations/{}/members/{}",
+            f.other_slug, f.owner.username
+        ),
+        Some(&f.outsider.token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    for (method, path, key, body) in [
+        ("POST", grants.as_str(), "grant", Some(&grant_body)),
+        ("DELETE", grant.as_str(), "revoke", None),
+    ] {
+        let missing = f.owner_request(method, path, "unused", body).await;
+        assert_eq!(missing.0, StatusCode::NOT_FOUND, "{missing:?}");
+        assert_eq!(f.owner_request(method, path, key, body).await, missing);
+        assert_eq!(f.owner_request(method, path, "team", body).await, missing);
+    }
+    f.finish().await;
 }

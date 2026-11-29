@@ -379,13 +379,15 @@ pub(crate) async fn create_rule(
     key: Option<&str>,
 ) -> Result<(StatusCode, serde_json::Value), ApiError> {
     let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/protection");
-    idempotency::run(
-        &state.pool,
+    repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
         key,
+        repository_api::LegacyRepositoryReceipt::RepositoryId,
         |idem| async move {
             let input: NewRule = serde_json::from_slice(body).map_err(|_| invalid())?;
             validate_rule(&input)?;
@@ -450,7 +452,7 @@ pub(crate) async fn create_rule(
             .await?;
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&rule).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;
@@ -498,13 +500,17 @@ async fn update(
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/protection/{id}");
     let state = &state;
     let body = &body;
-    let (_, value) = idempotency::run(
-        &state.pool,
+    let org_slug = org_slug.as_str();
+    let repo_name = repo_name.as_str();
+    let (_, value) = repository_api::run_idempotent(
+        state,
         actor.id,
+        (org_slug, repo_name),
         "PATCH",
         &path_str,
         body,
         key,
+        repository_api::LegacyRepositoryReceipt::RepositoryId,
         |idem| async move {
             let input: PatchRule = serde_json::from_slice(body).map_err(|_| invalid())?;
             if input.pattern.is_none()
@@ -535,7 +541,7 @@ async fn update(
             }
 
             let loaded =
-                repository_api::load_current(state, actor.id, auth_age, &org_slug, &repo_name)
+                repository_api::load_current(state, actor.id, auth_age, org_slug, repo_name)
                     .await?;
             repository_api::require(state, &loaded, Action::RepositoryUpdate)?;
             if loaded.repo.status != RepositoryStatus::Active {
@@ -636,7 +642,7 @@ async fn update(
             .await?;
             let status = StatusCode::OK;
             let body = serde_json::to_value(&rule).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;
@@ -671,13 +677,15 @@ pub(crate) async fn delete_rule(
 ) -> Result<StatusCode, ApiError> {
     let path_str =
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/protection/{id}");
-    let (status, _) = idempotency::run(
-        &state.pool,
+    let (status, _) = repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "DELETE",
         &path_str,
         b"",
         key,
+        repository_api::LegacyRepositoryReceipt::Empty,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -711,7 +719,7 @@ pub(crate) async fn delete_rule(
             .await?;
             let status = StatusCode::NO_CONTENT;
             let body = serde_json::Value::Null;
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;

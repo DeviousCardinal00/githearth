@@ -1009,13 +1009,15 @@ pub(crate) async fn create_pull(
     let input = new_pull(body)?;
     let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls");
 
-    idempotency::run(
-        &state.pool,
+    repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
         key,
+        repository_api::LegacyRepositoryReceipt::Pull,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -1167,7 +1169,7 @@ pub(crate) async fn create_pull(
             .await?;
             apply_codeowner_review(&mut detail, review);
             let body = serde_json::to_value(detail).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;
@@ -1463,16 +1465,20 @@ async fn update(
     let path_str =
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls/{number}");
 
-    let (_, value) = idempotency::run(
-        &state.pool,
+    let org_slug = org_slug.as_str();
+    let repo_name = repo_name.as_str();
+    let (_, value) = repository_api::run_idempotent(
+        state,
         actor.id,
+        (org_slug, repo_name),
         "PATCH",
         &path_str,
         &body,
         key,
+        repository_api::LegacyRepositoryReceipt::Pull,
         |idem| async move {
             let loaded =
-                repository_api::load_current(state, actor.id, auth_age, &org_slug, &repo_name)
+                repository_api::load_current(state, actor.id, auth_age, org_slug, repo_name)
                     .await?;
             // Closing, reopening and editing all gate on the same triage action.
             let pull = load_pull(state, &loaded, number, Action::PullRequestClose).await?;
@@ -1611,7 +1617,7 @@ async fn update(
                 let review = crate::codeowners::review_loaded(
                     &mut tx,
                     loaded.org_id,
-                    &org_slug,
+                    org_slug,
                     detail.pull.id,
                     &head,
                     codeowners,
@@ -1620,7 +1626,7 @@ async fn update(
                 apply_codeowner_review(&mut detail, review);
             }
             let body = serde_json::to_value(detail).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;
@@ -1694,13 +1700,15 @@ pub(crate) async fn set_draft(
     let path_str =
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls/{number}/draft");
     let body = serde_json::json!({ "draft": draft }).to_string();
-    let (_, value) = idempotency::run(
-        &state.pool,
+    let (_, value) = repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "POST",
         &path_str,
         body.as_bytes(),
         key,
+        repository_api::LegacyRepositoryReceipt::Pull,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -1812,7 +1820,7 @@ pub(crate) async fn set_draft(
                 detail.code_owner_errors = review.errors;
             }
             let body = serde_json::to_value(detail).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;
@@ -1898,13 +1906,15 @@ pub(crate) async fn create_pull_comment(
         "/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls/{number}/comments"
     );
 
-    idempotency::run(
-        &state.pool,
+    repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
         key,
+        repository_api::LegacyRepositoryReceipt::PullComment,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -2029,7 +2039,7 @@ pub(crate) async fn create_pull_comment(
             let comment = comment_json(comment, input.commit_id.as_deref());
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&comment).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;
@@ -2241,13 +2251,15 @@ pub(crate) async fn create_pull_review(
     let path_str =
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls/{number}/reviews");
 
-    idempotency::run(
-        &state.pool,
+    repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
         key,
+        repository_api::LegacyRepositoryReceipt::PullReview,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -2339,7 +2351,7 @@ pub(crate) async fn create_pull_review(
 
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&review).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;

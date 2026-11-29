@@ -44,7 +44,7 @@ use uuid::Uuid;
 
 use crate::{
     ApiError, AppState, Page, authenticate, event_with, idempotency, invalid, membership,
-    valid_path_param, valid_username,
+    repositories, repository_api, valid_path_param, valid_username,
 };
 
 /// The roles a team may carry on a repository: every built-in role except the
@@ -412,7 +412,7 @@ pub(crate) async fn create(
     }
     let name = input.name.trim().to_owned();
     let path = format!("/api/v1/organizations/{}/teams", org.slug);
-    let (_, value) = idempotency::run(
+    let (_, value) = idempotency::run_pre_authorized(
         &state.pool,
         org.account.id,
         "POST",
@@ -490,7 +490,7 @@ pub(crate) async fn delete_team_inner(
         "/api/v1/organizations/{}/teams/{}",
         org.slug, loaded.team_slug
     );
-    let (_, _) = idempotency::run(
+    let (_, _) = idempotency::run_pre_authorized(
         &state.pool,
         org.account.id,
         "DELETE",
@@ -633,7 +633,7 @@ pub(crate) async fn add_member(
         "/api/v1/organizations/{}/teams/{}/members",
         org.slug, loaded.team_slug
     );
-    let (_, value) = idempotency::run(
+    let (_, value) = idempotency::run_pre_authorized(
         &state.pool,
         org.account.id,
         "POST",
@@ -747,7 +747,7 @@ pub(crate) async fn remove_member(
         "/api/v1/organizations/{}/teams/{}/members/{username}",
         org.slug, loaded.team_slug
     );
-    let (_, _) = idempotency::run(
+    let (_, _) = idempotency::run_pre_authorized(
         &state.pool,
         org.account.id,
         "DELETE",
@@ -864,7 +864,8 @@ pub(crate) async fn add_grant(
         "/api/v1/organizations/{}/teams/{}/grants",
         org.slug, loaded.team_slug
     );
-    let (_, value) = idempotency::run(
+    let repository = input.repository.as_deref();
+    let result = idempotency::run_with_replay(
         &state.pool,
         org.account.id,
         "POST",
@@ -877,23 +878,9 @@ pub(crate) async fn add_grant(
             let org = membership::reauthorize(&mut tx, org).await?;
             org.require(state, Action::TeamUpdate)?;
             lock_team(&mut tx, loaded.team_id).await?;
-            let repository_id: Option<Uuid> = match input.repository.as_deref() {
+            let repository_id = match repository {
                 None => None,
-                Some(name) => {
-                    if !valid_path_param(name) {
-                        return Err(invalid());
-                    }
-                    sqlx::query_scalar(
-                        "SELECT id FROM repositories WHERE organization_id = $1 AND name = $2 \
-                         AND status <> 'deleted'",
-                    )
-                    .bind(org.org_id)
-                    .bind(name)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .map(Some)
-                    .ok_or_else(not_found)?
-                }
+                Some(name) => Some(grant_repository(&mut tx, org.org_id, name).await?),
             };
             let existing: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM grants WHERE subject_kind = 'team' AND subject_id = $1 \
@@ -957,8 +944,88 @@ pub(crate) async fn add_grant(
             Ok((status, body))
         },
     )
-    .await?;
+    .await;
+    if let (Some(name), Err(error)) = (repository, &result)
+        && idempotency::is_key_refusal(error)
+    {
+        let mut tx = state
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let id = grant_repository(&mut tx, org.org_id, name).await?;
+        let repo = repositories::get(&mut tx, id)
+            .await?
+            .ok_or_else(not_found)?;
+        repository_api::require_destination_read(state, &mut tx, &org.account, org.auth_age, &repo)
+            .await?;
+        tx.commit().await?;
+    }
+    let (_, value, replay) = result?;
+    if replay.is_some() {
+        let grant_id = repository_api::receipt_id(&value, "id")?;
+        authorize_grant_receipt(state, loaded, grant_id, false, not_found).await?;
+    }
     Ok(serde_json::from_value(value).unwrap())
+}
+
+async fn grant_repository(
+    conn: &mut PgConnection,
+    organization_id: Uuid,
+    name: &str,
+) -> Result<Uuid, ApiError> {
+    if !valid_path_param(name) {
+        return Err(invalid());
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM repositories WHERE organization_id = $1 AND name = $2 \
+         AND status <> 'deleted'",
+    )
+    .bind(organization_id)
+    .bind(name)
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(not_found)
+}
+
+/// A repository grant can outlive a transfer even though it is revoked by it.
+/// The current team's authority covers organization grants, while repository
+/// grants also require read access to the repository they identify.
+async fn authorize_grant_receipt(
+    state: &AppState,
+    loaded: &Loaded,
+    grant_id: Uuid,
+    active_only: bool,
+    missing: fn() -> ApiError,
+) -> Result<(), ApiError> {
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let (repo_id,): (Option<Uuid>,) = sqlx::query_as(
+        "SELECT repository_id FROM grants WHERE id = $1 AND subject_kind = 'team' \
+         AND subject_id = $2 AND (NOT $3 OR revoked_at IS NULL)",
+    )
+    .bind(grant_id)
+    .bind(loaded.team_id)
+    .bind(active_only)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(missing)?;
+    if let Some(id) = repo_id {
+        let repo = repositories::get(&mut tx, id).await?.ok_or_else(missing)?;
+        let org = &loaded.org;
+        repository_api::require_destination_read(state, &mut tx, &org.account, org.auth_age, &repo)
+            .await
+            .map_err(|error| {
+                if error.status_code() == StatusCode::NOT_FOUND {
+                    missing()
+                } else {
+                    error
+                }
+            })?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn revoke_team_grant(
@@ -988,7 +1055,7 @@ pub(crate) async fn revoke_grant(
         "/api/v1/organizations/{}/teams/{}/grants/{grant_id}",
         org.slug, loaded.team_slug
     );
-    let (_, _) = idempotency::run(
+    let result = idempotency::run_with_replay(
         &state.pool,
         org.account.id,
         "DELETE",
@@ -1048,6 +1115,13 @@ pub(crate) async fn revoke_grant(
             Ok((status, body))
         },
     )
-    .await?;
+    .await;
+    if result.as_ref().is_err_and(idempotency::is_key_refusal) {
+        authorize_grant_receipt(state, loaded, grant_id, true, no_such_grant).await?;
+    }
+    let (_, _, replay) = result?;
+    if replay.is_some() {
+        authorize_grant_receipt(state, loaded, grant_id, false, no_such_grant).await?;
+    }
     Ok(())
 }

@@ -406,6 +406,25 @@ pub(crate) async fn authorize_name_conflict(
     Ok(())
 }
 
+async fn receipt_path(
+    conn: &mut PgConnection,
+    org_slug: &str,
+    name: &str,
+) -> Result<repositories::RepositoryRow, ApiError> {
+    if !valid_path_param(org_slug) || !valid_path_param(name) {
+        return Err(invalid());
+    }
+    let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+        .bind(org_slug)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(not_found)?;
+    match repositories::lookup_path(conn, org_id, name).await? {
+        Some(PathLookup::Moved(row, _) | PathLookup::Repository { row, .. }) => Ok(row),
+        None => Err(not_found()),
+    }
+}
+
 pub(crate) async fn authorize_key_refusal<T>(
     state: &AppState,
     actor: &crate::Account,
@@ -414,29 +433,139 @@ pub(crate) async fn authorize_key_refusal<T>(
     name: &str,
     result: Result<T, ApiError>,
 ) -> Result<T, ApiError> {
-    if let Err(error) = &result
-        && matches!(
-            error.message(),
-            idempotency::KEY_CONFLICT | idempotency::KEY_REUSED
-        )
-    {
+    if result.as_ref().is_err_and(idempotency::is_key_refusal) {
         let mut tx = state
             .pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
-        let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
-            .bind(org_slug)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(not_found)?;
-        let row = match repositories::lookup_path(&mut tx, org_id, name).await? {
-            Some(PathLookup::Moved(row, _) | PathLookup::Repository { row, .. }) => row,
-            None => return Err(not_found()),
-        };
+        let row = receipt_path(&mut tx, org_slug, name).await?;
         require_destination_read(state, &mut tx, actor, auth_age, &row).await?;
         tx.commit().await?;
     }
     result
+}
+
+/// How to recover the repository identity from responses stored before it was
+/// recorded separately. An empty legacy receipt has no trustworthy identity.
+pub(crate) enum LegacyRepositoryReceipt {
+    RepositoryId,
+    Pull,
+    PullComment,
+    PullReview,
+    AutoMerge,
+    Issue,
+    IssueComment,
+    Empty,
+}
+
+impl LegacyRepositoryReceipt {
+    async fn repository_id(
+        self,
+        conn: &mut PgConnection,
+        value: &serde_json::Value,
+    ) -> Result<Uuid, ApiError> {
+        use LegacyRepositoryReceipt::*;
+
+        let (field, query) = match self {
+            RepositoryId => return receipt_id(value, "repository_id"),
+            Empty => return Err(not_found()),
+            Pull => (
+                "id",
+                "SELECT repository_id FROM pull_requests WHERE id = $1",
+            ),
+            PullComment => (
+                "id",
+                "SELECT p.repository_id FROM pull_request_comments c \
+                 JOIN pull_requests p ON p.id = c.pull_request_id WHERE c.id = $1",
+            ),
+            PullReview => (
+                "id",
+                "SELECT p.repository_id FROM pull_request_reviews r \
+                 JOIN pull_requests p ON p.id = r.pull_request_id WHERE r.id = $1",
+            ),
+            AutoMerge => (
+                "pull_request_id",
+                "SELECT repository_id FROM pull_requests WHERE id = $1",
+            ),
+            Issue => ("id", "SELECT repository_id FROM issues WHERE id = $1"),
+            IssueComment => (
+                "id",
+                "SELECT i.repository_id FROM issue_comments c \
+                 JOIN issues i ON i.id = c.issue_id WHERE c.id = $1",
+            ),
+        };
+        sqlx::query_scalar(query)
+            .bind(receipt_id(value, field)?)
+            .fetch_optional(conn)
+            .await?
+            .ok_or_else(not_found)
+    }
+}
+
+pub(crate) fn receipt_id(value: &serde_json::Value, field: &str) -> Result<Uuid, ApiError> {
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(not_found)
+}
+
+/// Run a repository-scoped mutation. A completed receipt follows its original
+/// repository id. A key refusal can be shown only to a reader of the requested
+/// repository. In both cases read the repository and grants in one snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_idempotent<F, Fut>(
+    state: &AppState,
+    actor_id: Uuid,
+    (org_slug, name): (&str, &str),
+    method: &str,
+    path: &str,
+    body: &[u8],
+    key: Option<&str>,
+    legacy: LegacyRepositoryReceipt,
+    mutate: F,
+) -> Result<(StatusCode, serde_json::Value), ApiError>
+where
+    F: FnOnce(idempotency::RepositoryIdem) -> Fut,
+    Fut: std::future::Future<Output = Result<(StatusCode, serde_json::Value), ApiError>>,
+{
+    let result =
+        idempotency::run_with_replay(&state.pool, actor_id, method, path, body, key, |idem| {
+            mutate(idempotency::RepositoryIdem(idem))
+        })
+        .await;
+    match &result {
+        Ok((_, _, None)) => return result.map(|(status, body, _)| (status, body)),
+        Err(error) if !idempotency::is_key_refusal(error) => {
+            return result.map(|(status, body, _)| (status, body));
+        }
+        _ => (),
+    };
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let repo = match &result {
+        Ok((_, value, Some(replay))) => {
+            let id = match replay.repository_id {
+                Some(id) => id,
+                None => legacy.repository_id(&mut tx, value).await?,
+            };
+            repositories::get(&mut tx, id)
+                .await?
+                .ok_or_else(not_found)?
+        }
+        Err(_) => receipt_path(&mut tx, org_slug, name).await?,
+        Ok((_, _, None)) => unreachable!("fresh response already returned"),
+    };
+    let facts = facts::load_in_transaction(&mut tx, actor_id, repo.organization_id)
+        .await?
+        .ok_or_else(not_found)?;
+    if !repository_read_allowed(state, &facts, &repo, None) {
+        return Err(not_found());
+    }
+    tx.commit().await?;
+    result.map(|(status, body, _)| (status, body))
 }
 
 /// Completed repository mutations identify their target by its stable id.
@@ -664,7 +793,8 @@ pub(crate) async fn create(
     conn.commit().await?;
     let state = &state;
     let key = idempotency::extract_key(&headers).transpose()?;
-    let (status, value, replay) = idempotency::run_with_replay(
+    let name = input.name.as_str();
+    let result = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "POST",
@@ -684,9 +814,7 @@ pub(crate) async fn create(
                     let repo = repositories::find_by_operation(&mut tx, operation_id)
                         .await?
                         .ok_or_else(not_found)?;
-                    if repo.organization_id != org_id
-                        || !repo.name.eq_ignore_ascii_case(&input.name)
-                    {
+                    if repo.organization_id != org_id || !repo.name.eq_ignore_ascii_case(name) {
                         return Err(not_found());
                     }
                     // A previously deleted repository must never be resurrected.
@@ -712,7 +840,7 @@ pub(crate) async fn create(
                     match repositories::insert_creating_with_format(
                         &mut tx,
                         org_id,
-                        &input.name,
+                        name,
                         actor.id,
                         operation_id,
                         visibility,
@@ -730,14 +858,8 @@ pub(crate) async fn create(
                                 || matches!(e, sqlx::Error::RowNotFound)
                             {
                                 tx.rollback().await?;
-                                authorize_name_conflict(
-                                    state,
-                                    actor,
-                                    auth_age,
-                                    org_id,
-                                    &input.name,
-                                )
-                                .await?;
+                                authorize_name_conflict(state, actor, auth_age, org_id, name)
+                                    .await?;
                                 return Err(name_taken());
                             }
                             return Err(e.into());
@@ -766,7 +888,7 @@ pub(crate) async fn create(
                 .await
                 .map_err(|_| storage_error())?;
             let current_status =
-                read_creation_state(state, actor, auth_age, repo_id, org_id, &input.name).await?;
+                read_creation_state(state, actor, auth_age, repo_id, org_id, name).await?;
             match current_status {
                 RepositoryStatus::Creating => {
                     tokio::task::spawn_blocking(move || {
@@ -808,7 +930,7 @@ pub(crate) async fn create(
             let row = repositories::get(&mut tx, repo.id)
                 .await?
                 .ok_or(ApiError(StatusCode::NOT_FOUND, "not found"))?;
-            if row.organization_id != org_id || !row.name.eq_ignore_ascii_case(&input.name) {
+            if row.organization_id != org_id || !row.name.eq_ignore_ascii_case(name) {
                 return Err(not_found());
             }
             let result = RepositoryJson::from(&row);
@@ -821,7 +943,11 @@ pub(crate) async fn create(
             Ok((status, body))
         },
     )
-    .await?;
+    .await;
+    if result.as_ref().is_err_and(idempotency::is_key_refusal) {
+        authorize_name_conflict(state, actor, auth_age, org_id, name).await?;
+    }
+    let (status, value, replay) = result?;
     authorize_replay(state, actor, &value, replay, None).await?;
     Ok((status, Json(serde_json::from_value(value).unwrap())))
 }

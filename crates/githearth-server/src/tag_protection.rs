@@ -332,13 +332,15 @@ pub(crate) async fn create_rule(
 ) -> Result<(StatusCode, serde_json::Value), ApiError> {
     let path_str =
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/tag-protection");
-    idempotency::run(
-        &state.pool,
+    repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
         key,
+        repository_api::LegacyRepositoryReceipt::RepositoryId,
         |idem| async move {
             let input: NewTagRule = serde_json::from_slice(body).map_err(|_| invalid())?;
             validate_rule(&input)?;
@@ -394,7 +396,7 @@ pub(crate) async fn create_rule(
             .await?;
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&rule).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;
@@ -432,13 +434,15 @@ pub(crate) async fn delete_rule(
 ) -> Result<StatusCode, ApiError> {
     let path_str =
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/tag-protection/{id}");
-    idempotency::run(
-        &state.pool,
+    repository_api::run_idempotent(
+        state,
         actor_id,
+        (org_slug, repo_name),
         "DELETE",
         &path_str,
         b"",
         key,
+        repository_api::LegacyRepositoryReceipt::Empty,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -472,7 +476,7 @@ pub(crate) async fn delete_rule(
             .await?;
             let status = StatusCode::NO_CONTENT;
             let body = serde_json::Value::Null;
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;

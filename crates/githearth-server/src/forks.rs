@@ -246,7 +246,8 @@ pub(crate) async fn create_fork(
     let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/forks");
     let description = input.description.unwrap_or_default();
 
-    let (status, value, replay) = idempotency::run_with_replay(
+    let fork_name = fork_name.as_str();
+    let result = idempotency::run_with_replay(
         &state.pool,
         actor_id,
         "POST",
@@ -261,7 +262,7 @@ pub(crate) async fn create_fork(
                         .await?
                         .ok_or_else(not_found)?;
                     if repo.organization_id != target_org_id
-                        || !repo.name.eq_ignore_ascii_case(&fork_name)
+                        || !repo.name.eq_ignore_ascii_case(fork_name)
                         || repo.parent_repository_id != Some(parent.repo.id)
                     {
                         return Err(not_found());
@@ -289,7 +290,7 @@ pub(crate) async fn create_fork(
                     match repositories::insert_creating_with_parent(
                         &mut tx,
                         target_org_id,
-                        &fork_name,
+                        fork_name,
                         actor_id,
                         operation_id,
                         &fork_visibility,
@@ -313,7 +314,7 @@ pub(crate) async fn create_fork(
                                     actor,
                                     auth_age,
                                     target_org_id,
-                                    &fork_name,
+                                    fork_name,
                                 )
                                 .await?;
                                 return Err(name_taken());
@@ -349,7 +350,7 @@ pub(crate) async fn create_fork(
                 auth_age,
                 fork_id,
                 target_org_id,
-                &fork_name,
+                fork_name,
             )
             .await?;
             match current_status {
@@ -398,7 +399,7 @@ pub(crate) async fn create_fork(
             let row = repositories::get(&mut tx, fork_id)
                 .await?
                 .ok_or_else(not_found)?;
-            if row.organization_id != target_org_id || !row.name.eq_ignore_ascii_case(&fork_name) {
+            if row.organization_id != target_org_id || !row.name.eq_ignore_ascii_case(fork_name) {
                 return Err(not_found());
             }
             let result = RepositoryJson::from(&row);
@@ -411,7 +412,12 @@ pub(crate) async fn create_fork(
             Ok((status, body))
         },
     )
-    .await?;
+    .await;
+    if result.as_ref().is_err_and(idempotency::is_key_refusal) {
+        repository_api::authorize_name_conflict(state, actor, auth_age, target_org_id, fork_name)
+            .await?;
+    }
+    let (status, value, replay) = result?;
     repository_api::authorize_replay(state, actor, &value, replay, None).await?;
     Ok((status, value))
 }
