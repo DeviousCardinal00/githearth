@@ -16,6 +16,7 @@ use sqlx::PgPool;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -451,13 +452,14 @@ async fn oversized_tree_listing_returns_413_loose_and_packed() {
     {
         let mut data = std::io::BufWriter::new(std::fs::File::create(&input).unwrap());
         let padding = "x".repeat(94);
-        for index in 0..340_000 {
+        // The rendered listing exceeds 1 MiB with these names even though
+        // the raw tree fits under the scoped tree reader's metadata cap.
+        for index in 0..7_000 {
             write!(data, "100644 {index:06}{padding}\0").unwrap();
             data.write_all(&raw_id).unwrap();
         }
         data.flush().unwrap();
     }
-    assert!(std::fs::metadata(&input).unwrap().len() > 40 << 20);
     let mut hash = git_cmd(&[
         "--git-dir",
         repo,
@@ -494,6 +496,7 @@ async fn oversized_tree_listing_returns_413_loose_and_packed() {
     .await;
     let (fanout, name) = tree.split_at(2);
     let loose_tree = f.repo_path.join("objects").join(fanout).join(name);
+    let (_, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
     let repo_id = repository_id(&f, &f.repo_name).await;
     let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
     for packed in [false, true] {
@@ -501,19 +504,27 @@ async fn oversized_tree_listing_returns_413_loose_and_packed() {
             git_ok(git_cmd(&["--git-dir", repo, "repack", "-ad", "--window=0"])).await;
         }
         assert_eq!(loose_tree.exists(), !packed);
-        for token in [&f.token, &scoped] {
-            let (status, body) = request(
-                &f.app,
-                "GET",
-                &format!("{}/tree/wide", f.base()),
-                Some(token),
-                Value::Null,
+        for (credential, token) in [
+            ("session", &f.token),
+            ("legacy", &legacy),
+            ("scoped", &scoped),
+        ] {
+            let (status, body) = tokio::time::timeout(
+                Duration::from_secs(5),
+                request(
+                    &f.app,
+                    "GET",
+                    &format!("{}/tree/wide", f.base()),
+                    Some(token),
+                    Value::Null,
+                ),
             )
-            .await;
+            .await
+            .unwrap_or_else(|_| panic!("{credential}, packed={packed}: exceeded 5 seconds"));
             assert_eq!(
                 status,
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "packed={packed}: {body}"
+                "{credential}, packed={packed}: {body}"
             );
             assert_eq!(body, json!({"error": "response too large"}));
         }
