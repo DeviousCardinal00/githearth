@@ -508,13 +508,14 @@ pub(crate) async fn create_intent(
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls/{number}/merge");
     let state = &state;
     let body = &body;
-    let (status, value) = idempotency::run(
-        &state.pool,
+    let (status, value) = repository_api::run_idempotent(
+        state,
         actor_id,
         "POST",
         &path_str,
         body,
         key,
+        repository_api::LegacyRepositoryReceipt::RepositoryId,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -696,7 +697,7 @@ pub(crate) async fn create_intent(
                         .await?;
                         let status = StatusCode::CONFLICT;
                         let body = serde_json::to_value(&intent).unwrap();
-                        if !idem.store(&mut tx, status, &body).await? {
+                        if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                             return Err(idempotency::claim_lost());
                         }
                         tx.commit().await?;
@@ -741,7 +742,7 @@ pub(crate) async fn create_intent(
                     .await?;
                     let status = StatusCode::CONFLICT;
                     let body = serde_json::to_value(&intent).unwrap();
-                    if !idem.store(&mut tx, status, &body).await? {
+                    if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                         return Err(idempotency::claim_lost());
                     }
                     tx.commit().await?;
@@ -817,7 +818,7 @@ pub(crate) async fn create_intent(
             .await?;
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&intent).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;
@@ -908,13 +909,14 @@ pub(crate) async fn cancel_intent(
 ) -> Result<MergeIntentJson, ApiError> {
     let path_str =
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls/{number}/merge");
-    let (_, value) = idempotency::run(
-        &state.pool,
+    let (_, value) = repository_api::run_idempotent(
+        state,
         actor_id,
         "DELETE",
         &path_str,
         b"",
         None,
+        repository_api::LegacyRepositoryReceipt::RepositoryId,
         |idem| async move {
             let loaded =
                 repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name)
@@ -968,7 +970,7 @@ pub(crate) async fn cancel_intent(
             .await?;
             let status = StatusCode::OK;
             let body = serde_json::to_value(&intent).unwrap();
-            if !idem.store(&mut tx, status, &body).await? {
+            if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;

@@ -26,9 +26,12 @@ use uuid::Uuid;
 use githearth_authz::Action;
 use githearth_core::RepositoryStatus;
 use githearth_git::StorageError;
+use sqlx::PgConnection;
 
 use crate::{
-    ApiError, AppState, facts, idempotency::Idem, repositories, repositories::RepositoryRow,
+    ApiError, AppState, facts,
+    idempotency::Idem,
+    repositories::{self, PathLookup, RepositoryRow},
     repository_api, valid_path_param,
 };
 
@@ -78,6 +81,19 @@ pub(crate) fn may_restore(
         .is_allowed()
 }
 
+/// Authorize a completed restore against the repository's current path.
+async fn authorize_result(
+    state: &AppState,
+    conn: &mut PgConnection,
+    actor: &crate::Account,
+    original_path: (Uuid, &str),
+    repo: &RepositoryRow,
+) -> Result<(), ApiError> {
+    let unchanged =
+        repo.organization_id == original_path.0 && repo.name.eq_ignore_ascii_case(original_path.1);
+    repository_api::authorize_receipt(state, conn, actor, repo, None, unchanged).await
+}
+
 /// Restore `name` in `org_slug` as `actor_id`.
 ///
 /// `prior_operation` is the operation id an idempotent retry recorded, so a
@@ -93,19 +109,52 @@ pub async fn restore_repository(
     prior_operation: Option<Uuid>,
     idem: Option<&Idem>,
 ) -> Result<RepositoryRow, ApiError> {
+    let actor = crate::Account {
+        id: actor_id,
+        username: String::new(),
+        is_admin: false,
+        read_only: false,
+        confinement: None,
+    };
+    restore_repository_scoped(
+        state,
+        &actor,
+        auth_age,
+        org_slug,
+        name,
+        prior_operation,
+        idem,
+    )
+    .await
+}
+
+pub(crate) async fn restore_repository_scoped(
+    state: &AppState,
+    actor: &crate::Account,
+    auth_age: u64,
+    org_slug: &str,
+    name: &str,
+    prior_operation: Option<Uuid>,
+    idem: Option<&Idem>,
+) -> Result<RepositoryRow, ApiError> {
+    let actor_id = actor.id;
     if !valid_path_param(org_slug) || !valid_path_param(name) {
         return Err(crate::invalid());
     }
-    let mut conn = state.pool.acquire().await?;
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
     let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
         .bind(org_slug)
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(not_found)?;
-    let Some(facts) = facts::load(&mut conn, actor_id, org_id).await? else {
-        return Err(not_found());
-    };
-
+    let path = repositories::lookup_path(&mut conn, org_id, name).await?;
+    if let Some(PathLookup::Moved(destination, _)) = &path {
+        repository_api::require_destination_read(state, &mut conn, actor, auth_age, destination)
+            .await?;
+    }
     let mut repo = match prior_operation {
         Some(operation_id) => repositories::find_by_operation(&mut conn, operation_id)
             .await?
@@ -116,17 +165,36 @@ pub async fn restore_repository(
             None => {
                 // A repeated restore after success reaches the live row: say
                 // "not deleted", while an unknown name stays a 404.
-                if repositories::find_by_name(&mut conn, org_id, name)
-                    .await?
-                    .is_some()
+                if let Some(PathLookup::Repository { row, .. }) = path
+                    && row.status != RepositoryStatus::Deleted
                 {
+                    repository_api::require_destination_read(
+                        state, &mut conn, actor, auth_age, &row,
+                    )
+                    .await?;
                     return Err(not_deleted());
                 }
                 return Err(not_found());
             }
         },
     };
-    drop(conn);
+    // The operation id identifies the completed restore after an interruption
+    // between activating the row and storing the receipt.
+    if repo.status == RepositoryStatus::Active && prior_operation.is_some() {
+        authorize_result(state, &mut conn, actor, (org_id, name), &repo).await?;
+        conn.commit().await?;
+        return Ok(repo);
+    }
+    let facts = facts::account_snapshot(
+        &mut conn,
+        actor_id,
+        org_id,
+        actor.is_read_only(),
+        actor.confinement.clone(),
+    )
+    .await?
+    .ok_or_else(not_found)?;
+    conn.commit().await?;
 
     let loaded = repository_api::Loaded {
         actor_id,
@@ -136,46 +204,35 @@ pub async fn restore_repository(
         repo: repo.clone(),
     };
     repository_api::require(state, &loaded, Action::RepositoryRestore)?;
-
-    // A retry of an already completed restore is success, not "not deleted":
-    // the operation id is the proof that this is the same request.
-    if repo.status == RepositoryStatus::Active && prior_operation.is_some() {
-        return Ok(repo);
-    }
     if !matches!(
         repo.status,
         RepositoryStatus::Deleted | RepositoryStatus::Restoring
     ) {
+        repository_api::require(state, &loaded, Action::RepositoryRead)?;
         return Err(not_deleted());
     }
 
     if repo.status == RepositoryStatus::Deleted {
-        // A live repository that reused the name makes the restore a name
-        // collision: refuse before touching the row, exactly as U23c asks.
-        let taken: bool = {
-            let mut conn = state.pool.acquire().await?;
-            sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM repositories \
-                 WHERE organization_id=$1 AND lower(name)=lower($2) AND id<>$3 AND status <> 'deleted')",
-            )
-            .bind(org_id)
-            .bind(&repo.name)
-            .bind(repo.id)
-            .fetch_one(&mut *conn)
-            .await?
-        };
-        if taken {
-            return Err(name_taken());
-        }
-
         let mut tx = state.pool.begin().await?;
-        // A transfer tombstone holds this path for its moved repository; a
-        // restore must not take the name back under it, and must never resolve
-        // the name to the row in its new organization.
-        if repositories::path_moved_away(&mut tx, org_id, &repo.name).await? {
-            tx.rollback().await?;
-            return Err(name_taken());
+        repositories::lock_name(&mut tx, org_id, &repo.name).await?;
+        match repositories::lookup_path(&mut tx, org_id, &repo.name).await? {
+            Some(PathLookup::Moved(..)) => {
+                tx.rollback().await?;
+                repository_api::authorize_name_conflict(state, actor, auth_age, org_id, &repo.name)
+                    .await?;
+                return Err(name_taken());
+            }
+            Some(PathLookup::Repository { row, exact: true })
+                if row.id != repo.id && row.status != RepositoryStatus::Deleted =>
+            {
+                tx.rollback().await?;
+                repository_api::authorize_name_conflict(state, actor, auth_age, org_id, &repo.name)
+                    .await?;
+                return Err(name_taken());
+            }
+            _ => {}
         }
+        let current = repository_api::lock_requested_repository(&mut tx, &loaded, true).await?;
         match repositories::set_status(
             &mut tx,
             repo.id,
@@ -188,14 +245,15 @@ pub async fn restore_repository(
             Ok(false) => {
                 // Another request changed the row first. Resume a restore it
                 // started; anything else is no longer restorable.
-                let Some(current) = repositories::get(&mut tx, repo.id).await? else {
-                    return Err(not_found());
-                };
                 if current.status == RepositoryStatus::Active && prior_operation.is_some() {
-                    tx.rollback().await?;
+                    authorize_result(state, &mut tx, actor, (org_id, name), &current).await?;
+                    tx.commit().await?;
                     return Ok(current);
                 }
                 if current.status != RepositoryStatus::Restoring {
+                    tx.rollback().await?;
+                    repository_api::authorize_name_conflict(state, actor, auth_age, org_id, name)
+                        .await?;
                     return Err(not_deleted());
                 }
                 repo = current;
@@ -204,6 +262,9 @@ pub async fn restore_repository(
                 if e.as_database_error()
                     .is_some_and(|d| d.code().as_deref() == Some("23505")) =>
             {
+                tx.rollback().await?;
+                repository_api::authorize_name_conflict(state, actor, auth_age, org_id, &repo.name)
+                    .await?;
                 return Err(name_taken());
             }
             Err(e) => return Err(e.into()),
@@ -211,8 +272,18 @@ pub async fn restore_repository(
         // A rename redirect still claiming this name would resolve the
         // restored path to the renamed repository. Retire it in the same
         // transaction that puts the row into `restoring`; a transfer
-        // tombstone is left for the transfer slice.
+        // tombstone keeps the name reserved.
         repositories::retire_redirect(&mut tx, org_id, &repo.name).await?;
+        // The transfer may have committed while the status change or redirect
+        // retirement waited. Check again before committing the reservation.
+        if let Some(PathLookup::Moved(..)) =
+            repositories::lookup_path(&mut tx, org_id, &repo.name).await?
+        {
+            tx.rollback().await?;
+            repository_api::authorize_name_conflict(state, actor, auth_age, org_id, &repo.name)
+                .await?;
+            return Err(name_taken());
+        }
         if let Some(idem) = idem
             && !idem.record_operation(&mut tx, repo.operation_id).await?
         {
@@ -233,17 +304,24 @@ pub async fn restore_repository(
         .await
         .map_err(|_| storage_unavailable())?;
 
-    let mut conn = state.pool.acquire().await?;
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
     let Some(current) = repositories::get(&mut conn, repo_id).await? else {
         return Err(not_found());
     };
-    if current.status == RepositoryStatus::Active {
-        return Ok(current);
-    }
     if current.status != RepositoryStatus::Restoring {
-        return Err(not_deleted());
+        return if current.status == RepositoryStatus::Active {
+            authorize_result(state, &mut conn, actor, (org_id, name), &current).await?;
+            Ok(current)
+        } else {
+            repository_api::require_destination_read(state, &mut conn, actor, auth_age, &current)
+                .await?;
+            Err(not_deleted())
+        };
     }
-    drop(conn);
+    conn.commit().await?;
 
     let moved = tokio::task::spawn_blocking(move || {
         let _guard = guard;
@@ -265,13 +343,21 @@ pub async fn restore_repository(
             let mut tx = state.pool.begin().await?;
             if !repositories::finish_restore(&mut tx, repo_id).await? {
                 tx.rollback().await?;
-                let mut conn = state.pool.acquire().await?;
+                let mut conn = state
+                    .pool
+                    .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    .await?;
                 let Some(row) = repositories::get(&mut conn, repo_id).await? else {
                     return Err(not_found());
                 };
                 return if row.status == RepositoryStatus::Active {
+                    authorize_result(state, &mut conn, actor, (org_id, name), &row).await?;
                     Ok(row)
                 } else {
+                    repository_api::require_destination_read(
+                        state, &mut conn, actor, auth_age, &row,
+                    )
+                    .await?;
                     Err(not_deleted())
                 };
             }
@@ -286,6 +372,7 @@ pub async fn restore_repository(
             // The purge removed the trash entry before the move started. Put
             // the row back where it was so it is not left claiming `restoring`.
             revert_to_deleted(state, repo_id).await?;
+            repository_api::authorize_name_conflict(state, actor, auth_age, org_id, name).await?;
             Err(trash_gone())
         }
         Err(_) => {
@@ -332,61 +419,41 @@ pub async fn restore_by_username(
     restore_repository(state, actor, 0, org_slug, name, None, None).await
 }
 
-/// The repository row named by a deleted or restoring path, for the browser's
-/// `410` page. The caller still asks [`may_restore`] before showing a form and
-/// is responsible for knowing that this viewer may see the path at all: see
-/// [`anonymous_gone`] for the anonymous rule.
-pub(crate) async fn deleted_row(
+/// Load the exact trash row and permission to show its restore form together.
+pub(crate) async fn restorable_status(
     state: &AppState,
+    actor_id: Uuid,
+    auth_age: u64,
     org_slug: &str,
     name: &str,
-) -> Option<(Uuid, RepositoryRow)> {
+) -> Option<RepositoryStatus> {
     if !valid_path_param(org_slug) || !valid_path_param(name) {
         return None;
     }
-    let mut conn = state.pool.acquire().await.ok()?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .ok()?;
     let org_id: Uuid = sqlx::query_scalar("SELECT id FROM organizations WHERE slug=$1")
         .bind(org_slug)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut *tx)
         .await
         .ok()??;
-    repositories::find_restorable(&mut conn, org_id, name)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| (org_id, row))
-}
-
-/// Whether an anonymous visitor should see the `410` page for this path.
-///
-/// Anonymous visitors may learn that a path is gone only when the deleted row
-/// is **public**: `410` for a private deleted name would be an existence
-/// oracle that the live private path deliberately hides. A live replacement
-/// that reused the name is not returned here either — it may be private, in
-/// which case the visitor gets the ordinary sign-in challenge, not the old
-/// row's `410` (live lookup wins).
-pub(crate) async fn anonymous_gone(state: &AppState, org_slug: &str, name: &str) -> bool {
-    if !valid_path_param(org_slug) || !valid_path_param(name) {
-        return false;
-    }
-    let Ok(mut conn) = state.pool.acquire().await else {
-        return false;
-    };
-    let Ok(Some(org_id)): Result<Option<Uuid>, _> =
-        sqlx::query_scalar("SELECT id FROM organizations WHERE slug=$1")
-            .bind(org_slug)
-            .fetch_optional(&mut *conn)
+    if matches!(
+        repositories::lookup_path(&mut tx, org_id, name)
             .await
-    else {
-        return false;
-    };
-    matches!(
-        repositories::find_exact_any_status(&mut conn, org_id, name).await,
-        Ok(Some(row))
-            if row.visibility == "public"
-                && matches!(
-                    row.status,
-                    RepositoryStatus::Deleted | RepositoryStatus::Restoring
-                )
-    )
+            .ok()?,
+        Some(PathLookup::Moved(..))
+    ) {
+        return None;
+    }
+    let row = repositories::find_restorable(&mut tx, org_id, name)
+        .await
+        .ok()??;
+    let facts = facts::load_in_transaction(&mut tx, actor_id, org_id)
+        .await
+        .ok()??;
+    tx.commit().await.ok()?;
+    may_restore(state, &facts, &row, auth_age).then_some(row.status)
 }

@@ -136,13 +136,26 @@ pub async fn load_actor(
     actor: &crate::Actor,
     organization_id: Uuid,
 ) -> Result<Option<Facts>, sqlx::Error> {
+    let mut tx = conn
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let facts = load_actor_in_transaction(&mut tx, actor, organization_id).await?;
+    tx.commit().await?;
+    Ok(facts)
+}
+
+pub(crate) async fn load_actor_in_transaction(
+    conn: &mut PgConnection,
+    actor: &crate::Actor,
+    organization_id: Uuid,
+) -> Result<Option<Facts>, sqlx::Error> {
     match actor {
         crate::Actor::Account {
             account,
             confinement,
             ..
         } => {
-            load_scoped_confined(
+            account_snapshot(
                 conn,
                 account.id,
                 organization_id,
@@ -175,7 +188,7 @@ pub async fn load_in_transaction(
     snapshot(conn, account_id, organization_id, false, None).await
 }
 
-async fn organization(
+pub(crate) async fn organization(
     conn: &mut PgConnection,
     organization_id: Uuid,
 ) -> Result<Option<Organization>, sqlx::Error> {
@@ -216,7 +229,7 @@ async fn account_row(
     )))
 }
 
-async fn account_snapshot(
+pub(crate) async fn account_snapshot(
     conn: &mut PgConnection,
     account_id: Uuid,
     organization_id: Uuid,
@@ -284,12 +297,7 @@ async fn load_service_account(
     organization_id: Uuid,
     confinement: Option<Confinement>,
 ) -> Result<Option<Facts>, sqlx::Error> {
-    let mut tx = conn.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    let Some(organization) = organization(&mut tx, organization_id).await? else {
-        tx.commit().await?;
+    let Some(organization) = organization(conn, organization_id).await? else {
         return Ok(None);
     };
     let Some(row) = sqlx::query(
@@ -298,10 +306,9 @@ async fn load_service_account(
     )
     .bind(service_account_id)
     .bind(organization_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?
     else {
-        tx.commit().await?;
         return Ok(None);
     };
     let principal = ServiceAccount {
@@ -310,7 +317,7 @@ async fn load_service_account(
         suspended: row.get("disabled"),
         confinement,
     };
-    let grants = service_account_grants(&mut tx, service_account_id, organization_id).await?;
+    let grants = service_account_grants(conn, service_account_id, organization_id).await?;
     // The historical field is unused for a service account; a placeholder keeps
     // the struct shape without inventing an owning account.
     let account = Account {
@@ -321,7 +328,6 @@ async fn load_service_account(
         teams: Vec::new(),
         confinement: None,
     };
-    tx.commit().await?;
     Ok(Some(Facts {
         account,
         principal: Some(PrincipalFacts::ServiceAccount(principal)),
@@ -338,12 +344,7 @@ async fn load_run(
     organization_id: Uuid,
     confinement: Option<Confinement>,
 ) -> Result<Option<Facts>, sqlx::Error> {
-    let mut tx = conn.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    let Some(_organization) = organization(&mut tx, organization_id).await? else {
-        tx.commit().await?;
+    let Some(_organization) = organization(conn, organization_id).await? else {
         return Ok(None);
     };
     let Some(row) = sqlx::query(
@@ -352,17 +353,16 @@ async fn load_run(
     )
     .bind(run_id)
     .bind(organization_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?
     else {
-        tx.commit().await?;
         return Ok(None);
     };
     let account_id: Uuid = row.get("triggered_by");
     let ended = row.get::<bool, _>("ended") || row.get::<String, _>("status") != "running";
     // Reuse the account snapshot's facts for the triggering account.
     let mut facts = account_snapshot(
-        &mut tx,
+        conn,
         account_id,
         organization_id,
         false,
@@ -379,7 +379,6 @@ async fn load_run(
         confinement,
     };
     facts.principal = Some(PrincipalFacts::Run(run));
-    tx.commit().await?;
     Ok(Some(facts))
 }
 

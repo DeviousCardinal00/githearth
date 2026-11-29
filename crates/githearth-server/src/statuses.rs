@@ -160,16 +160,19 @@ async fn create(
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/commits/{sha}/statuses");
     let state = &state;
     let body = &body;
-    let (status, value) = idempotency::run(
-        &state.pool,
+    let org_slug = org_slug.as_str();
+    let repo_name = repo_name.as_str();
+    let (status, value) = repository_api::run_idempotent(
+        state,
         actor.id,
         "POST",
         &path_str,
         body,
         key,
+        repository_api::LegacyRepositoryReceipt::RepositoryId,
         |idem| async move {
             let loaded =
-                repository_api::load_current(state, actor.id, auth_age, &org_slug, &repo_name)
+                repository_api::load_current(state, actor.id, auth_age, org_slug, repo_name)
                     .await?;
             // Posting a status is a write: the `status.create` action sits in
             // the "write" group, so a read-only token or reader is refused.
@@ -227,7 +230,7 @@ async fn create(
             .await?;
             let created = StatusCode::CREATED;
             let response = serde_json::to_value(&status).unwrap();
-            if !idem.store(&mut tx, created, &response).await? {
+            if !idem.store(&mut tx, loaded.repo.id, created, &response).await? {
                 return Err(idempotency::claim_lost());
             }
             tx.commit().await?;

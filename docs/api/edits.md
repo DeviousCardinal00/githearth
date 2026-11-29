@@ -68,12 +68,13 @@ and the operation ID.
 
 If the reply is lost, resend the same URL, byte-for-byte body, and key as
 the same subject. The key is 1 to 128 visible ASCII characters and expires
-after 24 hours. Current repository admission applies on every retry,
-including receipt replay. The receipt returns the original operation and
-commit even if another writer moved the branch. An in-flight attempt returns
-409. After an interrupted attempt's 60-second lease expires, the retry can
-resolve the operation from the journal. Reusing a completed key with a
-different request returns 422.
+after 24 hours. Receipt replay checks current read and push authority against
+the original repository, even if the repository moved or its name was reused.
+The receipt returns the original operation and commit even if another writer
+moved the branch. An in-flight attempt returns 409. After an interrupted
+attempt's 60-second lease expires, the retry can resolve the operation from
+the original repository's journal. Reusing a completed key with a different
+request returns 422.
 
 A target that moved before a new operation can publish returns 409. Invalid
 edits return 422. Branch policy refusals return 403. The edit goes through

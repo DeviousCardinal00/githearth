@@ -18,10 +18,10 @@ use uuid::Uuid;
 
 use crate::{
     Actor, ApiError, ApiResult, AppState, Credential, Transport, authenticate_access_token_actor,
-    authenticate_credential, bearer_credential,
+    authenticate_credential, bearer_credential, facts,
     git_admission::{self, Admitted, CredentialRef},
     git_http::{self, GitHttpError},
-    idempotency::{self, Idem},
+    idempotency::{self, RepositoryIdem},
     invalid,
 };
 
@@ -136,13 +136,11 @@ impl TryFrom<EditRequest> for edits::Request {
     }
 }
 
-async fn admit(
+async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
-    org: &str,
-    repo: &str,
-) -> ApiResult<(Admitted, Actor)> {
-    let (actor, auth_age, credential) = match bearer_credential(headers)? {
+) -> ApiResult<(Actor, u64, CredentialRef)> {
+    Ok(match bearer_credential(headers)? {
         session @ Credential::Session { .. } => {
             let (account, auth_age) = authenticate_credential(&state.pool, session).await?;
             (
@@ -159,11 +157,7 @@ async fn admit(
                 authenticate_access_token_actor(&state.pool, token_hash, Transport::Api).await?;
             (actor, u64::MAX, CredentialRef::Token(id))
         }
-    };
-    let admitted =
-        git_admission::admit_api_push(state, actor.clone(), auth_age, credential, org, repo)
-            .await?;
-    Ok((admitted, actor))
+    })
 }
 
 async fn publish(
@@ -173,7 +167,7 @@ async fn publish(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let (admitted, actor) = admit(&state, &headers, &org, &repo).await?;
+    let (actor, auth_age, credential) = authenticate(&state, &headers).await?;
     let key = idempotency::extract_key(&headers)
         .transpose()?
         .ok_or(ApiError(
@@ -181,36 +175,66 @@ async fn publish(
             "Idempotency-Key is required",
         ))?
         .to_owned();
-    let request: EditRequest = serde_json::from_slice(&body).map_err(|_| invalid())?;
-    let request = edits::Request::try_from(request)?;
-    let repository = admitted.repository.id;
-    // A completed receipt at an old URL must never name a repository whose
-    // name has since been reused. Bind the key to the immutable repository too.
-    let path = format!("{}#{repository}", uri.path());
     let actor_id = actor.audit_actor().id;
     let maintenance = state.maintenance.track_write();
     let keys = state.installation_keys.clone();
     // A disconnected API client cannot cancel an admitted ref transaction.
     let (status, response) = tokio::spawn(crate::secrets::scope(keys, async move {
-        idempotency::run(
+        let (status, response, replay) = idempotency::run_with_replay(
             &state.pool,
             actor_id,
             "POST",
-            &path,
+            uri.path(),
             &body,
             Some(&key),
             |idem| async {
+                let request: EditRequest = serde_json::from_slice(&body).map_err(|_| invalid())?;
+                let request = edits::Request::try_from(request)?;
+                let admitted = git_admission::admit_api_push(
+                    &state,
+                    actor.clone(),
+                    auth_age,
+                    credential,
+                    &org,
+                    &repo,
+                )
+                .await?;
+                let repository = admitted.repository.id;
+                if idem.prior_operation_id.is_some() && idem.prior_repository_id != Some(repository)
+                {
+                    return Err(ApiError(StatusCode::NOT_FOUND, "not found"));
+                }
+                // The admission and claim hold no database locks while waiting for
+                // the storage guard. Recheck the path after acquiring it.
                 let session = git_http::prepare_push(&state, &admitted, maintenance)
                     .await
                     .map_err(push_error)?;
-                let (fresh, actor) = admit(&state, &headers, &org, &repo).await?;
+                let (actor, auth_age, credential) = authenticate(&state, &headers).await?;
+                let fresh = git_admission::admit_api_push(
+                    &state,
+                    actor.clone(),
+                    auth_age,
+                    credential,
+                    &org,
+                    &repo,
+                )
+                .await?;
                 if fresh.repository.id != repository || actor.audit_actor().id != actor_id {
                     return Err(ApiError(StatusCode::NOT_FOUND, "not found"));
                 }
-                execute(&state, fresh, actor, session, idem, request).await
+                execute(&state, fresh, actor, session, RepositoryIdem(idem), request).await
             },
         )
-        .await
+        .await?;
+        idempotency::authorize_repository_replay(
+            &state,
+            replay,
+            async |_| Err(ApiError(StatusCode::NOT_FOUND, "not found")),
+            async |conn, org_id| facts::load_actor_in_transaction(conn, &actor, org_id).await,
+            git_admission::authorize_edit_replay,
+        )
+        .await?;
+        Ok::<_, ApiError>((status, response))
     }))
     .await
     .map_err(|_| internal())??;
@@ -222,12 +246,12 @@ async fn execute(
     admitted: Admitted,
     actor: Actor,
     session: git_http::PushSession,
-    idem: Idem,
+    idem: RepositoryIdem,
     request: edits::Request,
 ) -> ApiResult<(StatusCode, Value)> {
     let repository = admitted.repository.id;
-    let operation = idem.prior_operation_id.unwrap_or_else(Uuid::new_v4);
-    if idem.prior_operation_id.is_some() {
+    let operation = idem.0.prior_operation_id.unwrap_or_else(Uuid::new_v4);
+    if idem.0.prior_operation_id.is_some() {
         // Preflight has recovered journaled pushes, even if the first attempt
         // stopped before writing a receipt. Read the historical result before
         // comparing the live branch, which may have moved again.
@@ -246,7 +270,15 @@ async fn execute(
         .await?;
         if let Some(commit) = committed {
             let commit = commit.parse().map_err(|_| internal())?;
-            return store_receipt(state, &idem, operation, &request.reference, commit).await;
+            return store_receipt(
+                state,
+                &idem,
+                repository,
+                operation,
+                &request.reference,
+                commit,
+            )
+            .await;
         }
         clear_operation(state, &idem).await?;
     }
@@ -273,7 +305,7 @@ async fn execute(
     .map_err(storage_error)?;
 
     if !idem
-        .record_operation(&mut *state.pool.acquire().await?, operation)
+        .record_operation(&mut *state.pool.acquire().await?, repository, operation)
         .await?
     {
         return Err(idempotency::claim_lost());
@@ -294,7 +326,15 @@ async fn execute(
         .map_err(|_| unknown())?;
     match receive_status(&reply, &reference)? {
         ReceiveStatus::Committed => {
-            store_receipt(state, &idem, operation, &reference, prepared.commit).await
+            store_receipt(
+                state,
+                &idem,
+                repository,
+                operation,
+                &reference,
+                prepared.commit,
+            )
+            .await
         }
         ReceiveStatus::Refused(error) => {
             clear_operation(state, &idem).await?;
@@ -303,8 +343,9 @@ async fn execute(
     }
 }
 
-async fn clear_operation(state: &AppState, idem: &Idem) -> ApiResult<()> {
+async fn clear_operation(state: &AppState, idem: &RepositoryIdem) -> ApiResult<()> {
     if !idem
+        .0
         .clear_operation(&mut *state.pool.acquire().await?)
         .await?
     {
@@ -315,7 +356,8 @@ async fn clear_operation(state: &AppState, idem: &Idem) -> ApiResult<()> {
 
 async fn store_receipt(
     state: &AppState,
-    idem: &Idem,
+    idem: &RepositoryIdem,
+    repository: Uuid,
     operation: Uuid,
     reference: &str,
     commit: ObjectId,
@@ -327,7 +369,12 @@ async fn store_receipt(
         "revision": RevisionId::Git(commit.clone()).to_string(),
     });
     if !idem
-        .store(&mut *state.pool.acquire().await?, CREATED, &body)
+        .store(
+            &mut *state.pool.acquire().await?,
+            repository,
+            CREATED,
+            &body,
+        )
         .await?
     {
         return Err(idempotency::claim_lost());

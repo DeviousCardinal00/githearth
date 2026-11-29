@@ -46,8 +46,24 @@ async fn list(
     Path((org_slug, repo_name)): Path<(String, String)>,
 ) -> Result<Json<ForkListing>, ApiError> {
     let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
-    let loaded =
-        repository_api::load_repo(&state, actor.id, auth_age, &org_slug, &repo_name).await?;
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let load_facts = async |conn: &mut sqlx::PgConnection, org_id| {
+        facts::account_snapshot(
+            &mut *conn,
+            actor.id,
+            org_id,
+            actor.is_read_only(),
+            actor.confinement.clone(),
+        )
+        .await
+    };
+    let loaded = repository_api::load_repo_from_snapshot(
+        &state, &mut conn, actor.id, auth_age, &org_slug, &repo_name, load_facts,
+    )
+    .await?;
     repository_api::require(&state, &loaded, Action::RepositoryRead)?;
     crate::issues::require_readable_repo(&loaded)?;
 
@@ -63,7 +79,6 @@ async fn list(
             .is_allowed()
     };
 
-    let mut conn = state.pool.acquire().await?;
     let parent = match loaded.repo.parent_repository_id {
         Some(parent_id) => {
             let row = repositories::get(&mut conn, parent_id)
@@ -74,7 +89,7 @@ async fn list(
                     let parent_facts = if row.organization_id == loaded.org_id {
                         Some(loaded.facts.clone())
                     } else {
-                        facts::load(&mut conn, actor.id, row.organization_id).await?
+                        load_facts(&mut conn, row.organization_id).await?
                     };
                     parent_facts
                         .filter(|f| can_read(f, &row))
@@ -94,13 +109,14 @@ async fn list(
             }
             continue;
         }
-        let Some(facts) = facts::load(&mut conn, actor.id, row.organization_id).await? else {
+        let Some(facts) = load_facts(&mut conn, row.organization_id).await? else {
             continue;
         };
         if can_read(&facts, &row) {
             children.push(RepositoryJson::from(&row));
         }
     }
+    conn.commit().await?;
     let count = children.len();
     Ok(Json(ForkListing {
         parent,
@@ -149,10 +165,8 @@ async fn create(
     serde_json::from_slice::<NewFork>(&body).map_err(|_| invalid())?;
     let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
     let key = idempotency::extract_key(&headers).transpose()?;
-    let (_status, value) = create_fork(
-        &state, actor.id, auth_age, &org_slug, &repo_name, &body, key,
-    )
-    .await?;
+    let (_status, value) =
+        create_fork(&state, &actor, auth_age, &org_slug, &repo_name, &body, key).await?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::from_value(value).unwrap()),
@@ -164,13 +178,14 @@ async fn create(
 /// authorization happen once here.
 pub(crate) async fn create_fork(
     state: &AppState,
-    actor_id: Uuid,
+    actor: &crate::Account,
     auth_age: u64,
     org_slug: &str,
     repo_name: &str,
     body: &[u8],
     key: Option<&str>,
 ) -> Result<(StatusCode, serde_json::Value), ApiError> {
+    let actor_id = actor.id;
     let input: NewFork = serde_json::from_slice(body).map_err(|_| invalid())?;
     let fork_name = input.name.clone().unwrap_or_else(|| repo_name.to_owned());
     if !repository_api::valid_repo_name(&fork_name)
@@ -186,7 +201,7 @@ pub(crate) async fn create_fork(
 
     // Authorize: read on the parent, create on the target namespace.
     let parent =
-        repository_api::load_current(state, actor_id, auth_age, org_slug, repo_name).await?;
+        repository_api::load_current_account(state, actor, auth_age, org_slug, repo_name).await?;
     repository_api::require(state, &parent, Action::RepositoryRead)?;
     if parent.repo.status != RepositoryStatus::Active {
         return Err(not_active());
@@ -231,7 +246,8 @@ pub(crate) async fn create_fork(
     let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/forks");
     let description = input.description.unwrap_or_default();
 
-    idempotency::run(
+    let fork_name = fork_name.as_str();
+    let (status, value, replay) = idempotency::run_with_replay(
         &state.pool,
         actor_id,
         "POST",
@@ -245,6 +261,12 @@ pub(crate) async fn create_fork(
                     let repo = repositories::find_by_operation(&mut tx, operation_id)
                         .await?
                         .ok_or_else(not_found)?;
+                    if repo.organization_id != target_org_id
+                        || !repo.name.eq_ignore_ascii_case(fork_name)
+                        || repo.parent_repository_id != Some(parent.repo.id)
+                    {
+                        return Err(not_found());
+                    }
                     // A previously deleted repository must never be resurrected.
                     if matches!(
                         repo.status,
@@ -268,7 +290,7 @@ pub(crate) async fn create_fork(
                     match repositories::insert_creating_with_parent(
                         &mut tx,
                         target_org_id,
-                        &fork_name,
+                        fork_name,
                         actor_id,
                         operation_id,
                         &fork_visibility,
@@ -286,6 +308,15 @@ pub(crate) async fn create_fork(
                                 .is_some_and(|d| d.code().as_deref() == Some("23505"))
                                 || matches!(e, sqlx::Error::RowNotFound)
                             {
+                                tx.rollback().await?;
+                                repository_api::authorize_name_conflict(
+                                    state,
+                                    actor,
+                                    auth_age,
+                                    target_org_id,
+                                    fork_name,
+                                )
+                                .await?;
                                 return Err(name_taken());
                             }
                             return Err(e.into());
@@ -313,14 +344,15 @@ pub(crate) async fn create_fork(
                 .lock_repository(parent_id)
                 .await
                 .map_err(|_| storage_error())?;
-            let current_status = {
-                let mut conn = state.pool.acquire().await?;
-                let row = repositories::get(&mut conn, fork_id)
-                    .await?
-                    .ok_or_else(not_found)?;
-                drop(conn);
-                row.status
-            };
+            let current_status = repository_api::read_creation_state(
+                state,
+                actor,
+                auth_age,
+                fork_id,
+                target_org_id,
+                fork_name,
+            )
+            .await?;
             match current_status {
                 RepositoryStatus::Creating => {
                     tokio::task::spawn_blocking(move || {
@@ -367,6 +399,9 @@ pub(crate) async fn create_fork(
             let row = repositories::get(&mut tx, fork_id)
                 .await?
                 .ok_or_else(not_found)?;
+            if row.organization_id != target_org_id || !row.name.eq_ignore_ascii_case(fork_name) {
+                return Err(not_found());
+            }
             let result = RepositoryJson::from(&row);
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&result).unwrap();
@@ -377,5 +412,7 @@ pub(crate) async fn create_fork(
             Ok((status, body))
         },
     )
-    .await
+    .await?;
+    repository_api::authorize_replay(state, actor, &value, replay, None).await?;
+    Ok((status, value))
 }

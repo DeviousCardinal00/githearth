@@ -315,6 +315,93 @@ async fn publishes_one_commit_with_base_relative_contents_and_modes() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn edit_keys_follow_the_original_repository_when_its_name_is_reused() {
+    let fx = setup(PUSH_LIMIT).await;
+    let credential = session(&fx).await;
+    let account = owner(&fx).await;
+    let input = modify_readme(&fx.base_commit);
+    let key = "completed-edit";
+    let receipt = publish(&fx, &credential, Some(key), &input).await;
+    assert_eq!(receipt.0, StatusCode::CREATED, "{}", receipt.1);
+
+    let path = api_path(&fx);
+    let repo_path = path.strip_suffix("/edits").unwrap();
+    let (status, body) = request(
+        &fx.app,
+        "PATCH",
+        repo_path,
+        Some(&credential),
+        json!({"name": tag("renamed")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, outside) = access_token(
+        &fx,
+        ("account", account),
+        &["repo:write"],
+        &["api"],
+        Some(Uuid::new_v4()),
+    )
+    .await;
+
+    // Completed-key mismatches and running-key conflicts come from the key
+    // record, including for a token with no access to the path.
+    let (status, _) = publish(&fx, &outside, Some(key), &Value::Null).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    sqlx::query(
+        "INSERT INTO operations (actor_id, key, request_hash, status, claim_id,
+                                 operation_id, receipt_repository_id, expires_at)
+         SELECT actor_id, 'interrupted-edit', request_hash, 'running', $3,
+                $4, receipt_repository_id, expires_at
+         FROM operations WHERE actor_id = $1 AND key = $2",
+    )
+    .bind(account)
+    .bind(key)
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let (status, _) = publish(&fx, &outside, Some("interrupted-edit"), &input).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, replacement) = request(
+        &fx.app,
+        "POST",
+        &format!("/api/v1/organizations/{}/repositories", fx.org_slug),
+        Some(&credential),
+        json!({"name": fx.repo_name}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{replacement}");
+    let replacement_id = replacement["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let (_, replacement_token) = access_token(
+        &fx,
+        ("account", account),
+        &["repo:write"],
+        &["api"],
+        Some(replacement_id),
+    )
+    .await;
+    assert_eq!(publish(&fx, &credential, Some(key), &input).await, receipt);
+    let (status, _) = publish(&fx, &replacement_token, Some(key), &input).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    sqlx::query(
+        "UPDATE operations SET created_at = now() - interval '61 seconds'
+         WHERE actor_id = $1 AND key = 'interrupted-edit'",
+    )
+    .bind(account)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let (status, _) = publish(&fx, &credential, Some("interrupted-edit"), &input).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    cleanup(&fx.storage_root);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn lost_acknowledgement_recovers_original_commit_after_a_git_writer_advances_the_branch() {
     let fx = setup(PUSH_LIMIT).await;
     let credential = session(&fx).await;
