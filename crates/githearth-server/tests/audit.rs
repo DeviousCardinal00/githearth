@@ -7,7 +7,7 @@ use axum::{
 use githearth_server::{AppState, MIGRATOR, config::Config, connect, router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::{Connection, PgPool};
+use sqlx::{Connection, PgPool, postgres::PgPoolOptions};
 use std::path::PathBuf;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -636,6 +636,44 @@ fn violation(error: &sqlx::Error) -> bool {
     error
         .as_database_error()
         .is_some_and(|e| e.code().as_deref() == Some("23514"))
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn disposable_database_overrides_dbname_query_parameter() {
+    let shared = DisposableDatabase::fresh("shared").await;
+    let shared_pool = PgPool::connect(&shared.url).await.unwrap();
+    let mut base = url::Url::parse(&shared.url).unwrap();
+    base.set_path("/unused_path");
+    base.query_pairs_mut()
+        .append_pair("dbname", shared.name())
+        .append_pair("application_name", "fixture_dbname_test");
+
+    let name = format!("githearth_dbname_{}", Uuid::new_v4().simple());
+    let database = DisposableDatabase::create(base.as_str(), name.clone()).await;
+    let db = TestDb::migrate(database, PgPoolOptions::new()).await;
+    let account = fixture_account(&db.pool, "dbname-check", false).await;
+
+    let target: (String, String) =
+        sqlx::query_as("SELECT current_database(), current_setting('application_name')")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(target, (name, "fixture_dbname_test".into()));
+    let written: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1)")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(written);
+    let shared_untouched: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public._sqlx_migrations') IS NULL
+            AND to_regclass('public.accounts') IS NULL",
+    )
+    .fetch_one(&shared_pool)
+    .await
+    .unwrap();
+    assert!(shared_untouched);
 }
 
 #[tokio::test]

@@ -18,6 +18,10 @@ impl TestDb {
 
     pub async fn migrated(prefix: &str, pool_options: PgPoolOptions) -> Self {
         let database = DisposableDatabase::fresh(prefix).await;
+        Self::migrate(database, pool_options).await
+    }
+
+    pub async fn migrate(database: DisposableDatabase, pool_options: PgPoolOptions) -> Self {
         let url = database.url.clone();
         let options = url
             .parse::<PgConnectOptions>()

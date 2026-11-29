@@ -3,6 +3,7 @@
 
 use sqlx::{ConnectOptions, postgres::PgConnectOptions};
 use std::{io::Write, thread::JoinHandle, time::Duration};
+use url::{Url, form_urlencoded};
 use uuid::Uuid;
 
 /// Owns a database name on the test server and drops it before the fixture exits.
@@ -167,14 +168,19 @@ fn quote_ident(name: &str) -> String {
 
 /// Replaces the database name while preserving connection parameters.
 pub fn with_database(base: &str, database: &str) -> String {
-    let (head, query) = base.split_once('?').unwrap_or((base, ""));
-    let (origin, _) = head
-        .trim_end_matches('/')
-        .rsplit_once('/')
-        .expect("database URL has a path");
-    if query.is_empty() {
-        format!("{origin}/{database}")
-    } else {
-        format!("{origin}/{database}?{query}")
+    let mut url = Url::parse(base).expect("parse the test database URL");
+    url.path_segments_mut()
+        .expect("test database URL supports a path")
+        .clear()
+        .push(database);
+    if let Some(query) = url.query() {
+        // Decode keys as SQLx does and preserve the original encoding for libpq.
+        let query = query
+            .split('&')
+            .filter(|pair| !form_urlencoded::parse(pair.as_bytes()).any(|(key, _)| key == "dbname"))
+            .collect::<Vec<_>>()
+            .join("&");
+        url.set_query((!query.is_empty()).then_some(query.as_str()));
     }
+    url.into()
 }
