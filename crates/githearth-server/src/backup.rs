@@ -668,40 +668,59 @@ impl Drop for Staging {
 // Tar helpers
 // ---------------------------------------------------------------------------
 
+const TAR_PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
+
 fn tar_command(action: &str) -> Command {
     let mut command = Command::new("tar");
     command
         .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+        .env("PATH", TAR_PATH)
         .env("LC_ALL", "C")
         .arg(action);
     command
+}
+
+fn tar_probe(option: &str) -> Result<std::process::Output> {
+    tar_command(option)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            let message = if error.kind() == std::io::ErrorKind::NotFound {
+                format!("tar not found in {TAR_PATH}")
+            } else {
+                format!("cannot run tar {option} from {TAR_PATH}")
+            };
+            anyhow::Error::new(error).context(message)
+        })
 }
 
 fn create_tar(output: &Path, root: &Path, excludes: &[&str]) -> Result<()> {
     let mut command = tar_command("-cf");
     command.arg(output).arg("-C").arg(root);
     if !excludes.is_empty() {
-        let version = tar_command("--version")
-            .output()
-            .context("cannot determine tar version")?;
-        if !version.status.success() {
-            bail!(
-                "cannot determine tar version: {}",
-                String::from_utf8_lossy(&version.stderr).trim()
-            );
-        }
-        // bsdtar strips the leading "./" in patterns and matches at any
-        // directory level unless the pattern starts with "^".
-        if version.stdout.starts_with(b"bsdtar ") {
-            for exclude in excludes {
-                command.arg("--exclude").arg(format!("^{exclude}"));
-            }
-        } else {
+        let version = tar_probe("--version")?;
+        let prefix = if version.status.success() && version.stdout.starts_with(b"bsdtar ") {
+            // bsdtar strips "./" before matching. "^" anchors the pattern.
+            "^"
+        } else if version.status.success() && version.stdout.starts_with(b"tar (GNU tar) ") {
             command.arg("--anchored");
-            for exclude in excludes {
-                command.arg("--exclude").arg(exclude);
+            ""
+        } else {
+            if !(version.status.success() && version.stdout.starts_with(b"tar (busybox) ")) {
+                // Older BusyBox applets identify themselves in usage only.
+                let help = tar_probe("--help")?;
+                if !help.stdout.starts_with(b"BusyBox ") && !help.stderr.starts_with(b"BusyBox ") {
+                    bail!(
+                        "unsupported tar in {TAR_PATH}: expected GNU tar, bsdtar, or BusyBox tar"
+                    );
+                }
             }
+            // BusyBox matches "./" literally. Only the root operand "." below
+            // introduces that component, so the patterns match at the root.
+            ""
+        };
+        for exclude in excludes {
+            command.arg("--exclude").arg(format!("{prefix}{exclude}"));
         }
     }
     command.arg(".");
@@ -2752,6 +2771,11 @@ mod tests {
 
     #[test]
     fn tar_exclude_dot_slash_run_does_not_drop_refs_heads_run() {
+        if let Err(error) = tar_command("--help").output() {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+            eprintln!("skipping backup regression: tar is unavailable");
+            return;
+        }
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("storage");
         let storage = Storage::open(&root).unwrap();
@@ -2793,7 +2817,16 @@ mod tests {
         let reference = bare.join("refs/heads/run");
         let expected = fs::read(&reference).unwrap();
 
-        let scratch_paths = ["run", "objects/tmp", ".githearth-backup-snapshot-fixture"];
+        let scratch_paths = [
+            "run",
+            "tmp",
+            "hooks",
+            "objects/tmp",
+            "objects/locks",
+            "objects/usage",
+            "objects/uploads",
+            ".githearth-backup-snapshot-fixture",
+        ];
         for path in scratch_paths {
             let scratch = root.join(path);
             fs::create_dir_all(&scratch).unwrap();

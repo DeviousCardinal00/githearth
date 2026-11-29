@@ -19,6 +19,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -1110,9 +1111,11 @@ class Harness:
             raise HarnessError(f"create repo2 status {status}")
         self.repo2_id = repo2["id"]
 
-        subprocess.run(
-            ["tar", "-C", str(self.storage_root), "--exclude=run", "-cf", str(self.storage_tar), "."], check=True
-        )
+        with tarfile.open(self.storage_tar, "w") as archive:
+            archive.add(
+                self.storage_root, arcname=".",
+                filter=lambda member: None if member.name == "./run" else member,
+            )
 
         self.docker(["exec", self.name, "createdb", "-U", "githearth", RESTORE_DB], stdout=subprocess.DEVNULL)
         with open(self.dump_path, "rb") as dump:
