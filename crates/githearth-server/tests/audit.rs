@@ -402,6 +402,41 @@ async fn backfilled_rows_verify() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn unicode_check_name_metadata_verifies_on_non_utf8_database() {
+    // WIN1252 stores é in one byte and can represent the migration comments.
+    let database = DisposableDatabase::fresh_with_options(
+        "githearth_audit_win1252",
+        "TEMPLATE template0 ENCODING 'WIN1252' LOCALE_PROVIDER libc LOCALE 'C'",
+    )
+    .await;
+    let db = TestDb::migrate(database, PgPoolOptions::new()).await;
+    let pool = db.pool.clone();
+    let owner = fixture_account(&pool, &tag("owner"), false).await;
+    let (org_id, _) = fixture_org(&pool, owner).await;
+
+    let metadata = json!({
+        "required_check_producers": {
+            "build/café": {"added": [{"kind": "account", "id": owner}]},
+        },
+    });
+    sqlx::query(
+        "INSERT INTO audit_events (id, organization_id, actor_id, kind, metadata) \
+         VALUES ($1, $2, $3, 'branch_protection.updated', $4::text::jsonb)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(owner)
+    .bind(metadata.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(verify_chain(&pool, Some(org_id)).await, (1, true, None));
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn api_paging_and_permission_errors() {
     let (app, pool, storage_root, owner, slug, org_id) = setup().await;
     let member = fixture_account(&pool, &tag("member"), false).await;

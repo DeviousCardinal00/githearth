@@ -295,7 +295,7 @@ async fn run_auto_merge_trigger(
     pull_request: Option<Uuid>,
     lease: Duration,
 ) -> Result<bool, sqlx::Error> {
-    let trigger: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+    let trigger: Option<(Uuid, Uuid, bool, Uuid)> = sqlx::query_as(
         "UPDATE auto_merge_triggers t
          SET version = gen_random_uuid(), run_after = now() + $2 * interval '1 second'
          WHERE pull_request_id = (
@@ -306,17 +306,22 @@ async fn run_auto_merge_trigger(
            ORDER BY q.run_after, q.pull_request_id
            LIMIT 1 FOR UPDATE OF q SKIP LOCKED
          )
-         RETURNING t.pull_request_id, t.actor_id, t.version",
+         RETURNING t.pull_request_id, t.actor_id, t.actor_kind = 'service_account', t.version",
     )
     .bind(repository)
     .bind(lease.as_secs_f64())
     .bind(pull_request)
     .fetch_optional(&state.pool)
     .await?;
-    let Some((pull_id, actor, version)) = trigger else {
+    let Some((pull_id, actor, service_account, version)) = trigger else {
         return Ok(false);
     };
 
+    let actor = if service_account {
+        crate::AuditActor::service_account(actor)
+    } else {
+        crate::AuditActor::account(actor)
+    };
     let waiting_generation = match crate::auto_merge::maybe_auto_merge(
         state, actor, pull_id, version,
     )

@@ -256,22 +256,35 @@ async fn pruning_client_ip_keeps_chain_verifiable() {
         .await
         .unwrap();
     let digest = hmac(&key, b"203.0.113.7");
-    let id = insert_digest_event(
-        &pool,
-        Some(org_id),
-        owner,
-        "prune.me",
-        "203.0.113.7",
-        key_id,
-        &digest,
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO audit_events (id, organization_id, actor_id, kind, client_ip, \
+         client_ip_key_id, client_ip_digest, metadata) \
+         VALUES ($1, $2, $3, 'prune.me', '203.0.113.7', $4, $5, '{\"attempt\": 1}') RETURNING id",
     )
-    .await;
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(owner)
+    .bind(key_id)
+    .bind(&digest)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
 
     let (rows, ok, _bad) = verify_chain(&pool, Some(org_id)).await;
     assert_eq!((rows, ok), (1, true));
 
-    // Pruning the raw IP is the one permitted UPDATE; the chain still verifies
-    // because the hash only ever contained key_id || digest.
+    // PostgreSQL considers these JSONB numbers equal, but their text differs.
+    assert_append_only(
+        sqlx::query(
+            "UPDATE audit_events SET client_ip = NULL, metadata = '{\"attempt\": 1.0}' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap_err(),
+    );
+
+    // Pruning the raw IP leaves the digest and metadata in the hash intact.
     sqlx::query("UPDATE audit_events SET client_ip = NULL WHERE id = $1")
         .bind(id)
         .execute(&pool)

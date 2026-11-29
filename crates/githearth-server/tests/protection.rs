@@ -11,6 +11,10 @@ use std::path::PathBuf;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 async fn request(
     app: &Router,
     method: &str,
@@ -133,11 +137,18 @@ async fn add_member(pool: &PgPool, org_id: Uuid, role: &str) -> Uuid {
 }
 
 async fn setup() -> (Router, PgPool, PathBuf, Uuid, Uuid, String) {
+    let database_url =
+        std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
+    setup_with_database_url(database_url).await
+}
+
+async fn setup_with_database_url(
+    database_url: String,
+) -> (Router, PgPool, PathBuf, Uuid, Uuid, String) {
     let storage_root = std::env::temp_dir().join(format!("githearth-prot-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&storage_root).unwrap();
     let config = Config {
-        database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL")
-            .expect("set GITHEARTH_TEST_DATABASE_URL"),
+        database_url,
         database_max_connections: 4,
         database_timeout_seconds: 3,
         body_limit_bytes: 200_000,
@@ -614,6 +625,159 @@ async fn invalid_required_status_checks_422_on_create_and_patch() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn creates_validated_producer_bindings_and_displays_them_in_settings() {
+    let database = DisposableDatabase::fresh("githearth_producer_bindings").await;
+    let (app, pool, storage, owner, org_id, slug) =
+        setup_with_database_url(database.url.clone()).await;
+    fixture_repository(&pool, org_id, "r", owner).await;
+    let token = fixture_session(&pool, owner).await;
+    let path = protection_path(&slug, "r");
+    let producer = json!({"kind": "account", "id": owner});
+    for bindings in [
+        json!({"other": [producer]}),
+        json!({"ci": [producer, producer]}),
+    ] {
+        let (status, _) = request(
+            &app,
+            "POST",
+            &path,
+            Some(&token),
+            None,
+            json!({"pattern": "main", "required_status_checks": ["ci"],
+                   "required_check_producers": bindings}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    let bindings = json!({"ci": [producer], "lint": []});
+    let (status, rule) = request(
+        &app,
+        "POST",
+        &path,
+        Some(&token),
+        None,
+        json!({"pattern": "main", "required_status_checks": ["ci", "lint"],
+               "required_check_producers": bindings}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+    assert_eq!(rule["required_check_producers"], bindings);
+
+    let (status, html) = get_html(
+        &app,
+        &branch_settings_path(&slug, "r"),
+        Some(&format!("githearth_session={token}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(&format!("Account {owner}")), "{html}");
+    assert!(html.contains("No authorized producers"), "{html}");
+
+    let (status, updated) = request(
+        &app,
+        "PATCH",
+        &format!("{path}/{}", rule["id"].as_str().unwrap()),
+        Some(&token),
+        None,
+        json!({"required_status_checks": ["ci"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(
+        updated["required_check_producers"],
+        json!({"ci": [producer]})
+    );
+    cleanup(&storage);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn audits_temporary_producer_binding_changes_and_restoration() {
+    let database = DisposableDatabase::fresh("githearth_producer_bindings").await;
+    let (app, pool, storage, owner, org_id, slug) =
+        setup_with_database_url(database.url.clone()).await;
+    let repo = fixture_repository(&pool, org_id, "r", owner).await;
+    let token = fixture_session(&pool, owner).await;
+    let path = protection_path(&slug, "r");
+    let original = json!({"kind": "account", "id": owner});
+    let temporary = json!({"kind": "service_account", "id": Uuid::new_v4()});
+    let (status, rule) = request(
+        &app,
+        "POST",
+        &path,
+        Some(&token),
+        None,
+        json!({
+            "pattern": "main",
+            "required_status_checks": ["ci", "lint"],
+            "required_check_producers": {"ci": [original], "lint": []},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+    let rule_id = rule["id"].as_str().unwrap();
+    let path = format!("{path}/{rule_id}");
+    for bindings in [
+        json!({"ci": [temporary]}),
+        json!({"ci": [original], "lint": []}),
+    ] {
+        let (status, updated) = request(
+            &app,
+            "PATCH",
+            &path,
+            Some(&token),
+            None,
+            json!({"required_check_producers": bindings}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["required_check_producers"], bindings);
+    }
+
+    let metadata: Vec<Value> = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events \
+         WHERE organization_id = $1 AND kind = 'branch_protection.updated' ORDER BY seq",
+    )
+    .bind(org_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        metadata,
+        [
+            json!({
+                "repository_id": repo,
+                "rule_id": rule_id,
+                "required_check_producers": {
+                    "ci": {"before": [original], "after": [temporary],
+                           "added": [temporary], "removed": [original]},
+                    "lint": {"before": [], "after": null, "added": [], "removed": []},
+                },
+            }),
+            json!({
+                "repository_id": repo,
+                "rule_id": rule_id,
+                "required_check_producers": {
+                    "ci": {"before": [temporary], "after": [original],
+                           "added": [original], "removed": [temporary]},
+                    "lint": {"before": null, "after": [], "added": [], "removed": []},
+                },
+            }),
+        ]
+    );
+
+    let mut conn = pool.acquire().await.unwrap();
+    let verification = githearth_server::audit::verify(&mut conn, Some(org_id))
+        .await
+        .unwrap();
+    assert!(verification.ok);
+    assert_eq!(verification.rows, 3);
+    cleanup(&storage);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn conflicting_protection_edits_preserve_rules_and_allow_correction() {
     let (app, pool, storage, owner, org_id, slug) = setup().await;
     let token = fixture_session(&pool, owner).await;
@@ -837,7 +1001,9 @@ async fn branch_settings_page_lists_creates_and_deletes_rules() {
 
     let (_, html) = get_html(&app, &path, Some(&cookie)).await;
     assert!(html.contains("main"), "{html}");
-    assert!(html.contains("ci, lint"), "{html}");
+    assert!(html.contains("<code>ci</code>"), "{html}");
+    assert!(html.contains("<code>lint</code>"), "{html}");
+    assert_eq!(html.matches("Unbound · any repository writer").count(), 2);
     assert!(html.contains(">2</td>"), "{html}");
     assert!(html.contains("Dismiss stale"), "{html}");
     assert!(html.contains("id=\"required_status_checks\""), "{html}");

@@ -28,6 +28,8 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "backup_restore/cross_client.rs"]
+mod cross_client;
 #[path = "support/recovery_login.rs"]
 mod recovery_login;
 #[path = "support/shutdown.rs"]
@@ -465,6 +467,17 @@ fn http(
     token: Option<&str>,
     body: Option<&str>,
 ) -> (u16, String) {
+    http_with_headers(port, method, path, token, body, &[])
+}
+
+fn http_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (u16, String) {
     let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
     stream
@@ -481,6 +494,9 @@ fn http(
     }
     if body.starts_with('{') {
         request.push_str("Content-Type: application/json\r\n");
+    }
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("\r\n");
     request.push_str(body);
@@ -518,13 +534,14 @@ fn git(args: &[&str], cwd: &Path) -> Output {
         .unwrap()
 }
 
-fn git_ok(args: &[&str], cwd: &Path) {
+fn git_ok(args: &[&str], cwd: &Path) -> Output {
     let output = git(args, cwd);
     assert!(
         output.status.success(),
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    output
 }
 
 fn commit_push(work: &Path, message: &str, url: &str) -> String {

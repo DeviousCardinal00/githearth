@@ -2,10 +2,8 @@
 //! under a named `context`, and branch protection can require specific
 //! contexts to be `success` before a pull request may merge.
 //!
-//! Statuses are append-only: posting a new result for a context supersedes the
-//! previous one for merge purposes, while the full history stays visible. A
-//! status names the exact commit it was posted for, so a status for one commit
-//! can never authorize the merge of a different commit.
+//! Statuses are append-only. The merge gate uses the newest eligible result
+//! for each required context on the exact prepared candidate.
 
 use axum::{
     Json, Router,
@@ -20,7 +18,9 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::{
-    ApiError, AppState, authenticate, event_with, has_nul, idempotency, invalid, issues,
+    Actor, ApiError, AppState, Transport, authenticate_actor, event_with_actor, facts, has_nul,
+    idempotency, invalid, issues,
+    protection::{self, CheckProducer, ProducerKind},
     repositories, repository_api,
 };
 
@@ -73,13 +73,17 @@ fn valid_commit_id(id: &str) -> bool {
 }
 
 const STATUS_JSON_COLUMNS: &str = "id, repository_id, commit_id, context, state, description, \
- target_url, creator_id, candidate_id, seq, \
+ target_url, creator_id, creator_kind, candidate_id, seq, \
  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at";
 
 /// Raw columns for the DISTINCT ON subquery; `created_at` stays a timestamp
 /// there so the outer `to_char` aliases it back to the JSON shape.
 const STATUS_RAW_COLUMNS: &str = "id, repository_id, commit_id, context, state, description, \
- target_url, creator_id, candidate_id, seq, created_at";
+ target_url, creator_id, creator_kind, candidate_id, seq, created_at";
+
+fn account_kind() -> String {
+    "account".into()
+}
 
 #[derive(Serialize, Deserialize, sqlx::FromRow)]
 pub(crate) struct StatusJson {
@@ -91,6 +95,8 @@ pub(crate) struct StatusJson {
     pub(crate) description: Option<String>,
     pub(crate) target_url: Option<String>,
     pub(crate) creator_id: Uuid,
+    #[serde(default = "account_kind")]
+    pub(crate) creator_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) candidate_id: Option<Uuid>,
     pub(crate) seq: i64,
@@ -153,7 +159,16 @@ async fn create(
     Path((org_slug, repo_name, sha)): Path<(String, String, String)>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<StatusJson>), ApiError> {
-    let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
+    let (actor, auth_age) = authenticate_actor(&state.pool, &headers, Transport::Api).await?;
+    let audit_actor = actor.audit_actor();
+    let producer = CheckProducer {
+        id: audit_actor.id,
+        kind: match actor {
+            Actor::Account { .. } => ProducerKind::Account,
+            Actor::ServiceAccount { .. } => ProducerKind::ServiceAccount,
+            Actor::Run { .. } => return Err(ApiError(StatusCode::FORBIDDEN, "not permitted")),
+        },
+    };
     if !valid_commit_id(&sha) {
         return Err(invalid());
     }
@@ -165,18 +180,22 @@ async fn create(
     let body = &body;
     let org_slug = org_slug.as_str();
     let repo_name = repo_name.as_str();
-    let (status, value) = repository_api::run_idempotent(
-        state,
-        actor.id,
+    let actor = &actor;
+    let (status, value, replay) = idempotency::run_with_replay(
+        &state.pool,
+        audit_actor.id,
         "POST",
         &path_str,
         body,
         key,
-        repository_api::LegacyRepositoryReceipt::RepositoryId,
         |idem| async move {
+            let idem = idempotency::RepositoryIdem(idem);
             let loaded =
-                repository_api::load_current(state, actor.id, auth_age, org_slug, repo_name)
+                repository_api::load_repo_actor(state, actor, auth_age, org_slug, repo_name)
                     .await?;
+            if !loaded.repo.name.eq_ignore_ascii_case(repo_name) {
+                return Err(ApiError(StatusCode::NOT_FOUND, "not found"));
+            }
             // Posting a status is a write: the `status.create` action sits in
             // the "write" group, so a read-only token or reader is refused.
             repository_api::require(state, &loaded, Action::StatusCreate)?;
@@ -185,7 +204,8 @@ async fn create(
             }
 
             let mut tx = state.pool.begin().await?;
-            if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
+            let locked = repository_api::lock_requested_repository(&mut tx, &loaded, false).await?;
+            if locked.status != RepositoryStatus::Active {
                 return Err(issues::not_active());
             }
             let candidate_pull = if let Some(candidate_id) = input.candidate_id {
@@ -204,11 +224,19 @@ async fn create(
 
                 // Policy writes take an exclusive repository row lock, so a
                 // context cannot become required before this transaction commits.
-                let rules = crate::protection::load_rules(&mut tx, loaded.repo.id).await?;
+                let rules = protection::load_rules(&mut tx, loaded.repo.id).await?;
                 let target_ref = format!("refs/heads/{target_branch}");
-                if crate::protection::required_status_checks(&rules, &target_ref)
-                    .contains(&input.context)
+                if let Some(rule) = protection::matching_rule(&rules, &target_ref)
+                    && rule.required_status_checks.contains(&input.context)
                 {
+                    if rule.required_check_producers.get(&input.context)
+                        .is_some_and(|allowed| !allowed.contains(&producer))
+                    {
+                        return Err(ApiError(
+                            StatusCode::FORBIDDEN,
+                            "producer is not authorized for this required check",
+                        ));
+                    }
                     crate::merge::lock_publication(&mut tx, loaded.repo.id).await?;
                 }
                 Some(pull_id)
@@ -218,8 +246,8 @@ async fn create(
             let id = Uuid::new_v4();
             let status: StatusJson = sqlx::query_as(&format!(
                 "INSERT INTO commit_statuses \
-                 (id, repository_id, commit_id, context, state, description, target_url, creator_id, candidate_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING {STATUS_JSON_COLUMNS}"
+                 (id, repository_id, commit_id, context, state, description, target_url, creator_id, creator_kind, candidate_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING {STATUS_JSON_COLUMNS}"
             ))
             .bind(id)
             .bind(loaded.repo.id)
@@ -228,7 +256,8 @@ async fn create(
             .bind(&input.state)
             .bind(&input.description)
             .bind(&input.target_url)
-            .bind(actor.id)
+            .bind(audit_actor.id)
+            .bind(audit_actor.kind)
             .bind(input.candidate_id)
             .fetch_one(&mut *tx)
             .await?;
@@ -251,17 +280,18 @@ async fn create(
                 loaded.repo.id,
                 &sha,
                 candidate_pull,
-                actor.id,
+                audit_actor,
             )
             .await?;
-            event_with(
+            event_with_actor(
                 &mut tx,
                 Some(loaded.org_id),
-                actor.id,
+                audit_actor,
                 "commit_status.created",
                 serde_json::json!({
                     "repository_id": loaded.repo.id,
                     "commit_id": &sha,
+                    "candidate_id": input.candidate_id,
                     "context": &input.context,
                     "state": &input.state,
                 }),
@@ -279,6 +309,14 @@ async fn create(
         },
     )
     .await?;
+    idempotency::authorize_repository_replay(
+        state,
+        replay,
+        async |_| repository_api::receipt_id(&value, "repository_id"),
+        async |conn, org_id| facts::load_actor_in_transaction(conn, actor, org_id).await,
+        |_, _, _| Ok(()),
+    )
+    .await?;
     Ok((status, Json(serde_json::from_value(value).unwrap())))
 }
 
@@ -287,12 +325,15 @@ async fn list(
     headers: HeaderMap,
     Path((org_slug, repo_name, sha)): Path<(String, String, String)>,
 ) -> Result<Json<Vec<StatusJson>>, ApiError> {
-    let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
+    let (actor, auth_age) = authenticate_actor(&state.pool, &headers, Transport::Api).await?;
+    if matches!(actor, Actor::Run { .. }) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "not permitted"));
+    }
     if !valid_commit_id(&sha) {
         return Err(invalid());
     }
     let loaded =
-        repository_api::load_repo(&state, actor.id, auth_age, &org_slug, &repo_name).await?;
+        repository_api::load_repo_actor(&state, &actor, auth_age, &org_slug, &repo_name).await?;
     repository_api::require(&state, &loaded, Action::RepositoryRead)?;
     issues::require_readable_repo(&loaded)?;
     let mut conn = state.pool.acquire().await?;
@@ -327,31 +368,34 @@ pub(crate) async fn latest_by_context(
     .await
 }
 
-/// The latest `(context, state)` for each of `required` at `commit_id`, ordered
-/// by context (deterministic, for the checks/approvals digest). A context with
-/// no status is simply absent.
+/// The latest eligible result per required context, ordered by context for
+/// the evidence digest. Filter producers before choosing the newest result so
+/// historical or revoked producers cannot shadow a result that still counts.
 pub(crate) async fn latest_required_states(
     conn: &mut PgConnection,
     repository_id: Uuid,
     commit_id: &str,
-    required: &[String],
+    rule: Option<&protection::ProtectionRule>,
     candidate_id: Option<Uuid>,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
-    if required.is_empty() {
+    let Some(rule) = rule.filter(|rule| !rule.required_status_checks.is_empty()) else {
         return Ok(Vec::new());
-    }
+    };
     sqlx::query_as(
         "SELECT context, state FROM (\
            SELECT DISTINCT ON (context) context, state FROM commit_statuses \
            WHERE repository_id = $1 AND commit_id = $2 AND context = ANY($3) \
              AND candidate_id IS NOT DISTINCT FROM $4 \
+             AND (NOT ($5::jsonb ? context) OR ($5 -> context) @> \
+                  jsonb_build_array(jsonb_build_object('kind', creator_kind, 'id', creator_id))) \
            ORDER BY context, seq DESC\
          ) latest ORDER BY context",
     )
     .bind(repository_id)
     .bind(commit_id)
-    .bind(required)
+    .bind(&rule.required_status_checks)
     .bind(candidate_id)
+    .bind(sqlx::types::Json(&rule.required_check_producers))
     .fetch_all(&mut *conn)
     .await
 }

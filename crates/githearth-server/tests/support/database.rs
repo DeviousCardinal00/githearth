@@ -23,9 +23,16 @@ pub struct DisposableDatabase {
 
 impl DisposableDatabase {
     pub async fn fresh(prefix: &str) -> Self {
+        Self::fresh_with_options(prefix, "").await
+    }
+
+    /// Uses a trusted SQL clause to configure the new database.
+    pub async fn fresh_with_options(prefix: &str, options: &'static str) -> Self {
         let base = std::env::var("GITHEARTH_TEST_DATABASE_URL")
             .expect("set GITHEARTH_TEST_DATABASE_URL to a disposable PostgreSQL database");
-        Self::create(&base, Self::unique_name(prefix)).await
+        let mut database = Self::reserve(&base, Self::unique_name(prefix));
+        database.create_reserved_with_options(options).await;
+        database
     }
 
     pub fn unique_name(prefix: &str) -> String {
@@ -87,6 +94,10 @@ impl DisposableDatabase {
     }
 
     pub async fn create_reserved(&mut self) {
+        self.create_reserved_with_options("").await;
+    }
+
+    async fn create_reserved_with_options(&mut self, options: &'static str) {
         self.finish_creation()
             .expect("create the disposable test database");
         let admin = self.admin.clone();
@@ -101,7 +112,7 @@ impl DisposableDatabase {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    let result = runtime.block_on(Self::create_database(&admin, &name));
+                    let result = runtime.block_on(Self::create_database(&admin, &name, options));
                     let _ = finished.send(());
                     result
                 })
@@ -155,14 +166,21 @@ impl DisposableDatabase {
         self.keep = true;
     }
 
-    async fn create_database(admin: &PgConnectOptions, name: &str) -> anyhow::Result<()> {
+    async fn create_database(
+        admin: &PgConnectOptions,
+        name: &str,
+        create_options: &str,
+    ) -> anyhow::Result<()> {
         // Bound the server's work without dropping an unacknowledged CREATE.
         let options = admin.clone().options([("statement_timeout", "60s")]);
         let mut connection =
             tokio::time::timeout(Duration::from_secs(15), options.connect()).await??;
-        sqlx::query(&format!("CREATE DATABASE {}", quote_ident(name)))
-            .execute(&mut connection)
-            .await?;
+        let mut statement = format!("CREATE DATABASE {}", quote_ident(name));
+        if !create_options.is_empty() {
+            statement.push(' ');
+            statement.push_str(create_options);
+        }
+        sqlx::query(&statement).execute(&mut connection).await?;
         Ok(())
     }
 }

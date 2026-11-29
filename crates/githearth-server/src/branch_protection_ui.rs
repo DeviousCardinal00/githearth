@@ -16,7 +16,11 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::{AppState, idempotency, protection, ui};
+use crate::{
+    AppState, idempotency,
+    protection::{self, ProducerKind},
+    ui,
+};
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -224,6 +228,29 @@ async fn render_settings(
         } else {
             String::new()
         };
+        let mut checks = String::new();
+        for context in &rule.required_status_checks {
+            let producers = match rule.required_check_producers.get(context) {
+                None => "Unbound · any repository writer".to_owned(),
+                Some(allowed) if allowed.is_empty() => "No authorized producers".to_owned(),
+                Some(allowed) => allowed
+                    .iter()
+                    .map(|producer| {
+                        let kind = match producer.kind {
+                            ProducerKind::Account => "Account",
+                            ProducerKind::ServiceAccount => "Service account",
+                        };
+                        format!("{kind} {}", producer.id)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            checks.push_str(&format!(
+                "<div><code>{}</code> <span class=\"muted\">({})</span></div>",
+                ui::esc(context),
+                ui::esc(&producers),
+            ));
+        }
         rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>{delete}</tr>",
             ui::esc(&rule.pattern),
@@ -231,7 +258,7 @@ async fn render_settings(
             yes_no(rule.allow_deletion),
             yes_no(rule.require_pull_request),
             rule.required_approvals,
-            ui::esc(&rule.required_status_checks.join(", ")),
+            checks,
             yes_no(rule.dismiss_stale_approvals),
             yes_no(rule.require_signed_commits),
             yes_no(rule.require_merge_queue),

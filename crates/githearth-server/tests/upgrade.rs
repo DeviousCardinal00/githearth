@@ -311,6 +311,101 @@ async fn require_checks_true_rules_still_gate_merges_after_upgrade() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn producer_binding_upgrade_preserves_legacy_rules_and_status_attribution() {
+    use githearth_server::MIGRATOR;
+    use serde_json::{Value, json};
+
+    let database = DisposableDatabase::fresh("githearth_tupg_producers").await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(database.options().clone())
+        .await
+        .unwrap();
+    let through_66 = sqlx::migrate::Migrator {
+        migrations: MIGRATOR
+            .iter()
+            .filter(|m| m.version <= 66)
+            .cloned()
+            .collect(),
+        ..MIGRATOR
+    };
+    through_66.run(&pool).await.unwrap();
+
+    let account_id = bootstrap_admin(&pool).await;
+    let org_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO organizations (id, slug, name) VALUES ($1, 'fixture', 'Fixture')")
+        .bind(org_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let repo_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO repositories (id, organization_id, name, created_by, operation_id, status, visibility) \
+         VALUES ($1, $2, 'r', $3, $4, 'active', 'private')",
+    )
+    .bind(repo_id)
+    .bind(org_id)
+    .bind(account_id)
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let rule_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO branch_protection_rules (id, repository_id, pattern, required_status_checks, created_by) \
+         VALUES ($1, $2, 'main', ARRAY['ci/build'], $3)",
+    )
+    .bind(rule_id)
+    .bind(repo_id)
+    .bind(account_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let status_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO commit_statuses (id, repository_id, commit_id, context, state, creator_id) \
+         VALUES ($1, $2, repeat('a', 40), 'ci/build', 'success', $3)",
+    )
+    .bind(status_id)
+    .bind(repo_id)
+    .bind(account_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let through_67 = sqlx::migrate::Migrator {
+        migrations: MIGRATOR
+            .iter()
+            .filter(|m| m.version <= 67)
+            .cloned()
+            .collect(),
+        ..MIGRATOR
+    };
+    through_67.run(&pool).await.unwrap();
+
+    let (checks, bindings): (Vec<String>, Value) = sqlx::query_as(
+        "SELECT required_status_checks, required_check_producers FROM branch_protection_rules WHERE id = $1",
+    )
+    .bind(rule_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(checks, ["ci/build"]);
+    assert_eq!(bindings, json!({}));
+
+    let (creator_kind, creator_id): (String, Uuid) =
+        sqlx::query_as("SELECT creator_kind, creator_id FROM commit_statuses WHERE id = $1")
+            .bind(status_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(creator_kind, "account");
+    assert_eq!(creator_id, account_id);
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn newer_schema_is_refused_by_older_binary() {
     let database = DisposableDatabase::fresh("githearth_tupg_newer").await;
     let database_url = database.url.clone();

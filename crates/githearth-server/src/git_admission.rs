@@ -1195,6 +1195,7 @@ mod tests {
             require_pull_request,
             required_approvals: 0,
             required_status_checks: Vec::new(),
+            required_check_producers: Default::default(),
             dismiss_stale_approvals: true,
             require_signed_commits: false,
             require_merge_queue: false,
