@@ -25,6 +25,8 @@ use crate::{
     invalid,
 };
 
+mod scion;
+
 pub(crate) fn router() -> Router<AppState> {
     Router::new().route(
         "/api/v1/organizations/{org}/repositories/{repo}/edits",
@@ -167,6 +169,9 @@ async fn publish(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    if state.scion.is_some() {
+        return scion::publish(state, org, repo, headers, body).await;
+    }
     let (actor, auth_age, credential) = authenticate(&state, &headers).await?;
     let key = idempotency::extract_key(&headers)
         .transpose()?

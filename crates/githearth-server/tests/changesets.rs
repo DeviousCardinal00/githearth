@@ -1,5 +1,7 @@
 #[path = "support/database.rs"]
 mod database;
+#[path = "support/migrated_database.rs"]
+mod migrated_database;
 
 use std::{
     fs::{self, File, FileTimes},
@@ -10,7 +12,6 @@ use std::{
 };
 
 use axum::http::StatusCode;
-use database::TestDb;
 use githearth_core::{RepositoryStatus, RevisionId};
 use githearth_server::{
     Account, Actor,
@@ -18,6 +19,7 @@ use githearth_server::{
     config::InstallationMode,
     repositories,
 };
+use migrated_database::TestDb;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -290,7 +292,7 @@ async fn mode_authorization_and_repository_boundaries() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(f.counts().await, (1, 0, 1, 1, 1, 1, 1));
-    f.db.drop_db().await;
+    f.db.pool.close().await;
 }
 
 #[tokio::test]
@@ -388,7 +390,7 @@ async fn symlinks_cannot_redirect_repository_objects() {
         other_only
     );
     assert_eq!(f.counts().await, (2, 0, 3, 0, 2, 2, 2));
-    f.db.drop_db().await;
+    f.db.pool.close().await;
 }
 
 #[tokio::test]
@@ -422,7 +424,7 @@ async fn oversized_paths_are_rejected_before_object_publication() {
         assert!(!f.dir().exists());
     }
     assert_eq!(f.counts().await, (0, 0, 0, 0, 0, 0, 0));
-    f.db.drop_db().await;
+    f.db.pool.close().await;
 }
 
 #[tokio::test]
@@ -546,7 +548,7 @@ async fn divergent_history_ordered_merge_stale_writer_and_receipt_recovery() {
             .unwrap(),
         b"left"
     );
-    f.db.drop_db().await;
+    f.db.pool.close().await;
 }
 
 #[tokio::test]
@@ -615,7 +617,7 @@ async fn commit_failure_leaves_only_collectable_content() {
             .unwrap(),
         b"orphan data"
     );
-    f.db.drop_db().await;
+    f.db.pool.close().await;
 }
 
 #[tokio::test]
@@ -680,7 +682,7 @@ async fn competing_publishers_commit_one_tip_and_keep_detached_history() {
     assert_eq!(snapshot.parents, [detached.revision]);
     assert_eq!(snapshot.files.len(), 2);
     assert_eq!(f.counts().await, (2, 1, 3, 1, 2, 2, 2));
-    f.db.drop_db().await;
+    f.db.pool.close().await;
 }
 
 #[tokio::test]
@@ -764,7 +766,7 @@ async fn sweep_defers_in_flight_content_and_interrupted_publication_recovers() {
             .unwrap(),
         b"pending bytes"
     );
-    f.db.drop_db().await;
+    f.db.pool.close().await;
 }
 
 #[tokio::test]
@@ -807,5 +809,407 @@ async fn lost_response_after_commit_replays_without_duplicate_events() {
         Some(replayed.revision)
     );
     assert_eq!(f.counts().await, (1, 0, 1, 1, 1, 1, 1));
-    f.db.drop_db().await;
+    f.db.pool.close().await;
+}
+
+const SOURCE: &str = "/api/v1/organizations/preview/repositories/first";
+
+struct Http {
+    addr: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Http {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Http {
+    async fn start(config_path: &std::path::Path, f: &Fixture) -> Self {
+        let config =
+            githearth_server::config::Config::load_scion_preview(Some(config_path)).unwrap();
+        let state = githearth_server::AppState::for_scion_preview(f.db.pool.clone(), config)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, githearth_server::router(state))
+                .await
+                .unwrap();
+        });
+        Self { addr, task }
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<serde_json::Value>,
+        operation: Option<Uuid>,
+    ) -> (u16, serde_json::Value, usize, usize) {
+        use std::io::{Read, Write};
+
+        let addr = self.addr;
+        let body = body.map(|body| body.to_string()).unwrap_or_default();
+        let operation = operation
+            .map(|id| format!("Idempotency-Key: {id}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\
+             Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{operation}\r\n{body}",
+            body.len()
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut socket = std::net::TcpStream::connect(addr).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            socket.write_all(request.as_bytes()).unwrap();
+            let mut wire = Vec::new();
+            socket.read_to_end(&mut wire).unwrap();
+            let end = wire
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap();
+            let headers = std::str::from_utf8(&wire[..end]).unwrap();
+            let status: u16 = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+            let bytes = &wire[end + 4..];
+            let value = serde_json::from_slice(bytes).unwrap_or_else(|_| {
+                panic!("HTTP {status} {headers} {}", String::from_utf8_lossy(bytes))
+            });
+            (status, value, bytes.len(), wire.len())
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn token(&self, session: &str, repository: Uuid, scopes: &[&str]) -> String {
+        let (status, body, _, _) = self
+            .request(
+                "POST",
+                "/api/v1/user/tokens",
+                session,
+                Some(serde_json::json!({
+                    "name": Uuid::new_v4().to_string(),
+                    "scopes": scopes,
+                    "resource_set": [{"type": "repository", "id": repository}],
+                    "audience": ["api"],
+                    "expires_in_seconds": 600,
+                })),
+                None,
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+        body["token"].as_str().unwrap().to_owned()
+    }
+
+    async fn cli(
+        &self,
+        binary: &std::path::Path,
+        cwd: &std::path::Path,
+        token: &str,
+        command: &str,
+        args: &[&str],
+    ) -> String {
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::process::Command::new(binary)
+                .kill_on_drop(true)
+                .current_dir(cwd)
+                .env("GITHEARTH_ALLOW_LOOPBACK_HTTP", "1")
+                .env("GITHEARTH_TOKEN", token)
+                .args([
+                    "remote",
+                    command,
+                    &format!("http://{}", self.addr),
+                    "preview/first",
+                ])
+                .args(args)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn scion_sparse_cli_and_rebuilt_index_at_same_position() {
+    use serde_json::json;
+
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let store = f.open();
+    let mut root = change(Some(MAIN), None, &[], "src/note.txt", b"old\n");
+    root.changes.insert(
+        "omit.bin".into(),
+        FileChange::Put {
+            bytes: vec![0xab; 1024 * 1024],
+            executable: false,
+        },
+    );
+    root.changes.insert(
+        "tiny.bin".into(),
+        FileChange::Put {
+            bytes: vec![0, 0xff],
+            executable: false,
+        },
+    );
+    let base = store
+        .publish(&f.actor, f.repository, root)
+        .await
+        .unwrap()
+        .revision;
+    let right = store
+        .publish(
+            &f.actor,
+            f.repository,
+            change(
+                Some("refs/heads/right"),
+                None,
+                std::slice::from_ref(&base),
+                "other.txt",
+                b"right\n",
+            ),
+        )
+        .await
+        .unwrap()
+        .revision;
+
+    let config = githearth_server::config::Config {
+        database_url: f.db.url.clone(),
+        storage_root: f.root.path().to_owned(),
+        installation_mode: InstallationMode::ScionOnly,
+        ..Default::default()
+    };
+    let client = tempfile::tempdir().unwrap();
+    let config_path = client.path().join("preview.toml");
+    fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+    let http = Http::start(&config_path, &f).await;
+    let session = Uuid::new_v4().simple().to_string().repeat(2);
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, account_id, expires_at)
+         VALUES (sha256($1::bytea), $2, clock_timestamp() + interval '1 hour')",
+    )
+    .bind(&session)
+    .bind(f.actor.account_id().unwrap())
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    let other = create_repo(
+        &f.db.pool,
+        f.organization,
+        f.actor.account_id().unwrap(),
+        "second",
+    )
+    .await;
+    let allowed = http.token(&session, f.repository, &["repo:read"]).await;
+    let writer = http
+        .token(&session, f.repository, &["repo:read", "repo:write"])
+        .await;
+    let denied = http.token(&session, other, &["repo:read"]).await;
+    let operation = Uuid::new_v4();
+
+    let edit = json!({
+        "base": base.to_string(),
+        "expected_target": base.to_string(),
+        "target_ref": MAIN,
+        "message": "edit selected file",
+        "edits": [{"op": "modify", "path": "src/note.txt", "content": "bmV3Cg=="}],
+    });
+    let path = format!("{SOURCE}/edits");
+    assert_eq!(
+        http.request("POST", &path, &allowed, Some(edit.clone()), Some(operation))
+            .await
+            .0,
+        403
+    );
+
+    let binary = std::env::var_os("GITHEARTH_TEST_CLI").map(PathBuf::from);
+    if let Some(binary) = &binary {
+        let binary = binary.canonicalize().unwrap();
+        let old = http
+            .cli(
+                &binary,
+                client.path(),
+                &allowed,
+                "read",
+                &[&base.to_string(), "src/note.txt"],
+            )
+            .await;
+        assert!(old.contains("old\n"), "{old}");
+        fs::write(client.path().join("edit.json"), edit.to_string()).unwrap();
+        let revision = http
+            .cli(
+                &binary,
+                client.path(),
+                &writer,
+                "edit",
+                &[&operation.to_string(), "edit.json"],
+            )
+            .await;
+        let review = http
+            .cli(
+                &binary,
+                client.path(),
+                &allowed,
+                "diff",
+                &[&base.to_string(), revision.trim(), "src/note.txt"],
+            )
+            .await;
+        assert!(
+            review.contains("-old\n") && review.contains("+new\n"),
+            "{review}"
+        );
+        let new = http
+            .cli(
+                &binary,
+                client.path(),
+                &allowed,
+                "read",
+                &[revision.trim(), "src/note.txt"],
+            )
+            .await;
+        assert!(new.contains("new\n"), "{new}");
+    } else {
+        assert_ne!(
+            std::env::var("GITHEARTH_REQUIRE_TEST_CLI").as_deref(),
+            Ok("1")
+        );
+    }
+
+    let (status, receipt, _, _) = http
+        .request("POST", &path, &writer, Some(edit.clone()), Some(operation))
+        .await;
+    assert_eq!(status, 201, "{receipt}");
+    assert_eq!(receipt["operation_id"], operation.to_string());
+    let head = receipt["revision"].as_str().unwrap();
+
+    let batch = format!("{SOURCE}/batch-read");
+    let input = json!({"commit": base.to_string(), "paths": ["src/note.txt", "tiny.bin", "absent", "src/note.txt"]});
+    let (status, files, payload, wire) = http
+        .request("POST", &batch, &allowed, Some(input.clone()), None)
+        .await;
+    assert_eq!(status, 200, "{files}");
+    assert_eq!(files["revision"], base.to_string());
+    assert_eq!(files["total_bytes"], 10);
+    assert_eq!(files["files"][0]["content"], "old\n");
+    assert_eq!(files["files"][1]["content"], "AP8=");
+    assert_eq!(
+        files["files"][2],
+        json!({"path": "absent", "status": "missing"})
+    );
+    assert_eq!(files["files"][3], files["files"][0]);
+    assert_eq!(payload, files.to_string().len());
+    assert!(wire < 1280, "sparse wire bytes: {wire}");
+    let (status, all, large_payload, large_wire) = http.request(
+        "POST", &batch, &allowed,
+        Some(json!({"commit": base.to_string(), "paths": ["src/note.txt", "tiny.bin", "absent", "src/note.txt", "omit.bin"]})), None,
+    ).await;
+    assert_eq!(status, 200);
+    assert_eq!(all["total_bytes"], 1024 * 1024 + 10);
+    assert!(large_wire > wire * 1000);
+    eprintln!(
+        "sparse HTTP response {wire} bytes ({payload} JSON), including omitted object {large_wire} bytes ({large_payload} JSON)"
+    );
+
+    let locations = [
+        format!("{SOURCE}/compare/{base}...{head}"),
+        format!("{SOURCE}/compare/{right}...{head}"),
+        format!("{SOURCE}/commits/{head}?path=src&limit=1"),
+        format!("{SOURCE}/commits/{head}?path=src&limit=1&cursor=1"),
+        format!("{SOURCE}/tree/{head}?path=src"),
+        format!("{SOURCE}/tree/{head}"),
+        format!("{SOURCE}/commit/{head}"),
+        format!("{SOURCE}/blob/{head}?path=src/note.txt"),
+        format!("{SOURCE}/refs"),
+    ];
+    let capture = || async {
+        let mut matrix = Vec::new();
+        for location in &locations {
+            let (status, body, _, _) = http.request("GET", location, &allowed, None, None).await;
+            assert_eq!(status, 200, "{location}: {body}");
+            let (denied_status, refusal, _, _) =
+                http.request("GET", location, &denied, None, None).await;
+            assert_eq!(denied_status, 404, "{location}: {refusal}");
+            matrix.push((body, refusal));
+        }
+        matrix
+    };
+    let before = capture().await;
+    assert_eq!(before[0].0["ahead_by"], 1);
+    assert_eq!(before[0].0["merge_base"], base.to_string());
+    assert_eq!(before[1].0["behind_by"], 1);
+    assert_eq!(before[1].0["merge_base"], base.to_string());
+    assert_eq!(before[2].0["items"][0]["id"], head);
+    assert_eq!(before[2].0["next"], "1");
+    assert_eq!(before[3].0["items"][0]["id"], base.to_string());
+    assert_eq!(before[4].0["entries"][0]["mode"], "100755");
+    assert_eq!(before[7].0["text"], "new\n");
+
+    // Remove both projections in staging before invoking the operator command.
+    sqlx::raw_sql("TRUNCATE scion_changeset_files, scion_changeset_parents")
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("rebuild-scion-index")
+        .arg("--repository")
+        .arg(f.repository.to_string())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("rebuilt 3 Scion revisions"));
+    assert_eq!(capture().await, before);
+    let (status, rebuilt, _, _) = http
+        .request("POST", &batch, &allowed, Some(input.clone()), None)
+        .await;
+    assert_eq!((status, rebuilt), (200, files));
+    assert_eq!(
+        http.request("POST", &batch, &denied, Some(input), None)
+            .await
+            .0,
+        404
+    );
+    let (status, replay, _, _) = http
+        .request("POST", &path, &writer, Some(edit.clone()), Some(operation))
+        .await;
+    assert_eq!((status, replay), (201, receipt));
+    assert_eq!(
+        http.request(
+            "POST",
+            &path,
+            &writer,
+            Some(edit.clone()),
+            Some(Uuid::new_v4())
+        )
+        .await
+        .0,
+        409
+    );
+    let mut mismatch = edit;
+    mismatch["message"] = json!("mismatched request");
+    assert_eq!(
+        http.request("POST", &path, &writer, Some(mismatch), Some(operation))
+            .await
+            .0,
+        422
+    );
 }

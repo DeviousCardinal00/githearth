@@ -1,6 +1,8 @@
 //! Authoritative history for the Scion-only preview storage backend.
 
 mod contents;
+mod index;
+pub(crate) mod source;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -13,7 +15,7 @@ use std::{
 use axum::http::StatusCode;
 use githearth_authz::{Action, Engine, Ref, Resource};
 use githearth_core::{ChangesetId, RepositoryStatus, RevisionId};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -90,7 +92,7 @@ struct Manifest<'a> {
     parents: &'a [String],
     target: Option<(&'a str, Option<String>)>,
     message: &'a str,
-    changes: &'a BTreeMap<String, Option<(String, bool)>>,
+    changes: &'a PathChanges,
 }
 
 const NOT_FOUND: ApiError = ApiError(StatusCode::NOT_FOUND, "not found");
@@ -124,6 +126,12 @@ fn valid_path(path: &str) -> bool {
         && !path
             .split('/')
             .any(|name| name.eq_ignore_ascii_case(".git"))
+}
+
+pub(crate) fn valid_edit_path(path: &str) -> bool {
+    path.len() <= MAX_PATH_BYTES
+        && path.split('/').count() <= MAX_PATH_COMPONENTS
+        && valid_path(path)
 }
 
 fn valid_ref(name: &str) -> bool {
@@ -323,19 +331,7 @@ impl ChangesetStore {
         } else {
             BTreeMap::new()
         };
-        for (path, entry) in edits {
-            if let Some((sha256, executable)) = entry {
-                files.insert(path, FileEntry { sha256, executable });
-            } else if files.remove(&path).is_none() {
-                return Err(crate::invalid());
-            }
-        }
-        if files.keys().any(|path| {
-            path.match_indices('/')
-                .any(|(index, _)| files.contains_key(&path[..index]))
-        }) {
-            return Err(crate::invalid());
-        }
+        apply_changes(&mut files, edits)?;
 
         tokio::task::spawn_blocking({
             let guard = guard.clone();
@@ -354,37 +350,7 @@ impl ChangesetStore {
         .bind(manifest)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "INSERT INTO scion_changeset_parents (repository_id, revision, position, parent)
-             SELECT $1, $2, (ordinal - 1)::integer, parent
-             FROM unnest($3::text[]) WITH ORDINALITY AS p(parent, ordinal)",
-        )
-        .bind(repository)
-        .bind(&revision)
-        .bind(&parents)
-        .execute(&mut *tx)
-        .await?;
-
-        let mut paths = Vec::with_capacity(files.len());
-        let mut digests = Vec::with_capacity(files.len());
-        let mut modes = Vec::with_capacity(files.len());
-        for (path, file) in files {
-            paths.push(path);
-            digests.push(file.sha256);
-            modes.push(file.executable);
-        }
-        sqlx::query(
-            "INSERT INTO scion_changeset_files (repository_id, revision, path, digest, executable)
-             SELECT $1, $2, path, digest, executable
-             FROM unnest($3::text[], $4::text[], $5::boolean[]) AS f(path, digest, executable)",
-        )
-        .bind(repository)
-        .bind(&revision)
-        .bind(&paths)
-        .bind(&digests)
-        .bind(&modes)
-        .execute(&mut *tx)
-        .await?;
+        Self::write_index(&mut tx, repository, &revision, &parents, files).await?;
 
         if let Some(name) = reference {
             sqlx::query(
@@ -596,6 +562,48 @@ impl ChangesetStore {
         Ok(facts)
     }
 
+    async fn write_index(
+        conn: &mut PgConnection,
+        repository: Uuid,
+        revision: &str,
+        parents: &[String],
+        files: BTreeMap<String, FileEntry>,
+    ) -> ApiResult<()> {
+        sqlx::query(
+            "INSERT INTO scion_changeset_parents (repository_id, revision, position, parent)
+             SELECT $1, $2, (ordinal - 1)::integer, parent
+             FROM unnest($3::text[]) WITH ORDINALITY AS p(parent, ordinal)",
+        )
+        .bind(repository)
+        .bind(revision)
+        .bind(parents)
+        .execute(&mut *conn)
+        .await?;
+
+        let mut paths = Vec::with_capacity(files.len());
+        let mut digests = Vec::with_capacity(files.len());
+        let mut modes = Vec::with_capacity(files.len());
+        for (path, file) in files {
+            paths.push(path);
+            digests.push(file.sha256);
+            modes.push(file.executable);
+        }
+        sqlx::query(
+            "INSERT INTO scion_changeset_files (repository_id, revision, path, digest, executable)
+             SELECT $1, $2, path, digest, executable
+             FROM unnest($3::text[], $4::text[], $5::boolean[]) AS f(path, digest, executable)",
+        )
+        .bind(repository)
+        .bind(revision)
+        .bind(&paths)
+        .bind(&digests)
+        .bind(&modes)
+        .execute(&mut *conn)
+        .await?;
+
+        Ok(())
+    }
+
     async fn files(
         conn: &mut PgConnection,
         repository: Uuid,
@@ -609,4 +617,23 @@ impl ChangesetStore {
             .map(|(path, sha256, executable)| (path, FileEntry { sha256, executable }))
             .collect())
     }
+}
+
+type PathChanges = BTreeMap<String, Option<(String, bool)>>;
+
+fn apply_changes(files: &mut BTreeMap<String, FileEntry>, edits: PathChanges) -> ApiResult<()> {
+    for (path, entry) in edits {
+        if let Some((sha256, executable)) = entry {
+            files.insert(path, FileEntry { sha256, executable });
+        } else if files.remove(&path).is_none() {
+            return Err(crate::invalid());
+        }
+    }
+    if files.keys().any(|path| {
+        path.match_indices('/')
+            .any(|(index, _)| files.contains_key(&path[..index]))
+    }) {
+        return Err(crate::invalid());
+    }
+    Ok(())
 }

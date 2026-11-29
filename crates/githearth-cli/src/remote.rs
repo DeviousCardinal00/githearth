@@ -1,7 +1,5 @@
-//! The remote client (roadmap 9.1.b): reads selected files and a diff at full
-//! commit IDs through the server's API, without cloning or fetching the
-//! repository. Files come from `POST .../batch-read`; diffs come from the
-//! existing `GET .../compare/{base}...{head}`.
+//! Read selected files and diffs at immutable revisions without cloning the
+//! repository. Scion preview edits publish through the edits API.
 //!
 //! The credential is read from `GITHEARTH_TOKEN` so it never appears in the
 //! process list or shell history. One request is one HTTP/1.1 connection.
@@ -24,7 +22,7 @@ use serde::Deserialize;
 use std::{
     convert::Infallible,
     error::Error,
-    io::{self, Write},
+    io::{self, Read, Write},
     net::{IpAddr, Ipv6Addr},
     sync::Arc,
     time::Duration,
@@ -60,8 +58,9 @@ const INVALID_URL: &str = "invalid server URL; expected http(s)://host[:port]";
 type RequestBody = UnsyncBoxBody<Bytes, Infallible>;
 
 pub fn usage() -> &'static str {
-    "       githearth remote read <server-url> <org>/<repo> <commit> <path>...\n       \
-     githearth remote diff <server-url> <org>/<repo> <base-commit> <head-commit> [path...]\n       \
+    "       githearth remote read <server-url> <org>/<repo> <revision> <path>...\n       \
+     githearth remote diff <server-url> <org>/<repo> <base-revision> <head-revision> [path...]\n       \
+     githearth remote edit <server-url> <org>/<repo> <operation-uuid> <edit-json-file>\n       \
      (remote commands read the credential from GITHEARTH_TOKEN)\n       \
      (GITHEARTH_CA_FILE adds PEM CA certificates to the public HTTPS roots)\n       \
      (HTTPS required; set GITHEARTH_ALLOW_LOOPBACK_HTTP=1 for loopback IP addresses)"
@@ -69,12 +68,12 @@ pub fn usage() -> &'static str {
 
 pub fn run(args: &[String]) -> Result<()> {
     let (command, rest) = args.split_first().ok_or_else(remote_usage)?;
-    if command != "read" && command != "diff" {
-        return Err("unknown remote command; expected read, diff".into());
+    if !matches!(command.as_str(), "read" | "diff" | "edit") {
+        return Err("unknown remote command; expected read, diff, edit".into());
     }
     // read: server, repository, commit, at least one path; diff: server,
     // repository, base, head.
-    if rest.len() < 4 {
+    if rest.len() < 4 || command == "edit" && rest.len() != 4 {
         return Err(remote_usage());
     }
     let server = Server::parse(
@@ -99,15 +98,22 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     let mut out = io::stdout().lock();
     match command.as_str() {
-        "read" => {
-            let commit = full_commit(&rest[2])?;
-            read(&client, &RevisionId::Git(commit), &rest[3..], &mut out)
+        "read" => read(&client, &full_revision(&rest[2])?, &rest[3..], &mut out),
+        "diff" => {
+            let base = full_revision(&rest[2])?;
+            let head = full_revision(&rest[3])?;
+            if std::mem::discriminant(&base) != std::mem::discriminant(&head) {
+                return Err("comparison requires revisions of the same kind".into());
+            }
+            diff(
+                &client,
+                &revision_arg(&base),
+                &revision_arg(&head),
+                &rest[4..],
+                &mut out,
+            )
         }
-        _ => {
-            let base = full_commit(&rest[2])?;
-            let head = full_commit(&rest[3])?;
-            diff(&client, &base, &head, &rest[4..], &mut out)
-        }
+        _ => edit(&client, &rest[2], &rest[3], &mut out),
     }
 }
 
@@ -135,6 +141,74 @@ fn repository_path(value: &str) -> Result<String> {
 
 /// Only a full commit ID names an immutable revision; branch names would let
 /// the two reads and the diff see different commits.
+fn full_revision(value: &str) -> Result<RevisionId> {
+    if value.starts_with("scion:") {
+        Ok(value.parse()?)
+    } else {
+        Ok(RevisionId::Git(full_commit(value)?))
+    }
+}
+
+fn revision_arg(revision: &RevisionId) -> String {
+    match revision {
+        RevisionId::Git(commit) => commit.to_string(),
+        RevisionId::Scion(_) => revision.to_string(),
+    }
+}
+
+fn edit(client: &Client, operation: &str, path: &str, out: &mut impl Write) -> Result<()> {
+    let operation = uuid::Uuid::parse_str(operation)?;
+    if operation.is_nil() {
+        return Err("operation ID must be a non-nil UUID".into());
+    }
+    let mut body = String::new();
+    // Eight MiB of base64 content plus framing, paths and message fit here.
+    const MAX_EDIT_BODY: usize = 12 * 1024 * 1024;
+    std::fs::File::open(path)?
+        .take(MAX_EDIT_BODY as u64 + 1)
+        .read_to_string(&mut body)?;
+    if body.len() > MAX_EDIT_BODY {
+        return Err("edit JSON exceeds the upload limit".into());
+    }
+    let request: serde_json::Value = serde_json::from_str(&body)?;
+    for field in ["base", "expected_target"] {
+        match request.get(field) {
+            Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(value))
+                if matches!(value.parse::<RevisionId>(), Ok(RevisionId::Scion(_))) => {}
+            _ => {
+                return Err(
+                    format!("edit JSON requires a Scion revision or null in {field}").into(),
+                );
+            }
+        }
+    }
+    let reference = request["target_ref"]
+        .as_str()
+        .ok_or("edit JSON requires target_ref")?;
+    let response = client.request_with_key(
+        "POST",
+        &format!("{}/edits", client.repository),
+        Some(body),
+        Some(&operation.to_string()),
+    )?;
+    let receipt: serde_json::Value = serde_json::from_slice(&response)?;
+    let revision = receipt["revision"]
+        .as_str()
+        .ok_or("edit receipt has no revision")?;
+    if receipt["operation_id"]
+        .as_str()
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        != Some(operation)
+        || receipt["ref"].as_str() != Some(reference)
+        || !matches!(revision.parse::<RevisionId>(), Ok(RevisionId::Scion(_)))
+    {
+        return Err("edit receipt does not match the request".into());
+    }
+    writeln!(out, "{revision}")?;
+    Ok(())
+}
+
 fn full_commit(value: &str) -> Result<ObjectId> {
     value.to_ascii_lowercase().parse().map_err(|_| {
         format!("invalid commit {value:?}; expected a full 40 or 64 hex commit ID").into()
@@ -245,8 +319,8 @@ struct CompareFile {
 /// old or new path is in `paths`.
 fn diff(
     client: &Client,
-    base: &ObjectId,
-    head: &ObjectId,
+    base: &str,
+    head: &str,
     paths: &[String],
     out: &mut impl Write,
 ) -> Result<()> {
@@ -257,7 +331,7 @@ fn diff(
     )?;
     let compare: CompareResponse =
         serde_json::from_slice(&body).map_err(|_| "unexpected compare response")?;
-    if compare.base_id != base.as_str() || compare.head_id != head.as_str() {
+    if compare.base_id != base || compare.head_id != head {
         return Err("compare IDs do not match the requested commits".into());
     }
     for file in compare
@@ -286,10 +360,8 @@ impl Client {
     /// Split rejected batches on HTTP 413, whether the request body or the
     /// response content is too large. A single path cannot be split further.
     fn batch_read(&self, revision: &RevisionId, paths: &[String]) -> Result<Vec<BatchFile>> {
-        let RevisionId::Git(commit) = revision else {
-            return Err("batch-read requires a Git revision".into());
-        };
-        let body = serde_json::json!({ "commit": commit.as_str(), "paths": paths });
+        let commit = revision_arg(revision);
+        let body = serde_json::json!({ "commit": &commit, "paths": paths });
         match self.request(
             "POST",
             &format!("{}/batch-read", self.repository),
@@ -298,7 +370,7 @@ impl Client {
             Ok(body) => {
                 let response: BatchResponse =
                     serde_json::from_slice(&body).map_err(|_| "unexpected batch-read response")?;
-                if response.commit != commit.as_str() || response.revision != revision.to_string() {
+                if response.commit != commit || response.revision != revision.to_string() {
                     return Err("batch-read revision does not match the requested commit".into());
                 }
                 if response.files.len() != paths.len() {
@@ -330,18 +402,34 @@ impl Client {
         path: &str,
         body: Option<String>,
     ) -> std::result::Result<Bytes, RequestError> {
+        self.request_with_key(method, path, body, None)
+    }
+
+    fn request_with_key(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<String>,
+        operation: Option<&str>,
+    ) -> std::result::Result<Bytes, RequestError> {
         let target = format!("{}/api/v1/{path}", self.server.prefix);
         let host = self.server.host_header();
         let body = body.map(Bytes::from);
         let build_request = |allow_expect| {
-            make_request(
+            let mut request = make_request(
                 method,
                 &target,
                 &host,
                 &self.token,
                 body.clone(),
                 allow_expect,
-            )
+            )?;
+            if let Some(operation) = operation {
+                let value = header::HeaderValue::from_str(operation)
+                    .map_err(|_| RequestError::Transport("invalid operation ID"))?;
+                request.headers_mut().insert("idempotency-key", value);
+            }
+            Ok::<_, RequestError>(request)
         };
         let request = build_request(true)?;
         let sent_expect = request.headers().contains_key(header::EXPECT);

@@ -1,4 +1,4 @@
-# Read files at a Git revision
+# Read files at an immutable revision
 
 Use `POST /api/v1/organizations/{org}/repositories/{repo}/batch-read` to read
 selected files at one immutable commit. Send `Content-Type: application/json`
@@ -84,3 +84,37 @@ unmerged fork commits copied into the target for pull request processing.
 Batch reads use local object files and ignore Git alternates and replacement
 refs. If Git cannot read the object within its memory budget, the request
 returns 503 `{"error":"git memory limit exceeded"}`.
+
+## Scion-only preview
+
+In a provisioned Scion-only preview, supply a full
+`scion:sha256:<64 lowercase hex digits>` in the `commit` field. Both
+`commit` and `revision` echo that full ID. Each file ID is its content
+SHA-256 digest. Any accepted revision in the authorized repository is
+readable, including a published revision after its branch moves. Path
+order, duplicate paths, truncation, encodings and raw byte limits follow
+the batch contract above. A wrong repository or an unknown revision
+returns 404. An unavailable or corrupt selected object returns 503.
+
+The same bearer credentials work on the browse API. `refs` returns
+short branch names and full Scion tips. `main` is the default branch when
+present. Tree, blob, history and comparison resolve full Scion IDs or
+branch names. To paginate at a fixed position, use the immutable ID from
+the first response. A tree entry for a directory uses its containing
+revision as its ID. Select the directory with the `path` query. File
+sizes in tree listings are null. Blob reads and batch reads return sizes.
+
+`commits/{rev}?path=...` matches a literal file or directory. It walks
+reachable ancestry, lists changes relative to each revision's first
+parent, and orders by publication time then revision ID, descending.
+`commit/{id}` requires a full Scion ID and compares with the first
+parent, or with the empty snapshot for a root. `compare/{base}...{head}`
+reports differences directly between the two snapshots, ahead and behind
+counts, and a common ancestor when one exists. Text changes use a
+whole-file unified hunk. Divergent related revisions report mergeability
+as `unknown`. Compare limits bound file count and content, and the
+`truncated` field identifies a partial result.
+
+`githearth remote read` and `githearth remote diff` accept full Scion
+IDs. The CLI verifies the returned revision IDs before displaying the
+selected content or patch. [Scion-only edits](edits.md#scion-only-preview)

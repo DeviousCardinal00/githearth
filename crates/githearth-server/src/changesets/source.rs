@@ -1,0 +1,567 @@
+//! Source queries over a consistent, authorized view of the derived index.
+
+use githearth_git::browse::{self, Blob, CommitSummary, EntryKind, FileDiff, TreeEntry};
+use sqlx::{Postgres, Transaction};
+
+use super::*;
+
+const TOO_LARGE: ApiError = ApiError(StatusCode::PAYLOAD_TOO_LARGE, "response too large");
+const BATCH_OVER_BUDGET: ApiError = ApiError(StatusCode::PAYLOAD_TOO_LARGE, "batch over budget");
+const REVISION_NOT_FOUND: ApiError = ApiError(StatusCode::NOT_FOUND, "revision not found");
+
+pub(crate) struct Source<'a> {
+    store: &'a ChangesetStore,
+    tx: Transaction<'static, Postgres>,
+    repository: Uuid,
+    deadline: Instant,
+}
+
+impl ChangesetStore {
+    pub(crate) async fn source(
+        &self,
+        actor: &Actor,
+        repository: Uuid,
+        deadline: Instant,
+    ) -> ApiResult<Source<'_>> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(storage_error("Scion read deadline"));
+        }
+        let millis = remaining.as_millis().clamp(1, 5000);
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(format!("{millis}ms"))
+            .execute(&mut *tx)
+            .await?;
+        self.read_authorized(&mut tx, actor, repository).await?;
+        Ok(Source {
+            store: self,
+            tx,
+            repository,
+            deadline,
+        })
+    }
+
+    pub(crate) async fn read_for_edit(
+        &self,
+        repository: Uuid,
+        digest: String,
+        limit: usize,
+        deadline: Instant,
+    ) -> ApiResult<Vec<u8>> {
+        let guard = self.open_objects(repository, deadline).await?;
+        tokio::task::spawn_blocking(move || {
+            let (size, content) = guard
+                .read_prefix(&digest, limit, deadline)
+                .map_err(storage_error)?;
+            if size > limit as u64 {
+                return Err(TOO_LARGE);
+            }
+            Ok(content)
+        })
+        .await
+        .map_err(storage_error)?
+    }
+
+    async fn open_objects(&self, repository: Uuid, deadline: Instant) -> ApiResult<RepositoryDir> {
+        tokio::time::timeout_at(
+            deadline.into(),
+            self.wait_for_lock(repository, LockMode::Read),
+        )
+        .await
+        .map_err(storage_error)?
+    }
+}
+
+impl Source<'_> {
+    pub(crate) async fn resolve(&mut self, value: &str) -> ApiResult<RevisionId> {
+        if value.starts_with("scion:") {
+            let revision = value.parse().map_err(|_| crate::invalid())?;
+            self.require_revision(&revision).await?;
+            return Ok(revision);
+        }
+        let reference = if value.starts_with("refs/heads/") {
+            value.to_owned()
+        } else {
+            format!("refs/heads/{value}")
+        };
+        if !valid_ref(&reference) {
+            return Err(crate::invalid());
+        }
+        let tip: String = sqlx::query_scalar(
+            "SELECT revision FROM scion_refs WHERE repository_id = $1 AND name = $2",
+        )
+        .bind(self.repository)
+        .bind(reference)
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .ok_or(REVISION_NOT_FOUND)?;
+        typed(tip)
+    }
+
+    pub(crate) async fn require_revision(&mut self, revision: &RevisionId) -> ApiResult<()> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scion_changesets WHERE repository_id = $1 AND revision = $2)",
+        ).bind(self.repository).bind(raw(revision)?).fetch_one(&mut *self.tx).await?;
+        if exists {
+            Ok(())
+        } else {
+            Err(REVISION_NOT_FOUND)
+        }
+    }
+
+    pub(crate) async fn refs(&mut self) -> ApiResult<Vec<(String, RevisionId)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, revision FROM scion_refs WHERE repository_id = $1 ORDER BY name COLLATE \"C\" LIMIT $2",
+        ).bind(self.repository).bind(browse::MAX_OUTPUT_BYTES as i64 / 128)
+         .fetch_all(&mut *self.tx).await?;
+        let mut bytes = 0;
+        rows.into_iter()
+            .map(|(name, revision)| {
+                bytes += name.len() + 128;
+                if bytes > browse::MAX_OUTPUT_BYTES {
+                    return Err(TOO_LARGE);
+                }
+                Ok((name, typed(revision)?))
+            })
+            .collect()
+    }
+
+    pub(crate) async fn entries(
+        &mut self,
+        revision: &RevisionId,
+        paths: &[String],
+    ) -> ApiResult<BTreeMap<String, FileEntry>> {
+        let rows: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT path, digest, executable FROM scion_changeset_files
+             WHERE repository_id = $1 AND revision = $2 AND path = ANY($3)",
+        )
+        .bind(self.repository)
+        .bind(raw(revision)?)
+        .bind(paths)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(path, sha256, executable)| (path, FileEntry { sha256, executable }))
+            .collect())
+    }
+
+    pub(crate) async fn batch(
+        mut self,
+        revision: &RevisionId,
+        paths: &[String],
+        limit: usize,
+    ) -> ApiResult<Vec<Option<Blob>>> {
+        self.require_revision(revision).await?;
+        if !paths.iter().all(|path| valid_path(path)) {
+            return Err(crate::invalid());
+        }
+        let entries = self.entries(revision, paths).await?;
+        let ids: Vec<_> = paths
+            .iter()
+            .map(|path| entries.get(path).map(|entry| entry.sha256.clone()))
+            .collect();
+        self.tx.commit().await?;
+        if entries.is_empty() {
+            return Ok(vec![None; paths.len()]);
+        }
+        let guard = self
+            .store
+            .open_objects(self.repository, self.deadline)
+            .await?;
+        tokio::task::spawn_blocking(move || {
+            let mut remaining = browse::MAX_BATCH_BYTES;
+            ids.into_iter()
+                .map(|id| {
+                    let Some(id) = id else {
+                        return Ok(None);
+                    };
+                    let (size, content) = guard
+                        .read_prefix(&id, limit.min(remaining + 1), self.deadline)
+                        .map_err(storage_error)?;
+                    remaining = remaining
+                        .checked_sub(content.len())
+                        .ok_or(BATCH_OVER_BUDGET)?;
+                    Ok(Some(Blob {
+                        id,
+                        size,
+                        binary: content.contains(&0),
+                        truncated: size > content.len() as u64,
+                        content,
+                    }))
+                })
+                .collect()
+        })
+        .await
+        .map_err(storage_error)?
+    }
+
+    pub(crate) async fn tree(
+        &mut self,
+        revision: &RevisionId,
+        path: Option<&str>,
+    ) -> ApiResult<Vec<TreeEntry>> {
+        if path.is_some_and(|path| !valid_path(path)) {
+            return Err(crate::invalid());
+        }
+        let prefix = path.map(|path| format!("{path}/")).unwrap_or_default();
+        let end = path.map(|path| format!("{path}0"));
+        let rows: Vec<(String, Option<String>, Option<bool>)> = sqlx::query_as(
+            "SELECT child, max(digest) FILTER (WHERE is_file),
+                    bool_or(executable) FILTER (WHERE is_file)
+             FROM (
+                SELECT split_part(substr(path, length($3) + 1), '/', 1) AS child,
+                       strpos(substr(path, length($3) + 1), '/') = 0 AS is_file,
+                       digest, executable
+                FROM scion_changeset_files
+                WHERE repository_id = $1 AND revision = $2
+                  AND path COLLATE \"C\" >= $3 AND ($5::text IS NULL OR path COLLATE \"C\" < $5)
+             ) entries GROUP BY child ORDER BY child COLLATE \"C\" LIMIT $4",
+        )
+        .bind(self.repository)
+        .bind(raw(revision)?)
+        .bind(&prefix)
+        .bind(browse::MAX_OUTPUT_BYTES as i64 / 128)
+        .bind(end)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        if path.is_some() && rows.is_empty() {
+            return Err(NOT_FOUND);
+        }
+        let mut bytes = 0;
+        let revision = revision.to_string();
+        rows.into_iter()
+            .map(|(name, digest, executable)| {
+                bytes += name.len() + 128;
+                if bytes > browse::MAX_OUTPUT_BYTES {
+                    return Err(TOO_LARGE);
+                }
+                let (kind, mode, id) = match digest {
+                    Some(id) => (
+                        EntryKind::Blob,
+                        if executable == Some(true) {
+                            "100755"
+                        } else {
+                            "100644"
+                        },
+                        id,
+                    ),
+                    None => (EntryKind::Tree, "040000", revision.clone()),
+                };
+                Ok(TreeEntry {
+                    name,
+                    kind,
+                    mode: mode.to_owned(),
+                    id,
+                    size: None,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn history(
+        &mut self,
+        revision: &RevisionId,
+        path: Option<&str>,
+        after: u64,
+        limit: usize,
+        exclude: Option<&RevisionId>,
+    ) -> ApiResult<Vec<CommitSummary>> {
+        if path.is_some_and(|path| !valid_path(path)) {
+            return Err(crate::invalid());
+        }
+        let rows: Vec<SummaryRow> = sqlx::query_as(
+            "WITH RECURSIVE ancestry(revision) AS (
+                SELECT $2::text
+                UNION
+                SELECT p.parent FROM ancestry a JOIN scion_changeset_parents p
+                  ON p.repository_id = $1 AND p.revision = a.revision
+             ), excluded(revision) AS (
+                SELECT $6::text WHERE $6 IS NOT NULL
+                UNION
+                SELECT p.parent FROM excluded a JOIN scion_changeset_parents p
+                  ON p.repository_id = $1 AND p.revision = a.revision
+             )
+             SELECT c.revision, (convert_from(c.manifest, 'UTF8')::jsonb)->>'actor',
+                    (convert_from(c.manifest, 'UTF8')::jsonb)->>'actor_kind',
+                    split_part((convert_from(c.manifest, 'UTF8')::jsonb)->>'message', chr(10), 1),
+                    extract(epoch FROM c.created_at)::bigint,
+                    ARRAY(SELECT parent FROM scion_changeset_parents p
+                          WHERE p.repository_id = $1 AND p.revision = c.revision ORDER BY position)
+             FROM ancestry a JOIN scion_changesets c
+               ON c.repository_id = $1 AND c.revision = a.revision
+             LEFT JOIN scion_changeset_parents first
+               ON first.repository_id = $1 AND first.revision = a.revision AND first.position = 0
+             WHERE NOT EXISTS (SELECT 1 FROM excluded e WHERE e.revision = a.revision)
+               AND ($3::text IS NULL OR EXISTS (
+                SELECT 1 FROM (
+                    SELECT path, digest, executable FROM scion_changeset_files
+                    WHERE repository_id = $1 AND revision = a.revision
+                      AND path COLLATE \"C\" >= $3 AND path COLLATE \"C\" < $3 || '0'
+                      AND (path = $3 OR path COLLATE \"C\" >= $3 || '/')
+                ) current_files FULL JOIN (
+                    SELECT path, digest, executable FROM scion_changeset_files
+                    WHERE repository_id = $1 AND revision = first.parent
+                      AND path COLLATE \"C\" >= $3 AND path COLLATE \"C\" < $3 || '0'
+                      AND (path = $3 OR path COLLATE \"C\" >= $3 || '/')
+                ) previous_files USING (path)
+                WHERE (current_files.digest, current_files.executable)
+                      IS DISTINCT FROM (previous_files.digest, previous_files.executable)
+             ))
+             ORDER BY c.created_at DESC, c.revision COLLATE \"C\" DESC OFFSET $4 LIMIT $5",
+        )
+        .bind(self.repository)
+        .bind(raw(revision)?)
+        .bind(path)
+        .bind(after as i64)
+        .bind(limit as i64)
+        .bind(exclude.map(raw).transpose()?)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter()
+            .map(|row| summary(row).map(|(summary, _)| summary))
+            .collect()
+    }
+
+    pub(crate) async fn detail(
+        &mut self,
+        revision: &RevisionId,
+    ) -> ApiResult<(CommitSummary, String)> {
+        let row: SummaryRow = sqlx::query_as(
+            "SELECT revision, (convert_from(manifest, 'UTF8')::jsonb)->>'actor',
+                    (convert_from(manifest, 'UTF8')::jsonb)->>'actor_kind',
+                    (convert_from(manifest, 'UTF8')::jsonb)->>'message',
+                    extract(epoch FROM created_at)::bigint,
+                    ARRAY(SELECT parent FROM scion_changeset_parents p
+                          WHERE p.repository_id = $1 AND p.revision = $2 ORDER BY position)
+             FROM scion_changesets WHERE repository_id = $1 AND revision = $2",
+        )
+        .bind(self.repository)
+        .bind(raw(revision)?)
+        .fetch_one(&mut *self.tx)
+        .await?;
+        summary(row)
+    }
+
+    pub(crate) async fn relation(
+        &mut self,
+        base: &RevisionId,
+        head: &RevisionId,
+    ) -> ApiResult<(Option<RevisionId>, u64, u64)> {
+        let (ancestor, ahead, behind): (Option<String>, i64, i64) = sqlx::query_as(
+            "WITH RECURSIVE ancestry(side, revision) AS (
+                VALUES (0, $2::text), (1, $3::text)
+                UNION
+                SELECT a.side, p.parent FROM ancestry a JOIN scion_changeset_parents p
+                  ON p.repository_id = $1 AND p.revision = a.revision
+             ), sides AS (
+                SELECT revision, sum(side) AS side, count(*) AS occurrences
+                FROM ancestry GROUP BY revision
+             )
+             SELECT (SELECT c.revision FROM sides s JOIN scion_changesets c
+                      ON c.repository_id = $1 AND c.revision = s.revision
+                      WHERE occurrences = 2 AND NOT EXISTS (
+                        SELECT 1 FROM scion_changeset_parents p JOIN sides child
+                          ON child.revision = p.revision AND child.occurrences = 2
+                        WHERE p.repository_id = $1 AND p.parent = c.revision
+                      ) ORDER BY
+                      c.created_at DESC, c.revision COLLATE \"C\" DESC LIMIT 1),
+                    count(*) FILTER (WHERE occurrences = 1 AND side = 1),
+                    count(*) FILTER (WHERE occurrences = 1 AND side = 0)
+             FROM sides",
+        )
+        .bind(self.repository)
+        .bind(raw(base)?)
+        .bind(raw(head)?)
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok((
+            ancestor.map(typed).transpose()?,
+            ahead as u64,
+            behind as u64,
+        ))
+    }
+
+    pub(crate) async fn diff(
+        self,
+        base: Option<&RevisionId>,
+        head: &RevisionId,
+    ) -> ApiResult<(Vec<FileDiff>, bool)> {
+        let mut this = self;
+        let rows: Vec<DiffRow> = sqlx::query_as(
+            "SELECT path, old.digest, old.executable, new.digest, new.executable
+             FROM (SELECT path, digest, executable FROM scion_changeset_files
+                   WHERE repository_id = $1 AND revision = $2) old
+             FULL JOIN (SELECT path, digest, executable FROM scion_changeset_files
+                        WHERE repository_id = $1 AND revision = $3) new USING (path)
+             WHERE (old.digest, old.executable) IS DISTINCT FROM (new.digest, new.executable)
+             ORDER BY path COLLATE \"C\" LIMIT $4",
+        )
+        .bind(this.repository)
+        .bind(base.map(raw).transpose()?)
+        .bind(raw(head)?)
+        .bind((browse::MAX_LOG_LIMIT + 1) as i64)
+        .fetch_all(&mut *this.tx)
+        .await?;
+        this.tx.commit().await?;
+        if rows.is_empty() {
+            return Ok((vec![], false));
+        }
+        let guard = this
+            .store
+            .open_objects(this.repository, this.deadline)
+            .await?;
+        let deadline = this.deadline;
+        tokio::task::spawn_blocking(move || {
+            let mut files = Vec::new();
+            let mut budget = browse::MAX_PATCH_BYTES;
+            for (path, old, old_mode, new, new_mode) in rows {
+                if files.len() == browse::MAX_LOG_LIMIT {
+                    return Ok((files, true));
+                }
+                let mut read = |id: Option<&str>| -> ApiResult<Option<Vec<u8>>> {
+                    let Some(id) = id else {
+                        return Ok(Some(Vec::new()));
+                    };
+                    let (size, content) = guard
+                        .read_prefix(id, budget, deadline)
+                        .map_err(storage_error)?;
+                    if size > budget as u64 {
+                        return Ok(None);
+                    }
+                    budget -= content.len();
+                    Ok(Some(content))
+                };
+                let (Some(left), Some(right)) = (read(old.as_deref())?, read(new.as_deref())?)
+                else {
+                    return Ok((files, true));
+                };
+                let file = file_diff(path, old_mode, new_mode, &left, &right);
+                let Some(remaining) = budget.checked_sub(file.patch.len()) else {
+                    return Ok((files, true));
+                };
+                budget = remaining;
+                files.push(file);
+            }
+            Ok((files, false))
+        })
+        .await
+        .map_err(storage_error)?
+    }
+}
+
+type SummaryRow = (String, String, String, String, i64, Vec<String>);
+type DiffRow = (
+    String,
+    Option<String>,
+    Option<bool>,
+    Option<String>,
+    Option<bool>,
+);
+
+fn summary(
+    (id, actor, kind, message, time, parents): SummaryRow,
+) -> ApiResult<(CommitSummary, String)> {
+    let name = format!("{kind}:{actor}");
+    Ok((
+        CommitSummary {
+            id: typed(id)?.to_string(),
+            parents: parents
+                .into_iter()
+                .map(|id| typed(id).map(|id| id.to_string()))
+                .collect::<ApiResult<_>>()?,
+            author_name: name.clone(),
+            committer_name: name,
+            author_email: String::new(),
+            committer_email: String::new(),
+            author_time: time,
+            committer_time: time,
+            summary: message.lines().next().unwrap_or_default().to_owned(),
+        },
+        message,
+    ))
+}
+
+fn file_diff(
+    path: String,
+    old: Option<bool>,
+    new: Option<bool>,
+    left: &[u8],
+    right: &[u8],
+) -> FileDiff {
+    use std::fmt::Write as _;
+
+    // Quote filenames with control characters so they cannot inject patch lines.
+    let label = |prefix: &str| {
+        let name = format!("{prefix}/{path}");
+        if name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '"' | '\\'))
+        {
+            format!("{name:?}")
+        } else {
+            name
+        }
+    };
+    let (a, b) = (label("a"), label("b"));
+    let mut patch = format!("diff --git {a} {b}\n");
+    let mode = |executable| if executable { "100755" } else { "100644" };
+    let status = match (old, new) {
+        (None, Some(executable)) => {
+            let _ = writeln!(patch, "new file mode {}", mode(executable));
+            "A"
+        }
+        (Some(executable), None) => {
+            let _ = writeln!(patch, "deleted file mode {}", mode(executable));
+            "D"
+        }
+        (Some(old), Some(new)) if old != new => {
+            let _ = writeln!(patch, "old mode {}\nnew mode {}", mode(old), mode(new));
+            "M"
+        }
+        _ => "M",
+    };
+    let mut additions = 0;
+    let mut deletions = 0;
+    let texts = (std::str::from_utf8(left), std::str::from_utf8(right));
+    let binary = left.contains(&0) || right.contains(&0) || texts.0.is_err() || texts.1.is_err();
+    if left != right {
+        if let (false, (Ok(left), Ok(right))) = (binary, texts) {
+            deletions = left.split_inclusive('\n').count() as u64;
+            additions = right.split_inclusive('\n').count() as u64;
+            let from = if old.is_some() { &a } else { "/dev/null" };
+            let to = if new.is_some() { &b } else { "/dev/null" };
+            let _ = writeln!(patch, "--- {from}\n+++ {to}");
+            let _ = writeln!(
+                patch,
+                "@@ -{},{deletions} +{},{additions} @@",
+                u8::from(deletions > 0),
+                u8::from(additions > 0)
+            );
+            for (prefix, text) in [('-', left), ('+', right)] {
+                for line in text.split_inclusive('\n') {
+                    patch.push(prefix);
+                    patch.push_str(line);
+                    if !line.ends_with('\n') {
+                        patch.push_str("\n\\ No newline at end of file\n");
+                    }
+                }
+            }
+        } else {
+            let _ = writeln!(patch, "Binary files {a} and {b} differ");
+        }
+    }
+    FileDiff {
+        old_path: path.clone(),
+        new_path: path,
+        status: status.to_owned(),
+        additions,
+        deletions,
+        binary,
+        patch,
+    }
+}

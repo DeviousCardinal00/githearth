@@ -27,6 +27,8 @@ use crate::{
     repository_api::Loaded,
 };
 
+mod scion;
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
@@ -393,6 +395,9 @@ async fn refs(
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Result<Json<RefsJson>, ApiError> {
+    if state.scion.is_some() {
+        return scion::refs(scion::source(&state, &headers, &org, &repo, deadline).await?).await;
+    }
     let (loaded, scoped) = load_readable(&state, &headers, &org, &repo, false).await?;
     let result = if scoped {
         git_read(
@@ -454,6 +459,14 @@ async fn tree(
     Path((org, repo, rev)): Path<(String, String, String)>,
     Query(query): Query<TreeQuery>,
 ) -> Result<Json<TreeJson>, ApiError> {
+    if state.scion.is_some() {
+        return scion::tree(
+            scion::source(&state, &headers, &org, &repo, deadline).await?,
+            &rev,
+            query,
+        )
+        .await;
+    }
     let (loaded, scoped) = load_readable(&state, &headers, &org, &repo, false).await?;
     if !browse::valid_rev(&rev) {
         return Err(invalid());
@@ -481,7 +494,11 @@ async fn tree(
         (id, entries)
     };
     let entries = entries.ok_or_else(not_found)?;
-    Ok(Json(TreeJson {
+    Ok(Json(tree_json(id, entries)))
+}
+
+fn tree_json(id: String, entries: Vec<browse::TreeEntry>) -> TreeJson {
+    TreeJson {
         id,
         entries: entries
             .into_iter()
@@ -498,7 +515,7 @@ async fn tree(
                 size: e.size,
             })
             .collect(),
-    }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -526,6 +543,18 @@ async fn blob(
     Path((org, repo, rev)): Path<(String, String, String)>,
     Query(query): Query<BlobQuery>,
 ) -> Result<Json<BlobJson>, ApiError> {
+    if state.scion.is_some() {
+        let mut source = scion::source(&state, &headers, &org, &repo, deadline).await?;
+        let revision = source.resolve(&rev).await?;
+        let path = query.path.ok_or_else(invalid)?;
+        let blob = source
+            .batch(&revision, &[path], browse::MAX_BLOB_BYTES)
+            .await?
+            .pop()
+            .flatten()
+            .ok_or_else(not_found)?;
+        return Ok(Json(blob_json(blob)));
+    }
     let (loaded, scoped) = load_readable(&state, &headers, &org, &repo, false).await?;
     let tagged: Option<RevisionId> = if rev.starts_with("git:") {
         Some(rev.parse().map_err(|_| invalid())?)
@@ -601,6 +630,10 @@ async fn blob(
     }
     .ok_or_else(not_found)?;
 
+    Ok(Json(blob_json(blob)))
+}
+
+fn blob_json(blob: browse::Blob) -> BlobJson {
     let (text, base64) = if blob.binary {
         (None, Some(encode_base64(&blob.content)))
     } else {
@@ -609,14 +642,14 @@ async fn blob(
             Err(_) => (None, Some(encode_base64(&blob.content))),
         }
     };
-    Ok(Json(BlobJson {
+    BlobJson {
         id: blob.id,
         size: blob.size,
         binary: blob.binary,
         truncated: blob.truncated,
         text,
         base64,
-    }))
+    }
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
@@ -711,8 +744,18 @@ async fn batch_read(
         JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => invalid(),
         _ => ApiError(error.status(), "invalid input"),
     })?;
-    let (loaded, _) = load_readable(&state, &headers, &org, &repo, true).await?;
-    if !is_commit_id(&input.commit) || input.paths.is_empty() {
+    let scion = state.scion.is_some();
+    let loaded = if scion {
+        None
+    } else {
+        Some(load_readable(&state, &headers, &org, &repo, true).await?.0)
+    };
+    let source = if scion {
+        Some(scion::source(&state, &headers, &org, &repo, deadline).await?)
+    } else {
+        None
+    };
+    if (!scion && !is_commit_id(&input.commit)) || input.paths.is_empty() {
         return Err(invalid());
     }
     if input.paths.len() > browse::MAX_BATCH_PATHS {
@@ -725,31 +768,42 @@ async fn batch_read(
     if !(1..=browse::MAX_BLOB_BYTES).contains(&max_bytes) {
         return Err(invalid());
     }
-    let commit = input.commit.to_ascii_lowercase();
-    let revision = RevisionId::Git(commit.parse().map_err(|_| invalid())?);
     let paths = input.paths;
-    let revision_for_git = revision.clone();
-    let paths_for_git = paths.clone();
-    let read = git_local_read(
-        &state,
-        loaded.org_id,
-        loaded.repo.id,
-        deadline,
-        move |local, _| {
-            browse::blobs_at_revision(
-                local,
-                &revision_for_git,
-                &paths_for_git,
-                max_bytes,
-                browse::MAX_BATCH_BYTES,
-            )
-        },
-    )
-    .await?;
-    let blobs = match read {
-        browse::BatchRead::RevisionNotFound => return Err(revision_not_found()),
-        browse::BatchRead::OverBudget { .. } => return Err(batch_over_budget()),
-        browse::BatchRead::Files(blobs) => blobs,
+    let (commit, revision, blobs) = if let Some(loaded) = loaded {
+        let commit = input.commit.to_ascii_lowercase();
+        let revision = RevisionId::Git(commit.parse().map_err(|_| invalid())?);
+        let revision_for_git = revision.clone();
+        let paths_for_git = paths.clone();
+        let read = git_local_read(
+            &state,
+            loaded.org_id,
+            loaded.repo.id,
+            deadline,
+            move |local, _| {
+                browse::blobs_at_revision(
+                    local,
+                    &revision_for_git,
+                    &paths_for_git,
+                    max_bytes,
+                    browse::MAX_BATCH_BYTES,
+                )
+            },
+        )
+        .await?;
+        let blobs = match read {
+            browse::BatchRead::RevisionNotFound => return Err(revision_not_found()),
+            browse::BatchRead::OverBudget { .. } => return Err(batch_over_budget()),
+            browse::BatchRead::Files(blobs) => blobs,
+        };
+
+        (commit, revision, blobs)
+    } else {
+        let revision = input.commit.parse().map_err(|_| invalid())?;
+        let blobs = source
+            .expect("preview source")
+            .batch(&revision, &paths, max_bytes)
+            .await?;
+        (input.commit, revision, blobs)
     };
     let mut total_bytes = 0u64;
     let files = paths
@@ -824,6 +878,14 @@ async fn log(
     Path((org, repo, rev)): Path<(String, String, String)>,
     Query(query): Query<LogQuery>,
 ) -> Result<Json<LogJson>, ApiError> {
+    if state.scion.is_some() {
+        return scion::log(
+            scion::source(&state, &headers, &org, &repo, deadline).await?,
+            &rev,
+            query,
+        )
+        .await;
+    }
     let (loaded, scoped) = load_readable(&state, &headers, &org, &repo, false).await?;
     if !browse::valid_rev(&rev) {
         return Err(invalid());
@@ -833,21 +895,7 @@ async fn log(
     {
         return Err(invalid());
     }
-    let limit = query.limit.unwrap_or(30);
-    if !(1..=browse::MAX_LOG_LIMIT as i64).contains(&limit) {
-        return Err(invalid());
-    }
-    let after = match query.cursor.as_deref() {
-        Some(cursor) => cursor.parse::<u64>().map_err(|_| invalid())?,
-        None => 0,
-    };
-    // `git log --skip` takes an `int`; a larger cursor makes Git fail and
-    // would otherwise surface as a 500. Treat it as an invalid cursor instead.
-    if after > i32::MAX as u64 {
-        return Err(invalid());
-    }
-
-    let limit = limit as usize;
+    let (after, limit) = log_page(&query)?;
     let (id, summaries) = if scoped {
         git_revision_read(&state, &loaded, deadline, [rev], move |local, _, [id]| {
             let summaries = local.log(&id, query.path.as_deref(), Some(after), limit + 1)?;
@@ -873,34 +921,45 @@ async fn log(
         (id, summaries)
     };
 
+    Ok(Json(log_json(id, summaries, after, limit)))
+}
+
+fn log_json(
+    id: String,
+    summaries: Vec<browse::CommitSummary>,
+    after: u64,
+    limit: usize,
+) -> LogJson {
     let has_more = summaries.len() > limit;
     let mut items = summaries;
     if has_more {
         items.truncate(limit);
     }
     let next = has_more.then(|| (after.saturating_add(limit as u64)).to_string());
-    Ok(Json(LogJson {
+    LogJson {
         id,
-        items: items
-            .into_iter()
-            .map(|c| CommitSummaryJson {
-                author: AuthorJson {
-                    name: c.author_name,
-                    email: c.author_email,
-                    time: c.author_time,
-                },
-                committer: AuthorJson {
-                    name: c.committer_name,
-                    email: c.committer_email,
-                    time: c.committer_time,
-                },
-                id: c.id,
-                parents: c.parents,
-                summary: c.summary,
-            })
-            .collect(),
+        items: items.into_iter().map(summary_json).collect(),
         next,
-    }))
+    }
+}
+
+fn log_page(query: &LogQuery) -> Result<(u64, usize), ApiError> {
+    let limit = query.limit.unwrap_or(30);
+    if !(1..=browse::MAX_LOG_LIMIT as i64).contains(&limit) {
+        return Err(invalid());
+    }
+    let after = match query.cursor.as_deref() {
+        Some(cursor) => cursor.parse::<u64>().map_err(|_| invalid())?,
+        None => 0,
+    };
+    // `git log --skip` takes an `int`; a larger cursor makes Git fail and
+    // would otherwise surface as a 500. Treat it as an invalid cursor instead.
+    if after > i32::MAX as u64 {
+        return Err(invalid());
+    }
+
+    let limit = limit as usize;
+    Ok((after, limit))
 }
 
 #[derive(Serialize)]
@@ -931,6 +990,13 @@ async fn commit(
     headers: HeaderMap,
     Path((org, repo, id)): Path<(String, String, String)>,
 ) -> Result<Json<CommitJson>, ApiError> {
+    if state.scion.is_some() {
+        return scion::commit(
+            scion::source(&state, &headers, &org, &repo, deadline).await?,
+            &id,
+        )
+        .await;
+    }
     let (loaded, scoped) = load_readable(&state, &headers, &org, &repo, false).await?;
     if !is_commit_id(&id) {
         return Err(invalid());
@@ -978,7 +1044,11 @@ async fn commit(
         .await??
     }
     .ok_or_else(revision_not_found)?;
-    Ok(Json(CommitJson {
+    Ok(Json(commit_json(detail)))
+}
+
+fn commit_json(detail: browse::CommitDetail) -> CommitJson {
+    CommitJson {
         author: AuthorJson {
             name: detail.author_name,
             email: detail.author_email,
@@ -993,20 +1063,38 @@ async fn commit(
         parents: detail.parents,
         message: detail.message,
         truncated: detail.truncated,
-        files: detail
-            .files
-            .into_iter()
-            .map(|f| FileDiffJson {
-                old_path: f.old_path,
-                new_path: f.new_path,
-                status: f.status,
-                additions: f.additions,
-                deletions: f.deletions,
-                binary: f.binary,
-                patch: f.patch,
-            })
-            .collect(),
-    }))
+        files: detail.files.into_iter().map(file_diff_json).collect(),
+    }
+}
+
+fn summary_json(c: browse::CommitSummary) -> CommitSummaryJson {
+    CommitSummaryJson {
+        author: AuthorJson {
+            name: c.author_name,
+            email: c.author_email,
+            time: c.author_time,
+        },
+        committer: AuthorJson {
+            name: c.committer_name,
+            email: c.committer_email,
+            time: c.committer_time,
+        },
+        id: c.id,
+        parents: c.parents,
+        summary: c.summary,
+    }
+}
+
+fn file_diff_json(f: browse::FileDiff) -> FileDiffJson {
+    FileDiffJson {
+        old_path: f.old_path,
+        new_path: f.new_path,
+        status: f.status,
+        additions: f.additions,
+        deletions: f.deletions,
+        binary: f.binary,
+        patch: f.patch,
+    }
 }
 
 #[derive(Serialize)]
@@ -1035,6 +1123,13 @@ async fn compare(
     headers: HeaderMap,
     Path((org, repo, spec)): Path<(String, String, String)>,
 ) -> Result<Json<CompareJson>, ApiError> {
+    if state.scion.is_some() {
+        return scion::compare(
+            scion::source(&state, &headers, &org, &repo, deadline).await?,
+            &spec,
+        )
+        .await;
+    }
     let (loaded, scoped) = load_readable(&state, &headers, &org, &repo, false).await?;
     let Some((base, head)) = split_spec(&spec) else {
         return Err(invalid());
@@ -1093,39 +1188,9 @@ async fn compare(
         behind_by: comparison.behind_by,
         commits_truncated: comparison.commits_truncated,
         mergeable: MergeableJson { status, conflicts },
-        commits: comparison
-            .commits
-            .into_iter()
-            .map(|c| CommitSummaryJson {
-                author: AuthorJson {
-                    name: c.author_name,
-                    email: c.author_email,
-                    time: c.author_time,
-                },
-                committer: AuthorJson {
-                    name: c.committer_name,
-                    email: c.committer_email,
-                    time: c.committer_time,
-                },
-                id: c.id,
-                parents: c.parents,
-                summary: c.summary,
-            })
-            .collect(),
+        commits: comparison.commits.into_iter().map(summary_json).collect(),
         truncated: comparison.truncated,
-        files: comparison
-            .files
-            .into_iter()
-            .map(|f| FileDiffJson {
-                old_path: f.old_path,
-                new_path: f.new_path,
-                status: f.status,
-                additions: f.additions,
-                deletions: f.deletions,
-                binary: f.binary,
-                patch: f.patch,
-            })
-            .collect(),
+        files: comparison.files.into_iter().map(file_diff_json).collect(),
     }))
 }
 
@@ -1198,6 +1263,7 @@ mod tests {
             .unwrap();
         let git_slots = Arc::new(Semaphore::new(git_concurrency));
         let state = AppState {
+            scion: None,
             pool,
             ssh_listeners: Arc::default(),
             config: crate::config::Config {
