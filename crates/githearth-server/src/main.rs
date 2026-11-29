@@ -633,10 +633,13 @@ async fn run(args: Args) -> Result<()> {
                     "encrypted existing plaintext audit IP keys"
                 );
             }
-            let mut state = AppState::new(pool, config.clone())
+            let mut state = AppState::new(pool.clone(), config.clone())
                 .await
                 .context("cannot initialize authentication")?
                 .with_serve_lease(serve_lease.expect("Hybrid serve lease"));
+            if githearth_server::cutover::fenced(&config)? {
+                githearth_server::cutover::recover_hybrid_journals(&config, &pool).await?;
+            }
             // The one pin 0046 cannot write (a base is not stored in
             // PostgreSQL) is backfilled before any housekeeping run can be
             // scheduled, so no prune ever races it.

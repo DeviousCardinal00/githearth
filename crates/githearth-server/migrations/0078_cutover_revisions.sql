@@ -14,3 +14,10 @@ CREATE TABLE cutover_revisions (
 CREATE TABLE cutover_site (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton)
 );
+
+-- Capture the publishing principal's Git identity at publication time.
+-- scion_changesets.created_at already records the publication timestamp.
+ALTER TABLE scion_changesets
+    ADD COLUMN publication_name text,
+    ADD COLUMN publication_email text,
+    ADD CHECK ((publication_name IS NULL) = (publication_email IS NULL));

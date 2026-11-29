@@ -624,12 +624,17 @@ impl ChangesetStore {
         .await
         .map_err(storage_error)??;
 
+        let identity = crate::edits::identity(actor);
         sqlx::query(
-            "INSERT INTO scion_changesets (repository_id, revision, manifest) VALUES ($1, $2, $3)",
+            "INSERT INTO scion_changesets
+             (repository_id, revision, manifest, publication_name, publication_email)
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(repository)
         .bind(&revision)
         .bind(manifest)
+        .bind(identity.name)
+        .bind(identity.email)
         .execute(&mut *tx)
         .await?;
         Self::write_parents(&mut tx, repository, &revision, &parents).await?;

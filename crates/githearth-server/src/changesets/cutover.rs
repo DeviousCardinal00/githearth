@@ -35,6 +35,22 @@ pub(crate) struct ReplayManifest {
     pub(crate) message: String,
     pub(crate) parents: Vec<String>,
     changes: PathChanges,
+    actor_kind: String,
+    actor: Uuid,
+}
+
+impl ReplayManifest {
+    pub(crate) fn legacy_identity(&self) -> (String, String) {
+        let name = self.actor.to_string();
+        let domain = match self.actor_kind.as_str() {
+            "account" => "users",
+            "service_account" => "services",
+            "run" => "runs",
+            _ => "system",
+        };
+        let email = format!("{name}@{domain}.noreply.githearth.invalid");
+        (name, email)
+    }
 }
 
 pub(crate) fn decode(repository: Uuid, revision: &str, bytes: &[u8]) -> Result<ReplayManifest> {
@@ -55,20 +71,16 @@ pub(crate) async fn files(
         })
 }
 
-pub(crate) async fn import(
-    conn: &mut PgConnection,
+pub(crate) fn import_manifest(
     repository: Uuid,
     oid: &str,
     parents: &[String],
     message: &str,
-    snapshot: BTreeMap<String, FileEntry>,
-) -> Result<String> {
-    let mut base = match parents.first() {
-        Some(parent) => files(conn, repository, parent).await?,
-        None => BTreeMap::new(),
-    };
+    mut base: BTreeMap<String, FileEntry>,
+    snapshot: &BTreeMap<String, FileEntry>,
+) -> Result<(String, Vec<u8>)> {
     let mut changes = PathChanges::new();
-    for (path, entry) in &snapshot {
+    for (path, entry) in snapshot {
         if base.remove(path).as_ref() != Some(entry) {
             changes.insert(path.clone(), Some((entry.sha256.clone(), entry.executable)));
         }
@@ -94,26 +106,36 @@ pub(crate) async fn import(
         bytes.len() <= index::MANIFEST_PAGE_BYTES as usize,
         "Git commit {oid} exceeds the supported Scion manifest size"
     );
-    let revision = contents::digest(&bytes);
+    Ok((contents::digest(&bytes), bytes))
+}
+
+pub(crate) async fn persist_import(
+    conn: &mut PgConnection,
+    repository: Uuid,
+    revision: &str,
+    bytes: Vec<u8>,
+    parents: &[String],
+    snapshot: BTreeMap<String, FileEntry>,
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO scion_changesets (repository_id, revision, manifest) VALUES ($1, $2, $3)",
     )
     .bind(repository)
-    .bind(&revision)
+    .bind(revision)
     .bind(bytes)
     .execute(&mut *conn)
     .await?;
-    ChangesetStore::write_parents(conn, repository, &revision, parents)
+    ChangesetStore::write_parents(conn, repository, revision, parents)
         .await
         .map_err(|error| anyhow::anyhow!("cannot index converted ancestry: {error:?}"))?;
-    ChangesetStore::write_files(conn, repository, &revision, snapshot.clone())
+    ChangesetStore::write_files(conn, repository, revision, snapshot.clone())
         .await
         .map_err(|error| anyhow::anyhow!("cannot index converted files: {error:?}"))?;
     ensure!(
-        files(conn, repository, &revision).await? == snapshot,
-        "converted file index differs for {repository}/{oid}"
+        files(conn, repository, revision).await? == snapshot,
+        "converted file index differs for {repository}/{revision}"
     );
-    Ok(revision)
+    Ok(())
 }
 
 pub(crate) fn scratch() -> Result<tempfile::TempDir> {

@@ -23,16 +23,20 @@ a cutover action.
 ## Dry run and catch-up
 
 1. Stop the rehearsal service. Run `cutover dry-run` with the Hybrid configuration
-   and save the JSON output. It imports into a rollback-only transaction with
-   private scratch payload storage. Compare organization and repository UUIDs,
-   fork edges, pull source and target branches, review anchors, revision mappings,
-   and signed object digests. Resolve review anchors using the mapping for the
-   repository that owns the anchor.
+   and save the JSON output. It reads PostgreSQL in a read-only transaction and
+   stages the projection in memory and in private scratch payload storage.
+   Compare organization and repository UUIDs, fork edges, pull source and target
+   branches, review anchors, revision mappings, and signed object digests.
+   Resolve review anchors using the mapping for the repository that owns the
+   anchor.
 2. Run `cutover catch-up` while Hybrid is stopped to persist the Scion projection.
    Restart Hybrid to exercise more writes. Repeat the stopped catch-up as needed.
    Catch-up scans the current Git refs and retained links and imports unmapped
    commits. It refreshes Scion branch tips from Git each time, including after
-   a ref moves or disappears. Hybrid remains the writer until the marker flips.
+   a ref moves or disappears. A tip force-pushed away between catch-ups is
+   omitted unless a scanned ref, pin, or retained review anchor still resolves
+   to it or a descendant. Previously imported tips remain mapped. Hybrid remains
+   the writer until the marker flips.
 3. Investigate a failed Git integrity check, missing live pin, unreconciled
    journal, or unrepresentable tree before proceeding. Scion v1 supports regular
    files, their executable bit, and ordered commit parents. Symlinks, gitlinks,
@@ -55,8 +59,9 @@ a cutover action.
    Take an [encrypted backup](backup-restore.md) from the fenced installation
    and keep its key under separate custody.
 3. Run `cutover switch` with the Hybrid configuration. The command requires the
-   armed fence, exclusive access to the installation, and stopped listeners. It
-   captures the final Git journal positions and refs, verifies native content,
+   armed fence, stopped listeners, and exclusive access to the installation.
+   Surviving Git writers hold the lease until they exit. Switch replays pending
+   Git journals, captures the final journal positions and refs, verifies native content,
    persists the report, then atomically changes the storage mode marker. The
    older mode configuration fails startup after the flip. Start Scion with
    its configuration, update routing, and verify a sparse read at a mapped
@@ -75,8 +80,11 @@ a cutover action.
 2. Run `cutover reverse` with the Scion configuration. It verifies the native
    manifests and payloads, checks the retained signed Git objects, then replays
    Scion changesets as Git commits with ordered parents and equivalent trees.
-   Original mapped parents keep their Git IDs. The Git journal records branch
-   updates and its normal recovery resolves an interrupted ref update. Native
+   Git author and committer fields use the stored publication identity and
+   timestamp. Older native publications use the principal ID from their
+   manifest and the stored timestamp. Original mapped parents keep their Git
+   IDs. The Git journal records branch updates and its normal recovery resolves
+   an interrupted ref update. Native
    receipts and audit records remain in PostgreSQL. Journaled ref moves use
    the repository creator for the Git push record. The native receipt records
    the actual principal.
@@ -84,9 +92,10 @@ a cutover action.
    For a detached publication, verify the Git commit at
    `refs/githearth/cutover/<raw-scion-revision>`. The replay retains these
    recovery refs even when a later publication superseded the revision. A
-   deletion during the Scion window stays deleted, with replayed history in
-   Hybrid trash and native history retained. Scion housekeeping keeps deleted
-   history for converted installations so it remains available for reversal.
+   deletion during the Scion window stays deleted. Reversal updates the branch
+   tips before moving the repository to Hybrid trash, where undelete can
+   recover them. Scion housekeeping keeps deleted history for converted
+   installations so it remains available for reversal.
 4. Start Hybrid only after the reverse command succeeds. Verify the Git branch
    tips, a checkout of the test edit, and the fork review links, then restore
    Hybrid client routing. Retain the reports and both encrypted backups.
@@ -115,6 +124,7 @@ storage root before changing the mode marker. Keep the reports private.
 | `repositories[].journal_position`, `git_refs`, `scion_refs` | Git journal high-water mark and named tips in both modes. |
 | `repositories[].revisions`, `imported` | Git OID to raw Scion digest mapping and number of newly projected commits in this pass. Prefix a Scion digest with `scion:sha256:` for the source API. |
 | `repositories[].signed_git_objects`, `native_signed_objects` | Git OIDs and SHA-256 digests of original signed object bytes, and whether the native projection has signature fields. |
+| `repositories[].trash_expired` | Deleted repository whose Git directory has already been purged. Retained trash is verified against its journal. |
 | `repositories[].historical_links_without_revision` | Expired anchors without a recoverable Git commit at the point of capture. |
 | `repositories[].replayed_operations`, `replayed_revisions` | Retained native operation IDs to Scion revision IDs, and Scion revision IDs to Git OIDs, including detached publications. |
 

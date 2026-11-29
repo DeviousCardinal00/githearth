@@ -263,6 +263,23 @@ fn write_record<W: Write>(out: &mut W, record: &Record) -> io::Result<()> {
 }
 
 impl Journal {
+    /// Open an existing journal for validation without repairing a torn tail.
+    pub fn open_read_only(repo_path: &Path) -> Result<Self, JournalError> {
+        let path = repo_path.join("githearth").join("journal");
+        let mut file = fs::File::open(&path)?;
+        let (records, torn) = read_frames(&mut file)?;
+        if let Some(offset) = torn {
+            return Err(JournalError::TornTail { offset });
+        }
+        let next_sequence = records.last().map_or(1, |r| r.sequence + 1);
+        Ok(Self {
+            path,
+            file,
+            records,
+            next_sequence,
+        })
+    }
+
     pub fn open(repo_path: &Path) -> Result<Self, JournalError> {
         let path = repo_path.join("githearth").join("journal");
         let mut file = fs::OpenOptions::new()

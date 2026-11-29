@@ -2,7 +2,10 @@ use super::*;
 use githearth_git::layout::{ObjectFormat, Storage};
 use githearth_server::{backup, config::Config, maintenance};
 use serde_json::{Value, json};
-use std::{net::SocketAddr, path::Path, process::Stdio};
+use std::{
+    collections::BTreeMap, net::SocketAddr, os::unix::fs::PermissionsExt, path::Path,
+    process::Stdio,
+};
 use tokio::process::Child;
 
 fn git(root: &Path, args: &[&str]) -> Vec<u8> {
@@ -49,11 +52,11 @@ fn free_port() -> SocketAddr {
         .unwrap()
 }
 
-async fn start(path: &Path, mode: &str, addr: SocketAddr, hold: Option<&Path>) -> Child {
+async fn start(path: &Path, mode: &str, addr: SocketAddr, hold: Option<(&str, &Path)>) -> Child {
     let mut command = operations::server_command(path);
     command.arg(mode).stdout(Stdio::null());
-    if let Some(hold) = hold {
-        command.env("GITHEARTH_TEST_HOLD_HYBRID_EDIT_ADMITTED", hold);
+    if let Some((name, hold)) = hold {
+        command.env(format!("GITHEARTH_TEST_HOLD_{name}"), hold);
     }
     let mut child = command.spawn().unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -95,7 +98,7 @@ async fn reverse_from_encrypted_backup(
     operation: Uuid,
     repository: Uuid,
     later: &str,
-) {
+) -> String {
     let work = work.canonicalize().unwrap();
     let key = b"phase twelve snapshot recovery key";
     let archive = work.join("scion.backup");
@@ -126,6 +129,10 @@ async fn reverse_from_encrypted_backup(
         item(&recovered, repository)["replayed_operations"][operation.to_string()],
         later
     );
+    item(&recovered, repository)["replayed_revisions"][later]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 fn item(report: &Value, repository: Uuid) -> &Value {
@@ -144,6 +151,38 @@ fn edit(base: &str, name: &str) -> Value {
     })
 }
 
+fn storage_snapshot(root: &Path) -> BTreeMap<PathBuf, Option<String>> {
+    let mut entries = BTreeMap::new();
+    let mut directories = vec![root.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let content = if entry.file_type().unwrap().is_dir() {
+                directories.push(path.clone());
+                None
+            } else {
+                Some(digest(&fs::read(&path).unwrap()))
+            };
+            entries.insert(path, content);
+        }
+    }
+    entries
+}
+
+async fn projection_writes(pool: &PgPool) -> Vec<(String, i64)> {
+    // PostgreSQL counts attempted tuple writes even if a transaction rolls back.
+    sqlx::query_as(
+        "SELECT relname, n_tup_ins + n_tup_upd + n_tup_del
+         FROM pg_stat_user_tables
+         WHERE starts_with(relname, 'scion_') OR starts_with(relname, 'cutover_')
+         ORDER BY relname",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() {
@@ -154,6 +193,10 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     let storage = Storage::open(f.root.path()).unwrap();
     let bare = storage
         .create(f.repository, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    let deleted = create_repo(&f.db.pool, f.organization, owner, "later-deleted").await;
+    storage
+        .create(deleted, Uuid::new_v4(), ObjectFormat::Sha1)
         .unwrap();
     let fork = create_repo(&f.db.pool, f.organization, owner, "fork").await;
     storage
@@ -200,6 +243,7 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
         ],
     );
     storage.fetch_refs(fork, f.repository).unwrap();
+    storage.fetch_refs(deleted, f.repository).unwrap();
     let original_commit = git(&bare, &["cat-file", "commit", &baseline]);
     let original_tag = git(&bare, &["cat-file", "tag", &tag]);
     let pull = Uuid::new_v4();
@@ -227,7 +271,11 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     fs::write(&hybrid_path, toml::to_string(&hybrid).unwrap()).unwrap();
     fs::write(&scion_path, toml::to_string(&scion).unwrap()).unwrap();
 
+    let files_before = storage_snapshot(f.root.path());
+    let writes_before = projection_writes(&f.db.pool).await;
     let dry = report(&hybrid_path, "dry-run").await;
+    assert_eq!(storage_snapshot(f.root.path()), files_before);
+    assert_eq!(projection_writes(&f.db.pool).await, writes_before);
     assert_eq!(dry["metadata_matches"], true);
     assert_eq!(dry["metadata"]["organizations"], json!([f.organization]));
     assert_eq!(dry["metadata"]["pull_requests"][0][1], fork.to_string());
@@ -248,9 +296,11 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     );
     assert_eq!(f.counts().await.0, 0);
     assert!(!f.dir().exists());
+    let caught_up = report(&hybrid_path, "catch-up").await;
+    assert_eq!(item(&caught_up, f.repository)["imported"], 1);
     assert_eq!(
-        item(&report(&hybrid_path, "catch-up").await, f.repository)["imported"],
-        1
+        dry["scion_revisions_sha256"],
+        caught_up["scion_revisions_sha256"]
     );
     assert_eq!(
         item(&report(&hybrid_path, "catch-up").await, f.repository)["imported"],
@@ -258,7 +308,13 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     );
 
     let admitted = work.path().join("admitted");
-    let mut source = start(&hybrid_path, "serve", hybrid.bind, Some(&admitted)).await;
+    let mut source = start(
+        &hybrid_path,
+        "serve",
+        hybrid.bind,
+        Some(("HYBRID_EDIT_ADMITTED", &admitted)),
+    )
+    .await;
     let session = f.session().await;
     let edit_path = format!("{SOURCE}/edits");
     let in_flight = {
@@ -434,9 +490,51 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
         )
         .await
         .unwrap();
+    let deleted_path = SOURCE.replace("/first", "/later-deleted");
+    let deleted_base = format!(
+        "scion:sha256:{}",
+        item(&switched, deleted)["scion_refs"][MAIN]
+            .as_str()
+            .unwrap()
+    );
+    let (status, deleted_receipt, _, _) = Http::request_at(
+        scion.bind,
+        "POST",
+        &format!("{deleted_path}/edits"),
+        &session,
+        Some(edit(&deleted_base, "deleted-edit")),
+        Some(Uuid::new_v4()),
+    )
+    .await;
+    assert_eq!(status, 201, "{deleted_receipt}");
+    let (status, body, _, _) = Http::request_at(
+        scion.bind,
+        "DELETE",
+        &deleted_path,
+        &session,
+        None,
+        Some(Uuid::new_v4()),
+    )
+    .await;
+    assert_eq!(status, 204, "{body}");
+    let publication_time: i64 = sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM created_at))::bigint
+         FROM scion_changesets WHERE repository_id=$1 AND revision=$2",
+    )
+    .bind(f.repository)
+    .bind(later)
+    .fetch_one(&f.db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE accounts SET username='renamed' WHERE id=$1")
+        .bind(owner)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
     report(&scion_path, "fence").await;
     stop(scion_server).await;
-    reverse_from_encrypted_backup(&scion, work.path(), op, f.repository, later).await;
+    let independently_replayed =
+        reverse_from_encrypted_backup(&scion, work.path(), op, f.repository, later).await;
     let interrupted = work.path().join("reverse");
     let mut reverse = operations::server_command(&scion_path)
         .args(["cutover", "reverse"])
@@ -451,11 +549,22 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     let reversed = report(&scion_path, "reverse").await;
     let replay = item(&reversed, f.repository);
     assert_eq!(reversed["authority"], "hybrid");
-    assert_eq!(reversed["metadata"], switched["metadata"]);
+    let mut expected_metadata = switched["metadata"].clone();
+    for row in expected_metadata["repositories"].as_array_mut().unwrap() {
+        if row[0] == deleted.to_string() {
+            row[3] = json!("deleted");
+        }
+    }
+    assert_eq!(reversed["metadata"], expected_metadata);
     assert_eq!(replay["replayed_operations"][op.to_string()], later);
     let replayed_git = replay["replayed_revisions"][later].as_str().unwrap();
     assert_eq!(oid(&bare, MAIN), replayed_git);
+    assert_eq!(replayed_git, independently_replayed);
     assert_eq!(oid(&bare, "main^"), final_git);
+    assert_eq!(
+        git(&bare, &["show", "-s", "--format=%an|%ae|%at|%cn|%ce|%ct", replayed_git]),
+        format!("owner|owner@users.noreply.githearth.invalid|{publication_time}|owner|owner@users.noreply.githearth.invalid|{publication_time}\n").as_bytes(),
+    );
     assert_eq!(git(&bare, &["show", "main:scion-write"]), b"\0ab\xff");
     assert_eq!(git(&bare, &["show", "main:in-flight"]), b"\0ab\xff");
     assert_eq!(
@@ -486,7 +595,30 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     .await
     .unwrap();
     assert_eq!(count, 1);
+    let trash = storage.find_trash(deleted).unwrap().unwrap();
+    let revision = deleted_receipt["revision"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("scion:sha256:")
+        .unwrap();
+    let deleted_tip = item(&reversed, deleted)["replayed_revisions"][revision]
+        .as_str()
+        .unwrap();
+    assert_eq!(oid(&trash.path, MAIN), deleted_tip);
     let hybrid_server = start(&hybrid_path, "serve", hybrid.bind, None).await;
+    let (status, body, _, _) = Http::request_at(
+        hybrid.bind,
+        "POST",
+        &format!("{deleted_path}/restore"),
+        &session,
+        None,
+        Some(Uuid::new_v4()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let restored = storage.read_path(deleted).unwrap();
+    assert_eq!(oid(&restored, MAIN), deleted_tip);
+    assert_eq!(git(&restored, &["show", "main:deleted-edit"]), b"\0ab\xff");
     stop(hybrid_server).await;
 }
 
@@ -544,4 +676,268 @@ async fn cutover_rejects_unsupported_tree_without_changing_mode() {
             .join(".githearth-cutover-switch.json")
             .exists()
     );
+}
+
+fn seeded_repository(f: &Fixture, work: &Path) -> (Storage, PathBuf, String) {
+    f.mark("hybrid");
+    let storage = Storage::open(f.root.path()).unwrap();
+    let bare = storage
+        .create(f.repository, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    git(work, &["init", "-b", "main"]);
+    git(work, &["config", "user.name", "Owner"]);
+    git(work, &["config", "user.email", "owner@example.test"]);
+    git(work, &["commit", "--allow-empty", "-m", "baseline"]);
+    git(
+        &bare,
+        &["fetch", work.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+    let baseline = oid(work, "HEAD");
+    fs::write(work.join("new-file"), "pushed").unwrap();
+    git(work, &["add", "new-file"]);
+    git(work, &["commit", "-m", "push"]);
+    (storage, bare, baseline)
+}
+
+async fn push_count(pool: &PgPool, oid: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM ref_updates WHERE new_oid=$1")
+        .bind(oid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_recovers_acknowledged_http_push_after_crash() {
+    for restart in [false, true] {
+        let f = Fixture::new().await;
+        let work = tempfile::tempdir().unwrap();
+        let (_, bare, _) = seeded_repository(&f, work.path());
+        let hash = githearth_server::hash_password("test-cutover-push-password").unwrap();
+        sqlx::query("UPDATE accounts SET password_hash=$1 WHERE username='owner'")
+            .bind(hash)
+            .execute(&f.db.pool)
+            .await
+            .unwrap();
+        let hybrid = config(&f, InstallationMode::Hybrid, free_port());
+        let hybrid_path = work.path().join("hybrid.toml");
+        fs::write(&hybrid_path, toml::to_string(&hybrid).unwrap()).unwrap();
+        let after_exit = work.path().join("after-exit");
+        let mut source = start(
+            &hybrid_path,
+            "serve",
+            hybrid.bind,
+            Some(("HTTP_PUSH_AFTER_EXIT", &after_exit)),
+        )
+        .await;
+        let remote = format!(
+            "http://owner:test-cutover-push-password@{}/preview/first.git",
+            hybrid.bind
+        );
+        git(
+            work.path(),
+            &["-c", "credential.helper=", "push", &remote, MAIN],
+        );
+        operations::wait_for_marker(&after_exit, &mut source).await;
+        let tip = oid(&bare, MAIN);
+        assert_eq!(tip, oid(work.path(), "HEAD"));
+        assert_eq!(push_count(&f.db.pool, &tip).await, 0);
+        stop(source).await;
+        report(&hybrid_path, "fence").await;
+        if restart {
+            let source = start(&hybrid_path, "serve", hybrid.bind, None).await;
+            assert_eq!(push_count(&f.db.pool, &tip).await, 1);
+            stop(source).await;
+        }
+        let switched = report(&hybrid_path, "switch").await;
+        assert_eq!(item(&switched, f.repository)["git_refs"][MAIN], tip);
+        assert_eq!(push_count(&f.db.pool, &tip).await, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_waits_for_orphaned_ssh_receive_pack_before_snapshot() {
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (_, bare, baseline) = seeded_repository(&f, work.path());
+    let mut hybrid = config(&f, InstallationMode::Hybrid, free_port());
+    hybrid.ssh_enabled = true;
+    hybrid.ssh_bind = free_port();
+    hybrid.ssh_host_key_path = work.path().join("host-key");
+    let client_key = work.path().join("client-key");
+    for key in [&hybrid.ssh_host_key_path, &client_key] {
+        assert!(
+            std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(key)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let public = fs::read_to_string(client_key.with_extension("pub")).unwrap();
+    let key = russh::keys::PublicKey::from_openssh(&public).unwrap();
+    sqlx::query(
+        "INSERT INTO ssh_keys (id, account_id, name, algorithm, public_key, fingerprint)
+         VALUES ($1, $2, 'cutover', 'ssh-ed25519', $3, $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(f.actor.account_id().unwrap())
+    .bind(public.trim())
+    .bind(key.fingerprint(russh::keys::HashAlg::Sha256).to_string())
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    let hybrid_path = work.path().join("hybrid.toml");
+    fs::write(&hybrid_path, toml::to_string(&hybrid).unwrap()).unwrap();
+    let source = start(&hybrid_path, "serve", hybrid.bind, None).await;
+    let hook = f.root.path().join("hooks/reference-transaction");
+    let original = hook.with_file_name("original-reference-transaction");
+    fs::rename(&hook, original).unwrap();
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+dir=$(dirname "$0")
+"$dir/original-reference-transaction" "$@" || exit $?
+if [ "$1" = prepared ]; then
+    touch "$dir/receive-prepared"
+    for i in $(seq 1 400); do
+        [ ! -f "$dir/receive-release" ] || exit 0
+        sleep 0.05
+    done
+    exit 1
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let ssh = format!(
+        "ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -i {}",
+        client_key.display(),
+    );
+    let remote = format!("ssh://git@{}/preview/first.git", hybrid.ssh_bind);
+    let mut client = tokio::process::Command::new("git")
+        .kill_on_drop(true)
+        .current_dir(work.path())
+        .env("GIT_SSH_COMMAND", ssh)
+        .args(["push", &remote, MAIN])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    operations::wait_for_marker(&hook.with_file_name("receive-prepared"), &mut client).await;
+    assert_eq!(oid(&bare, MAIN), baseline);
+    let mut fencing = operations::server_command(&hybrid_path)
+        .args(["cutover", "fence"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    operations::wait_for_marker(
+        &f.root.path().join(".githearth-cutover-fence"),
+        &mut fencing,
+    )
+    .await;
+    stop(source).await;
+    fencing.kill().await.unwrap();
+    let busy = operations::server_command(&hybrid_path)
+        .args(["cutover", "switch"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("installation is busy"));
+    assert_eq!(oid(&bare, MAIN), baseline);
+
+    fs::write(hook.with_file_name("receive-release"), "").unwrap();
+    let switched = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let output = operations::server_command(&hybrid_path)
+                .args(["cutover", "switch"])
+                .output()
+                .await
+                .unwrap();
+            if output.status.success() {
+                break serde_json::from_slice::<Value>(&output.stdout).unwrap();
+            }
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("installation is busy"), "{error}");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let tip = oid(work.path(), "HEAD");
+    assert_eq!(item(&switched, f.repository)["git_refs"][MAIN], tip);
+    assert_eq!(push_count(&f.db.pool, &tip).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_validates_retained_trash_and_reports_expired_trash() {
+    use githearth_git::journal::{Journal, Kind, Update};
+
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (storage, bare, baseline) = seeded_repository(&f, work.path());
+    let owner = f.actor.account_id().unwrap();
+    let operation = Uuid::new_v4();
+    let mut journal = Journal::open(&bare).unwrap();
+    journal
+        .append_prepared(
+            operation,
+            Some(owner),
+            vec![Update {
+                old: "0".repeat(baseline.len()),
+                new: baseline.clone(),
+                reference: MAIN.into(),
+            }],
+            None,
+        )
+        .unwrap();
+    let end = journal.append_marker(operation, Kind::Committed).unwrap();
+    drop(journal);
+    let hybrid = config(&f, InstallationMode::Hybrid, free_port());
+    let hybrid_path = work.path().join("hybrid.toml");
+    fs::write(&hybrid_path, toml::to_string(&hybrid).unwrap()).unwrap();
+    githearth_server::cutover::recover_hybrid_journals(&hybrid, &f.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(push_count(&f.db.pool, &baseline).await, 1);
+    let mut deletion = f.db.pool.begin().await.unwrap();
+    assert!(
+        repositories::set_status(
+            &mut deletion,
+            f.repository,
+            RepositoryStatus::Active,
+            RepositoryStatus::Deleting,
+        )
+        .await
+        .unwrap()
+    );
+    let trash = storage.trash(f.repository).unwrap();
+    assert!(
+        repositories::finish_delete(&mut deletion, f.repository, owner)
+            .await
+            .unwrap()
+    );
+    deletion.commit().await.unwrap();
+    let dry = report(&hybrid_path, "dry-run").await;
+    assert_eq!(item(&dry, f.repository)["journal_position"], end);
+    assert_eq!(item(&dry, f.repository)["git_refs"][MAIN], baseline);
+    git(&trash, &["update-ref", "-d", MAIN]);
+    let corrupt = operations::server_command(&hybrid_path)
+        .args(["cutover", "dry-run"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!corrupt.status.success());
+    assert!(String::from_utf8_lossy(&corrupt.stderr).contains("journal"));
+    fs::remove_dir_all(trash).unwrap();
+    report(&hybrid_path, "fence").await;
+    let switched = report(&hybrid_path, "switch").await;
+    assert_eq!(item(&switched, f.repository)["trash_expired"], true);
+    assert_eq!(item(&switched, f.repository)["journal_position"], 0);
+    assert_eq!(push_count(&f.db.pool, &baseline).await, 1);
 }

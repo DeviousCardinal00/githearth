@@ -444,7 +444,7 @@ async fn store_receipt(
     Ok((CREATED, body))
 }
 
-fn identity(actor: &Actor) -> Identity {
+pub(crate) fn identity(actor: &Actor) -> Identity {
     let (name, domain) = match actor {
         Actor::Account { account, .. } => (account.username.clone(), "users"),
         Actor::ServiceAccount { id, .. } => (id.to_string(), "services"),

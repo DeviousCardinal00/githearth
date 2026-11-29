@@ -601,13 +601,28 @@ pub(crate) async fn replay_metadata(
     config: &crate::config::Config,
     repository: Uuid,
 ) -> Result<(ReplaySummary, Vec<Uuid>), ReplayError> {
+    replay_metadata_at(
+        pool,
+        &storage.repository_path(repository),
+        config,
+        repository,
+    )
+    .await
+}
+
+pub(crate) async fn replay_metadata_at(
+    pool: &sqlx::PgPool,
+    repo_path: &std::path::Path,
+    config: &crate::config::Config,
+    repository: Uuid,
+) -> Result<(ReplaySummary, Vec<Uuid>), ReplayError> {
     let mut conn = pool.acquire().await?;
     let applied = applied_through(&mut conn, repository).await?;
     drop(conn);
 
-    let repo_path = storage.repository_path(repository);
-
+    let path = repo_path.to_owned();
     let (records, outcomes) = tokio::task::spawn_blocking(move || {
+        let repo_path = path;
         let journal =
             githearth_git::journal::Journal::open(&repo_path).map_err(ReplayError::Journal)?;
         let records: Vec<Record> = journal.records_after(0).cloned().collect();
@@ -648,14 +663,7 @@ pub(crate) async fn replay_metadata(
             _ => None,
         };
         if let Some(kind) = recovered_kind {
-            append_recovered_marker(
-                storage,
-                repository,
-                prepared.operation,
-                prepared.sequence,
-                kind,
-            )
-            .await?;
+            append_recovered_marker(repo_path, prepared.operation, prepared.sequence, kind).await?;
         }
         match outcome {
             Outcome::Committed | Outcome::CommittedMarkerLost => {
@@ -712,14 +720,12 @@ async fn redrive_auto_merges(state: &crate::AppState, retargeted: Vec<Uuid>) {
 }
 
 async fn append_recovered_marker(
-    storage: &std::sync::Arc<githearth_git::layout::Storage>,
-    repository: Uuid,
+    repo_path: &std::path::Path,
     operation: Uuid,
     prepared_sequence: u64,
     kind: Kind,
 ) -> Result<u64, ReplayError> {
-    let storage = storage.clone();
-    let repo_path = storage.repository_path(repository);
+    let repo_path = repo_path.to_owned();
     tokio::task::spawn_blocking(move || {
         let mut journal =
             githearth_git::journal::Journal::open(&repo_path).map_err(ReplayError::Journal)?;

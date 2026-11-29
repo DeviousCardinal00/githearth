@@ -1902,6 +1902,7 @@ fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
             object_format: "sha1".into(),
             journal_position: 0,
             journal_applied: 0,
+            retained_trash: false,
             refs_digest: None,
         });
     reject(

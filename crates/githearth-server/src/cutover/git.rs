@@ -223,7 +223,7 @@ impl<'a> Repository<'a> {
         &self,
         revision: &str,
         parents: &[String],
-        message: &str,
+        (message, identity): (&str, &githearth_git::merge::Identity),
         files: BTreeMap<String, FileEntry>,
         payloads: &Payloads,
         blobs: &mut BTreeMap<String, String>,
@@ -279,9 +279,19 @@ impl<'a> Repository<'a> {
         for parent in parents {
             writeln!(raw, "parent {parent}")?;
         }
+        ensure!(
+            [&identity.name, &identity.email]
+                .into_iter()
+                .all(|value| { !value.contains(['<', '>', '\n', '\r', '\0']) }),
+            "invalid Git publication identity for Scion revision {revision}"
+        );
+        let signature = format!(
+            "{} <{}> {} {}",
+            identity.name, identity.email, identity.time, identity.offset
+        );
         write!(
             raw,
-            "author GitHearth Cutover <cutover@githearth.invalid> 0 +0000\ncommitter GitHearth Cutover <cutover@githearth.invalid> 0 +0000\n\n{message}\n\nScion-Revision: {revision}\n"
+            "author {signature}\ncommitter {signature}\n\n{message}\n\nScion-Revision: {revision}\n"
         )?;
         Ok(
             String::from_utf8(self.run(&["hash-object", "-w", "-t", "commit", "--stdin"], &raw)?)?

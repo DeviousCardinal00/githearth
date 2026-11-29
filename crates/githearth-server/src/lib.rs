@@ -142,7 +142,7 @@ tokio::task_local! {
 #[derive(Clone)]
 pub struct AppState {
     // Background tasks share the lease so shutdown cannot race a mode change.
-    serve_lease: Option<Arc<(std::fs::File, std::fs::File)>>,
+    serve_lease: Option<Arc<[std::fs::File]>>,
 
     pub(crate) scion: Option<Arc<changesets::ChangesetStore>>,
     pub pool: PgPool,
@@ -407,8 +407,8 @@ impl AppState {
         Ok(state)
     }
 
-    pub fn with_serve_lease(mut self, lease: (std::fs::File, std::fs::File)) -> Self {
-        self.serve_lease = Some(Arc::new(lease));
+    pub fn with_serve_lease(mut self, lease: Arc<[std::fs::File]>) -> Self {
+        self.serve_lease = Some(lease);
         self
     }
 

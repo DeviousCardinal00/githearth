@@ -77,6 +77,8 @@ pub struct RepositoryPosition {
     pub object_format: String,
     pub journal_position: u64,
     pub journal_applied: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_trash: bool,
     /// SHA-256 of the whole client-visible ref set (`ref\0oid`, sorted) read
     /// from the live repository at the recorded position, before the storage
     /// snapshot was taken. It is the expected ref set of the snapshot, the
@@ -1122,8 +1124,8 @@ fn refs_digest(refs: &HashMap<String, githearth_core::ObjectId>) -> String {
 fn record_ref_digests(storage_root: &Path, positions: &mut [RepositoryPosition]) -> Result<()> {
     let storage = Storage::open_existing(storage_root)?;
     for position in positions.iter_mut() {
-        let path = storage.repository_path(position.id);
-        let refs = if path.is_dir() {
+        let path = snapshot_repository_path(&storage, position)?;
+        let refs = if let Some(path) = path {
             githearth_git::layout::read_refs(&path).map_err(|error| {
                 anyhow::anyhow!(
                     "repository {} refs cannot be read at the recorded position: {error}",
@@ -1147,8 +1149,8 @@ fn record_ref_digests(storage_root: &Path, positions: &mut [RepositoryPosition])
 fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -> Result<()> {
     let storage = Storage::open_existing(storage_root)?;
     for position in positions {
-        let path = storage.repository_path(position.id);
-        if !path.is_dir() {
+        let path = snapshot_repository_path(&storage, position)?;
+        let Some(path) = path else {
             if position.status == "active" {
                 bail!(
                     "repository {} is active but the storage snapshot has no directory",
@@ -1156,7 +1158,7 @@ fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -
                 );
             }
             continue;
-        }
+        };
         let actual_position = journal::verify(&path).map_err(|error| {
             anyhow::anyhow!(
                 "repository {} journal in the snapshot does not verify: {error}",
@@ -1205,7 +1207,7 @@ pub(crate) fn verify_journaled_refs(
     path: &Path,
     refs_now: &HashMap<String, githearth_core::ObjectId>,
 ) -> Result<()> {
-    let journal = githearth_git::journal::Journal::open(path).map_err(|error| {
+    let journal = githearth_git::journal::Journal::open_read_only(path).map_err(|error| {
         anyhow::anyhow!(
             "repository {} journal in the snapshot cannot be read: {error}",
             position.id
@@ -2243,6 +2245,36 @@ fn archived_configuration(root: &Path, storage: &Path, manifest: &Manifest) -> R
     Ok(archived)
 }
 
+pub(crate) fn repository_git_path(
+    storage: &Storage,
+    id: Uuid,
+    status: &str,
+) -> Result<Option<PathBuf>> {
+    let live = storage.repository_path(id);
+    if live.is_dir() {
+        Ok(Some(storage.read_path(id)?))
+    } else if status == "deleted" {
+        Ok(storage.find_trash(id)?.map(|entry| entry.path))
+    } else {
+        Ok(None)
+    }
+}
+
+fn snapshot_repository_path(
+    storage: &Storage,
+    position: &RepositoryPosition,
+) -> Result<Option<PathBuf>> {
+    if position.retained_trash {
+        let entry = storage
+            .find_trash(position.id)?
+            .with_context(|| format!("repository {} is missing retained trash", position.id))?;
+        return Ok(Some(entry.path));
+    }
+    // Older archives recorded only the live Git directory.
+    let live = storage.repository_path(position.id);
+    Ok(live.is_dir().then_some(live))
+}
+
 pub(crate) async fn repository_positions(
     config: &Config,
     conn: &mut sqlx::PgConnection,
@@ -2266,9 +2298,12 @@ pub(crate) async fn repository_positions(
     }
     let mut positions = Vec::with_capacity(rows.len());
     for (id, status, object_format, journal_applied, max_push) in rows {
-        let path = storage.repository_path(id);
-        let journal_position = if path.is_dir() {
-            journal::verify(&path).map_err(|error| {
+        let path = repository_git_path(&storage, id, &status)?;
+        let retained_trash = path
+            .as_ref()
+            .is_some_and(|path| *path != storage.repository_path(id));
+        let journal_position = if let Some(path) = &path {
+            journal::verify(path).map_err(|error| {
                 anyhow::anyhow!("repository {id} has an unreadable journal: {error}")
             })?
         } else if status == "active" {
@@ -2279,9 +2314,12 @@ pub(crate) async fn repository_positions(
         } else {
             0
         };
-        if max_push as u64 > journal_position {
+        // Expired trash leaves the metadata history and cursor intact. All
+        // repositories with retained storage still have a journal to verify.
+        let recorded_sequence = max_push.max(journal_applied) as u64;
+        if (path.is_some() || status != "deleted") && recorded_sequence > journal_position {
             bail!(
-                "repository {id} has metadata at journal sequence {max_push}, past the storage \
+                "repository {id} has metadata at journal sequence {recorded_sequence}, past the storage \
                  journal position {journal_position}; refusing to back up an inconsistent \
                  installation"
             );
@@ -2292,6 +2330,7 @@ pub(crate) async fn repository_positions(
             object_format,
             journal_position,
             journal_applied: journal_applied.max(0) as u64,
+            retained_trash,
             refs_digest: None,
         });
     }
@@ -2721,13 +2760,12 @@ async fn verify_restored(pool: &PgPool, storage: &Storage, manifest: &Manifest) 
             }
             continue;
         };
-        let path = storage.repository_path(*id);
-        if !path.is_dir() {
+        let Some(path) = snapshot_repository_path(storage, position)? else {
             if *status == "active" {
                 bail!("restored database has active repository {id}, but its storage is missing");
             }
             continue;
-        }
+        };
         let actual = journal::verify(&path)
             .map_err(|error| anyhow::anyhow!("repository {id} journal does not verify: {error}"))?;
         if actual != position.journal_position {
@@ -3505,6 +3543,7 @@ esac > "$archive"
             object_format: "sha1".into(),
             journal_position: tail,
             journal_applied: tail - 1,
+            retained_trash: false,
             refs_digest: None,
         };
         let refs = HashMap::from([(MARKER_LOST.to_owned(), commit.parse().unwrap())]);
@@ -3567,6 +3606,7 @@ esac > "$archive"
                 object_format: "sha1".into(),
                 journal_position: forged,
                 journal_applied: forged - 1,
+                retained_trash: false,
                 refs_digest: None,
             };
             let error = verify_snapshot_refs(directory.path(), &[position])
@@ -3615,6 +3655,7 @@ esac > "$archive"
             object_format: "sha1".into(),
             journal_position: marker,
             journal_applied: prepared,
+            retained_trash: false,
             refs_digest: None,
         };
         fs::write(bare.join(reference), format!("{old}\n")).unwrap();
@@ -3672,6 +3713,7 @@ esac > "$archive"
             object_format: "sha1".into(),
             journal_position: tail,
             journal_applied: committed,
+            retained_trash: false,
             refs_digest: None,
         };
         verify_snapshot_refs(directory.path(), std::slice::from_ref(&position)).unwrap();

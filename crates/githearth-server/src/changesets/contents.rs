@@ -56,6 +56,10 @@ fn directory(parent: impl AsFd, name: &str, create: bool) -> rustix::io::Result<
     openat(parent, name, DIRECTORY_FLAGS, Mode::empty()).map(File::from)
 }
 
+pub(super) fn snapshot_directory(root: &Path) -> io::Result<File> {
+    Ok(directory(open_root(root)?, STORE, true)?)
+}
+
 pub(super) fn init(root: &File) -> io::Result<()> {
     directory(root, STORE, true)?;
     Ok(())

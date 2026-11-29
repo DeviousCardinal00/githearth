@@ -9,9 +9,10 @@ use crate::{
     maintenance::{self, Fence, Phase},
 };
 use anyhow::{Context, Result, bail, ensure};
-use githearth_git::layout::Storage;
+use githearth_git::{layout::Storage, merge::Identity};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,12 +20,12 @@ use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
 
 const FENCE: &str = ".githearth-cutover-fence";
-const LEASE: &str = ".githearth-cutover-lease";
 const COMMAND: &str = ".githearth-cutover-command";
 const SERVER: &str = ".githearth-server-lease";
 
@@ -55,6 +56,7 @@ pub struct Report {
 struct RepositoryReport {
     repository: Uuid,
     journal_position: u64,
+    trash_expired: bool,
     git_refs: BTreeMap<String, String>,
     scion_refs: BTreeMap<String, String>,
     revisions: BTreeMap<String, String>,
@@ -66,8 +68,7 @@ struct RepositoryReport {
     replayed_revisions: BTreeMap<String, String>,
 }
 
-fn lock(root: &Path, name: &str, exclusive: bool) -> Result<File> {
-    use rustix::fs::{FlockOperation, flock};
+fn exclusive_file_lock(root: &Path, name: &str) -> Result<File> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -79,6 +80,11 @@ fn lock(root: &Path, name: &str, exclusive: bool) -> Result<File> {
         file.metadata()?.is_file(),
         "installation lease must be a regular file"
     );
+    lock_file(file, true)
+}
+
+fn lock_file(file: File, exclusive: bool) -> Result<File> {
+    use rustix::fs::{FlockOperation, flock};
     let operation = if exclusive {
         FlockOperation::NonBlockingLockExclusive
     } else {
@@ -90,25 +96,51 @@ fn lock(root: &Path, name: &str, exclusive: bool) -> Result<File> {
     Ok(file)
 }
 
+fn authority_lock(root: &Path, exclusive: bool) -> Result<File> {
+    let directory = rustix::fs::open(
+        root,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    lock_file(File::from(directory), exclusive)
+}
+
+fn inherit_lease<const N: usize>(files: [File; N]) -> Result<Arc<[File]>> {
+    // Each server/CLI process owns one installation. Its subprocesses keep
+    // the same flock descriptions through exec, including Git hooks and other
+    // descendants that can finish an admitted write after the parent dies.
+    // Never explicitly unlock: the kernel releases each flock on last close.
+    for file in &files {
+        rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())?;
+    }
+    Ok(Arc::from(files))
+}
+
 /// Take a shared lease before inspecting the mode marker. Mode transitions
 /// require the exclusive lease, including when the old daemon restarts.
-pub fn command_lease(config: &Config) -> Result<File> {
-    let lease = lock(&config.storage_root, LEASE, false)?;
+pub fn command_lease(config: &Config) -> Result<Arc<[File]>> {
+    let lease = authority_lock(&config.storage_root, false)?;
     config
         .installation_mode
         .check_storage(&config.storage_root)?;
-    Ok(lease)
+    inherit_lease([lease])
 }
 
-pub fn serve_lease(config: &Config) -> Result<(File, File)> {
+pub fn serve_lease(config: &Config) -> Result<Arc<[File]>> {
     fs::create_dir_all(&config.storage_root)?;
-    let lease = command_lease(config)?;
-    let server = lock(&config.storage_root, SERVER, true)
-        .context("another server already owns this installation")?;
-    Ok((lease, server))
+    let lease = authority_lock(&config.storage_root, false)?;
+    config
+        .installation_mode
+        .check_storage(&config.storage_root)?;
+    let server = exclusive_file_lock(&config.storage_root, SERVER)
+        .context("another server or its Git subprocess still owns this installation")?;
+    inherit_lease([lease, server])
 }
 
-pub(crate) fn fenced(config: &Config) -> Result<bool> {
+pub fn fenced(config: &Config) -> Result<bool> {
     match fs::read_to_string(config.storage_root.join(FENCE)) {
         Ok(value) => match value.as_str() {
             "hybrid\n" | "scion_only\n" => {
@@ -138,7 +170,7 @@ fn durable_replace(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 async fn arm(config: &Config) -> Result<Fence> {
     let value = format!("{}\n", config.installation_mode.as_str());
     durable_replace(&config.storage_root, FENCE, value.as_bytes())?;
-    if let Ok(_server) = lock(&config.storage_root, SERVER, true)
+    if let Ok(_server) = exclusive_file_lock(&config.storage_root, SERVER)
         && let Ok(proof @ Fence::NotRunning { .. }) = maintenance::prove(config).await
     {
         return Ok(proof);
@@ -168,7 +200,6 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         root.is_absolute() && root.canonicalize()? == *root,
         "cutover requires the canonical absolute storage root in both configurations"
     );
-    let _command = lock(root, COMMAND, true)?;
     let mode = config.installation_mode;
     let mut report = Report {
         version: 1,
@@ -183,6 +214,7 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
     };
     if action == Action::Fence {
         let _lease = command_lease(config)?;
+        let _command = exclusive_file_lock(root, COMMAND)?;
         let fence = arm(config).await?;
         report.late_write_handling = match fence {
             Fence::NotRunning { .. } => "listeners stopped; next startup remains fenced",
@@ -191,7 +223,7 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         return Ok(report);
     }
 
-    let _lease = lock(root, LEASE, true)?;
+    let _lease = inherit_lease([authority_lock(root, true)?])?;
     mode.check_storage(root)?;
     ensure!(
         matches!(maintenance::prove(config).await?, Fence::NotRunning { .. }),
@@ -220,6 +252,9 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
     crate::doctor::schema_check(&pool)
         .await
         .map_err(|error| anyhow::anyhow!("database schema does not match: {error}"))?;
+    if action == Action::Switch {
+        recover_hybrid_journals(config, &pool).await?;
+    }
     if action == Action::Reverse {
         reverse(config, &pool, &mut report).await?;
     } else {
@@ -278,6 +313,26 @@ async fn repository_rows(conn: &mut PgConnection) -> Result<Vec<(Uuid, String, U
             .fetch_all(conn)
             .await?,
     )
+}
+
+/// Recovery applies already-admitted Git transactions without reopening
+/// writer admission. Call only while holding exclusive installation or server
+/// ownership, before reading the final positions or starting listeners.
+#[doc(hidden)]
+pub async fn recover_hybrid_journals(config: &Config, pool: &PgPool) -> Result<()> {
+    let storage = Storage::open_existing(&config.storage_root)?;
+    let rows = repository_rows(&mut *pool.acquire().await?).await?;
+    for (repository, status, _) in rows {
+        if matches!(status.as_str(), "active" | "deleted")
+            && let Some(path) = crate::backup::repository_git_path(&storage, repository, &status)?
+            && path.join("githearth/journal").try_exists()?
+        {
+            crate::pushes::replay_metadata_at(pool, &path, config, repository)
+                .await
+                .with_context(|| format!("recover Git journal for repository {repository}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn portable_branch(name: &str) -> bool {
@@ -375,7 +430,12 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         .map(|dir| dir.path().canonicalize())
         .transpose()?;
     let payload_root = scratch_path.as_deref().unwrap_or(root);
-    let mut tx = pool.begin().await?;
+    let mut tx = if scratch.is_some() {
+        pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?
+    } else {
+        pool.begin().await?
+    };
     sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0;")
         .execute(&mut *tx)
         .await?;
@@ -386,6 +446,7 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
     }
     report.postgres_lsn = Some(wal_position(&mut tx).await?);
     let positions = crate::backup::repository_positions(config, &mut tx).await?;
+    let mut projected = BTreeSet::new();
     for position in positions {
         let repository = position.id;
         ensure!(
@@ -398,20 +459,13 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
             journal_position: position.journal_position,
             ..Default::default()
         };
-        let active = position.status == "active";
-        let path = if active {
-            Some(storage.read_path(repository)?)
-        } else {
-            storage.find_trash(repository)?.map(|entry| entry.path)
-        };
+        let path = crate::backup::repository_git_path(&storage, repository, &position.status)?;
         let links = related_commits(&mut tx, repository).await?;
         if let Some(path) = path {
-            if active {
-                ensure!(
-                    position.journal_applied == position.journal_position,
-                    "repository {repository} has unapplied journal records; reconcile and retry"
-                );
-            }
+            ensure!(
+                position.journal_applied == position.journal_position,
+                "repository {repository} has unapplied journal records; reconcile and retry"
+            );
             ensure!(
                 githearth_git::layout::detect_object_format(&path)?.as_str()
                     == position.object_format,
@@ -420,14 +474,22 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
             let repo = git::Repository::new(&path);
             repo.verify()?;
             let refs = repo.refs()?;
-            if active && position.journal_position > 0 {
+            if position.journal_position > 0 {
                 crate::backup::verify_journaled_refs(&position, &path, &refs)?;
             }
             item.git_refs = refs
                 .into_iter()
                 .map(|(name, oid)| (name, oid.to_string()))
                 .collect();
-            import_repository(&mut tx, payload_root, &repo, links, &mut item).await?;
+            import_repository(
+                &mut tx,
+                payload_root,
+                &repo,
+                links,
+                &mut item,
+                scratch.as_ref().map(|_| &mut projected),
+            )
+            .await?;
             if report.action != Action::DryRun {
                 repo.retain(
                     item.revisions
@@ -435,17 +497,23 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                         .map(|(oid, revision)| (revision.as_str(), oid.as_str())),
                 )?;
             }
-            if active {
-                update_scion_refs(&mut tx, &item).await?;
-            }
         } else {
+            item.trash_expired = true;
+            let retained = mapping(&mut tx, repository).await?;
             for (oid, required) in links {
+                if retained.contains_key(&oid) {
+                    continue;
+                }
                 ensure!(
                     !required,
                     "repository {repository} is missing live pinned Git commit {oid}"
                 );
                 item.historical_links_without_revision.push(oid);
             }
+            item.revisions = retained;
+        }
+        if scratch.is_none() {
+            update_scion_refs(&mut tx, &item).await?;
         }
         report.repositories.push(item);
     }
@@ -456,11 +524,22 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
     );
     report.metadata = Some(before);
 
-    let inventory = operations::inventory(&mut tx).await?;
-    report.scion_revisions_sha256 = Some(inventory.revisions_sha256.clone());
-    if report.action == Action::DryRun {
-        tx.rollback().await?;
+    if scratch.is_some() {
+        let existing = sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT repository_id, revision FROM scion_changesets",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        projected.extend(existing);
+        let mut digest = Sha256::new();
+        for (repository, revision) in projected {
+            operations::hash_revision(&mut digest, repository, &revision);
+        }
+        report.scion_revisions_sha256 = Some(hex::encode(digest.finalize()));
+        tx.commit().await?;
     } else {
+        let inventory = operations::inventory(&mut tx).await?;
+        report.scion_revisions_sha256 = Some(inventory.revisions_sha256.clone());
         operations::verify_objects(root, &inventory)?;
         if report.action == Action::Switch {
             sqlx::query("INSERT INTO cutover_site DEFAULT VALUES ON CONFLICT DO NOTHING")
@@ -481,7 +560,10 @@ async fn import_repository(
     repo: &git::Repository<'_>,
     links: BTreeMap<String, bool>,
     item: &mut RepositoryReport,
+    mut projection: Option<&mut BTreeSet<(Uuid, String)>>,
 ) -> Result<()> {
+    let mut projected_files =
+        BTreeMap::<String, BTreeMap<String, crate::changesets::FileEntry>>::new();
     let mut tips = BTreeSet::new();
     for (name, oid) in &item.git_refs {
         if let Some(commit) = repo.peel(oid, &mut item.signed_git_objects)? {
@@ -523,16 +605,29 @@ async fn import_repository(
                 })
                 .collect::<Result<Vec<_>>>()?;
             let files = repo.snapshot(&oid, &payloads, &mut blobs)?;
-            let revision = native::import(
-                conn,
+            let base = match parents.first() {
+                Some(parent) => match projected_files.get(parent) {
+                    Some(files) => files.clone(),
+                    None => native::files(conn, item.repository, parent).await?,
+                },
+                None => BTreeMap::new(),
+            };
+            let (revision, manifest) = native::import_manifest(
                 item.repository,
                 &oid,
                 &parents,
                 &commit.message,
-                files,
-            )
-            .await?;
-            remember(conn, item.repository, &oid, &revision).await?;
+                base,
+                &files,
+            )?;
+            if let Some(projection) = projection.as_deref_mut() {
+                projected_files.insert(revision.clone(), files);
+                projection.insert((item.repository, revision.clone()));
+            } else {
+                native::persist_import(conn, item.repository, &revision, manifest, &parents, files)
+                    .await?;
+                remember(conn, item.repository, &oid, &revision).await?;
+            }
             revisions.insert(oid, revision);
             item.imported += 1;
         }
@@ -591,7 +686,7 @@ struct SignedEvidence {
 }
 
 async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<()> {
-    let storage = std::sync::Arc::new(Storage::open_existing(&config.storage_root)?);
+    let storage = Storage::open_existing(&config.storage_root)?;
     let mut conn = pool.acquire().await?;
     let retained: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cutover_site)")
         .fetch_one(&mut *conn)
@@ -652,9 +747,8 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
             let payloads = native::Payloads::open(&config.storage_root, repository)?;
             write_revisions(&mut conn, &repo, &payloads, &mut files, existing, &mut item).await?;
             drop(conn);
-            if active {
-                replay_branches(config, pool, &storage, &path, actor, &mut item).await?;
-            } else if live_path.exists() {
+            replay_branches(config, pool, &path, actor, &mut item).await?;
+            if !active && live_path.exists() {
                 // Reflect Scion's tombstone in Hybrid's restore location.
                 storage.trash(repository)?;
             }
@@ -684,7 +778,7 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
     Ok(())
 }
 
-type ReplayPlan = BTreeMap<String, native::ReplayManifest>;
+type ReplayPlan = BTreeMap<String, (native::ReplayManifest, Identity)>;
 
 async fn replay_plan(conn: &mut PgConnection, item: &mut RepositoryReport) -> Result<ReplayPlan> {
     let repository = item.repository;
@@ -695,15 +789,32 @@ async fn replay_plan(conn: &mut PgConnection, item: &mut RepositoryReport) -> Re
             .await?
             .into_iter()
             .collect();
-    let rows: Vec<(String, Vec<u8>)> =
-        sqlx::query_as("SELECT revision, manifest FROM scion_changesets WHERE repository_id = $1")
-            .bind(repository)
-            .fetch_all(&mut *conn)
-            .await?;
+    let rows = sqlx::query_as::<_, (String, Vec<u8>, Option<String>, Option<String>, i64)>(
+        "SELECT revision, manifest, publication_name, publication_email,
+                floor(extract(epoch FROM created_at))::bigint
+         FROM scion_changesets WHERE repository_id = $1",
+    )
+    .bind(repository)
+    .fetch_all(&mut *conn)
+    .await?;
     rows.into_iter()
-        .map(|(id, bytes)| {
+        .map(|(id, bytes, name, email, time)| {
             let manifest = native::decode(repository, &id, &bytes)?;
-            Ok((id, manifest))
+            let (name, email) = name
+                .zip(email)
+                .unwrap_or_else(|| manifest.legacy_identity());
+            Ok((
+                id,
+                (
+                    manifest,
+                    Identity {
+                        name,
+                        email,
+                        time,
+                        offset: "+0000".into(),
+                    },
+                ),
+            ))
         })
         .collect()
 }
@@ -726,7 +837,7 @@ async fn write_revisions(
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut waiting = BTreeMap::new();
     let mut ready = Vec::new();
-    for (revision, manifest) in plan.iter() {
+    for (revision, (manifest, _)) in plan.iter() {
         if existing.contains_key(revision) {
             continue;
         }
@@ -747,7 +858,7 @@ async fn write_revisions(
     }
     let mut blobs = BTreeMap::new();
     while let Some(revision) = ready.pop() {
-        let manifest = plan
+        let (manifest, identity) = plan
             .remove(&revision)
             .context("missing Scion replay manifest")?;
         let parents: Vec<_> = manifest
@@ -759,7 +870,7 @@ async fn write_revisions(
         let oid = repo.replay_commit(
             &revision,
             &parents,
-            &manifest.message,
+            (&manifest.message, &identity),
             snapshot,
             payloads,
             &mut blobs,
@@ -816,7 +927,6 @@ fn repo_verify_after_replay(storage: &Storage, id: Uuid, active: bool) -> Result
 async fn replay_branches(
     config: &Config,
     pool: &PgPool,
-    storage: &std::sync::Arc<Storage>,
     path: &Path,
     actor: Uuid,
     item: &mut RepositoryReport,
@@ -826,7 +936,7 @@ async fn replay_branches(
     let repository = item.repository;
     // Finish any prepared update left by an interrupted reversal. Either its
     // CAS took effect or it did not; ordinary Git journal replay decides.
-    crate::pushes::replay_metadata(pool, storage, config, repository).await?;
+    crate::pushes::replay_metadata_at(pool, path, config, repository).await?;
     let repo = git::Repository::new(path);
     let before = repo.refs()?;
     let by_scion: BTreeMap<_, _> = item
@@ -862,7 +972,7 @@ async fn replay_branches(
         crate::testseam::hold("CUTOVER_REVERSE_REF").await;
         journal.append_marker(operation, Kind::Committed)?;
     }
-    crate::pushes::replay_metadata(pool, storage, config, repository).await?;
+    crate::pushes::replay_metadata_at(pool, path, config, repository).await?;
     let after = repo.refs()?;
     for (name, revision) in &item.scion_refs {
         ensure!(
