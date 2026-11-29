@@ -12,7 +12,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use rustix::io::{Errno, retry_on_intr};
+use rustix::io::{Errno, ioctl_fionread, retry_on_intr};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::path::Path;
 use std::process::{ChildStderr, Command, Stdio};
@@ -190,6 +190,61 @@ fn read_capped(mut reader: impl Read, cap: usize) -> Vec<u8> {
     out
 }
 
+const STDERR_RETAINED_BYTES: usize = 64 * 1024 + 1;
+const FATAL_PREFIX: &[u8] = b"fatal:";
+
+struct StderrDiagnostics {
+    bytes: Vec<u8>,
+    // A matching prefix at the start of the current line, possibly split
+    // across reads. None means the line cannot start with "fatal:".
+    line_prefix: Option<usize>,
+    found_fatal: bool,
+}
+
+impl StderrDiagnostics {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            line_prefix: Some(0),
+            found_fatal: false,
+        }
+    }
+
+    fn retain(&mut self, bytes: &[u8]) {
+        let retained = bytes.len().min(STDERR_RETAINED_BYTES - self.bytes.len());
+        self.bytes.extend_from_slice(&bytes[..retained]);
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if self.found_fatal {
+            self.retain(chunk);
+            return;
+        }
+        for line in chunk.split_inclusive(|&byte| byte == b'\n') {
+            if !self.found_fatal
+                && let Some(matched) = self.line_prefix
+            {
+                let remaining = &FATAL_PREFIX[matched..];
+                if line.starts_with(remaining) {
+                    self.found_fatal = true;
+                    if line.len() > STDERR_RETAINED_BYTES - self.bytes.len() {
+                        // Prefer the fatal diagnostic when the retained prefix
+                        // cannot hold it. Reconstruct any split marker bytes.
+                        self.bytes.clear();
+                        self.bytes.extend_from_slice(&FATAL_PREFIX[..matched]);
+                    }
+                } else {
+                    self.line_prefix = remaining.starts_with(line).then_some(matched + line.len());
+                }
+            }
+            self.retain(line);
+            if line.ends_with(b"\n") {
+                self.line_prefix = Some(0);
+            }
+        }
+    }
+}
+
 struct StderrReader {
     cancel: mpsc::Sender<()>,
     worker: Option<JoinHandle<Vec<u8>>>,
@@ -200,24 +255,12 @@ impl StderrReader {
         fcntl_setfl(&stderr, fcntl_getfl(&stderr)? | OFlags::NONBLOCK)?;
         let (cancel, cancelled) = mpsc::channel();
         let worker = thread::spawn(move || {
-            // Preserve diagnostics already in the pipe even when cancellation
-            // races the reader. Once the retained buffer is full, cancellation
-            // can also stop a helper that keeps writing.
-            const RETAINED_BYTES: usize = 64 * 1024 + 1;
-            let mut out = Vec::new();
+            let mut diagnostics = StderrDiagnostics::new();
             let mut buf = [0u8; 8192];
             loop {
                 match stderr.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let retained = n.min(RETAINED_BYTES - out.len());
-                        out.extend_from_slice(&buf[..retained]);
-                        if out.len() == RETAINED_BYTES
-                            && cancelled.try_recv() != Err(TryRecvError::Empty)
-                        {
-                            break;
-                        }
-                    }
+                    Ok(0) => return diagnostics.bytes,
+                    Ok(n) => diagnostics.push(&buf[..n]),
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
                         if cancelled.recv_timeout(PIPE_POLL_INTERVAL)
@@ -226,10 +269,25 @@ impl StderrReader {
                             break;
                         }
                     }
+                    Err(_) => return diagnostics.bytes,
+                }
+                if cancelled.try_recv() != Err(TryRecvError::Empty) {
+                    break;
+                }
+            }
+            // Scan all bytes queued at cancellation, with a fixed read budget
+            // so a surviving helper that keeps writing cannot delay the join.
+            let queued = retry_on_intr(|| ioctl_fionread(&stderr)).unwrap_or_default();
+            let mut pending = stderr.take(queued);
+            loop {
+                match pending.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => diagnostics.push(&buf[..n]),
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
-            out
+            diagnostics.bytes
         });
         Ok(Self {
             cancel,
@@ -275,7 +333,7 @@ impl RunResult {
     fn has_fatal_diagnostic(&self) -> bool {
         self.stderr
             .split(|&byte| byte == b'\n')
-            .any(|line| line.starts_with(b"fatal:"))
+            .any(|line| line.starts_with(FATAL_PREFIX))
     }
 
     fn oversize(&self, limit: usize) -> StorageError {
@@ -2918,20 +2976,42 @@ mod tests {
 
     #[test]
     fn capped_tree_listing_stops_the_git_process_group() {
-        let mut commands = BrowseCommands::legacy(Path::new("."), Duration::from_secs(5));
-        commands.command = |_| {
+        let pid_file = std::env::temp_dir().join(format!("ghtt-{}.pid", uuid::Uuid::new_v4()));
+        let mut commands = BrowseCommands::legacy(&pid_file, Duration::from_secs(5));
+        commands.command = |pid_file| {
             let mut command = Command::new("sh");
-            // The helper inherits stderr, so killing only the shell leaves
-            // the runner waiting on that pipe until the deadline.
-            command.args(["-c", "sleep 30 >/dev/null & printf xy; wait"]);
+            command
+                .args([
+                    "-c",
+                    r#"sleep 30 >/dev/null & echo "$!" > "$1"; printf xy; wait"#,
+                    "sh",
+                ])
+                .arg(pid_file);
             command
         };
 
-        let result = commands.run(commands.command(), 1).unwrap();
-        assert!(result.terminated_by_runner);
-        assert!(!result.success);
+        let result = tree_impl(commands, "HEAD", None, 1);
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        fs::remove_file(&pid_file).unwrap();
+        let pid = pid.trim();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&status.stdout);
+            // An exited helper can remain a zombie until its adopter reaps it.
+            if state.trim_start().starts_with('Z')
+                || (status.status.code() == Some(1) && state.trim().is_empty())
+            {
+                break;
+            }
+            let left = remaining(deadline).expect("git helper must exit after the group kill");
+            thread::sleep(left.min(PIPE_POLL_INTERVAL));
+        }
         assert!(matches!(
-            tree_impl(commands, "HEAD", None, 1),
+            result,
             Err(StorageError::TooLarge { size: 2, limit: 1 })
         ));
     }
@@ -3069,6 +3149,48 @@ mod tests {
             checked_output(result, 1, false),
             Err(StorageError::Git(message)) if message == "fatal: test failure"
         ));
+    }
+
+    #[test]
+    fn capped_listing_preserves_fatal_stderr_after_the_retention_limit() {
+        let mut commands = BrowseCommands::legacy(Path::new("."), Duration::from_secs(5));
+        commands.command = |_| {
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                "-c",
+                r#"
+                    printf x
+                    printf '%65537s\n' '' >&2
+                    printf 'fatal: test failure\n' >&2
+                    printf y
+                    exec sleep 30
+                "#,
+            ]);
+            command
+        };
+        assert!(matches!(
+            tree_impl(commands, "HEAD", None, 1),
+            Err(StorageError::Git(message)) if message == "fatal: test failure"
+        ));
+    }
+
+    #[test]
+    fn stderr_diagnostics_match_split_fatal_line_prefixes_with_bounded_retention() {
+        let noise = vec![b'x'; STDERR_RETAINED_BYTES];
+        for split in 1..FATAL_PREFIX.len() {
+            let mut diagnostics = StderrDiagnostics::new();
+            diagnostics.push(&noise);
+            diagnostics.push(b"fatal: still on the first line\n");
+            assert_eq!(diagnostics.bytes, noise);
+            assert!(!diagnostics.found_fatal);
+
+            let fatal = b"fatal: test failure\n";
+            diagnostics.push(&fatal[..split]);
+            diagnostics.push(&fatal[split..]);
+            assert_eq!(diagnostics.bytes, fatal);
+            diagnostics.push(&noise);
+            assert_eq!(diagnostics.bytes.len(), STDERR_RETAINED_BYTES);
+        }
     }
 
     #[test]
