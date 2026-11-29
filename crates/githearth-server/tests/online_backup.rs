@@ -1927,7 +1927,7 @@ fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
         fs::remove_file(existing).unwrap();
     }
 
-    let occupied_database = restore_destination("existing-db");
+    let mut occupied_database = restore_destination("existing-db");
     {
         let _one = DB.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         runtime().block_on(occupied_database.database.create_reserved());

@@ -645,10 +645,10 @@ async fn disposable_database_is_dropped_during_unwinding() {
     assert!(db.exists().await);
     let name = db.name().to_owned();
 
-    let panic = std::panic::catch_unwind(move || {
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _db = db;
         panic!("intentional test panic");
-    })
+    }))
     .expect_err("the test panic should propagate through database cleanup");
     assert_eq!(
         panic.downcast_ref::<&str>(),
@@ -666,5 +666,72 @@ async fn disposable_database_is_dropped_during_unwinding() {
     assert!(
         !exists,
         "the database should be gone before unwinding finishes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn disposable_database_is_dropped_when_creation_is_cancelled() {
+    use std::time::Duration;
+
+    let base = std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap();
+    let name = format!("githearth_create_cancel_{}", Uuid::new_v4().simple());
+    let admin = PgPool::connect(&base).await.unwrap();
+
+    // Hold CREATE before it can commit, and observe it from another connection.
+    let mut lock = admin.begin().await.unwrap();
+    sqlx::query("LOCK pg_database IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+
+    let mut create = Box::pin(DisposableDatabase::create(&base, name.clone()));
+    let backend = tokio::select! {
+        database = &mut create => {
+            lock.rollback().await.unwrap();
+            drop(database);
+            panic!("CREATE DATABASE should be blocked by the catalog lock");
+        }
+        backend = tokio::time::timeout(Duration::from_secs(10), async {
+            let statement = format!("CREATE DATABASE \"{name}\"");
+            loop {
+                if let Some(pid) = sqlx::query_scalar::<_, i32>(
+                    "SELECT pid FROM pg_stat_activity WHERE query = $1 AND wait_event_type = 'Lock'",
+                )
+                .bind(&statement)
+                .fetch_optional(&admin)
+                .await
+                .unwrap()
+                {
+                    break pid;
+                }
+            }
+        }) => backend,
+    };
+
+    // Release the lock on another runtime thread while Drop joins CREATE.
+    let release_lock = tokio::spawn(lock.rollback());
+    drop(create);
+    release_lock.await.unwrap().unwrap();
+    let backend = backend.expect("PostgreSQL should receive the CREATE DATABASE statement");
+
+    // Check after the original backend has exited so a late CREATE cannot
+    // make an early absence check pass.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+        )
+        .bind(backend)
+        .fetch_one(&admin)
+        .await
+        .unwrap()
+        {}
+    })
+    .await
+    .expect("the CREATE DATABASE connection should close");
+    let database = DisposableDatabase::reserve(&base, name);
+    assert!(
+        !database.exists().await,
+        "cancelled CREATE left a database behind"
     );
 }

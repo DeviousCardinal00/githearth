@@ -1150,7 +1150,7 @@ fn second_run_changes_nothing_and_asks_for_nothing() {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn fresh_setup_can_retry_after_the_database_becomes_available() {
     let installation = Installation::new();
-    let database = Database::uncreated();
+    let mut database = Database::uncreated();
 
     let failed = setup_with_password(&installation, &database.url);
     assert_eq!(failed.status.code(), Some(1), "{}", both(&failed));

@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use sqlx::{ConnectOptions, postgres::PgConnectOptions};
-use std::{io::Write, time::Duration};
+use std::{io::Write, thread::JoinHandle, time::Duration};
 use uuid::Uuid;
 
 /// Owns a database name on the test server and drops it before the fixture exits.
@@ -11,6 +11,7 @@ pub struct DisposableDatabase {
     name: String,
     pub url: String,
     keep: bool,
+    creation: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
 impl DisposableDatabase {
@@ -24,14 +25,9 @@ impl DisposableDatabase {
     }
 
     pub async fn create(admin_url: &str, name: String) -> Self {
-        let (admin, url) = Self::connection_options(admin_url, &name);
-        Self::create_database(&admin, &name).await;
-        Self {
-            admin,
-            name,
-            url,
-            keep: false,
-        }
+        let mut database = Self::reserve(admin_url, name);
+        database.create_reserved().await;
+        database
     }
 
     /// Own a unique name before a restore or setup command might create it.
@@ -42,11 +38,41 @@ impl DisposableDatabase {
             name,
             url,
             keep: false,
+            creation: None,
         }
     }
 
-    pub async fn create_reserved(&self) {
-        Self::create_database(&self.admin, &self.name).await;
+    pub async fn create_reserved(&mut self) {
+        self.finish_creation();
+        let admin = self.admin.clone();
+        let name = self.name.clone();
+        let (finished, wait) = tokio::sync::oneshot::channel();
+
+        // Keep the query alive if its caller stops waiting. A separate runtime
+        // lets Drop join the worker even inside a current-thread Tokio test.
+        self.creation = Some(
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    let result = runtime.block_on(Self::create_database(&admin, &name));
+                    let _ = finished.send(());
+                    result
+                })
+                .expect("start the test database creation thread"),
+        );
+        let _ = wait.await;
+        self.finish_creation();
+    }
+
+    fn finish_creation(&mut self) {
+        if let Some(creation) = self.creation.take() {
+            creation
+                .join()
+                .expect("test database creation thread panicked")
+                .expect("create the disposable test database");
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -74,20 +100,25 @@ impl DisposableDatabase {
         (admin, with_database(admin_url, name))
     }
 
-    async fn create_database(admin: &PgConnectOptions, name: &str) {
-        let mut connection = admin
-            .connect()
-            .await
-            .expect("connect to the test database server");
+    async fn create_database(admin: &PgConnectOptions, name: &str) -> anyhow::Result<()> {
+        // Bound the server's work without dropping an unacknowledged CREATE.
+        let options = admin.clone().options([("statement_timeout", "60s")]);
+        let mut connection =
+            tokio::time::timeout(Duration::from_secs(15), options.connect()).await??;
         sqlx::query(&format!("CREATE DATABASE {}", quote_ident(name)))
             .execute(&mut connection)
-            .await
-            .expect("create the disposable test database");
+            .await?;
+        Ok(())
     }
 }
 
 impl Drop for DisposableDatabase {
     fn drop(&mut self) {
+        if let Some(creation) = self.creation.take() {
+            // The caller cancelled its wait. Once CREATE has settled, the same
+            // DROP handles either outcome.
+            let _ = creation.join();
+        }
         if self.keep {
             let _ = writeln!(std::io::stderr(), "keeping test database {}", self.name);
             return;
