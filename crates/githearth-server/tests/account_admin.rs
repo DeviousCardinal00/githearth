@@ -4,6 +4,10 @@
 //! run repeatedly and in parallel. Failed-sign-in windows are advanced by
 //! ageing the stored attempt timestamps, never by sleeping.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use axum::{
     Router,
     body::Body,
@@ -31,24 +35,6 @@ fn tag(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4().simple())
 }
 
-async fn fresh_database(name: &str) -> String {
-    let url = std::env::var("GITHEARTH_TEST_DATABASE_URL")
-        .expect("set GITHEARTH_TEST_DATABASE_URL to a disposable database");
-    let (origin, _) = url.rsplit_once('/').expect("URL must end in database name");
-    let maint = PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    format!("{origin}/{name}")
-}
-
 /// Each fixture opens its own pool. Tests run in parallel by default, so a
 /// small process-wide bound keeps the suite under the PostgreSQL server's
 /// connection limit without serialising every test.
@@ -67,6 +53,7 @@ struct Fixture {
     state: AppState,
     config: Config,
     storage_root: PathBuf,
+    _database: DisposableDatabase,
     /// Held for the fixture's lifetime so only a few fixtures are live at once.
     _slot: OwnedSemaphorePermit,
 }
@@ -78,11 +65,8 @@ impl Fixture {
             .acquire_owned()
             .await
             .expect("fixture semaphore is open");
-        let db_name = format!(
-            "githearth_acct_{}",
-            Uuid::new_v4().to_string().replace('-', "")
-        );
-        let database_url = fresh_database(&db_name).await;
+        let database = DisposableDatabase::fresh("githearth_acct").await;
+        let database_url = database.url.clone();
         // The storage root must leave room for <root>/run/hook-XXXXXXXX.sock.
         let short = Uuid::new_v4().simple().to_string();
         let storage_root = std::env::temp_dir().join(format!("gha{}", &short[..12]));
@@ -113,6 +97,7 @@ impl Fixture {
             state,
             config,
             storage_root,
+            _database: database,
             _slot: slot,
         }
     }
@@ -126,19 +111,8 @@ impl Fixture {
     }
 
     async fn finish(self) {
-        let url = self.config.database_url.clone();
         let _ = std::fs::remove_dir_all(&self.storage_root);
         self.pool.close().await;
-        // Drop this fixture's database too, so a repeated run does not exhaust
-        // the shared server's catalog or connections.
-        if let Some((origin, name)) = url.rsplit_once('/')
-            && let Ok(maint) = PgPool::connect(&format!("{origin}/postgres")).await
-        {
-            let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-                .execute(&maint)
-                .await;
-            maint.close().await;
-        }
     }
 }
 

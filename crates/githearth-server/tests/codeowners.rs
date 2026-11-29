@@ -6,6 +6,10 @@
 //! code owners; branch protection can require that an owner approves before a
 //! merge intent is accepted.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use axum::{
     Router,
     body::Body,
@@ -14,14 +18,9 @@ use axum::{
 use githearth_server::{AppState, MIGRATOR, config::Config, connect, router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::ConnectOptions;
-use sqlx::{
-    Connection, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::str::FromStr;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -198,66 +197,6 @@ fn state_repo_path(storage_root: &Path, repo_id: Uuid) -> PathBuf {
         .join("repositories")
         .join(&id_simple[..2])
         .join(format!("{id_simple}.git"))
-}
-
-fn replace_db_name(url: &str, new_db: &str) -> String {
-    if let Some(pos) = url.rfind('/') {
-        let (base, _) = url.split_at(pos);
-        format!("{base}/{new_db}")
-    } else {
-        format!("{url}/{new_db}")
-    }
-}
-
-/// A per-test disposable database, so parallel tests do not contend over the
-/// shared `jobs` queue (the durable runner claims jobs globally).
-struct TestDb {
-    db_name: String,
-    url: String,
-    admin_opts: PgConnectOptions,
-}
-
-impl TestDb {
-    async fn new() -> Self {
-        let base_url =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let db_name = format!("githearth_co_{}", Uuid::new_v4().simple());
-        let admin_opts = PgConnectOptions::from_str(&base_url)
-            .unwrap()
-            .disable_statement_logging();
-        let mut admin_conn = admin_opts.clone().connect().await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-            .execute(&mut admin_conn)
-            .await
-            .unwrap();
-        admin_conn.close().await.unwrap();
-
-        let url = replace_db_name(&base_url, &db_name);
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect_with(
-                PgConnectOptions::from_str(&url)
-                    .unwrap()
-                    .disable_statement_logging(),
-            )
-            .await
-            .unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-        pool.close().await;
-
-        Self {
-            db_name,
-            url,
-            admin_opts,
-        }
-    }
-
-    async fn drop_db(self) {
-        let mut admin_conn = self.admin_opts.connect().await.unwrap();
-        let _ = sqlx::query(&format!("DROP DATABASE \"{}\" WITH (FORCE)", self.db_name))
-            .execute(&mut admin_conn)
-            .await;
-    }
 }
 
 struct Fixture {
@@ -584,7 +523,7 @@ async fn pull_id(f: &Fixture) -> Uuid {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn opening_a_pr_requests_review_from_the_account_code_owner() {
-    let db = TestDb::new().await;
+    let db = DisposableDatabase::fresh("githearth_co").await;
     // The code owner is a separate write member, not the PR author.
     let f = build_fixture(&db.url, "*").await;
     let (writer_id, writer_username) = add_member(&f.pool, f.org_id, "write").await;
@@ -669,13 +608,12 @@ async fn opening_a_pr_requests_review_from_the_account_code_owner() {
     assert_event_delivered(&f, "pull_request.review_requested").await;
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_team_code_owner_requests_each_member() {
-    let db = TestDb::new().await;
+    let db = DisposableDatabase::fresh("githearth_co").await;
     let f = build_fixture(&db.url, "*").await;
     let (m1, _) = add_member(&f.pool, f.org_id, "write").await;
     let (m2, _) = add_member(&f.pool, f.org_id, "write").await;
@@ -759,7 +697,6 @@ async fn a_team_code_owner_requests_each_member() {
     assert_event_delivered(&f, "pull_request.review_requested").await;
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -769,7 +706,7 @@ async fn a_team_code_owner_requests_each_member() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn create_and_patch_report_code_owner_facts() {
-    let db = TestDb::new().await;
+    let db = DisposableDatabase::fresh("githearth_co").await;
     let f = build_fixture(&db.url, "feat.txt @nobody\n").await;
 
     // The create response must not claim a false green before CODEOWNERS is
@@ -801,7 +738,7 @@ async fn create_and_patch_report_code_owner_facts() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn require_code_owner_review_blocks_merge_until_an_owner_approves() {
-    let db = TestDb::new().await;
+    let db = DisposableDatabase::fresh("githearth_co").await;
     let f = build_fixture(&db.url, "*").await;
     let (writer_id, writer_username) = add_member(&f.pool, f.org_id, "write").await;
     let writer_token = fixture_session(&f.pool, writer_id).await;
@@ -966,13 +903,12 @@ async fn require_code_owner_review_blocks_merge_until_an_owner_approves() {
     let _ = main_head;
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn the_author_as_sole_code_owner_satisfies_the_review_gate() {
-    let db = TestDb::new().await;
+    let db = DisposableDatabase::fresh("githearth_co").await;
     let f = build_fixture(&db.url, "*").await;
 
     // The PR author (the org owner) is the only account that owns feat.txt.
@@ -1095,13 +1031,12 @@ async fn the_author_as_sole_code_owner_satisfies_the_review_gate() {
     assert_eq!(body["state"], "queued");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn malformed_codeowners_tokens_are_reported_on_the_pr_page() {
-    let db = TestDb::new().await;
+    let db = DisposableDatabase::fresh("githearth_co").await;
     let f = build_fixture(&db.url, "feat.txt @ @acme/ @acme/a/b").await;
 
     // The JSON API lists the malformed owner tokens as code-owner errors.
@@ -1145,13 +1080,12 @@ async fn malformed_codeowners_tokens_are_reported_on_the_pr_page() {
     assert!(html.contains("malformed owner token `@acme/a/b`"), "{html}");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn review_fails_closed_when_the_changed_file_list_is_truncated() {
-    let db = TestDb::new().await;
+    let db = DisposableDatabase::fresh("githearth_co").await;
     let f = build_fixture(&db.url, "*").await;
 
     // A head change touching more than MAX_DIFF_FILES files truncates the
@@ -1206,13 +1140,12 @@ async fn review_fails_closed_when_the_changed_file_list_is_truncated() {
     );
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn review_fails_closed_when_codeowners_is_unreadable() {
-    let db = TestDb::new().await;
+    let db = DisposableDatabase::fresh("githearth_co").await;
     let f = build_fixture(&db.url, "*").await;
 
     // A binary (non-UTF-8) CODEOWNERS on the target branch cannot be parsed, so
@@ -1260,5 +1193,4 @@ async fn review_fails_closed_when_codeowners_is_unreadable() {
     assert!(!detail["code_owner_errors"].as_array().unwrap().is_empty());
 
     finish(f).await;
-    db.drop_db().await;
 }

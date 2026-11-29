@@ -22,6 +22,10 @@
 //! is checked in both UUID orders, because the export used to lose the parent
 //! whose id sorted after its child's.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase as Database;
+
 use githearth_git::object_store::{FsObjectStore, ObjectKey, ObjectStore, TenantId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -73,106 +77,20 @@ fn exclusive() -> std::sync::MutexGuard<'static, ()> {
     DB.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-fn with_database(base: &str, database: &str) -> String {
-    let (head, query) = match base.split_once('?') {
-        Some((head, query)) => (head, Some(query)),
-        None => (base, None),
-    };
-    let head = head.trim_end_matches('/');
-    let slash = head.rfind('/').expect("database URL has a path");
-    let mut url = format!("{}/{database}", &head[..slash]);
-    if let Some(query) = query {
-        url.push('?');
-        url.push_str(query);
-    }
-    url
-}
-
-struct Database {
-    admin_url: String,
-    name: String,
-    url: String,
-    created: bool,
-}
-
 impl Database {
     fn new(label: &str) -> Self {
-        let mut database = Self::reserve(label);
-        database.create();
-        database
-    }
-
-    fn reserve(label: &str) -> Self {
-        let admin_url = base_url();
-        let name = format!("githearth_u30a_{}_{}", label, Uuid::new_v4().simple());
-        let url = with_database(&admin_url, &name);
-        Self {
-            admin_url,
-            name,
-            url,
-            created: false,
-        }
-    }
-
-    fn create(&mut self) {
         let _one = exclusive();
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        runtime().block_on(async {
-            let pool = sqlx::PgPool::connect(&admin_url).await.unwrap();
-            sqlx::query(&format!("CREATE DATABASE {}", quote_ident(&name)))
-                .execute(&pool)
-                .await
-                .expect("cannot create the test database");
-            pool.close().await;
-        });
-        self.created = true;
+        let name = format!("githearth_u30a_{}_{}", label, Uuid::new_v4().simple());
+        runtime().block_on(Self::create(&base_url(), name))
     }
 
-    fn exists(&self) -> bool {
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        runtime().block_on(async {
-            let pool = sqlx::PgPool::connect(&admin_url).await.unwrap();
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
-                    .bind(&name)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            pool.close().await;
-            exists
-        })
+    fn for_restore(label: &str) -> Self {
+        let name = format!("githearth_u30a_{}_{}", label, Uuid::new_v4().simple());
+        Self::reserve(&base_url(), name)
     }
-}
 
-impl Drop for Database {
-    fn drop(&mut self) {
-        if !self.created {
-            return;
-        }
-        let _one = DB.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let _ = runtime().block_on(async move {
-            let pool = sqlx::PgPool::connect(&admin_url).await?;
-            let _ = sqlx::query(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                 WHERE datname = $1 AND pid <> pg_backend_pid()",
-            )
-            .bind(&name)
-            .execute(&pool)
-            .await;
-            sqlx::query(&format!("DROP DATABASE IF EXISTS {}", quote_ident(&name)))
-                .execute(&pool)
-                .await?;
-            pool.close().await;
-            Ok::<(), sqlx::Error>(())
-        });
+    fn exists_on_server(&self) -> bool {
+        runtime().block_on(self.exists())
     }
 }
 
@@ -677,8 +595,7 @@ fn copy_tree(from: &Path, to: &Path) {
 /// Import a damaged export and require the refusal, the diagnostic, and that
 /// nothing was created. Returns the diagnostic line for the report.
 fn refused(archive: &Path, label: &str, expected: &str) -> String {
-    let mut destination = Installation::reserve_destination(label);
-    destination.database.created = true;
+    let destination = Installation::reserve_destination(label);
     let storage = destination.path.join("imported-storage");
     let output = import_export(archive, &destination.database.url, &storage);
     let message = both(&output);
@@ -691,7 +608,7 @@ fn refused(archive: &Path, label: &str, expected: &str) -> String {
         "{label}: expected {expected:?} in the refusal: {message}"
     );
     assert!(
-        !destination.database.exists(),
+        !destination.database.exists_on_server(),
         "{label}: a refused import must not leave a database behind"
     );
     assert!(
@@ -1259,8 +1176,7 @@ fn import_preserves_appendable_logs_and_an_empty_sha256_repository() {
     assert_eq!(archived["git"][0]["refs"], 0);
     assert_eq!(archived["objects"]["records"], 2);
 
-    let mut destination = Installation::reserve_destination("relative-logs");
-    destination.database.created = true;
+    let destination = Installation::reserve_destination("relative-logs");
     let storage = destination.path.join("imported-storage");
     fs::create_dir(&storage).unwrap();
     let mut command = server();
@@ -1381,11 +1297,10 @@ fn export_import_round_trip_agrees_on_counts_checksums_and_content() {
     let first = source.path.join("first-export");
     source.export(&first);
 
-    let mut destination = Installation::reserve_destination("roundtrip-dest");
+    let destination = Installation::reserve_destination("roundtrip-dest");
     let imported_storage = destination.path.join("imported-storage");
     let output = import_export(&first, &destination.database.url, &imported_storage);
     assert!(output.status.success(), "import: {}", both(&output));
-    destination.database.created = true;
 
     let second = destination.path.join("second-export");
     let output = export_from_parts(&destination.database.url, &imported_storage, &second);
@@ -1842,11 +1757,10 @@ fn a_fork_parent_survives_in_both_uuid_orders() {
     assert_parent(&first_lines, child_before_parent, parent_after_child);
     assert_parent(&first_lines, child_after_parent, parent_before_child);
 
-    let mut destination = Installation::reserve_destination("fork-order-dest");
+    let destination = Installation::reserve_destination("fork-order-dest");
     let storage = destination.path.join("imported-storage");
     let output = import_export(&archive, &destination.database.url, &storage);
     assert!(output.status.success(), "import: {}", both(&output));
-    destination.database.created = true;
     let reexported = destination.path.join("fork-reexport");
     let output = export_from_parts(&destination.database.url, &storage, &reexported);
     assert!(output.status.success(), "re-export: {}", both(&output));
@@ -1894,7 +1808,7 @@ fn unknown_versions_and_non_empty_destinations_are_refused() {
         "the refusal names the destination storage: {}",
         both(&output)
     );
-    assert!(!non_empty.database.exists());
+    assert!(!non_empty.database.exists_on_server());
     assert_eq!(fs::read_to_string(&marker).unwrap(), "do not touch\n");
 
     // Unknown version: bump the manifest only. The reader must refuse it
@@ -1906,7 +1820,7 @@ fn unknown_versions_and_non_empty_destinations_are_refused() {
         serde_json::to_vec_pretty(&changed).unwrap(),
     )
     .unwrap();
-    let mut destination = Installation::reserve_destination("version-dest");
+    let destination = Installation::reserve_destination("version-dest");
     let storage = destination.path.join("imported-storage");
     let output = import_export(&archive, &destination.database.url, &storage);
     assert!(!output.status.success(), "{}", both(&output));
@@ -1915,7 +1829,7 @@ fn unknown_versions_and_non_empty_destinations_are_refused() {
         "{}",
         both(&output)
     );
-    assert!(!destination.database.exists());
+    assert!(!destination.database.exists_on_server());
     assert!(!storage.exists());
 
     changed["format_version"] = Value::from(2);
@@ -1928,7 +1842,7 @@ fn unknown_versions_and_non_empty_destinations_are_refused() {
     let output = import_export(&archive, &destination.database.url, &storage);
     assert!(!output.status.success(), "{}", both(&output));
     assert!(both(&output).contains("installation_mode = \"scion_only\" is unavailable"));
-    assert!(!destination.database.exists());
+    assert!(!destination.database.exists_on_server());
     assert!(!storage.exists());
 
     // A version 1 export has no mode and uses version 1 in both part headers.
@@ -1949,7 +1863,6 @@ fn unknown_versions_and_non_empty_destinations_are_refused() {
     write_manifest(&archive, &changed);
     let output = import_export(&archive, &destination.database.url, &storage);
     assert!(output.status.success(), "first import: {}", both(&output));
-    destination.database.created = true;
     assert_eq!(
         fs::read_to_string(storage.join(".githearth-installation-mode")).unwrap(),
         "hybrid\n"
@@ -1972,7 +1885,7 @@ impl Installation {
         Self {
             log: path.join("serve.log"),
             path,
-            database: Database::reserve(label),
+            database: Database::for_restore(label),
             http_port: 1,
             ssh_port: 1,
             child: None,

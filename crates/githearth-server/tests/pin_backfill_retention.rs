@@ -6,24 +6,14 @@
 //! fixed 30-day pins; 0059 must extend the live ones to the documented
 //! retention and leave an already-expired pin expired.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use githearth_server::{MIGRATOR, pins};
 use sqlx::PgPool;
 use std::path::Path;
 use uuid::Uuid;
-
-async fn fresh_database(name: &str) -> String {
-    let url = std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("GITHEARTH_TEST_DATABASE_URL");
-    let (origin, _) = url.rsplit_once('/').unwrap();
-    let maintenance = sqlx::PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&maintenance)
-        .await
-        .unwrap();
-    maintenance.close().await;
-    format!("{origin}/{name}")
-}
 
 /// A migration history that stops at `max_version`. Copying the real files
 /// keeps their checksums identical, so the full migrator continues from here.
@@ -57,8 +47,8 @@ fn oid(n: u8) -> String {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn upgraded_installation_keeps_backfilled_pins_for_the_documented_retention() {
-    let name = format!("githearth_pin_backfill_{}", Uuid::new_v4().simple());
-    let database = fresh_database(&name).await;
+    let db = DisposableDatabase::fresh("githearth_pin_backfill").await;
+    let database = db.url.clone();
     let pool = PgPool::connect(&database).await.unwrap();
 
     // 1. The installation before the pin migrations.
@@ -277,13 +267,4 @@ async fn upgraded_installation_keeps_backfilled_pins_for_the_documented_retentio
     assert_eq!(changed, 0, "a shorter configured window shortens nothing");
 
     pool.close().await;
-    let (origin, _) = database.rsplit_once('/').unwrap();
-    let maintenance = PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
-        .execute(&maintenance)
-        .await
-        .unwrap();
-    maintenance.close().await;
 }

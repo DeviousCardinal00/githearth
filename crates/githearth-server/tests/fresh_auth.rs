@@ -32,6 +32,10 @@
 //! via `GITHEARTH_TEST_DATABASE_URL` and, for the agreement test, the system
 //! `ssh` and `ssh-keygen` clients.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use axum::{
     Router,
     body::Body,
@@ -59,24 +63,6 @@ fn tag(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4().simple())
 }
 
-async fn fresh_database(name: &str) -> String {
-    let url = std::env::var("GITHEARTH_TEST_DATABASE_URL")
-        .expect("set GITHEARTH_TEST_DATABASE_URL to a disposable database");
-    let (origin, _) = url.rsplit_once('/').expect("URL must end in database name");
-    let maint = PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    format!("{origin}/{name}")
-}
-
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -87,17 +73,14 @@ struct Fixture {
     app: Router,
     state: AppState,
     pool: PgPool,
-    config: Config,
     storage_root: PathBuf,
+    _database: DisposableDatabase,
 }
 
 impl Fixture {
     async fn new(window: Duration) -> Self {
-        let db_name = format!(
-            "githearth_fa_{}",
-            Uuid::new_v4().to_string().replace('-', "")
-        );
-        let database_url = fresh_database(&db_name).await;
+        let database = DisposableDatabase::fresh("githearth_fa").await;
+        let database_url = database.url.clone();
         let short = Uuid::new_v4().simple().to_string();
         let storage_root = std::env::temp_dir().join(format!("ghfa{}", &short[..12]));
         std::fs::create_dir_all(&storage_root).unwrap();
@@ -129,23 +112,14 @@ impl Fixture {
             app,
             state,
             pool,
-            config,
             storage_root,
+            _database: database,
         }
     }
 
     async fn finish(self) {
-        let url = self.config.database_url.clone();
         let _ = std::fs::remove_dir_all(&self.storage_root);
         self.pool.close().await;
-        if let Some((origin, name)) = url.rsplit_once('/')
-            && let Ok(maint) = PgPool::connect(&format!("{origin}/postgres")).await
-        {
-            let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-                .execute(&maint)
-                .await;
-            maint.close().await;
-        }
     }
 }
 

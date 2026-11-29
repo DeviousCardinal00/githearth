@@ -7,6 +7,10 @@
 //! All tests are `#[ignore]` — they require a real PostgreSQL database via
 //! `GITHEARTH_TEST_DATABASE_URL` and a system `ssh` client.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use githearth_server::{AppState, MIGRATOR, config::Config, connect, router, ssh, ssh_keys};
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
@@ -145,23 +149,6 @@ fn temp_dir(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("githearth-{}-{}", label, Uuid::new_v4()))
 }
 
-async fn fresh_database(name: &str) -> String {
-    let url = std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("GITHEARTH_TEST_DATABASE_URL");
-    let (origin, _) = url.rsplit_once('/').unwrap();
-    let maint = sqlx::PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&maint)
-        .await
-        .unwrap();
-    format!("{origin}/{name}")
-}
-
 async fn fixture_account(pool: &PgPool, username: &str) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO accounts (id,username,password_hash) VALUES ($1,$2,'unused')")
@@ -239,11 +226,8 @@ async fn ssh_clone_works() {
     }
 
     let storage_root = temp_storage_root();
-    let db_name = format!(
-        "githearth_tssh_c1_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_tssh_c1").await;
+    let database_url = database.url.clone();
     let key_dir = temp_dir("ssh-key-c1");
     std::fs::create_dir_all(&key_dir).unwrap();
 
@@ -349,11 +333,8 @@ async fn ssh_push_works() {
     }
 
     let storage_root = temp_storage_root();
-    let db_name = format!(
-        "githearth_tssh_p1_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_tssh_p1").await;
+    let database_url = database.url.clone();
     let key_dir = temp_dir("ssh-key-p1");
     std::fs::create_dir_all(&key_dir).unwrap();
 
@@ -557,11 +538,8 @@ async fn ssh_protected_tag_create_move_delete_refused() {
     }
 
     let storage_root = temp_storage_root();
-    let db_name = format!(
-        "githearth_tssh_tag_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_tssh_tag").await;
+    let database_url = database.url.clone();
     let key_dir = temp_dir("ssh-key-tag");
     std::fs::create_dir_all(&key_dir).unwrap();
 
@@ -756,11 +734,8 @@ async fn ssh_non_member_receives_not_found() {
     }
 
     let storage_root = temp_storage_root();
-    let db_name = format!(
-        "githearth_tssh_nf1_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_tssh_nf1").await;
+    let database_url = database.url.clone();
     let key_dir = temp_dir("ssh-key-nf1");
     std::fs::create_dir_all(&key_dir).unwrap();
 
@@ -841,11 +816,8 @@ async fn ssh_unregistered_key_rejected() {
     }
 
     let storage_root = temp_storage_root();
-    let db_name = format!(
-        "githearth_tssh_ur1_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_tssh_ur1").await;
+    let database_url = database.url.clone();
     let key_dir = temp_dir("ssh-key-ur1");
     std::fs::create_dir_all(&key_dir).unwrap();
 
@@ -893,6 +865,7 @@ struct Served {
     port: u16,
     client_key: PathBuf,
     org_slug: String,
+    _database: DisposableDatabase,
 }
 
 async fn serve_with_repo(label: &str) -> Served {
@@ -901,11 +874,7 @@ async fn serve_with_repo(label: &str) -> Served {
 
 async fn serve_with_repo_deadline(label: &str, auth_deadline: std::time::Duration) -> Served {
     let storage_root = temp_storage_root();
-    let database_url = fresh_database(&format!(
-        "githearth_tssh_{label}_{}",
-        Uuid::new_v4().simple()
-    ))
-    .await;
+    let database = DisposableDatabase::fresh(&format!("githearth_tssh_{label}")).await;
     let key_dir = temp_dir(&format!("ssh-key-{label}"));
     std::fs::create_dir_all(&key_dir).unwrap();
     let host_key = storage_root.join("ssh_host_key");
@@ -914,7 +883,7 @@ async fn serve_with_repo_deadline(label: &str, auth_deadline: std::time::Duratio
     ssh_keygen_generate(&client_key);
     let fp = sha256_fingerprint(&client_key);
     let config = Config {
-        database_url,
+        database_url: database.url.clone(),
         storage_root: storage_root.clone(),
         ssh_enabled: true,
         // The hooks must exec the real server binary, not this test harness.
@@ -960,6 +929,7 @@ async fn serve_with_repo_deadline(label: &str, auth_deadline: std::time::Duratio
         port: port_rx.await.unwrap().port(),
         client_key,
         org_slug,
+        _database: database,
     }
 }
 
@@ -1080,8 +1050,8 @@ async fn ssh_pty_and_subsystem_requests_are_refused() {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn ssh_listener_that_cannot_bind_ends_without_a_port() {
     let storage_root = temp_storage_root();
-    let database_url =
-        fresh_database(&format!("githearth_tssh_bind_{}", Uuid::new_v4().simple())).await;
+    let database = DisposableDatabase::fresh("githearth_tssh_bind").await;
+    let database_url = database.url.clone();
     let host_key = storage_root.join("ssh_host_key");
     ssh::generate_host_key(&host_key).unwrap();
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1262,11 +1232,8 @@ async fn ssh_key_registered_via_api_then_revoked_stops_authentication() {
     }
 
     let storage_root = temp_storage_root();
-    let db_name = format!(
-        "githearth_tssh_e2e_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_tssh_e2e").await;
+    let database_url = database.url.clone();
     let key_dir = temp_dir("ssh-key-e2e");
     std::fs::create_dir_all(&key_dir).unwrap();
 
@@ -1386,11 +1353,8 @@ async fn ssh_push_credentials_insert_failure_refused() {
     }
 
     let storage_root = temp_storage_root();
-    let db_name = format!(
-        "githearth_tssh_icf_{}",
-        Uuid::new_v4().to_string().replace('-', "_")
-    );
-    let database_url = fresh_database(&db_name).await;
+    let database = DisposableDatabase::fresh("githearth_tssh_icf").await;
+    let database_url = database.url.clone();
     let key_dir = temp_dir("ssh-key-icf");
     std::fs::create_dir_all(&key_dir).unwrap();
 

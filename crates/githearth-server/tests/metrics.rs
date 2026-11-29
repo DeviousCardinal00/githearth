@@ -11,8 +11,8 @@
 //! The client addresses are taken from the RFC 5737 / RFC 3849 documentation
 //! ranges so the "no address in the output" assertion cannot pass by accident.
 
-use githearth_server::{AppState, MIGRATOR, config::Config, connect, metrics, router};
-use sqlx::PgPool;
+use githearth_server::{AppState, config::Config, metrics, router};
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -23,65 +23,29 @@ use uuid::Uuid;
 
 #[path = "support/database.rs"]
 mod database;
-
-const DATABASE: &str = "githearth_b5_metrics";
+#[path = "support/migrated_database.rs"]
+mod migrated_database;
+use migrated_database::TestDb;
 
 // ---------------------------------------------------------------------------
 // Database and state
 // ---------------------------------------------------------------------------
 
-fn base_url() -> String {
-    std::env::var("GITHEARTH_TEST_DATABASE_URL")
-        .expect("set GITHEARTH_TEST_DATABASE_URL (see docs/foundation.md)")
-}
-
-async fn scratch_url() -> String {
-    let url = base_url();
-    let (origin, _) = url.rsplit_once('/').expect("a database URL with a name");
-    let maintenance = PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .expect("connect to `postgres` to create the scratch database");
-    // The tests in this binary run in parallel and all call this, so another
-    // one may create the database between the check and the create: a
-    // duplicate here is success, not a failure.
-    if let Err(error) = sqlx::query(&format!("CREATE DATABASE {DATABASE}"))
-        .execute(&maintenance)
-        .await
-    {
-        let duplicate = error.as_database_error().is_some_and(|e| {
-            e.code().as_deref() == Some("42P04") || e.code().as_deref() == Some("23505")
-        });
-        assert!(duplicate, "create the scratch database: {error}");
-    }
-    maintenance.close().await;
-    format!("{origin}/{DATABASE}")
-}
-
-async fn scratch_pool() -> PgPool {
-    let config = Config {
-        database_url: scratch_url().await,
-        database_max_connections: 4,
-        storage_root: temp_storage(),
-        ..Config::default()
-    };
-    let pool = connect(&config).await.expect("connect");
-    MIGRATOR.run(&pool).await.expect("migrate");
-    pool
-}
-
 /// An `AppState` on the scratch pool. The configuration's `database_url` is the
 /// scratch database's, so `AppState::new`'s validation sees the URL the pool
 /// already uses.
-async fn state_with(pool: &PgPool, tweak: impl FnOnce(&mut Config)) -> (AppState, PathBuf) {
+async fn state_with(db: &TestDb, tweak: impl FnOnce(&mut Config)) -> (AppState, PathBuf) {
     let root = temp_storage();
     let mut config = Config {
-        database_url: scratch_url().await,
+        database_url: db.url.clone(),
         database_max_connections: 4,
         storage_root: root.clone(),
         ..Config::default()
     };
     tweak(&mut config);
-    let state = AppState::new(pool.clone(), config).await.expect("AppState");
+    let state = AppState::new(db.pool.clone(), config)
+        .await
+        .expect("AppState");
     (state, root)
 }
 
@@ -401,8 +365,9 @@ fn contains_ipv4(text: &str) -> bool {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn off_by_default_refuses_even_a_loopback_client() {
-    let pool = scratch_pool().await;
-    let (state, root) = state_with(&pool, |config| {
+    let db = TestDb::migrated("githearth_metrics", PgPoolOptions::new().max_connections(4)).await;
+    let pool = db.pool.clone();
+    let (state, root) = state_with(&db, |config| {
         assert!(!config.metrics_enabled, "the default must be off");
         assert!(!config.metrics_allow_non_loopback, "and loopback-only");
     })
@@ -435,8 +400,9 @@ async fn off_by_default_refuses_even_a_loopback_client() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn refuses_a_non_loopback_client_with_the_endpoint_enabled() {
-    let pool = scratch_pool().await;
-    let (state, root) = state_with(&pool, |config| {
+    let db = TestDb::migrated("githearth_metrics", PgPoolOptions::new().max_connections(4)).await;
+    let pool = db.pool.clone();
+    let (state, root) = state_with(&db, |config| {
         config.metrics_enabled = true;
         config.trusted_proxies = vec!["127.0.0.1".to_owned()];
     })
@@ -489,8 +455,9 @@ async fn refuses_a_non_loopback_client_with_the_endpoint_enabled() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn the_override_lets_a_non_loopback_client_scrape() {
-    let pool = scratch_pool().await;
-    let (state, root) = state_with(&pool, |config| {
+    let db = TestDb::migrated("githearth_metrics", PgPoolOptions::new().max_connections(4)).await;
+    let pool = db.pool.clone();
+    let (state, root) = state_with(&db, |config| {
         config.metrics_enabled = true;
         config.metrics_allow_non_loopback = true;
         config.trusted_proxies = vec!["127.0.0.1".to_owned()];
@@ -513,9 +480,9 @@ async fn the_override_lets_a_non_loopback_client_scrape() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn every_emitted_metric_and_label_is_published() {
-    let pool = scratch_pool().await;
-    let (state, root) =
-        state_with(&pool, |config: &mut Config| config.metrics_enabled = true).await;
+    let db = TestDb::migrated("githearth_metrics", PgPoolOptions::new().max_connections(4)).await;
+    let pool = db.pool.clone();
+    let (state, root) = state_with(&db, |config: &mut Config| config.metrics_enabled = true).await;
     let (shutdown, port) = serve(state).await;
 
     let response = scrape(port).await;
@@ -642,7 +609,7 @@ fn failures(response: &Response) -> f64 {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn a_failed_query_still_answers_the_full_exposition_with_the_failure_counted() {
-    let db = database::TestDb::new().await;
+    let db = TestDb::new().await;
     let root = temp_storage();
     let config = Config {
         database_url: db.url.clone(),
@@ -769,8 +736,6 @@ async fn a_failed_query_still_answers_the_full_exposition_with_the_failure_count
         [1.0, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.0],
         "the counter must advance once per failed scrape"
     );
-
-    db.drop_db().await;
 }
 
 /// M4: `githearth_http_requests_in_flight` counts requests that are being
@@ -780,7 +745,7 @@ async fn a_failed_query_still_answers_the_full_exposition_with_the_failure_count
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn a_request_in_flight_is_visible_to_a_scrape_during_it() {
-    let db = scratch_pool().await;
+    let db = TestDb::migrated("githearth_metrics", PgPoolOptions::new().max_connections(4)).await;
     let (state, _root) = state_with(&db, |config: &mut Config| config.metrics_enabled = true).await;
     // A route that holds its request open until the test lets go, so one
     // request is provably in flight while another is answered. It is merged
@@ -843,7 +808,7 @@ async fn a_request_in_flight_is_visible_to_a_scrape_during_it() {
     let (status, _) = slow.await.expect("the slow request");
     assert_eq!(status, 200);
 
-    db.close().await;
+    db.pool.close().await;
 }
 /// The `ClientIp` extension `client_ip_middleware` inserts, for a request made
 /// with `Router::oneshot` (which has no peer address, and so is refused).
@@ -859,8 +824,9 @@ fn client_addressed(request: &mut axum::http::Request<axum::body::Body>) {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn the_refusal_is_a_bare_404_and_not_the_not_found_page() {
-    let pool = scratch_pool().await;
-    let (state, root) = state_with(&pool, |config| {
+    let db = TestDb::migrated("githearth_metrics", PgPoolOptions::new().max_connections(4)).await;
+    let pool = db.pool.clone();
+    let (state, root) = state_with(&db, |config| {
         config.metrics_enabled = true;
         config.trusted_proxies = vec!["127.0.0.1".to_owned()];
     })
@@ -899,8 +865,9 @@ async fn the_refusal_is_a_bare_404_and_not_the_not_found_page() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn the_output_carries_no_organization_repository_account_email_or_address() {
-    let pool = scratch_pool().await;
-    let (state, root) = state_with(&pool, |config| {
+    let db = TestDb::migrated("githearth_metrics", PgPoolOptions::new().max_connections(4)).await;
+    let pool = db.pool.clone();
+    let (state, root) = state_with(&db, |config| {
         config.metrics_enabled = true;
         config.trusted_proxies = vec!["127.0.0.1".to_owned()];
     })
@@ -1183,9 +1150,9 @@ fn table_rows(doc: &str, header: &str) -> Vec<Vec<String>> {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn a_measured_operation_moves_its_counter() {
-    let pool = scratch_pool().await;
-    let (state, root) =
-        state_with(&pool, |config: &mut Config| config.metrics_enabled = true).await;
+    let db = TestDb::migrated("githearth_metrics", PgPoolOptions::new().max_connections(4)).await;
+    let pool = db.pool.clone();
+    let (state, root) = state_with(&db, |config: &mut Config| config.metrics_enabled = true).await;
     let (shutdown, port) = serve(state).await;
 
     let before = scrape(port).await.body;
@@ -1236,7 +1203,7 @@ async fn a_measured_operation_moves_its_counter() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn scraper_counts_each_queue_state_and_housekeeping_result() {
-    let db = database::TestDb::new().await;
+    let db = TestDb::new().await;
     let root = temp_storage();
     let config = Config {
         database_url: db.url.clone(),
@@ -1303,7 +1270,6 @@ async fn scraper_counts_each_queue_state_and_housekeeping_result() {
     assert!(!response.body.contains("retired-job"));
     let _ = stop.send(());
     cleanup(&root);
-    db.drop_db().await;
 }
 
 /// U14: a label value that needs escaping is escaped and the sample stays one

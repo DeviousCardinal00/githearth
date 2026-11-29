@@ -1,55 +1,149 @@
-use githearth_server::MIGRATOR;
-use sqlx::{
-    ConnectOptions, Connection, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
-use std::{str::FromStr, time::Duration};
+// Each integration test binary uses a subset of these fixtures.
+#![allow(dead_code)]
+
+use sqlx::{ConnectOptions, postgres::PgConnectOptions};
+use std::{io::Write, time::Duration};
 use uuid::Uuid;
 
-pub struct TestDb {
-    db_name: String,
+/// Owns a database name on the test server and drops it before the fixture exits.
+pub struct DisposableDatabase {
+    admin: PgConnectOptions,
+    name: String,
     pub url: String,
-    pub pool: PgPool,
-    admin_opts: PgConnectOptions,
+    keep: bool,
 }
 
-impl TestDb {
-    pub async fn new() -> Self {
-        let base_url =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let db_name = format!("githearth_fixture_{}", Uuid::new_v4().simple());
-        let admin_opts = PgConnectOptions::from_str(&base_url)
-            .unwrap()
-            .disable_statement_logging();
-        let mut admin_conn = admin_opts.clone().connect().await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-            .execute(&mut admin_conn)
-            .await
-            .unwrap();
-        admin_conn.close().await.unwrap();
+impl DisposableDatabase {
+    pub async fn fresh(prefix: &str) -> Self {
+        let base = std::env::var("GITHEARTH_TEST_DATABASE_URL")
+            .expect("set GITHEARTH_TEST_DATABASE_URL to a disposable PostgreSQL database");
+        // Leave room for the full UUID within PostgreSQL's 63-byte identifier limit.
+        let prefix: String = prefix.chars().take(30).collect();
+        let name = format!("{prefix}_{}", Uuid::new_v4().simple());
+        Self::create(&base, name).await
+    }
 
-        let options = admin_opts.clone().database(&db_name);
-        let url = options.to_url_lossy().to_string();
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect_with(options)
-            .await
-            .unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-
+    pub async fn create(admin_url: &str, name: String) -> Self {
+        let (admin, url) = Self::connection_options(admin_url, &name);
+        Self::create_database(&admin, &name).await;
         Self {
-            db_name,
+            admin,
+            name,
             url,
-            pool,
-            admin_opts,
+            keep: false,
         }
     }
 
-    pub async fn drop_db(self) {
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.pool.close()).await;
-        let mut admin_conn = self.admin_opts.connect().await.unwrap();
-        let _ = sqlx::query(&format!("DROP DATABASE \"{}\" WITH (FORCE)", self.db_name))
-            .execute(&mut admin_conn)
-            .await;
+    /// Own a unique name before a restore or setup command might create it.
+    pub fn reserve(admin_url: &str, name: String) -> Self {
+        let (admin, url) = Self::connection_options(admin_url, &name);
+        Self {
+            admin,
+            name,
+            url,
+            keep: false,
+        }
+    }
+
+    pub async fn create_reserved(&self) {
+        Self::create_database(&self.admin, &self.name).await;
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub async fn exists(&self) -> bool {
+        let mut connection = self.admin.connect().await.unwrap();
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+            .bind(&self.name)
+            .fetch_one(&mut connection)
+            .await
+            .unwrap()
+    }
+
+    pub fn keep(&mut self) {
+        self.keep = true;
+    }
+
+    fn connection_options(admin_url: &str, name: &str) -> (PgConnectOptions, String) {
+        let admin = admin_url
+            .parse::<PgConnectOptions>()
+            .unwrap()
+            .disable_statement_logging();
+        (admin, with_database(admin_url, name))
+    }
+
+    async fn create_database(admin: &PgConnectOptions, name: &str) {
+        let mut connection = admin
+            .connect()
+            .await
+            .expect("connect to the test database server");
+        sqlx::query(&format!("CREATE DATABASE {}", quote_ident(name)))
+            .execute(&mut connection)
+            .await
+            .expect("create the disposable test database");
+    }
+}
+
+impl Drop for DisposableDatabase {
+    fn drop(&mut self) {
+        if self.keep {
+            let _ = writeln!(std::io::stderr(), "keeping test database {}", self.name);
+            return;
+        }
+
+        // Drop can run inside a current-thread Tokio test, including on panic.
+        // Join a separate runtime so cleanup finishes before unwinding continues.
+        let admin = self.admin.clone();
+        let statement = format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            quote_ident(&self.name)
+        );
+        let cleanup = std::thread::Builder::new().spawn(move || -> anyhow::Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    let mut connection = admin.connect().await?;
+                    sqlx::query(&statement).execute(&mut connection).await?;
+                    Ok::<_, sqlx::Error>(())
+                })
+                .await??;
+                Ok(())
+            })
+        });
+        let result = cleanup.map_err(anyhow::Error::from).and_then(|thread| {
+            thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("database cleanup thread panicked"))?
+        });
+        if let Err(error) = result {
+            let message = format!("could not drop test database {}: {error:#}", self.name);
+            if std::thread::panicking() {
+                let _ = writeln!(std::io::stderr(), "{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
+    }
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Replaces the database name while preserving connection parameters.
+pub fn with_database(base: &str, database: &str) -> String {
+    let (head, query) = base.split_once('?').unwrap_or((base, ""));
+    let (origin, _) = head
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .expect("database URL has a path");
+    if query.is_empty() {
+        format!("{origin}/{database}")
+    } else {
+        format!("{origin}/{database}?{query}")
     }
 }

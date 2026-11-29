@@ -5,6 +5,10 @@
 //! inspect key material through any HTTP endpoint, because no endpoint returns
 //! it.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase as Database;
+
 use axum::{
     body::Body,
     extract::ConnectInfo,
@@ -338,131 +342,21 @@ fn nonce() -> usize {
     COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
 fn base_url() -> String {
     std::env::var("GITHEARTH_TEST_DATABASE_URL").expect(
         "set GITHEARTH_TEST_DATABASE_URL to a disposable PostgreSQL database; see docs/foundation.md",
     )
 }
 
-struct Database {
-    admin_url: String,
-    name: String,
-    url: String,
-    created: bool,
-}
-
 impl Database {
     async fn new(label: &str) -> Self {
-        let admin_url = base_url();
-        let name = format!(
-            "githearth_secrets_{}_{}_{}",
-            label,
-            std::process::id(),
-            nonce()
-        );
-        let url = with_database(&admin_url, &name);
-        let mut db = Self {
-            admin_url,
-            name,
-            url,
-            created: false,
-        };
-        db.create().await;
-        db
+        Self::fresh(&format!("githearth_secrets_{label}")).await
     }
 
-    fn reserve(label: &str) -> Self {
-        let admin_url = base_url();
-        let name = format!(
-            "githearth_secrets_{}_{}_{}",
-            label,
-            std::process::id(),
-            nonce()
-        );
-        let url = with_database(&admin_url, &name);
-        Self {
-            admin_url,
-            name,
-            url,
-            created: false,
-        }
+    fn for_restore(label: &str) -> Self {
+        let name = format!("githearth_secrets_{label}_{}", Uuid::new_v4().simple());
+        Self::reserve(&base_url(), name)
     }
-
-    async fn exists(&self) -> bool {
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let pool = PgPool::connect(&admin_url).await.unwrap();
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
-                .bind(&name)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        pool.close().await;
-        exists
-    }
-
-    async fn create(&mut self) {
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let pool = PgPool::connect(&admin_url).await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
-        self.created = true;
-    }
-}
-
-impl Drop for Database {
-    fn drop(&mut self) {
-        if !self.created {
-            return;
-        }
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let _ = std::thread::spawn(move || {
-            runtime().block_on(async move {
-                let pool = PgPool::connect(&admin_url).await?;
-                let _ = sqlx::query(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                     WHERE datname = $1 AND pid <> pg_backend_pid()",
-                )
-                .bind(&name)
-                .execute(&pool)
-                .await;
-                sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\""))
-                    .execute(&pool)
-                    .await?;
-                pool.close().await;
-                Ok::<(), sqlx::Error>(())
-            })
-        })
-        .join();
-    }
-}
-
-fn with_database(base: &str, database: &str) -> String {
-    let (head, query) = match base.split_once('?') {
-        Some((head, query)) => (head, Some(query)),
-        None => (base, None),
-    };
-    let head = head.trim_end_matches('/');
-    let slash = head.rfind('/').expect("database URL has a path");
-    let mut url = format!("{}/{database}", &head[..slash]);
-    if let Some(query) = query {
-        url.push('?');
-        url.push_str(query);
-    }
-    url
 }
 
 struct Installation {
@@ -1120,7 +1014,7 @@ async fn restore_without_the_installation_key_fails_before_publishing() {
     // environment does not override it.
     let hidden = installation.path.join("hidden-installation.key");
     fs::rename(&installation.key_path, &hidden).unwrap();
-    let destination = Database::reserve("restore-nokey-dest");
+    let destination = Database::for_restore("restore-nokey-dest");
     let destination_root = installation.path.join("restore-root");
     let config_path = installation.path.join("restore-config.toml");
     let host_key_path = installation.path.join("restore-host-key");

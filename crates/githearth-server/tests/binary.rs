@@ -1,6 +1,9 @@
 //! Real process contract tests for the server binary; database cases opt in with --ignored.
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use githearth_server::{AppState, config::Config, maintenance};
-use sqlx::{ConnectOptions, Postgres, migrate::MigrateDatabase, postgres::PgConnectOptions};
 use std::{
     fs,
     io::{Read, Write},
@@ -89,36 +92,16 @@ fn execute_scalar(url: &str, statement: &str) -> String {
 
 // SQLx takes its migration advisory lock per database, even with a custom search path.
 // Keep each CLI fixture on a separate database so other test processes cannot block it.
-struct Database {
-    url: String,
-}
+struct Database(DisposableDatabase);
 impl Database {
     fn new() -> Self {
-        let base = std::env::var("GITHEARTH_TEST_DATABASE_URL").expect(
-            "set GITHEARTH_TEST_DATABASE_URL to a disposable PostgreSQL database; see docs/foundation.md",
-        );
-        let name = format!("gh_bin_{}", Uuid::new_v4().simple());
-        let url = base
-            .parse::<PgConnectOptions>()
-            .unwrap()
-            .database(&name)
-            .to_url_lossy()
-            .to_string();
-        runtime()
-            .block_on(Postgres::create_database(&url))
-            .expect("cannot create the CLI test database");
-        Self { url }
+        Self(runtime().block_on(DisposableDatabase::fresh("gh_bin")))
     }
     fn url(&self) -> &str {
-        &self.url
+        &self.0.url
     }
     fn execute(&self, statement: &str) {
-        execute(&self.url, statement);
-    }
-}
-impl Drop for Database {
-    fn drop(&mut self) {
-        let _ = runtime().block_on(Postgres::force_drop_database(&self.url));
+        execute(&self.0.url, statement);
     }
 }
 
@@ -820,7 +803,7 @@ fn reset_admin_prints_a_single_use_credential_and_takes_no_password() {
 
     let (live, must_change, hash_len, stored): (i64, bool, i32, String) =
         runtime().block_on(async {
-            let pool = sqlx::PgPool::connect(&database.url).await.unwrap();
+            let pool = sqlx::PgPool::connect(database.url()).await.unwrap();
             let row = sqlx::query_as(
                 "SELECT (SELECT count(*) FROM password_reset_tokens WHERE used_at IS NULL), \
              (SELECT must_change_password FROM accounts WHERE username = 'breakglass'), \
@@ -848,7 +831,7 @@ fn reset_admin_prints_a_single_use_credential_and_takes_no_password() {
         "the old code is not printed again"
     );
     let (live, used): (i64, i64) = runtime().block_on(async {
-        let pool = sqlx::PgPool::connect(&database.url).await.unwrap();
+        let pool = sqlx::PgPool::connect(database.url()).await.unwrap();
         let row = sqlx::query_as(
             "SELECT (SELECT count(*) FROM password_reset_tokens WHERE used_at IS NULL), \
              (SELECT count(*) FROM password_reset_tokens WHERE used_at IS NOT NULL)",

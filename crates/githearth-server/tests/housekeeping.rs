@@ -4,6 +4,10 @@
 //! push and clone cases. Grace is controlled by configuration and by setting
 //! object file times, never by sleeping.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -29,31 +33,6 @@ use uuid::Uuid;
 // Database and storage fixtures
 // ---------------------------------------------------------------------------
 
-async fn fresh_database(name: &str) -> String {
-    let url = std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("GITHEARTH_TEST_DATABASE_URL");
-    let (origin, _) = url.rsplit_once('/').unwrap();
-    let maintenance = sqlx::PgPool::connect(&format!("{origin}/postgres"))
-        .await
-        .unwrap();
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maintenance)
-        .await;
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&maintenance)
-        .await
-        .unwrap();
-    maintenance.close().await;
-    format!("{origin}/{name}")
-}
-
-fn database_name(prefix: &str) -> String {
-    format!(
-        "githearth_hk_{}_{}",
-        prefix.replace('-', "_"),
-        Uuid::new_v4().to_string().replace('-', "_")
-    )
-}
-
 /// A short storage root: the hook socket path is `<root>/run/hook-XXXXXXXX.sock`
 /// and must fit `sun_path` (108 bytes on Linux), so a long temporary prefix
 /// cannot be used.
@@ -67,7 +46,9 @@ fn temp_storage_root() -> PathBuf {
 }
 
 async fn setup(prefix: &str, tweak: impl FnOnce(&mut Config)) -> Fixture {
-    let database_url = fresh_database(&database_name(prefix)).await;
+    let database =
+        DisposableDatabase::fresh(&format!("githearth_hk_{}", prefix.replace('-', "_"))).await;
+    let database_url = database.url.clone();
     let storage_root = temp_storage_root();
     let mut config = Config {
         database_url,
@@ -143,7 +124,7 @@ async fn setup(prefix: &str, tweak: impl FnOnce(&mut Config)) -> Fixture {
         state,
         pool,
         storage_root,
-        database_url: config.database_url.clone(),
+        _database: database,
         owner,
         org_id,
         org_slug,
@@ -162,7 +143,7 @@ struct Fixture {
     state: AppState,
     pool: PgPool,
     storage_root: PathBuf,
-    database_url: String,
+    _database: DisposableDatabase,
     owner: Uuid,
     org_id: Uuid,
     org_slug: String,
@@ -285,20 +266,6 @@ impl Drop for Fixture {
 
 async fn teardown(fx: Fixture) {
     fx.pool.close().await;
-    drop_database(&fx.database_url).await;
-}
-
-/// Drops the disposable database so repeated runs do not accumulate one per
-/// test on the shared cluster.
-async fn drop_database(url: &str) {
-    let (origin, name) = url.rsplit_once('/').expect("database url");
-    let Ok(maintenance) = PgPool::connect(&format!("{origin}/postgres")).await else {
-        return;
-    };
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&maintenance)
-        .await;
-    maintenance.close().await;
 }
 
 fn age_tree(dir: &Path, cutoff: std::time::SystemTime) {

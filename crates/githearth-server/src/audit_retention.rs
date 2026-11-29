@@ -230,46 +230,9 @@ pub async fn drop_ip_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::{Acquire, Connection, PgConnection, PgPool};
+    use crate::test_database::DisposableDatabase;
+    use sqlx::{Acquire, PgPool};
     use uuid::Uuid;
-
-    async fn fresh_database(name: &str) -> String {
-        let base_url =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let (origin, _) = base_url
-            .rsplit_once('/')
-            .expect("URL must end in a database name");
-        let db_name = format!("githearth_aret_{}_{}", std::process::id(), name);
-        let mut conn = PgConnection::connect(&format!("{origin}/postgres"))
-            .await
-            .unwrap();
-        sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        sqlx::query(&format!("CREATE DATABASE {db_name}"))
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-        db_name
-    }
-
-    async fn drop_database(db_name: &str) {
-        let base_url =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let (origin, _) = base_url
-            .rsplit_once('/')
-            .expect("URL must end in a database name");
-        let mut conn = PgConnection::connect(&format!("{origin}/postgres"))
-            .await
-            .unwrap();
-        sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-    }
 
     fn test_keys(name: &str) -> crate::secrets::InstallationKeySet {
         let path = crate::secrets::test_key_file(&std::env::temp_dir(), name).unwrap();
@@ -278,15 +241,10 @@ mod tests {
             .unwrap()
     }
 
-    async fn test_pool(name: &str) -> (PgPool, String) {
-        let db_name = fresh_database(name).await;
-        let base_url =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let (origin, _) = base_url
-            .rsplit_once('/')
-            .expect("URL must end in a database name");
+    async fn test_pool(name: &str) -> (PgPool, DisposableDatabase) {
+        let database = DisposableDatabase::fresh(&format!("githearth_aret_{name}")).await;
         let config = crate::config::Config {
-            database_url: format!("{origin}/{db_name}"),
+            database_url: database.url.clone(),
             database_max_connections: 4,
             database_timeout_seconds: 10,
             storage_root: std::env::temp_dir(),
@@ -294,7 +252,7 @@ mod tests {
         };
         let pool = crate::connect(&config).await.unwrap();
         crate::MIGRATOR.run(&pool).await.unwrap();
-        (pool, db_name)
+        (pool, database)
     }
 
     fn tag(prefix: &str) -> String {
@@ -381,7 +339,7 @@ mod tests {
     async fn prune_clears_old_digest_rows_and_leaves_new_and_legacy() {
         use std::time::Duration;
         tokio::time::timeout(Duration::from_secs(60), async {
-            let (pool, db_name) = test_pool("pruneclr").await;
+            let (pool, _database) = test_pool("pruneclr").await;
             let actor = Uuid::new_v4();
             let prefix = tag("pruneclr");
             let org_id = Uuid::new_v4();
@@ -417,7 +375,7 @@ mod tests {
             let v = crate::audit::verify(&mut tx, Some(org_id)).await.unwrap();
             tx.commit().await.unwrap();
             assert!(v.ok, "chain must verify after prune");
-            drop(pool); drop_database(&db_name).await;
+            drop(pool);
         }).await.expect("test timed out");
     }
 
@@ -426,7 +384,7 @@ mod tests {
     async fn prune_batching_works_across_multiple_batches() {
         use std::time::Duration;
         tokio::time::timeout(Duration::from_secs(60), async {
-            let (pool, db_name) = test_pool("batch").await;
+            let (pool, _database) = test_pool("batch").await;
             let actor = Uuid::new_v4();
             let prefix = tag("batch");
             let org_id = Uuid::new_v4();
@@ -447,7 +405,7 @@ mod tests {
                 "SELECT COUNT(*) FROM audit_events WHERE client_ip IS NOT NULL AND client_ip_digest IS NOT NULL AND kind LIKE $1",
             ).bind(format!("{prefix}.%")).fetch_one(&pool).await.unwrap();
             assert_eq!(remaining, 0);
-            drop(pool); drop_database(&db_name).await;
+            drop(pool);
         }).await.expect("test timed out");
     }
 
@@ -456,7 +414,7 @@ mod tests {
     async fn dry_run_writes_nothing() {
         use std::time::Duration;
         tokio::time::timeout(Duration::from_secs(60), async {
-            let (pool, db_name) = test_pool("dryrun").await;
+            let (pool, _database) = test_pool("dryrun").await;
             let actor = Uuid::new_v4();
             let prefix = tag("dryrun");
             let org_id = Uuid::new_v4();
@@ -499,7 +457,7 @@ mod tests {
             let post_keys: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM audit_ip_keys ORDER BY id")
                 .fetch_all(&pool).await.unwrap();
             assert_eq!(post_keys, pre_keys, "dry-run drop must not delete keys");
-            drop(pool); drop_database(&db_name).await;
+            drop(pool);
         }).await.expect("test timed out");
     }
 
@@ -508,7 +466,7 @@ mod tests {
     async fn rotate_adds_key_and_next_event_uses_it() {
         use std::time::Duration;
         tokio::time::timeout(Duration::from_secs(60), async {
-            let (pool, db_name) = test_pool("rotate").await;
+            let (pool, _database) = test_pool("rotate").await;
             let keys = test_keys("rotate");
             let new_key_id = rotate_ip_key(&pool, &keys, false).await.unwrap();
             let key_count: i64 =
@@ -526,7 +484,6 @@ mod tests {
             .unwrap();
             assert_eq!(newest.0, new_key_id, "new key should be the newest");
             drop(pool);
-            drop_database(&db_name).await;
         })
         .await
         .expect("test timed out");
@@ -537,7 +494,7 @@ mod tests {
     async fn drop_refuses_newest_key() {
         use std::time::Duration;
         tokio::time::timeout(Duration::from_secs(60), async {
-            let (pool, db_name) = test_pool("refuse").await;
+            let (pool, _database) = test_pool("refuse").await;
             let only_key = Uuid::new_v4();
             sqlx::query("INSERT INTO audit_ip_keys (id, key, created_at) VALUES ($1, $2, clock_timestamp() - '3 years'::interval)")
                 .bind(only_key).bind(vec![0x77u8; 32]).execute(&pool).await.unwrap();
@@ -545,7 +502,7 @@ mod tests {
             assert!(err.to_string().contains("cannot drop the newest key"), "must refuse: {err}");
             let still_there: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_ip_keys WHERE id = $1").bind(only_key).fetch_one(&pool).await.unwrap();
             assert_eq!(still_there, 1, "key must not be dropped");
-            drop(pool); drop_database(&db_name).await;
+            drop(pool);
         }).await.expect("test timed out");
     }
 
@@ -554,7 +511,7 @@ mod tests {
     async fn drop_dry_run_old_non_newest_appears_in_dropped() {
         use std::time::Duration;
         tokio::time::timeout(Duration::from_secs(60), async {
-            let (pool, db_name) = test_pool("drprunold").await;
+            let (pool, _database) = test_pool("drprunold").await;
             // Insert an old key first, then a newer key so the old one is not the newest.
             let old_id = Uuid::new_v4();
             sqlx::query("INSERT INTO audit_ip_keys (id, key, created_at) VALUES ($1, $2, clock_timestamp() - '3 years'::interval)")
@@ -571,7 +528,7 @@ mod tests {
             let count_new: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_ip_keys WHERE id = $1")
                 .bind(new_id).fetch_one(&pool).await.unwrap();
             assert_eq!(count_new, 1, "new key must still exist after dry run");
-            drop(pool); drop_database(&db_name).await;
+            drop(pool);
         }).await.expect("test timed out");
     }
 
@@ -580,7 +537,7 @@ mod tests {
     async fn drop_skips_keys_still_in_use() {
         use std::time::Duration;
         tokio::time::timeout(Duration::from_secs(60), async {
-            let (pool, db_name) = test_pool("dropskip").await;
+            let (pool, _database) = test_pool("dropskip").await;
             let actor = Uuid::new_v4();
             let prefix = tag("dropskip");
             let org_id = Uuid::new_v4();
@@ -604,7 +561,7 @@ mod tests {
             assert!(result.dropped.contains(&free_id), "free dropped: {:?}", result.dropped);
             assert!(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM audit_ip_keys WHERE id = $1)").bind(in_use_id).fetch_one(&pool).await.unwrap());
             assert!(!sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM audit_ip_keys WHERE id = $1)").bind(free_id).fetch_one(&pool).await.unwrap());
-            drop(pool); drop_database(&db_name).await;
+            drop(pool);
         }).await.expect("test timed out");
     }
 
@@ -613,7 +570,7 @@ mod tests {
     async fn chain_verifies_after_prune_and_drop() {
         use std::time::Duration;
         tokio::time::timeout(Duration::from_secs(60), async {
-            let (pool, db_name) = test_pool("chain").await;
+            let (pool, _database) = test_pool("chain").await;
             let actor = Uuid::new_v4();
             let prefix = tag("chainvd");
             let org_id = Uuid::new_v4();
@@ -646,7 +603,7 @@ mod tests {
             tx2.commit().await.unwrap();
             assert!(v2.ok, "chain must verify after key drop");
             let _ = new_key_id;
-            drop(pool); drop_database(&db_name).await;
+            drop(pool);
         }).await.expect("test timed out");
     }
 }

@@ -5,6 +5,12 @@
 //! runs intents through `merge_worker::run_once`; every pass is scoped to the
 //! fixture's own repository so parallel tests never claim each other's intents.
 
+#[path = "support/database.rs"]
+mod database;
+#[path = "support/migrated_database.rs"]
+mod migrated_database;
+use migrated_database::TestDb;
+
 use axum::{
     Router,
     body::Body,
@@ -14,13 +20,10 @@ use githearth_server::merge_worker;
 use githearth_server::{AppState, MIGRATOR, config::Config, connect, router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::ConnectOptions;
-use sqlx::Connection;
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::str::FromStr;
 use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -863,74 +866,12 @@ async fn two_concurrent_run_once_call_run_one_intent_once() {
     finish(f, paths).await;
 }
 
-/// Replace the database name in a PostgreSQL URL (the segment after the last '/').
-fn replace_db_name(url: &str, new_db: &str) -> String {
-    if let Some(pos) = url.rfind('/') {
-        let (base, _old_db) = url.split_at(pos);
-        format!("{base}/{new_db}")
-    } else {
-        format!("{url}/{new_db}")
-    }
-}
-
-/// A dedicated database, so an unscoped worker pass (`None`) only ever sees
-/// this test's own intents, not other tests' rows in the shared database.
-struct TestDb {
-    db_name: String,
-    url: String,
-    pool: PgPool,
-    admin_opts: PgConnectOptions,
-}
-
-impl TestDb {
-    async fn new() -> Self {
-        let base_url =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let db_name = format!("githearth_mw_{}", Uuid::new_v4().simple());
-        let admin_opts = PgConnectOptions::from_str(&base_url)
-            .unwrap()
-            .disable_statement_logging();
-        let mut admin_conn = admin_opts.clone().connect().await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-            .execute(&mut admin_conn)
-            .await
-            .unwrap();
-        admin_conn.close().await.unwrap();
-
-        let url = replace_db_name(&base_url, &db_name);
-        let pool_opts = PgConnectOptions::from_str(&url)
-            .unwrap()
-            .disable_statement_logging();
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect_with(pool_opts)
-            .await
-            .unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-
-        Self {
-            db_name,
-            url,
-            pool,
-            admin_opts,
-        }
-    }
-
-    async fn drop_db(self) {
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.pool.close()).await;
-        let mut admin_conn = self.admin_opts.connect().await.unwrap();
-        let _ = sqlx::query(&format!("DROP DATABASE \"{}\" WITH (FORCE)", self.db_name))
-            .execute(&mut admin_conn)
-            .await;
-    }
-}
-
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn spawn_merges_a_queued_intent() {
     // An isolated database lets `spawn`'s unscoped pass (`run_once(None)`) run
     // without racing other tests' intents in the shared database.
-    let db = TestDb::new().await;
+    let db = TestDb::migrated("githearth_mw", PgPoolOptions::new().max_connections(8)).await;
     let (f, paths) = build_fixture_at(false, &db.url).await;
     let (status, intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -963,7 +904,6 @@ async fn spawn_merges_a_queued_intent() {
     );
 
     finish(f, paths).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]

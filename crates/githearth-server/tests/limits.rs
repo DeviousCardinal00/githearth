@@ -5,6 +5,10 @@
 //! over its cap, and sign-in refuses per address before hashing. Each test
 //! fails if its call is removed.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase;
+
 use axum::{
     Router,
     body::Body,
@@ -13,10 +17,9 @@ use axum::{
 use githearth_server::{MIGRATOR, config::Config, connect, limits::Limits, router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::{ConnectOptions, Connection, PgPool, postgres::PgConnectOptions};
+use sqlx::PgPool;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::time::Instant;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -28,45 +31,6 @@ fn tag(prefix: &str) -> String {
 // ---------------------------------------------------------------------------
 // Per-test database
 // ---------------------------------------------------------------------------
-
-struct Db {
-    name: String,
-    url: String,
-    admin: PgConnectOptions,
-}
-
-impl Db {
-    async fn new() -> Self {
-        let base =
-            std::env::var("GITHEARTH_TEST_DATABASE_URL").expect("set GITHEARTH_TEST_DATABASE_URL");
-        let name = format!("githearth_limits_{}", Uuid::new_v4().simple());
-        let url = {
-            let (origin, _) = base.rsplit_once('/').unwrap();
-            format!("{origin}/{name}")
-        };
-        let admin = PgConnectOptions::from_str(&base)
-            .unwrap()
-            .disable_statement_logging();
-        let mut conn = admin.clone().connect().await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-        Self { name, url, admin }
-    }
-
-    async fn drop_db(self) {
-        let mut conn = self.admin.connect().await.unwrap();
-        let _ = sqlx::query(&format!(
-            "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
-            self.name
-        ))
-        .execute(&mut conn)
-        .await;
-        let _ = conn.close().await;
-    }
-}
 
 struct Fixture {
     app: Router,
@@ -200,7 +164,7 @@ async fn api(
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn the_api_budget_is_charged_per_organization_on_every_route() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_limits").await;
     let f = fixture(&db.url, |config| {
         config.api_requests_per_organization = 3;
         config.api_requests_per_account = 100;
@@ -235,7 +199,6 @@ async fn the_api_budget_is_charged_per_organization_on_every_route() {
     );
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 /// The per-account budget is charged too, and applies to a route with no
@@ -243,7 +206,7 @@ async fn the_api_budget_is_charged_per_organization_on_every_route() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn the_api_budget_is_charged_per_account_without_an_organization_path() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_limits").await;
     let f = fixture(&db.url, |config| {
         config.api_requests_per_account = 2;
         config.api_requests_per_organization = 100;
@@ -265,7 +228,6 @@ async fn the_api_budget_is_charged_per_account_without_an_organization_path() {
         "the third request is over the published 60/min account budget"
     );
     finish(f).await;
-    db.drop_db().await;
 }
 
 /// The organization-creation cap is enforced at the endpoint: one account
@@ -273,7 +235,7 @@ async fn the_api_budget_is_charged_per_account_without_an_organization_path() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn organization_creation_is_capped_at_the_endpoint() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_limits").await;
     let f = fixture(&db.url, |config| {
         config.organization_creation_per_account = 1;
         config.api_requests_per_account = 100;
@@ -310,7 +272,6 @@ async fn organization_creation_is_capped_at_the_endpoint() {
         "the second organization is refused by the per-account cap"
     );
     finish(f).await;
-    db.drop_db().await;
 }
 
 /// The anonymous login budget is charged before hashing: the third attempt
@@ -318,7 +279,7 @@ async fn organization_creation_is_capped_at_the_endpoint() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn sign_in_is_refused_over_the_anonymous_login_budget() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_limits").await;
     let f = fixture(&db.url, |config| {
         config.anonymous_login_per_address = 2;
         config.anonymous_login_global = 100;
@@ -340,7 +301,6 @@ async fn sign_in_is_refused_over_the_anonymous_login_budget() {
         "the third attempt is refused by the per-address login budget"
     );
     finish(f).await;
-    db.drop_db().await;
 }
 
 /// The published anonymous row names only what a request can reach: no search
@@ -431,7 +391,7 @@ fn the_anonymous_search_limiter_refuses_above_the_published_budget() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_stranger_cannot_spend_an_organizations_api_budget() {
-    let db = Db::new().await;
+    let db = DisposableDatabase::fresh("githearth_limits").await;
     let f = fixture(&db.url, |config| {
         config.api_requests_per_organization = 1;
         config.api_requests_per_account = 100;
@@ -458,5 +418,4 @@ async fn a_stranger_cannot_spend_an_organizations_api_budget() {
         "the member's own first request still has the organization's budget: {body} {text}"
     );
     finish(f).await;
-    db.drop_db().await;
 }

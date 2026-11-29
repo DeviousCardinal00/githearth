@@ -3012,6 +3012,7 @@ esac > "$archive"
         let url = std::env::var("GITHEARTH_TEST_DATABASE_URL")
             .expect("set GITHEARTH_TEST_DATABASE_URL to the disposable PostgreSQL fixture");
         let name = format!("gh_backup_dest_{}", Uuid::new_v4().simple());
+        let _database = crate::test_database::DisposableDatabase::reserve(&url, name.clone());
         assert!(create_database(&url, &name).await.unwrap());
 
         let verify = async {
@@ -3034,7 +3035,6 @@ esac > "$archive"
             Ok::<_, anyhow::Error>((created_again, marker))
         }
         .await;
-        drop_database(&url, &name).await.unwrap();
 
         let (created_again, marker) = verify.unwrap();
         assert!(

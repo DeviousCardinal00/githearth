@@ -8,7 +8,9 @@
 
 #[path = "support/database.rs"]
 mod database;
-use database::TestDb;
+#[path = "support/migrated_database.rs"]
+mod migrated_database;
+use migrated_database::TestDb;
 
 use axum::{
     Router,
@@ -618,7 +620,6 @@ async fn merge_by_someone_else_notifies_author_once() {
     assert_eq!(rows[0].2, Some(merger));
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -656,7 +657,6 @@ async fn self_merge_notifies_nobody() {
     assert_eq!(count, 0, "self-merge produces no notification");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -706,7 +706,6 @@ async fn review_by_someone_else_notifies_author_once() {
     assert_eq!(rows[0].1, "pull_request.reviewed");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -750,7 +749,6 @@ async fn self_review_notifies_nobody() {
     assert_eq!(count, 0, "self-review produces no notification");
 
     finish(f).await;
-    db.drop_db().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -959,8 +957,6 @@ async fn a_second_event_for_the_same_source_row_notifies_once() {
         rows, expected,
         "one notification per source row, keyed on the row and not the event"
     );
-
-    db.drop_db().await;
 }
 
 /// Builds an `AppState` on an already-migrated pool.
@@ -1080,8 +1076,6 @@ async fn handler_is_idempotent_across_redelivery() {
         .await
         .unwrap();
     assert_eq!(intents, 1);
-
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -1119,8 +1113,6 @@ async fn deleted_pull_request_yields_done_without_a_row() {
         .await
         .unwrap();
     assert_eq!(count, 0);
-
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -1184,8 +1176,6 @@ async fn malformed_payload_fails_the_job() {
             "malformed payload for {key} must be dead"
         );
     }
-
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -1258,7 +1248,6 @@ async fn an_upgrade_drains_existing_review_request_jobs_without_reviving_removed
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].to, address);
     assert!(delivered[0].body.contains("review"));
-    db.drop_db().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1327,7 +1316,6 @@ async fn an_unverified_address_receives_no_email() {
     // Revert: drop `email_verified_at IS NOT NULL` from
     // `notification_email::queue`; the intent and email appear here.
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -1422,8 +1410,6 @@ async fn an_address_unverified_after_queueing_is_not_mailed_at_send_time() {
         .await
         .unwrap();
     assert_eq!(notifications, 1);
-
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -1545,7 +1531,6 @@ async fn a_muted_preference_queues_no_email_at_all() {
     // Revert: ignore the preference row in `queue`; the intent and email
     // appear here.
     finish(f).await;
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -1601,7 +1586,6 @@ async fn the_same_event_twice_sends_one_email() {
 
     // Revert: key the intent on the event id rather than the notification id;
     // the second event gets a second intent and a second email.
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -1670,7 +1654,6 @@ async fn a_failed_send_retries_from_the_intent_and_a_late_duplicate_does_not_res
 
     // Revert: clear `sent_at` before retrying (or key the intent on the event
     // id); the count becomes two.
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -1806,7 +1789,6 @@ async fn notification_mail_waits_for_its_organization_budget_without_blocking_an
             .await
             .unwrap();
     assert!(sent);
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -2019,7 +2001,6 @@ async fn queued_notices_honor_current_preferences_when_smtp_recovers() {
     .await
     .unwrap();
     assert_eq!(completed, 2);
-    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -2122,7 +2103,6 @@ async fn an_outbox_job_retries_when_notification_tables_are_temporarily_locked()
     assert_eq!(delivered[0].to, address);
     assert_eq!(delivered[0].id, sent.1);
     worker.close().await;
-    db.drop_db().await;
 }
 
 /// Signals when a send has started and waits until the test releases it.
@@ -2220,7 +2200,6 @@ async fn a_blocked_email_does_not_block_the_request_that_produced_the_event() {
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), runner).await;
     finish(f).await;
-    db.drop_db().await;
 }
 
 // ---------------------------------------------------------------------------

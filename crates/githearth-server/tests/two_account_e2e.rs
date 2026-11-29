@@ -20,6 +20,10 @@
 //! administrator, accounts, membership, team, invitation, protection, pull
 //! request and merge are all reached through the running server.
 
+#[path = "support/database.rs"]
+mod database;
+use database::DisposableDatabase as Database;
+
 use base64::Engine;
 use serde_json::{Value, json};
 use std::{
@@ -35,7 +39,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use uuid::Uuid;
 
 #[path = "support/shutdown.rs"]
 mod shutdown;
@@ -51,12 +54,6 @@ const REPO_NAME: &str = "journey";
 const TEAM_SLUG: &str = "platform";
 
 /// The test database; never printed, because it carries the server's password.
-fn base_url() -> String {
-    std::env::var("GITHEARTH_TEST_DATABASE_URL").expect(
-        "set GITHEARTH_TEST_DATABASE_URL to a disposable PostgreSQL database; see docs/foundation.md",
-    )
-}
-
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -64,59 +61,9 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-fn with_database(base: &str, database: &str) -> String {
-    let (origin, _) = base
-        .rsplit_once('/')
-        .expect("URL must end in a database name");
-    format!("{origin}/{database}")
-}
-
-/// One disposable database for this run, removed on drop. This is the same
-/// fixture shape the PostgreSQL suites use: SQL creates the empty database,
-/// then `setup` owns every fact inside it.
-struct Database {
-    admin_url: String,
-    name: String,
-    url: String,
-}
-
 impl Database {
     fn new() -> Self {
-        let admin_url = base_url();
-        let name = format!("githearth_e2e_{}", Uuid::new_v4().simple());
-        let url = with_database(&admin_url, &name);
-        let create = name.clone();
-        let connect = admin_url.clone();
-        runtime().block_on(async move {
-            let pool = sqlx::PgPool::connect(&connect)
-                .await
-                .expect("cannot connect to the disposable PostgreSQL database");
-            sqlx::query(&format!("CREATE DATABASE {create}"))
-                .execute(&pool)
-                .await
-                .expect("cannot create the test database");
-            pool.close().await;
-        });
-        Self {
-            admin_url,
-            name,
-            url,
-        }
-    }
-}
-
-impl Drop for Database {
-    fn drop(&mut self) {
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let _ = runtime().block_on(async move {
-            let pool = sqlx::PgPool::connect(&admin_url).await?;
-            sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-                .execute(&pool)
-                .await?;
-            pool.close().await;
-            Ok::<(), sqlx::Error>(())
-        });
+        runtime().block_on(Self::fresh("githearth_e2e"))
     }
 }
 
