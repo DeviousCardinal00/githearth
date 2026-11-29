@@ -780,19 +780,21 @@ async fn restore_keeps_id_history_issues_and_pull_requests() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn a_reclaimed_restore_returns_the_repository_already_restored_by_a_peer() {
+async fn a_site_admin_can_reclaim_a_restore_already_completed_by_a_peer() {
     let env = setup_with(false).await;
     let name = tag("retry");
     let id = create_repo(&env, &name).await;
     let (expected, _) = seed_history(&env, id).await;
     delete_repo(&env, &name).await;
+    let admin = fixture_account(&env.pool, &tag("site-admin"), true).await;
+    let admin_token = fixture_session(&env.pool, admin).await;
 
     let key = tag("restore");
     let lock = env.state.storage.lock_repository(id).await.unwrap();
     let interrupted = tokio::spawn({
         let app = env.app.clone();
         let path = env.api_path(&format!("/{name}/restore"));
-        let token = env.owner_token.clone();
+        let token = admin_token.clone();
         let key = key.clone();
         async move { api(&app, "POST", &path, Some(&token), Some(&key), None).await }
     });
@@ -814,13 +816,13 @@ async fn a_reclaimed_restore_returns_the_repository_already_restored_by_a_peer()
         "UPDATE operations SET created_at = now() - interval '2 minutes'
          WHERE actor_id = $1 AND key = $2 AND status = 'running' AND operation_id IS NOT NULL",
     )
-    .bind(env.owner)
+    .bind(admin)
     .bind(&key)
     .execute(&env.pool)
     .await
     .unwrap();
     assert_eq!(released.rows_affected(), 1);
-    let (status, replay) = restore_repo(&env, &name, &env.owner_token, Some(&key)).await;
+    let (status, replay) = restore_repo(&env, &name, &admin_token, Some(&key)).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay, completed);
     assert_eq!(clone_head(&env, &name).await, expected);
@@ -990,9 +992,27 @@ async fn non_owner_refused_and_site_admin_allowed() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], "not permitted");
 
-    let (status, body) = restore_repo(&env, &name, &site_admin_token, None).await;
+    let key = tag("restore");
+    let (status, body) = restore_repo(&env, &name, &site_admin_token, Some(&key)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["id"], json!(id));
+    assert_eq!(
+        api(
+            &env.app,
+            "GET",
+            &env.api_path(&format!("/{name}")),
+            Some(&site_admin_token),
+            None,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        restore_repo(&env, &name, &site_admin_token, Some(&key)).await,
+        (status, body)
+    );
 
     // The audit row names the site administrator who performed the restore.
     let (status, audit) = api(
@@ -1012,6 +1032,23 @@ async fn non_owner_refused_and_site_admin_allowed() {
         .find(|item| item["kind"] == "repository.restored")
         .expect("repository.restored audit event");
     assert_eq!(restored["actor_id"], json!(site_admin));
+
+    let (status, renamed) = api(
+        &env.app,
+        "PATCH",
+        &env.api_path(&format!("/{name}")),
+        Some(&env.owner_token),
+        None,
+        Some(json!({"name": tag("renamed")})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    let missing = restore_repo(&env, "missing", &site_admin_token, None).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        restore_repo(&env, &name, &site_admin_token, Some(&key)).await,
+        missing
+    );
 }
 
 #[tokio::test]

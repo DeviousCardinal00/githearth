@@ -118,8 +118,9 @@ pub async fn insert_creating_with_parent(
 /// transaction. A transfer's claim row is uncommitted, so visibility alone
 /// cannot reserve a name; the advisory lock is what makes a concurrent create
 /// or rename wait for the move instead of taking the name underneath it. The
-/// key is case-folded like the unique indexes.
-async fn lock_name(
+/// key is case-folded like the unique indexes. Take it before any repository
+/// row lock, including the parent lock implicit in a fork's foreign key.
+pub(crate) async fn lock_name(
     conn: &mut PgConnection,
     organization_id: Uuid,
     name: &str,
@@ -606,52 +607,60 @@ pub async fn rename(
         return Ok(false);
     };
     lock_name(&mut tx, organization_id, new_name).await?;
-    let row = sqlx::query("SELECT organization_id, name FROM repositories WHERE id=$1 AND status <> 'deleted' FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(row) = row else {
+    let Some(row) = lock_row(&mut tx, id, true).await?.filter(|row| {
+        row.organization_id == organization_id && row.status != RepositoryStatus::Deleted
+    }) else {
         return Ok(false);
     };
-    let organization_id: Uuid = row.get("organization_id");
-    let old_name: String = row.get("name");
+    let renamed = rename_locked(&mut tx, &row, new_name).await?;
+    tx.commit().await?;
+    Ok(renamed)
+}
+
+/// Rename after locking the destination name and then validating the locked row.
+pub(crate) async fn rename_locked(
+    conn: &mut PgConnection,
+    row: &RepositoryRow,
+    new_name: &str,
+) -> Result<bool, sqlx::Error> {
+    let organization_id = row.organization_id;
+    let id = row.id;
+    let old_name = &row.name;
     // A name a transfer retired stays retired: renaming onto it would make the
     // old path resolve again, which ADR 0003 forbids. The caller reports the
     // same taken name a unique violation does.
-    if path_moved_away(&mut tx, organization_id, new_name).await? {
+    if path_moved_away(conn, organization_id, new_name).await? {
         return Err(sqlx::Error::RowNotFound);
     }
     sqlx::query(
         "DELETE FROM repository_redirects WHERE organization_id=$1 AND lower(name)=lower($2)",
     )
     .bind(organization_id)
-    .bind(&old_name)
-    .execute(&mut *tx)
+    .bind(old_name)
+    .execute(&mut *conn)
     .await?;
     sqlx::query(
         "INSERT INTO repository_redirects (organization_id, name, repository_id) VALUES ($1,$2,$3)",
     )
     .bind(organization_id)
-    .bind(&old_name)
+    .bind(old_name)
     .bind(id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     sqlx::query(
         "DELETE FROM repository_redirects WHERE organization_id=$1 AND lower(name)=lower($2) AND transferred_at IS NULL",
     )
     .bind(organization_id)
     .bind(new_name)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     let result = sqlx::query(
         "UPDATE repositories SET name=$1, updated_at=now() WHERE id=$2 AND status <> 'deleted'",
     )
     .bind(new_name)
     .bind(id)
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await?;
     // A rename only writes the same-organization redirect above; the row it
     // leaves behind after a move between organizations is a transfer's.
     Ok(result.rows_affected() > 0)
@@ -663,8 +672,8 @@ pub async fn rename(
 /// transaction on success and rolled back on a refusal, so it is only ever an
 /// in-transaction intent marker, never a committed reservation. The create path
 /// also refuses a claim it can see, which is a second line of defence if a
-/// future protocol commits claims first. Returns false when a repository
-/// already holds the name, in which case no claim is written.
+/// future protocol commits claims first. Returns false when the name is
+/// already taken, in which case no claim is written.
 ///
 /// Call it inside the transfer's transaction, before the source row is locked,
 /// so the name lock is held for the rest of the move.
@@ -676,19 +685,10 @@ pub async fn claim_name(
     // Held until the transfer's transaction ends, so a create or rename that
     // reaches the same name waits for the move's outcome.
     lock_name(conn, organization_id, name).await?;
-    let taken: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM repositories WHERE organization_id=$1 AND lower(name)=lower($2) AND status <> 'deleted')",
-    )
-    .bind(organization_id)
-    .bind(name)
-    .fetch_one(&mut *conn)
-    .await?;
-    if taken {
+    if name_taken(conn, organization_id, name).await? {
         return Ok(false);
     }
-    // The row commits with the caller's transaction. That is the point: until
-    // the transfer commits, the claim exists for every other transaction, so a
-    // concurrent create sees it; if the transfer refuses, it is gone.
+    // The advisory lock protects the name while this marker is uncommitted.
     sqlx::query(
         "INSERT INTO repository_claims (organization_id, name, expires_at) VALUES ($1,$2,clock_timestamp() + interval '5 minutes') \
          ON CONFLICT (organization_id, lower(name)) DO UPDATE SET expires_at = EXCLUDED.expires_at \
@@ -736,7 +736,7 @@ pub async fn transfer_name_free(
     Ok(!name_taken(conn, target_org, requested).await?)
 }
 
-/// Finish a transfer inside its transaction. The source row is assumed locked.
+/// Finish a transfer after claiming the target name and locking the source row.
 pub struct TransferRows {
     /// The name the repository had at the source, recorded as gone.
     pub old_name: String,

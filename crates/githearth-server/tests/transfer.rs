@@ -1753,6 +1753,100 @@ async fn an_executing_transition_racing_the_move_is_serialized_and_refuses_it() 
     f.finish().await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_fork_rename_racing_its_parents_transfer_waits_without_a_deadlock() {
+    let f = fixture("forkrace").await;
+    let fork_name = tag("fork");
+    let fork_id = add_repo(&f.pool, f.other_id, &fork_name, f.owner.id, Some(f.repo_id)).await;
+
+    // Pause the transfer after the name claim, before it can detach the fork.
+    let mut blocker = f.pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM repositories WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(f.repo_id)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let moving = tokio::spawn({
+        let app = f.app.clone();
+        let path = f.transfer_path(&f.org_slug, &f.repo_name);
+        let token = f.owner.token.clone();
+        let body = json!({"organization": f.other_slug, "fork_pull_requests": "refuse"});
+        async move { api(&app, "POST", &path, Some(&token), None, Some(&body)).await }
+    });
+    let transfer_pid: i32 = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(pid) = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                 AND query LIKE '%FROM repositories WHERE id = %FOR NO KEY UPDATE%'",
+            )
+            .bind(blocker_pid)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap()
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("transfer did not reach the parent row lock");
+
+    let renaming = tokio::spawn({
+        let app = f.app.clone();
+        let path = format!(
+            "/api/v1/organizations/{}/repositories/{fork_name}",
+            f.other_slug
+        );
+        let token = f.owner.token.clone();
+        let body = json!({"name": f.repo_name});
+        async move { api(&app, "PATCH", &path, Some(&token), None, Some(&body)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                 AND NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(transfer_pid)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("rename did not reach the destination name lock");
+    // With the old order the rename already holds the fork row here, so
+    // releasing the parent creates a cycle when the transfer detaches it.
+    blocker.commit().await.unwrap();
+
+    let (moved, renamed) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(moving, renaming)
+    })
+    .await
+    .unwrap();
+    let (status, body) = moved.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = renamed.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let fork = githearth_server::repositories::get(&mut f.pool.acquire().await.unwrap(), fork_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fork.name, fork_name);
+    assert_eq!(fork.parent_repository_id, None);
+    f.finish().await;
+}
+
 // ---------------------------------------------------------------------------
 // U07: the old path stays retired across all transports
 // ---------------------------------------------------------------------------
@@ -2582,6 +2676,79 @@ async fn transfer_key_replay_requires_current_destination_read_access() {
             .len(),
         1
     );
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_transfer_receipt_remains_authorized_after_a_second_transfer() {
+    let f = fixture("chain").await;
+    let (third_id, third_slug) = add_org(&f.pool, "third").await;
+    add_membership(&f.pool, third_id, f.owner.id, "owner").await;
+    let path = f.transfer_path(&f.org_slug, &f.repo_name);
+    let body = json!({"organization": f.other_slug, "fork_pull_requests": "refuse"});
+    let key = tag("transfer");
+    let replay = || {
+        api_response(
+            &f.app,
+            "POST",
+            &path,
+            Some(&f.owner.token),
+            Some(&key),
+            Some(&body),
+        )
+    };
+
+    let original = replay().await;
+    assert_eq!(original.0, StatusCode::OK, "{}", original.1);
+    assert_eq!(original.1["organization_id"], json!(f.other_id));
+    let moved = f
+        .transfer(
+            &f.owner.token,
+            &f.other_slug,
+            &f.repo_name,
+            &third_slug,
+            "refuse",
+        )
+        .await;
+    assert_eq!(moved.0, StatusCode::OK, "{}", moved.1);
+    assert_eq!(moved.1["organization_id"], json!(third_id));
+    assert_eq!(replay().await, original);
+
+    // Keep the actor's current read access and grant read in the recorded
+    // organization while removing the create authority for that destination.
+    add_membership(&f.pool, f.other_id, f.outsider.id, "owner").await;
+    add_grant(&f.pool, f.other_id, f.owner.id, "read").await;
+    sqlx::query(
+        "UPDATE grants SET revoked_at = now(), revoked_by = $2 \
+         WHERE scope_id = $1 AND subject_id = $2 AND role = 'owner'",
+    )
+    .bind(f.other_id)
+    .bind(f.owner.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE memberships SET role = 'member' WHERE organization_id = $1 AND account_id = $2",
+    )
+    .bind(f.other_id)
+    .bind(f.owner.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let missing = api_response(
+        &f.app,
+        "POST",
+        &f.transfer_path(&f.org_slug, "missing"),
+        Some(&f.owner.token),
+        None,
+        Some(&body),
+    )
+    .await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(replay().await, missing);
+    assert_eq!(repo_row(&f.pool, f.repo_id).await.0, third_id);
     f.finish().await;
 }
 

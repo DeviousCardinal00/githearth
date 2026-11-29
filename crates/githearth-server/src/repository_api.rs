@@ -955,6 +955,9 @@ pub(crate) async fn update(
             }
 
             let mut tx = state.pool.begin().await?;
+            if let Some(ref new_name) = input.name {
+                repositories::lock_name(&mut tx, loaded.org_id, new_name).await?;
+            }
             let current = lock_requested_repository(&mut tx, &loaded, true).await?;
             if current.status != RepositoryStatus::Active {
                 tx.rollback().await?;
@@ -962,7 +965,7 @@ pub(crate) async fn update(
                 return Err(not_active());
             }
             if let Some(ref new_name) = input.name {
-                match repositories::rename(&mut tx, loaded.repo.id, new_name).await {
+                match repositories::rename_locked(&mut tx, &current, new_name).await {
                     Err(e)
                         if e.as_database_error()
                             .is_some_and(|d| d.code().as_deref() == Some("23505"))
@@ -1305,8 +1308,32 @@ pub(crate) async fn restore(
     .await;
     let (status, value, replay) =
         authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
-    authorize_replay(state, actor, auth_age, &value, replay, None).await?;
-    Ok((status, Json(serde_json::from_value(value).unwrap())))
+    let receipt: RepositoryJson = serde_json::from_value(value).unwrap();
+    if replay.is_some() {
+        let mut tx = state
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+            .bind(org_slug)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(not_found)?;
+        let repo = repositories::get(&mut tx, receipt.id)
+            .await?
+            .ok_or_else(not_found)?;
+        crate::repository_restore::authorize_result(
+            state,
+            &mut tx,
+            actor,
+            auth_age,
+            (org_id, name),
+            &repo,
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    Ok((status, Json(receipt)))
 }
 
 #[derive(Serialize, Deserialize)]

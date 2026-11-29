@@ -230,17 +230,10 @@ pub(crate) async fn run(
             // claim so a collision is refused without waiting on the claim's
             // upsert. This is the refusal U07 and ADR 0003 require.
             let requested = loaded.repo.name.clone();
-            let free = repositories::transfer_name_free(&mut tx, target_org, &requested).await?;
-            // Claim the name this move wants at the target now, before the
-            // source row is locked (the documented lock order: storage, then
-            // the row). Only a name this move checked as free is claimed. The
-            // claim takes the (organization, name) advisory lock that creates
-            // and renames also take, so no other transaction can take the name
-            // between this check and the commit; the row itself is rolled back
-            // with a refusal and deleted with the move.
-            if free {
-                repositories::claim_name(&mut tx, target_org, &requested).await?;
-            }
+            // Claim the destination name before locking any repository rows.
+            // Recheck availability under the name lock after waiting.
+            let free = repositories::transfer_name_free(&mut tx, target_org, &requested).await?
+                && repositories::claim_name(&mut tx, target_org, &requested).await?;
             let current = repository_api::lock_requested_repository(&mut tx, &loaded, true).await?;
             // Re-read the source authority after taking its row lock.
             let facts = facts::account_snapshot(
@@ -416,11 +409,21 @@ pub(crate) async fn run(
         let repo = repositories::get(&mut tx, result.id)
             .await?
             .ok_or_else(not_found)?;
-        // A later transfer can make the cached destination itself stale.
-        if repo.organization_id != result.organization_id {
+        repository_api::require_destination_read(state, &mut tx, account, auth_age, &repo).await?;
+        // The receipt names the original target even after another move.
+        if repository_api::target_access(
+            &mut tx,
+            state,
+            actor,
+            auth_age,
+            result.organization_id,
+            true,
+        )
+        .await?
+            != TargetAccess::MayCreate
+        {
             return Err(not_found());
         }
-        repository_api::require_destination_read(state, &mut tx, account, auth_age, &repo).await?;
         tx.commit().await?;
     }
     Ok(result)
