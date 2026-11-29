@@ -1,129 +1,288 @@
 use std::{
-    collections::{BTreeMap, HashSet},
-    fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::Path,
-    time::{Duration, SystemTime},
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::File,
+    io::{self, Read, Write},
+    os::fd::AsFd,
+    path::{Component, Path},
+    time::{Duration, Instant},
 };
 
+use rustix::{
+    fs::{
+        AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, Stat, flock, mkdirat, openat,
+        renameat, statat, unlinkat,
+    },
+    io::Errno,
+};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+const STORE: &str = "scion-v1";
+const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 
 pub(super) fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub(super) fn directory(path: &Path) -> io::Result<()> {
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
+pub(super) fn open_root(path: &Path) -> io::Result<File> {
+    let start = if path.is_absolute() { "/" } else { "." };
+    let mut dir = File::from(openat(CWD, start, DIRECTORY_FLAGS, Mode::empty())?);
+    for component in path.components() {
+        match component {
+            Component::Normal(_) | Component::ParentDir => {
+                dir = File::from(openat(
+                    &dir,
+                    component.as_os_str(),
+                    DIRECTORY_FLAGS,
+                    Mode::empty(),
+                )?);
+            }
+            _ => {}
+        }
     }
+    Ok(dir)
+}
+
+fn directory(parent: impl AsFd, name: &str, create: bool) -> rustix::io::Result<File> {
+    if create {
+        match mkdirat(&parent, name, Mode::RWXU) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    openat(parent, name, DIRECTORY_FLAGS, Mode::empty()).map(File::from)
+}
+
+pub(super) fn init(root: &File) -> io::Result<()> {
+    directory(root, STORE, true)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LockMode {
+    Read,
+    Publish,
+    Sweep,
 }
 
 /// The repository directory is permanent and is its own lock inode.
+pub(super) struct RepositoryDir {
+    dir: File,
+    store: File,
+}
+
 pub(super) enum Lock {
-    Acquired(File),
+    Acquired(RepositoryDir),
     Missing,
     Busy,
 }
 
-pub(super) fn lock(path: &Path, create: bool) -> io::Result<Lock> {
-    if create {
-        directory(path)?;
-    }
-    let dir = match File::open(path) {
-        Ok(dir) => dir,
-        Err(error) if !create && error.kind() == io::ErrorKind::NotFound => {
-            return Ok(Lock::Missing);
-        }
-        Err(error) => return Err(error),
+pub(super) fn lock(root: &File, repository: Uuid, mode: LockMode) -> io::Result<Lock> {
+    let create = matches!(mode, LockMode::Publish);
+    let opened = (|| {
+        let store = directory(root, STORE, create)?;
+        let dir = directory(&store, &repository.simple().to_string(), create)?;
+        Ok(RepositoryDir { dir, store })
+    })();
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(Errno::NOENT) if !create => return Ok(Lock::Missing),
+        Err(error) => return Err(error.into()),
     };
-    match rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Lock::Acquired(dir)),
-        Err(rustix::io::Errno::WOULDBLOCK) => Ok(Lock::Busy),
+    let operation = match mode {
+        LockMode::Read => FlockOperation::NonBlockingLockShared,
+        LockMode::Publish | LockMode::Sweep => FlockOperation::NonBlockingLockExclusive,
+    };
+    match flock(&opened.dir, operation) {
+        Ok(()) => Ok(Lock::Acquired(opened)),
+        Err(Errno::WOULDBLOCK) => Ok(Lock::Busy),
         Err(error) => Err(error.into()),
     }
 }
 
-pub(super) fn read(dir: &Path, id: &str) -> io::Result<Vec<u8>> {
-    let bytes = fs::read(dir.join(id))?;
-    if digest(&bytes) != id {
-        return Err(io::Error::other("Scion file digest mismatch"));
-    }
-    Ok(bytes)
-}
-
-pub(super) fn publish(
-    dir: &Path,
-    guard: &File,
-    objects: BTreeMap<String, Vec<u8>>,
-) -> io::Result<()> {
-    for (id, bytes) in objects {
-        let path = dir.join(&id);
-        match read(dir, &id) {
-            Ok(_) => {
-                // A prior attempt may have stopped before syncing the directory.
-                // Fresh writes and reused files share the directory sync below.
-                File::open(&path)?.sync_all()?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let tmp = dir.join(format!(".tmp-{}", Uuid::new_v4().simple()));
-                let mut file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&tmp)?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-                fs::rename(tmp, path)?;
-            }
-            Err(error) => return Err(error),
+impl RepositoryDir {
+    fn read_object(&self, id: &str) -> io::Result<(File, Vec<u8>)> {
+        if id.parse::<githearth_core::ChangesetId>().is_err() {
+            return Err(io::Error::other("invalid Scion object digest"));
         }
+        let mut file = File::from(openat(
+            &self.dir,
+            id,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("Scion object is not a regular file"));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if digest(&bytes) != id {
+            return Err(io::Error::other("Scion file digest mismatch"));
+        }
+        Ok((file, bytes))
     }
-    guard.sync_all()?;
-    // Also persist the repository entry and the versioned store entry. A
-    // previous process may have created either entry without syncing it.
-    let store = dir.parent().expect("repository directory has a parent");
-    let root = store.parent().expect("store directory has a parent");
-    File::open(store)?.sync_all()?;
-    File::open(root)?.sync_all()?;
-    Ok(())
+
+    pub(super) fn read(&self, id: &str) -> io::Result<Vec<u8>> {
+        self.read_object(id).map(|(_, bytes)| bytes)
+    }
+
+    pub(super) fn publish(
+        &self,
+        root: &File,
+        objects: BTreeMap<String, Vec<u8>>,
+    ) -> io::Result<()> {
+        for (id, bytes) in objects {
+            match self.read_object(&id) {
+                // Sync the same file we verified. A prior attempt might have
+                // stopped before making the object or its directory durable.
+                Ok((file, _)) => file.sync_all()?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let tmp = format!(".tmp-{}", Uuid::new_v4().simple());
+                    let mut file = File::from(openat(
+                        &self.dir,
+                        tmp.as_str(),
+                        OFlags::WRONLY
+                            | OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::NOFOLLOW
+                            | OFlags::CLOEXEC,
+                        Mode::RUSR | Mode::WUSR,
+                    )?);
+                    file.write_all(&bytes)?;
+                    file.sync_all()?;
+                    renameat(&self.dir, tmp.as_str(), &self.dir, id.as_str())?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.dir.sync_all()?;
+        self.store.sync_all()?;
+        root.sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn sweep(
+        &self,
+        reachable: HashSet<String>,
+        previous: Observations,
+        grace: Duration,
+        now: impl Fn() -> Instant,
+    ) -> io::Result<(usize, Observations)> {
+        let mut removed = 0;
+        let mut observed = Observations::default();
+        for entry in Dir::read_from(&self.dir)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            let is_content = name.parse::<githearth_core::ChangesetId>().is_ok();
+            let is_temporary = name
+                .strip_prefix(".tmp-")
+                .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok());
+            if !(is_content || is_temporary) || reachable.contains(name) {
+                continue;
+            }
+            let stat = match statat(&self.dir, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                continue;
+            }
+            let instant = now();
+            let first = previous
+                .0
+                .get(name)
+                .filter(|(prior, _)| {
+                    prior.st_dev == stat.st_dev
+                        && prior.st_ino == stat.st_ino
+                        && prior.st_ctime == stat.st_ctime
+                        && prior.st_ctime_nsec == stat.st_ctime_nsec
+                })
+                .map_or(instant, |(_, first)| *first);
+            if instant.duration_since(first) >= grace {
+                unlinkat(&self.dir, entry.file_name(), AtFlags::empty())?;
+                removed += 1;
+            } else {
+                observed.0.insert(name.to_owned(), (stat, first));
+            }
+        }
+        if removed > 0 {
+            self.dir.sync_all()?;
+        }
+        Ok((removed, observed))
+    }
 }
 
-pub(super) fn sweep(
-    dir: &Path,
-    guard: &File,
-    reachable: HashSet<String>,
-    grace: Duration,
-) -> io::Result<usize> {
-    let now = SystemTime::now();
-    let mut removed = 0;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
+#[derive(Default)]
+pub(super) struct Observations(HashMap<String, (Stat, Instant)>);
+
+impl Observations {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::FileTimes, time::SystemTime};
+
+    use super::*;
+
+    #[test]
+    fn sweep_grace_uses_monotonic_observation_despite_forward_wall_step() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = open_root(&temp.path().canonicalize().unwrap()).unwrap();
+        let repository = Uuid::new_v4();
+        let Lock::Acquired(dir) = lock(&root, repository, LockMode::Publish).unwrap() else {
+            panic!("new repository lock should be available");
         };
-        let is_content = name.parse::<githearth_core::ChangesetId>().is_ok();
-        let is_temporary = name
-            .strip_prefix(".tmp-")
-            .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok());
-        if !entry.file_type()?.is_file()
-            || !(is_content || is_temporary)
-            || reachable.contains(name)
-            || now
-                .duration_since(entry.metadata()?.modified()?)
-                .map_or(true, |age| age < grace)
-        {
-            continue;
-        }
-        fs::remove_file(entry.path())?;
-        removed += 1;
+        let bytes = b"abandoned publication";
+        let id = digest(bytes);
+        dir.publish(&root, BTreeMap::from([(id.clone(), bytes.to_vec())]))
+            .unwrap();
+        let path = temp
+            .path()
+            .join(STORE)
+            .join(repository.simple().to_string())
+            .join(id);
+        let grace = Duration::from_secs(60);
+        let start = Instant::now();
+
+        // Backdating the mtime simulates a wall clock that jumped ahead
+        // immediately after the write, without changing the host clock.
+        let wall = SystemTime::now();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(wall - 10 * grace))
+            .unwrap();
+        assert!(
+            wall.duration_since(path.metadata().unwrap().modified().unwrap())
+                .unwrap()
+                > grace
+        );
+
+        let (removed, observed) = dir
+            .sweep(HashSet::new(), Observations::default(), grace, || start)
+            .unwrap();
+        assert_eq!(removed, 0);
+        let (removed, observed) = dir
+            .sweep(HashSet::new(), observed, grace, || {
+                start + grace - Duration::from_nanos(1)
+            })
+            .unwrap();
+        assert_eq!(removed, 0);
+        assert!(path.exists());
+        let (removed, _) = dir
+            .sweep(HashSet::new(), observed, grace, || start + grace)
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!path.exists());
     }
-    if removed > 0 {
-        guard.sync_all()?;
-    }
-    Ok(removed)
 }

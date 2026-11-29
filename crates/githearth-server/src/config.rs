@@ -38,11 +38,26 @@ impl InstallationMode {
     /// Missing markers are allowed for storage created before modes existed.
     /// Any marker that is present must agree with the effective configuration.
     pub(crate) fn check_storage(self, root: &Path) -> Result<bool> {
-        use rustix::fs::{Mode, OFlags, open};
+        let path = root.join(Self::STORAGE_MARKER);
+        self.check_storage_from(rustix::fs::CWD, &path, root)
+    }
+
+    pub(crate) fn check_storage_at(self, directory: &fs::File, root: &Path) -> Result<bool> {
+        self.check_storage_from(directory, Path::new(Self::STORAGE_MARKER), root)
+    }
+
+    fn check_storage_from(
+        self,
+        directory: impl std::os::fd::AsFd,
+        marker: &Path,
+        root: &Path,
+    ) -> Result<bool> {
+        use rustix::fs::{Mode, OFlags, openat};
 
         let path = root.join(Self::STORAGE_MARKER);
-        let file = match open(
-            &path,
+        let file = match openat(
+            directory,
+            marker,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         ) {

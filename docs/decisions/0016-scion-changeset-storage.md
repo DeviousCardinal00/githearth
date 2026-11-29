@@ -20,6 +20,10 @@ deletion. A path map starts from the first parent's snapshot, or from an
 empty snapshot at a root. Additional parents record merge ancestry in the
 supplied order. An existing branch's expected tip must be the first parent.
 A null expected tip requires the branch to be absent.
+New path changes are limited to 2,048 UTF-8 bytes and 128 components per
+path. The byte limit leaves room for the other columns in PostgreSQL's
+default B-tree index tuple. Publication rejects either limit before writing
+objects.
 
 Metadata stores the manifest, ordered parent edges, resolved file entries,
 named refs and operation receipts. Composite foreign keys keep parents,
@@ -36,6 +40,10 @@ This repository namespace permits deduplication within a repository and
 keeps storage identity stable across ownership changes. The store verifies
 the digest when reading or adopting an existing file. A single file per
 object avoids a second publication boundary between payload and sidecar.
+Directory opens reject symlinks in every path component. Object opens
+reject symlinks and require regular files. Reads take a shared directory
+flock, and all object operations use names relative to that repository's
+locked directory descriptor.
 
 ## Durability and collection
 
@@ -61,8 +69,12 @@ The operator sweep tries the same flock and defers busy repositories, then
 takes the same database row lock at read committed isolation before reading
 the live digest set. Every accepted revision remains a root, including
 detached revisions and files removed from later snapshots. Under both locks
-the sweep removes only unreferenced digest files and temporary files whose
-modification age meets the supplied grace period, then syncs the directory.
+the sweep removes only unreferenced digest files and temporary files that
+the same store instance first observed at least one grace period earlier.
+Observations use a monotonic clock, restart when the file identity changes,
+and are discarded when the store closes. A positive grace period therefore
+requires repeated sweeps through a long-lived store instance. A zero grace
+period permits immediate removal. The sweep syncs the directory after deletion.
 An interrupted attempt can reuse an old file safely while holding the lock,
 or recreate it after a sweep. A successful publication makes its contents
 reachable before the next sweep can classify them. This protocol covers one

@@ -3,6 +3,7 @@ mod database;
 
 use std::{
     fs::{self, File, FileTimes},
+    os::unix::fs::symlink,
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -47,7 +48,7 @@ fn actor(id: Uuid, username: &str) -> Actor {
 impl Fixture {
     async fn new() -> Self {
         let db = TestDb::new().await;
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let owner = Uuid::new_v4();
         let organization = Uuid::new_v4();
         sqlx::query(
@@ -294,6 +295,138 @@ async fn mode_authorization_and_repository_boundaries() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn symlinks_cannot_redirect_repository_objects() {
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let store = f.open();
+    let other = create_repo(
+        &f.db.pool,
+        f.organization,
+        f.actor.audit_actor().id,
+        "second",
+    )
+    .await;
+    let shared = b"same file bytes";
+    let accepted = store
+        .publish(
+            &f.actor,
+            f.repository,
+            change(None, None, &[], "file", shared),
+        )
+        .await
+        .unwrap();
+    let mut request = change(None, None, &[], "file", shared);
+    let other_only = b"reachable only in second";
+    request.changes.insert(
+        "other".into(),
+        FileChange::Put {
+            bytes: other_only.to_vec(),
+            executable: false,
+        },
+    );
+    store.publish(&f.actor, other, request).await.unwrap();
+
+    let dir = f.dir();
+    let other_dir = dir.with_file_name(other.simple().to_string());
+    let relocated = dir.with_extension("saved");
+    fs::rename(&dir, &relocated).unwrap();
+    symlink(&other_dir, &dir).unwrap();
+    let new_object = b"must never reach the second repository";
+    for error in [
+        store
+            .read_file(&f.actor, f.repository, &accepted.revision, "file")
+            .await
+            .unwrap_err(),
+        store
+            .publish(
+                &f.actor,
+                f.repository,
+                change(None, None, &[], "new", new_object),
+            )
+            .await
+            .unwrap_err(),
+        store.sweep(f.repository, Duration::ZERO).await.unwrap_err(),
+    ] {
+        assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert!(!other_dir.join(digest(new_object)).exists());
+    assert_eq!(
+        fs::read(other_dir.join(digest(other_only))).unwrap(),
+        other_only
+    );
+
+    fs::remove_file(&dir).unwrap();
+    fs::rename(relocated, &dir).unwrap();
+    let object = dir.join(digest(shared));
+    fs::remove_file(&object).unwrap();
+    symlink(other_dir.join(digest(shared)), &object).unwrap();
+    for error in [
+        store
+            .read_file(&f.actor, f.repository, &accepted.revision, "file")
+            .await
+            .unwrap_err(),
+        store
+            .publish(
+                &f.actor,
+                f.repository,
+                change(None, None, &[], "adopt", shared),
+            )
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let unreferenced_link = dir.join(digest(other_only));
+    symlink(other_dir.join(digest(other_only)), &unreferenced_link).unwrap();
+    assert_eq!(
+        store.sweep(f.repository, Duration::ZERO).await.unwrap(),
+        Sweep::Removed(0)
+    );
+    assert!(unreferenced_link.is_symlink());
+    assert_eq!(
+        fs::read(other_dir.join(digest(other_only))).unwrap(),
+        other_only
+    );
+    assert_eq!(f.counts().await, (2, 0, 3, 0, 2, 2, 2));
+    f.db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn oversized_paths_are_rejected_before_object_publication() {
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let store = f.open();
+    let mut long_path = (0_u32..64)
+        .map(|part| digest(&part.to_le_bytes()))
+        .collect::<Vec<_>>()
+        .join("/");
+    long_path.truncate(4000);
+    assert_eq!(long_path.len(), 4000);
+    assert!(githearth_git::browse::valid_path(&long_path));
+    let deep_path = vec!["p"; 129].join("/");
+    for path in [long_path, deep_path] {
+        let error = store
+            .publish(
+                &f.actor,
+                f.repository,
+                change(Some(MAIN), None, &[], &path, b"unused"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.message(),
+            "Scion paths may contain at most 2048 bytes and 128 components"
+        );
+        assert!(!f.dir().exists());
+    }
+    assert_eq!(f.counts().await, (0, 0, 0, 0, 0, 0, 0));
+    f.db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn divergent_history_ordered_merge_stale_writer_and_receipt_recovery() {
     let f = Fixture::new().await;
     f.mark("scion_only");
@@ -457,6 +590,12 @@ async fn commit_failure_leaves_only_collectable_content() {
     age(tmp);
     assert_eq!(
         store.sweep(f.repository, grace).await.unwrap(),
+        Sweep::Removed(0)
+    );
+    let short_grace = Duration::from_millis(20);
+    tokio::time::sleep(short_grace).await;
+    assert_eq!(
+        store.sweep(f.repository, short_grace).await.unwrap(),
         Sweep::Removed(2)
     );
     assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 0);
@@ -625,5 +764,48 @@ async fn sweep_defers_in_flight_content_and_interrupted_publication_recovers() {
             .unwrap(),
         b"pending bytes"
     );
+    f.db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn lost_response_after_commit_replays_without_duplicate_events() {
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let store = f.open();
+    let request = change(Some(MAIN), None, &[], "file", b"committed bytes");
+    let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    let publisher = tokio::spawn({
+        let actor = f.actor.clone();
+        let repository = f.repository;
+        let request = request.clone();
+        async move {
+            let receipt = store.publish(&actor, repository, request).await.unwrap();
+            committed_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            response_tx.send(receipt).unwrap_err()
+        }
+    });
+
+    committed_rx.await.unwrap();
+    assert_eq!(f.counts().await, (1, 0, 1, 1, 1, 1, 1));
+    drop(response_rx);
+    release_tx.send(()).unwrap();
+    let discarded = publisher.await.unwrap();
+
+    let reopened = f.open();
+    let replayed = reopened
+        .publish(&f.actor, f.repository, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(replayed, discarded);
+    assert_eq!(replayed.operation_id, request.operation_id);
+    assert_eq!(
+        reopened.tip(&f.actor, f.repository, MAIN).await.unwrap(),
+        Some(replayed.revision)
+    );
+    assert_eq!(f.counts().await, (1, 0, 1, 1, 1, 1, 1));
     f.db.drop_db().await;
 }

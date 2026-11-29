@@ -3,10 +3,11 @@
 mod contents;
 
 use std::{
-    collections::{BTreeMap, HashSet},
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::File,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use axum::http::StatusCode;
@@ -20,12 +21,14 @@ use uuid::Uuid;
 use crate::{
     Actor, ApiError, ApiResult, config::InstallationMode, facts, protection, repositories,
 };
+use contents::{Lock, LockMode, Observations, RepositoryDir};
 
 /// An internal preview backend for an explicitly marked Scion-only data root.
 pub struct ChangesetStore {
     pool: PgPool,
     authz: Engine,
-    root: PathBuf,
+    root: Arc<File>,
+    observations: Arc<Mutex<HashMap<Uuid, Observations>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +96,9 @@ struct Manifest<'a> {
 const NOT_FOUND: ApiError = ApiError(StatusCode::NOT_FOUND, "not found");
 const DENIED: ApiError = ApiError(StatusCode::FORBIDDEN, "not permitted");
 const STALE: ApiError = ApiError(StatusCode::CONFLICT, "stale expected tip");
+// Leave room for the repository UUID, revision digest, and index tuple overhead.
+const MAX_PATH_BYTES: usize = 2048;
+const MAX_PATH_COMPONENTS: usize = 128;
 
 fn storage_error(error: impl std::fmt::Display) -> ApiError {
     tracing::error!(%error, "Scion content storage operation failed");
@@ -135,16 +141,17 @@ impl ChangesetStore {
             mode == InstallationMode::ScionOnly,
             "Scion-only storage is disabled"
         );
+        let directory = contents::open_root(root)?;
         anyhow::ensure!(
-            mode.check_storage(root)?,
+            mode.check_storage_at(&directory, root)?,
             "Scion-only storage requires an installation marker"
         );
-        let root = root.join("scion-v1");
-        contents::directory(&root)?;
+        contents::init(&directory)?;
         Ok(Self {
             pool,
             authz: Engine::new()?,
-            root,
+            root: Arc::new(directory),
+            observations: Arc::default(),
         })
     }
 
@@ -163,6 +170,14 @@ impl ChangesetStore {
             message,
             changes,
         } = request;
+        if changes.keys().any(|path| {
+            path.len() > MAX_PATH_BYTES || path.split('/').count() > MAX_PATH_COMPONENTS
+        }) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "Scion paths may contain at most 2048 bytes and 128 components",
+            ));
+        }
         if operation_id.is_nil()
             || message.len() > 64 * 1024
             || message.trim().is_empty()
@@ -224,22 +239,7 @@ impl ChangesetStore {
             reference: reference.map(str::to_owned),
         };
 
-        let dir = self.root.join(repository.simple().to_string());
-        let guard = loop {
-            let lock = tokio::task::spawn_blocking({
-                let dir = dir.clone();
-                move || contents::lock(&dir, true)
-            })
-            .await
-            .map_err(storage_error)?
-            .map_err(storage_error)?;
-            match lock {
-                contents::Lock::Acquired(guard) => break Arc::new(guard),
-                // Leave blocking threads available for the publisher holding the lock.
-                contents::Lock::Busy => tokio::time::sleep(Duration::from_millis(20)).await,
-                contents::Lock::Missing => unreachable!("lock creates the repository directory"),
-            }
-        };
+        let guard = Arc::new(self.wait_for_lock(repository, LockMode::Publish).await?);
         // This row lock also fences COMMIT when its acknowledgement was lost
         // and the filesystem guard is released before PostgreSQL finishes it.
         let mut tx = self
@@ -339,7 +339,8 @@ impl ChangesetStore {
 
         tokio::task::spawn_blocking({
             let guard = guard.clone();
-            move || contents::publish(&dir, &guard, objects)
+            let root = self.root.clone();
+            move || guard.publish(&root, objects)
         })
         .await
         .map_err(storage_error)?
@@ -457,8 +458,8 @@ impl ChangesetStore {
             "SELECT digest FROM scion_changeset_files WHERE repository_id = $1 AND revision = $2 AND path = $3",
         ).bind(repository).bind(revision).bind(path).fetch_optional(&mut *tx).await?.ok_or(NOT_FOUND)?;
         tx.commit().await?;
-        let dir = self.root.join(repository.simple().to_string());
-        tokio::task::spawn_blocking(move || contents::read(&dir, &digest))
+        let guard = self.wait_for_lock(repository, LockMode::Read).await?;
+        tokio::task::spawn_blocking(move || guard.read(&digest))
             .await
             .map_err(storage_error)?
             .map_err(storage_error)
@@ -491,19 +492,12 @@ impl ChangesetStore {
 
     /// Operator sweep. A busy repository is deferred to the next sweep.
     /// Every accepted revision is retained, including revisions with no ref.
+    /// Keep this store open across sweeps to accumulate the observation interval.
     pub async fn sweep(&self, repository: Uuid, grace: Duration) -> ApiResult<Sweep> {
-        let dir = self.root.join(repository.simple().to_string());
-        let (dir, guard) = tokio::task::spawn_blocking(move || {
-            let guard = contents::lock(&dir, false)?;
-            Ok::<_, std::io::Error>((dir, guard))
-        })
-        .await
-        .map_err(storage_error)?
-        .map_err(storage_error)?;
-        let guard = match guard {
-            contents::Lock::Acquired(guard) => guard,
-            contents::Lock::Missing => return Ok(Sweep::Removed(0)),
-            contents::Lock::Busy => return Ok(Sweep::Busy),
+        let guard = match self.try_lock(repository, LockMode::Sweep).await? {
+            Lock::Acquired(guard) => guard,
+            Lock::Missing => return Ok(Sweep::Removed(0)),
+            Lock::Busy => return Ok(Sweep::Busy),
         };
         let mut tx = self
             .pool
@@ -518,14 +512,49 @@ impl ChangesetStore {
         .bind(repository)
         .fetch_all(&mut *tx)
         .await?;
-        let removed = tokio::task::spawn_blocking(move || {
-            contents::sweep(&dir, &guard, live.into_iter().collect(), grace)
+        let observations = self.observations.clone();
+        let (guard, removed) = tokio::task::spawn_blocking(move || {
+            let previous = observations
+                .lock()
+                .unwrap()
+                .remove(&repository)
+                .unwrap_or_default();
+            let (removed, observed) =
+                guard.sweep(live.into_iter().collect(), previous, grace, Instant::now)?;
+            if !observed.is_empty() {
+                observations.lock().unwrap().insert(repository, observed);
+            }
+            Ok::<_, std::io::Error>((guard, removed))
         })
         .await
         .map_err(storage_error)?
         .map_err(storage_error)?;
         tx.commit().await?;
+        drop(guard);
         Ok(Sweep::Removed(removed))
+    }
+
+    async fn try_lock(&self, repository: Uuid, mode: LockMode) -> ApiResult<Lock> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || contents::lock(&root, repository, mode))
+            .await
+            .map_err(storage_error)?
+            .map_err(storage_error)
+    }
+
+    async fn wait_for_lock(&self, repository: Uuid, mode: LockMode) -> ApiResult<RepositoryDir> {
+        loop {
+            match self.try_lock(repository, mode).await? {
+                Lock::Acquired(guard) => return Ok(guard),
+                Lock::Missing => {
+                    return Err(storage_error(
+                        "Scion repository object directory is missing",
+                    ));
+                }
+                // Leave blocking threads available for the task holding the lock.
+                Lock::Busy => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
     }
 
     async fn read_authorized(
