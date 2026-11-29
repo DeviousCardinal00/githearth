@@ -61,11 +61,20 @@ pub(super) fn init(root: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// A permanent lock inode shared by publishers using this storage root.
+/// A permanent lock file shared by publishers using this storage root.
 pub(super) fn try_quota_lock(root: &File, organization: Uuid) -> io::Result<Option<File>> {
     let locks = directory(root, "locks", true)?;
     let quotas = directory(&locks, "scion-quota", true)?;
-    let lock = directory(&quotas, &organization.simple().to_string(), true)?;
+    // NFS requires a writable descriptor for an exclusive flock.
+    let lock = File::from(openat(
+        &quotas,
+        format!("{}.lock", organization.simple()),
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    if !lock.metadata()?.is_file() {
+        return Err(io::Error::other("Scion quota lock is not a regular file"));
+    }
     match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(Some(lock)),
         Err(Errno::WOULDBLOCK) => Ok(None),
@@ -356,6 +365,38 @@ mod tests {
     use std::{fs::FileTimes, time::SystemTime};
 
     use super::*;
+
+    #[test]
+    fn quota_lock_serializes_independent_openers() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let first_root = open_root(&path).unwrap();
+        let second_root = open_root(&path).unwrap();
+        let organization = Uuid::new_v4();
+
+        let first = try_quota_lock(&first_root, organization).unwrap().unwrap();
+        assert!(first.metadata().unwrap().is_file());
+        assert!(
+            rustix::fs::fcntl_getfl(&first)
+                .unwrap()
+                .contains(OFlags::RDWR)
+        );
+        assert!(
+            try_quota_lock(&second_root, organization)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            try_quota_lock(&second_root, Uuid::new_v4())
+                .unwrap()
+                .is_some()
+        );
+
+        drop(first);
+        let second = try_quota_lock(&second_root, organization).unwrap().unwrap();
+        assert!(try_quota_lock(&first_root, organization).unwrap().is_none());
+        drop(second);
+    }
 
     #[test]
     fn sweep_grace_uses_monotonic_observation_despite_forward_wall_step() {

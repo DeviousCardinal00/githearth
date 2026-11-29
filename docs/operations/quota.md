@@ -112,6 +112,16 @@ and housekeeping reclaims unpinned history after the configured grace period.
 
 An organization filesystem lock serializes concurrent publications through
 object durability and metadata commit. The lock stays held through the disk
-write if PostgreSQL times out the publication transaction. A fresh edit that
-would exceed either limit receives HTTP 507. An accepted operation can replay
-its original receipt after the limit is lowered.
+write if PostgreSQL times out the publication transaction. Publishers use a
+permanent, writable lock file at `locks/scion-quota/<organization-uuid-without-hyphens>.lock`
+under the storage root. Leave these files in place and stop all Scion writers
+before upgrading from a build that locks directories.
+
+Run Scion writers on a single host. Multiple writer hosts sharing a storage
+mount are unsupported until qualified in [Phase 14](../plan/08-delivery-backlog.md#phase-14--single-region-distributed-operation).
+Shared mounts must propagate locks across clients. NFS options such as
+`local_lock=flock` keep those locks local to each client. On Linux, `doctor`
+warns when it detects NFS at the Scion storage root. See [Linux flock(2)](https://man7.org/linux/man-pages/man2/flock.2.html).
+
+A fresh edit that would exceed either limit receives HTTP 507. An accepted
+operation can replay its original receipt after the limit is lowered.
