@@ -1240,6 +1240,130 @@ async fn atomic_and_non_atomic_multi_ref_one_record_per_transaction() {
     fx.pool.close().await;
 }
 
+const BULK_TAG_COUNT: usize = 8_500;
+
+async fn bulk_tag_push(fx: &Fixture, atomic: bool) -> axum::response::Response {
+    use axum::{body::Body, http::Request};
+    use std::io::Write;
+
+    // Send the commands directly so the test exercises the server's receive-pack
+    // and hooks without depending on the local Git client's ref batching.
+    let mut body = Vec::new();
+    let zero = "0".repeat(fx.base_commit.len());
+    for index in 0..BULK_TAG_COUNT {
+        let mut command = format!("{zero} {} refs/tags/release-{index:05}", fx.base_commit);
+        if index == 0 {
+            command.push_str("\0report-status");
+            if atomic {
+                command.push_str(" atomic");
+            }
+        }
+        command.push('\n');
+        write!(body, "{:04x}{command}", command.len() + 4).unwrap();
+    }
+    body.extend_from_slice(b"0000");
+    let pack = git_run(git_cmd(&[
+        "--git-dir",
+        fx.repo_path_str(),
+        "pack-objects",
+        "--stdout",
+    ]))
+    .await;
+    assert!(pack.status.success());
+    body.extend_from_slice(&pack.stdout);
+
+    fx.app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/{}/{}.git/git-receive-pack",
+                fx.org_slug, fx.repo_name
+            ))
+            .header("authorization", basic_auth(&fx.username, "testpass"))
+            .header("content-type", "application/x-git-receive-pack-request")
+            .body(Body::from(body))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn published_bulk_tag_count(fx: &Fixture) -> usize {
+    git_output(git_cmd(&[
+        "--git-dir",
+        fx.repo_path_str(),
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/tags",
+    ]))
+    .await
+    .lines()
+    .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn storage_quota_allows_bulk_non_atomic_tag_push() {
+    use http_body_util::BodyExt;
+
+    let fx = setup(1 << 30).await;
+
+    let response = bulk_tag_push(&fx, false).await;
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let report = String::from_utf8_lossy(&body);
+    assert!(
+        status.is_success() && report.contains("unpack ok"),
+        "{status} {report}"
+    );
+    assert_eq!(
+        report.matches("ok refs/tags/release-").count(),
+        BULK_TAG_COUNT
+    );
+    {
+        let _guard = fx.state.storage.lock_repository(fx.repo_id).await.unwrap();
+        assert_eq!(published_bulk_tag_count(&fx).await, BULK_TAG_COUNT);
+        let records = journal_records(&fx.repo_path);
+        assert_eq!(records.len(), 2 * BULK_TAG_COUNT);
+        for [prepared, outcome] in records.as_chunks::<2>().0 {
+            assert_eq!(prepared.kind, Kind::Prepared);
+            assert_eq!(prepared.updates.len(), 1);
+            assert_eq!(outcome.kind, Kind::Committed);
+        }
+    }
+    cleanup(&fx.storage_root);
+    fx.pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn storage_quota_rejects_oversized_atomic_tag_transaction() {
+    use http_body_util::BodyExt;
+
+    let fx = setup(1 << 30).await;
+
+    let response = bulk_tag_push(&fx, true).await;
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let report = String::from_utf8_lossy(&body);
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{report}");
+    assert_eq!(report, "ref transaction exceeds the journal frame limit");
+    let guard = fx.state.storage.lock_repository(fx.repo_id).await.unwrap();
+    assert_eq!(published_bulk_tag_count(&fx).await, 0);
+    assert!(journal_records(&fx.repo_path).is_empty());
+    let reserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM repository_quota_reservations WHERE repository_id = $1)",
+    )
+    .bind(fx.repo_id)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert!(!reserved);
+    drop(guard);
+    cleanup(&fx.storage_root);
+    fx.pool.close().await;
+}
+
 // ---------------------------------------------------------------------------
 // Replay
 // ---------------------------------------------------------------------------

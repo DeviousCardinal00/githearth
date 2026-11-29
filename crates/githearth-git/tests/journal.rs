@@ -79,6 +79,31 @@ fn error_display_and_io_conversion() {
 }
 
 #[test]
+fn reopening_a_verified_live_journal_detects_same_size_changes() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let mut journal = Journal::open(&repo).unwrap();
+    journal
+        .append_prepared(
+            Uuid::new_v4(),
+            Some(Uuid::new_v4()),
+            vec![update(&"0".repeat(40), &"a".repeat(40), "refs/heads/main")],
+            None,
+        )
+        .unwrap();
+    assert!(journal.reopen_unchanged().unwrap());
+
+    let frame = &journal.live_frames()[0];
+    let mut edited = frame.record().clone();
+    edited.updates[0].new = "b".repeat(40);
+    let edited = Frame::encode(edited).unwrap();
+    assert_eq!(frame.bytes().len(), edited.bytes().len());
+    fs::write(repo.join("githearth/journal"), edited.bytes()).unwrap();
+    assert_eq!(verify(&repo).unwrap(), 1);
+    assert!(!journal.reopen_unchanged().unwrap());
+}
+
+#[test]
 fn appending_the_same_frame_is_idempotent_after_inspection() {
     let fixture = Fixture::new();
     let repo = fixture.repo();

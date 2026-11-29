@@ -36,8 +36,9 @@ If PostgreSQL commits before the disk write finishes, replay verifies the preced
 Before replacing the PostgreSQL recovery frame, the writer ensures the
 previous head's bytes and live directory entry are durable. A successful
 append in the same publication establishes that durability. The next callback
-can reuse it after authenticating the same head and checking for a torn or
-missing tail. A writer without that evidence syncs the live file and its
+can reuse the authenticated journal when the live file matches the verified
+bytes and the locked PostgreSQL head matches the cached checkpoint. A writer
+without that evidence authenticates the chain and syncs the live file and its
 directory, since an earlier process can die with complete frames still in page
 cache or a new entry still awaiting directory sync.
 
@@ -59,9 +60,10 @@ initializes older authenticated journals from the verified chain and counts
 legacy journals during re-anchoring. Each new checkpoint charges the exact
 encoded frame size, including a final frame recoverable from PostgreSQL.
 Pre-receive reserves space for the combined object and journal charge before
-Git can migrate quarantine. It covers each proposed ref update and a 512-byte
-outcome reservation for every possible Git transaction. A short PostgreSQL
-transaction takes the organization quota lock and persists the reservation.
+Git can migrate quarantine. It reserves each proposed ref update as a separate
+frame with a 512-byte outcome allowance. The frame limit applies to each actual
+prepared transaction. A short PostgreSQL transaction takes the organization
+quota lock and persists the reservation.
 The lock is released before Git migrates quarantine and publishes refs.
 Server-created ref updates reserve space at prepare. Quota checks use the
 reserved object projection until the first preparation confirms migration,

@@ -777,9 +777,14 @@ pub(crate) async fn receive_admitted(
     }
     if first_output.is_none() && matches!(done_rx.await, Ok(false)) {
         // A denied reference-transaction hook can make Git exit before
-        // emitting a receive status. Preserve the definitive quota refusal.
+        // emitting a receive status. Preserve the definitive refusal reason.
         if let Some(reason) = publication.quota_refusal() {
             return Err(GitHttpError::StorageQuota(reason.into()));
+        }
+        if publication.frame_too_large() {
+            return Err(GitHttpError::BadRequest(
+                "ref transaction exceeds the journal frame limit",
+            ));
         }
         return Err(GitHttpError::MissingReceiveStatus);
     }
@@ -801,6 +806,9 @@ pub(crate) async fn receive_admitted(
 // ---------------------------------------------------------------------------
 
 const HOOK_REQUEST_LIMIT: usize = 1024 * 1024;
+// Journal callbacks carry JSON, which can double the size of the admitted
+// ref lines through field names and escaping. The checkpoint limits the frame.
+const JOURNAL_HOOK_REQUEST_LIMIT: usize = 2 * HOOK_REQUEST_LIMIT;
 const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn new_hook_token() -> String {
@@ -909,7 +917,14 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > HOOK_REQUEST_LIMIT {
+                    is_journal =
+                        buf.starts_with(crate::git_hooks::CHECKPOINT_REQUEST_PREFIX.as_bytes());
+                    let limit = if is_journal {
+                        JOURNAL_HOOK_REQUEST_LIMIT
+                    } else {
+                        HOOK_REQUEST_LIMIT
+                    };
+                    if buf.len() > limit {
                         return Err("request too large".to_owned());
                     }
                 }
@@ -920,7 +935,6 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
         let text = String::from_utf8_lossy(&buf);
         let (token, rest) = text.split_once('\n').unwrap_or((text.as_ref(), ""));
         if let Some(token) = token.strip_prefix(crate::git_hooks::CHECKPOINT_REQUEST_PREFIX) {
-            is_journal = true;
             let publication = {
                 let tokens = state
                     .hook_tokens

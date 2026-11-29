@@ -269,6 +269,13 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Estimate storage without applying the record limit or computing the CRC.
+    pub fn encoded_len(record: &Record) -> usize {
+        8 + serde_json::to_vec(record)
+            .expect("journal record serializes")
+            .len()
+    }
+
     pub fn encode(record: Record) -> Result<Self, JournalError> {
         let payload = serde_json::to_vec(&record).expect("journal record serializes");
         if payload.len() > MAX_RECORD_BYTES {
@@ -376,6 +383,40 @@ impl Journal {
 
     pub fn live_frames(&self) -> &[Frame] {
         &self.frames
+    }
+
+    /// Reopen the live journal for writing if it still matches the inspected bytes.
+    pub fn reopen_unchanged(&mut self) -> Result<bool, JournalError> {
+        if self.torn.is_some() || self.file.is_none() {
+            return Ok(false);
+        }
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let size: usize = self.frames.iter().map(|frame| frame.bytes.len()).sum();
+        if file.metadata()?.len() != size as u64 {
+            return Ok(false);
+        }
+        let mut bytes = Vec::with_capacity(size + 1);
+        (&file).take(size as u64 + 1).read_to_end(&mut bytes)?;
+        let mut remaining = bytes.as_slice();
+        for frame in &self.frames {
+            let Some(rest) = remaining.strip_prefix(frame.bytes()) else {
+                return Ok(false);
+            };
+            remaining = rest;
+        }
+        if !remaining.is_empty() {
+            return Ok(false);
+        }
+        self.file = Some(file);
+        Ok(true)
     }
 
     pub fn last_sequence(&self) -> u64 {

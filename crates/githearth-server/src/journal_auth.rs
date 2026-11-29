@@ -348,6 +348,7 @@ async fn open_locked(
     head: &Head,
     applied: u64,
     include_marker_targets: bool,
+    verified: Option<Checkpoint>,
 ) -> Result<(CheckpointTransaction, Journal, Option<Frame>), ReplayError> {
     if head.legacy {
         return Err(ReplayError::Invalid(
@@ -378,6 +379,9 @@ async fn open_locked(
     };
     let prior =
         before_deadline(tx.deadline, prefix(tx.connection(), repository, start - 1)).await?;
+    if !include_marker_targets && verified == Some(checkpoint) && missing.is_none() {
+        return Ok((tx, journal, None));
+    }
     let (journal, missing) = tokio::task::spawn_blocking(move || {
         let mut journal = journal;
         let archives = journal.archived_frames_from(start)?;
@@ -451,7 +455,7 @@ pub(crate) async fn repair_checkpoint(
     let mut tx = CheckpointTransaction::begin(connection, deadline).await?;
     let (head, applied) = load_locked(&mut tx, repository).await?;
     let (tx, mut journal, missing) =
-        open_locked(tx, journal, repository, &head, applied, true).await?;
+        open_locked(tx, journal, repository, &head, applied, true, None).await?;
     // Replay can be cancelled. Apply the exceptional disk repair while the
     // caller still owns its maintenance permit and repository lock.
     repair_tail(&mut journal, missing)?;
@@ -459,16 +463,34 @@ pub(crate) async fn repair_checkpoint(
     Ok((applied, journal))
 }
 
+struct AuthenticatedJournal {
+    checkpoint: Checkpoint,
+    journal: Journal,
+}
+
 async fn checkpoint_frame(
     pool: &PgPool,
     path: PathBuf,
     repository: Uuid,
     mut record: Record,
-    durable_sequence: Option<u64>,
+    previous: Option<AuthenticatedJournal>,
     write_guards: Option<Arc<dyn Send + Sync>>,
     quota: Option<(QuotaCharge, i64)>,
-) -> Result<(Journal, Frame), ReplayError> {
-    let journal = inspect(path).await?;
+) -> Result<(AuthenticatedJournal, Frame), ReplayError> {
+    let previous = if let Some(mut previous) = previous {
+        tokio::task::spawn_blocking(move || {
+            // Changed files go through full verification and tail recovery.
+            Ok::<_, JournalError>(previous.journal.reopen_unchanged()?.then_some(previous))
+        })
+        .await
+        .map_err(|_| ReplayError::Invalid("journal read task panicked"))??
+    } else {
+        None
+    };
+    let (journal, verified) = match previous {
+        Some(previous) => (previous.journal, Some(previous.checkpoint)),
+        None => (inspect(path).await?, None),
+    };
     let deadline = Instant::now() + DATABASE_DEADLINE;
     let connection = CheckpointConnection::reserve(pool).await?;
     let mut tx = CheckpointTransaction::begin(connection, deadline).await?;
@@ -476,14 +498,16 @@ async fn checkpoint_frame(
     // pick a sequence. Recover its frame before checkpointing anything new.
     // A failed prepare stays denied, even if its COMMIT actually succeeded.
     let (head, applied) = load_locked(&mut tx, repository).await?;
+    let mut checkpoint = head.checkpoint()?;
     let (tx, mut journal, missing) =
-        open_locked(tx, journal, repository, &head, applied, false).await?;
+        open_locked(tx, journal, repository, &head, applied, false, verified).await?;
+    let already_durable = verified == Some(checkpoint);
     let prepare = move || {
         let repaired = missing.is_some() || journal.torn_tail().is_some();
         repair_tail(&mut journal, missing)?;
         // Acknowledged frames within this publication are already durable.
         // Otherwise a prior writer could have died before syncing its tail.
-        if repaired || durable_sequence != Some(journal.last_sequence()) {
+        if repaired || !already_durable {
             journal.sync_live()?;
         }
         journal.rotate(LIVE_JOURNAL_LIMIT, applied)?;
@@ -500,7 +524,6 @@ async fn checkpoint_frame(
         // The recovery marker caller holds the guards across this write.
         prepare()?
     };
-    let mut checkpoint = head.checkpoint()?;
     record.sequence = checkpoint.sequence + 1;
     let sequence = i64::try_from(record.sequence)
         .map_err(|_| ReplayError::Invalid("journal sequence exhausted"))?;
@@ -550,7 +573,13 @@ async fn checkpoint_frame(
     })
     .await?;
     tx.commit().await?;
-    Ok((journal, frame))
+    Ok((
+        AuthenticatedJournal {
+            checkpoint,
+            journal,
+        },
+        frame,
+    ))
 }
 
 fn outcome_reservation(frame: Option<&Frame>) -> i64 {
@@ -580,11 +609,11 @@ pub(crate) async fn append_recovery_marker(
     repository: Uuid,
     record: Record,
 ) -> Result<(), ReplayError> {
-    let (mut journal, frame) =
+    let (mut authenticated, frame) =
         checkpoint_frame(pool, path, repository, record, None, None, None).await?;
     // Replay owns the repository guard. Finish this exceptional write inline
     // so cancellation cannot leave an unguarded filesystem task behind.
-    journal.append_frame(frame)?;
+    authenticated.journal.append_frame(frame)?;
     Ok(())
 }
 
@@ -812,6 +841,7 @@ pub struct Publication {
     principal: Option<githearth_git::journal::Principal>,
     origin: Option<githearth_git::journal::Origin>,
     quota_refusal: OnceLock<String>,
+    frame_too_large: AtomicBool,
     checkpoint_pool: PgPool,
     closed: AtomicBool,
     transaction: tokio::sync::Mutex<TransactionState>,
@@ -833,7 +863,7 @@ pub enum ReplayDisposition {
 
 #[derive(Default)]
 struct TransactionState {
-    durable_sequence: Option<u64>,
+    journal: Option<AuthenticatedJournal>,
     pending: Option<Vec<Update>>,
     quota: Option<QuotaReservation>,
     quota_cleanup_pending: bool,
@@ -858,6 +888,7 @@ impl Publication {
             principal,
             origin,
             quota_refusal: OnceLock::new(),
+            frame_too_large: AtomicBool::new(false),
             checkpoint_pool: state.checkpoint_pool.clone(),
             closed: AtomicBool::new(false),
             transaction: tokio::sync::Mutex::new(TransactionState::default()),
@@ -879,6 +910,10 @@ impl Publication {
 
     pub(crate) fn quota_refusal(&self) -> Option<&str> {
         self.quota_refusal.get().map(String::as_str)
+    }
+
+    pub(crate) fn frame_too_large(&self) -> bool {
+        self.frame_too_large.load(Ordering::Acquire)
     }
 
     pub(crate) async fn reserve_receive(
@@ -919,23 +954,21 @@ impl Publication {
                 return Err(ReplayError::Invalid("publication cannot reserve quota"));
             }
 
-            let records = updates.iter().map(|(update, _)| update.clone()).collect::<Vec<_>>();
-            if records.iter().any(|update| {
+            if updates.iter().any(|(update, _)| {
                 !crate::pushes::valid_oid(&update.old) || !crate::pushes::valid_oid(&update.new)
             }) {
                 return Err(ReplayError::Invalid("invalid journal object ids"));
             }
             // The widest possible sequence gives a safe upper bound for
             // any split into Git transactions, each with its own outcome.
-            let mut prepared = self.prepared_record(records.clone());
+            let mut prepared = self.prepared_record(Vec::new());
             prepared.sequence = i64::MAX as u64;
-            Frame::encode(prepared.clone())?;
             let mut growth = 0i64;
-            let mut reserved_updates = HashMap::with_capacity(records.len());
-            for update in records {
-                prepared.updates = vec![update.clone()];
-                let bytes = Frame::encode(prepared.clone())?.bytes().len() as i64
-                    + OUTCOME_RESERVE_BYTES;
+            let mut reserved_updates = HashMap::with_capacity(updates.len());
+            for (update, _) in updates {
+                prepared.updates.push(update.clone());
+                let bytes = Frame::encoded_len(&prepared) as i64 + OUTCOME_RESERVE_BYTES;
+                let update = prepared.updates.pop().expect("one prepared update");
                 growth += bytes;
                 reserved_updates.insert(update.reference.clone(), (update, bytes));
             }
@@ -1081,6 +1114,7 @@ impl Publication {
                     }
                 }
                 transaction.quota = None;
+                transaction.journal = None;
                 PublicationFinish::Drained(transaction.prepared_error.take())
             }
             Err(_) => {
@@ -1168,14 +1202,17 @@ impl Publication {
             )
         };
         let result = self
-            .append(state, transaction.durable_sequence, record, charge)
+            .append(state, transaction.journal.take(), record, charge)
             .await;
-        transaction.durable_sequence = match result {
-            Ok(sequence) => Some(sequence),
+        transaction.journal = match result {
+            Ok(journal) => Some(journal),
             Err(error) => {
                 let message = error.to_string();
                 transaction.quota = None;
                 if kind == Kind::Prepared {
+                    if matches!(error, ReplayError::Journal(JournalError::TooLarge { .. })) {
+                        self.frame_too_large.store(true, Ordering::Release);
+                    }
                     transaction.prepared_error = Some(error);
                 }
                 return Err(message);
@@ -1201,16 +1238,16 @@ impl Publication {
     async fn append(
         &self,
         state: &AppState,
-        durable_sequence: Option<u64>,
+        previous: Option<AuthenticatedJournal>,
         record: Record,
         charge: Option<(QuotaCharge, i64)>,
-    ) -> Result<u64, ReplayError> {
-        let (mut journal, frame) = checkpoint_frame(
+    ) -> Result<AuthenticatedJournal, ReplayError> {
+        let (mut authenticated, frame) = checkpoint_frame(
             &state.checkpoint_pool,
             state.storage.repository_path(self.repository),
             self.repository,
             record,
-            durable_sequence,
+            previous,
             Some(self.write_guards.clone()),
             charge,
         )
@@ -1223,7 +1260,8 @@ impl Publication {
         let guards = self.write_guards.clone();
         tokio::task::spawn_blocking(move || {
             let _guards = guards;
-            journal.append_frame(frame)
+            authenticated.journal.append_frame(frame)?;
+            Ok::<_, JournalError>(authenticated)
         })
         .await
         .map_err(|_| ReplayError::Invalid("journal write task panicked"))?
