@@ -262,6 +262,59 @@ async fn run_intent(state: &AppState, claim: &Claim) -> Result<(), MergeError> {
         .map_err(MergeError::Database)
 }
 
+/// Lease one due status trigger without holding a database connection while
+/// raising the intent. On crash the lease expires, and a newer status can
+/// schedule a fresh version immediately.
+async fn run_status_trigger(
+    state: &AppState,
+    repository: Option<Uuid>,
+    lease: Duration,
+) -> Result<bool, sqlx::Error> {
+    let trigger: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "UPDATE auto_merge_triggers t
+         SET run_after = now() + $2 * interval '1 second'
+         WHERE pull_request_id = (
+           SELECT q.pull_request_id FROM auto_merge_triggers q
+           JOIN pull_requests p ON p.id = q.pull_request_id
+           WHERE ($1::uuid IS NULL OR p.repository_id = $1) AND q.run_after <= now()
+           ORDER BY q.run_after, q.pull_request_id
+           LIMIT 1 FOR UPDATE OF q SKIP LOCKED
+         )
+         RETURNING t.pull_request_id, t.actor_id, t.version",
+    )
+    .bind(repository)
+    .bind(lease.as_secs_f64())
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((pull_id, actor, version)) = trigger else {
+        return Ok(false);
+    };
+
+    match crate::auto_merge::maybe_auto_merge(state, actor, pull_id).await {
+        Ok(()) => {
+            sqlx::query(
+                "DELETE FROM auto_merge_triggers WHERE pull_request_id = $1 AND version = $2",
+            )
+            .bind(pull_id)
+            .bind(version)
+            .execute(&state.pool)
+            .await?;
+        }
+        Err(error) => {
+            tracing::warn!(%pull_id, error = error.message(), "auto-merge status trigger failed; will retry");
+            sqlx::query(
+                "UPDATE auto_merge_triggers SET run_after = now() + interval '10 seconds'
+                 WHERE pull_request_id = $1 AND version = $2",
+            )
+            .bind(pull_id)
+            .bind(version)
+            .execute(&state.pool)
+            .await?;
+        }
+    }
+    Ok(true)
+}
+
 /// Claims and runs intents until none is claimable, returning how many ran.
 /// `repository` scopes the pass to one repository (tests pass their own);
 /// `spawn` passes `None` to claim from every repository.
@@ -280,11 +333,15 @@ pub async fn run_once(state: &AppState, repository: Option<Uuid>) -> Result<usiz
             tracing::debug!("merge worker paused; maintenance fence is up");
             break;
         };
+        let triggered = run_status_trigger(state, repository, lease).await?;
         let mut conn = state.pool.acquire().await?;
         let claim = claim_intent(&mut conn, holder, lease, repository).await?;
         drop(conn);
 
         let Some(claim) = claim else {
+            if triggered {
+                continue;
+            }
             break;
         };
 

@@ -311,6 +311,22 @@ pub(crate) async fn storage_quota_exceeded(
     Ok(None)
 }
 
+/// Transaction-scoped fence shared by merge publication and evidence writers.
+/// Ref writers acquire their filesystem locks first. Mutations that need the
+/// repository row take it before this fence, then acquire any other row locks.
+pub(crate) async fn lock_publication(
+    conn: &mut PgConnection,
+    repository_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('merge-publication:' || $1::uuid::text, 0))",
+    )
+    .bind(repository_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Executes a merge intent whose state is `executing`, exactly per ADR 0004
 /// "Execution" and "Duplicate delivery and concurrent workers".
 pub async fn execute_intent(
@@ -701,7 +717,35 @@ pub async fn execute_intent(
         return Err(MergeError::Injected("after_candidate"));
     }
 
-    // 7. Compare-and-swap the target ref through the journaling hook.
+    // 7. Recheck mutable evidence under the publication fence. The filesystem
+    // guards still fence ref movement, candidate replacement and push policy.
+    // Keep the transaction alive in the blocking task through the Git CAS,
+    // even if the worker awaiting it is cancelled.
+    let mut publication = state.pool.begin().await?;
+    lock_publication(&mut publication, repository_id).await?;
+    if crate::protection::current_generation(&mut publication, repository_id).await?
+        != intent.policy_generation
+    {
+        return Ok(MergeOutcome::Stale {
+            reason: "branch protection changed".into(),
+        });
+    }
+    let evidence = crate::merge_intents::evidence(
+        &mut publication,
+        repository_id,
+        intent.pull_request_id,
+        &intent.source_oid,
+        crate::protection::matching(&rules, &target_ref).is_none_or(|p| p.dismiss_stale_approvals),
+        &crate::protection::required_status_checks(&rules, &target_ref),
+        binding,
+    )
+    .await?;
+    if evidence.digest != intent.checks_approvals_digest {
+        return Ok(MergeOutcome::Stale {
+            reason: "approvals or checks changed".into(),
+        });
+    }
+
     let repo = repo_path.clone();
     let target_ref_for_update = target_ref.clone();
     let expected_old = intent.expected_target_oid.clone();
@@ -710,6 +754,7 @@ pub async fn execute_intent(
     let publication_guards = guards.clone();
     let update = tokio::task::spawn_blocking(move || {
         let _guards = publication_guards;
+        let _publication = publication;
         githearth_git::merge::update_ref_expected(
             &repo,
             &hooks_dir,

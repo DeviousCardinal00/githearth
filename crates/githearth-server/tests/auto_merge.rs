@@ -591,7 +591,9 @@ async fn approval_satisfying_requirements_raises_the_intent() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn a_status_satisfying_requirements_raises_the_intent() {
+async fn final_check_commits_a_durable_trigger_after_request_cancellation() {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
     let f = build_fixture().await;
 
     // Require "ci" on main, but no approvals.
@@ -623,27 +625,132 @@ async fn a_status_satisfying_requirements_raises_the_intent() {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(intent_count(&f).await, 0, "not mergeable before the check");
 
-    // Posting the required success status must raise the intent without any
-    // further review or push.
     let candidate = prepare_test_candidate(&f).await;
-    let (status, _) = request(
+    let path = format!(
+        "/api/v1/organizations/{}/repositories/{}/commits/{}/statuses",
+        f.org_slug,
+        f.repo_name,
+        candidate["candidate_oid"].as_str().unwrap()
+    );
+    let body = json!({"context": "ci", "state": "success", "candidate_id": candidate["id"]});
+    let key = tag("ci");
+    let lock_key = f.repo_id.as_u128() as i64;
+
+    // A deferred trigger blocks this fixture's COMMIT after the handler has
+    // handed the transaction off. Other status writers are unaffected.
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION test_pause_status_commit() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN PERFORM pg_advisory_xact_lock({lock_key}::bigint); RETURN NEW; END $$;
+         CREATE CONSTRAINT TRIGGER test_pause_status_commit AFTER INSERT ON commit_statuses
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.repository_id = '{}')
+         EXECUTE FUNCTION test_pause_status_commit();",
+        f.repo_id
+    ))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let mut gate = f.pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_key)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let app = f.app.clone();
+    let token = f.token.clone();
+    let (first_path, first_key, first_body) = (path.clone(), key.clone(), body.clone());
+    let first = tokio::spawn(async move {
+        request(
+            &app,
+            "POST",
+            &first_path,
+            Some(&token),
+            Some(("idempotency-key", &first_key)),
+            first_body,
+        )
+        .await
+    });
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                  WHERE query = 'COMMIT' AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("status COMMIT reached the gate");
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    gate.commit().await.unwrap();
+
+    let receipt: Value = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(receipt) = sqlx::query_scalar(
+                "SELECT response_body FROM operations WHERE actor_id = $1 AND key = $2 AND status = 'done'",
+            )
+            .bind(f.owner_id)
+            .bind(&key)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap()
+            {
+                break receipt;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("cancelled request committed its receipt");
+    let replay = request(
         &f.app,
         "POST",
-        &format!(
-            "/api/v1/organizations/{}/repositories/{}/commits/{}/statuses",
-            f.org_slug,
-            f.repo_name,
-            candidate["candidate_oid"].as_str().unwrap()
-        ),
+        &path,
         Some(&f.token),
-        None,
-        json!({"context": "ci", "state": "success", "candidate_id": candidate["id"]}),
+        Some(("idempotency-key", &key)),
+        body,
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(intent_count(&f).await, 1, "status satisfies auto-merge");
-    assert_eq!(auto_merge_count(&f).await, 1, "auto-merge stays enabled");
+    assert_eq!(replay, (StatusCode::CREATED, receipt));
+    assert_eq!(
+        intent_count(&f).await,
+        0,
+        "receipt replay does not trigger a merge"
+    );
 
+    assert_eq!(
+        merge_worker::run_once(&f.state, Some(f.repo_id))
+            .await
+            .unwrap(),
+        1
+    );
+    let merged: String = sqlx::query_scalar(
+        "SELECT result_oid FROM merge_intents WHERE repository_id = $1 AND state = 'merged'",
+    )
+    .bind(f.repo_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(merged, candidate["candidate_oid"]);
+    assert_eq!(auto_merge_count(&f).await, 0);
+
+    sqlx::raw_sql(
+        "DROP TRIGGER test_pause_status_commit ON commit_statuses;
+                   DROP FUNCTION test_pause_status_commit();",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
     finish(f).await;
 }
 

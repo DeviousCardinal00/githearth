@@ -1415,18 +1415,15 @@ async fn u39_fast_forward_requires_fresh_checks_even_when_the_commit_oid_is_the_
     finish(f).await;
 }
 
-#[tokio::test]
-#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn enabling_required_checks_waits_for_validated_merge_publication() {
+async fn pause_merge_before_publication(
+    f: &Fixture,
+    op: Uuid,
+) -> (
+    sqlx::Transaction<'static, sqlx::Postgres>,
+    tokio::task::JoinHandle<MergeOutcome>,
+) {
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
-
-    let f = build_fixture(false).await;
-    let (status, intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
-    assert_eq!(status, StatusCode::CREATED, "{intent}");
-    let op = intent["operation_id"].as_str().unwrap().parse().unwrap();
-    set_intent_executing(&f.pool, op).await;
-    let target = main_tip(&f).await;
 
     // Pause the worker at candidate persistence, after validation and before
     // publication, by holding the intent row it needs to update.
@@ -1462,6 +1459,24 @@ async fn enabling_required_checks_waits_for_validated_merge_publication() {
     .await
     .expect("merge reached candidate persistence");
 
+    (pause, merge)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn enabling_required_checks_waits_for_validated_merge_publication() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let f = build_fixture(false).await;
+    let (status, intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
+    assert_eq!(status, StatusCode::CREATED, "{intent}");
+    let op = intent["operation_id"].as_str().unwrap().parse().unwrap();
+    set_intent_executing(&f.pool, op).await;
+    let target = main_tip(&f).await;
+
+    let (pause, merge) = pause_merge_before_publication(&f, op).await;
+
     let protection = format!(
         "/api/v1/organizations/{}/repositories/{}/protection",
         f.org_slug, f.repo_name
@@ -1492,6 +1507,73 @@ async fn enabling_required_checks_waits_for_validated_merge_publication() {
     assert_eq!(status, StatusCode::CREATED, "{rule}");
     let oid = expect_merged(merge.await.unwrap());
     assert_eq!(main_tip(&f).await, oid);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn required_status_change_before_publication_invalidates_the_merge() {
+    let f = build_fixture(false).await;
+    let target = main_tip(&f).await;
+    let protection = format!(
+        "/api/v1/organizations/{}/repositories/{}/protection",
+        f.org_slug, f.repo_name
+    );
+    let (status, rule) = request(
+        &f.app,
+        "POST",
+        &protection,
+        Some(&f.token),
+        None,
+        json!({"pattern": "main", "required_status_checks": ["ci"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+    let candidate = prepare_candidate(&f, "merge", &f.feature_head, &target, None).await;
+    // A scoped status with an optional context bypasses the publication lock.
+    let mut publication = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('merge-publication:' || $1::uuid::text, 0))",
+    )
+    .bind(f.repo_id)
+    .execute(&mut *publication)
+    .await
+    .unwrap();
+    let oid = candidate["candidate_oid"].as_str().unwrap();
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        request(
+            &f.app,
+            "POST",
+            &format!(
+                "/api/v1/organizations/{}/repositories/{}/commits/{oid}/statuses",
+                f.org_slug, f.repo_name
+            ),
+            Some(&f.token),
+            None,
+            json!({"context": "optional", "state": "failure", "candidate_id": candidate["id"]}),
+        ),
+    )
+    .await
+    .expect("optional context bypasses the publication lock");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    publication.commit().await.unwrap();
+    candidate_status(&f, &candidate, "success").await;
+    let (status, intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
+    assert_eq!(status, StatusCode::CREATED, "{intent}");
+    let op = intent["operation_id"].as_str().unwrap().parse().unwrap();
+    set_intent_executing(&f.pool, op).await;
+
+    let (pause, merge) = pause_merge_before_publication(&f, op).await;
+    candidate_status(&f, &candidate, "failure").await;
+    pause.commit().await.unwrap();
+    assert_eq!(
+        merge.await.unwrap(),
+        MergeOutcome::Stale {
+            reason: "approvals or checks changed".into()
+        }
+    );
+    assert_eq!(main_tip(&f).await, target);
     finish(f).await;
 }
 

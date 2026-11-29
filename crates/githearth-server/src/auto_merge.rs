@@ -613,7 +613,7 @@ pub(crate) async fn maybe_auto_merge(
     // A conflicting merge is recorded once as a `conflicted` intent and later
     // triggers reuse it (see `create_intent`); the auto-merge row stays
     // enabled so a push that resolves the conflict raises a fresh intent.
-    let _ = merge_intents::create_intent(
+    let result = merge_intents::create_intent(
         state,
         enabled_by,
         0,
@@ -625,38 +625,43 @@ pub(crate) async fn maybe_auto_merge(
         &input,
     )
     .await;
+    if let Err(error) = result
+        && (error.status_code().is_server_error()
+            || error.status_code() == StatusCode::TOO_MANY_REQUESTS)
+    {
+        return Err(error);
+    }
     Ok(())
 }
 
-/// A commit status landed for `oid`. Re-drive auto-merge for the prepared
-/// candidate it names, or for matching source heads on an ordinary status.
-/// A candidate status can satisfy the last required check. The worker
-/// revalidates evidence before publication.
-pub(crate) async fn on_status(
-    state: &AppState,
+/// Record a status-triggered recheck in the evidence transaction. A prepared
+/// candidate names its pull directly, including when auto-merge is concurrently
+/// being enabled. Preserve rechecks for ordinary statuses on pending heads.
+pub(crate) async fn enqueue_status_trigger(
+    tx: &mut Transaction<'_, Postgres>,
     repository_id: Uuid,
     oid: &str,
-    candidate_id: Option<Uuid>,
+    candidate_pull: Option<Uuid>,
     actor: Uuid,
-) -> Result<(), ApiError> {
-    let mut conn = state.pool.acquire().await?;
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT am.pull_request_id FROM auto_merges am \
-         JOIN pull_requests pr ON pr.id = am.pull_request_id \
-         WHERE pr.repository_id = $1 AND pr.state = 'open' AND NOT pr.draft \
-           AND (($3::uuid IS NULL AND am.source_oid = $2) OR EXISTS ( \
-             SELECT 1 FROM pull_request_merge_candidates c WHERE c.pull_request_id = pr.id \
-               AND c.method = am.method AND c.source_oid = am.source_oid AND c.id = $3))",
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO auto_merge_triggers (pull_request_id, actor_id, version)
+         SELECT p.id, $4, gen_random_uuid()
+         FROM pull_requests p
+         WHERE p.repository_id = $1 AND p.state = 'open' AND NOT p.draft
+           AND (p.id = $3 OR ($3 IS NULL AND EXISTS (
+               SELECT 1 FROM auto_merges am WHERE am.pull_request_id = p.id AND am.source_oid = $2
+           )))
+         ORDER BY p.id
+         ON CONFLICT (pull_request_id) DO UPDATE
+         SET actor_id = EXCLUDED.actor_id, version = EXCLUDED.version, run_after = now()",
     )
     .bind(repository_id)
     .bind(oid)
-    .bind(candidate_id)
-    .fetch_all(&mut *conn)
+    .bind(candidate_pull)
+    .bind(actor)
+    .execute(&mut **tx)
     .await?;
-    drop(conn);
-    for id in ids {
-        let _ = maybe_auto_merge(state, actor, id).await;
-    }
     Ok(())
 }
 

@@ -184,32 +184,37 @@ async fn create(
                 return Err(issues::not_active());
             }
 
-            // Take the merge publication lock before any database row locks.
-            let guard = state
-                .storage
-                .lock_repository(loaded.repo.id)
-                .await
-                .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage operation failed"))?;
             let mut tx = state.pool.begin().await?;
             if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
                 return Err(issues::not_active());
             }
-            if let Some(candidate_id) = input.candidate_id {
-                let matches: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM current_pull_request_merge_candidates c
+            let candidate_pull = if let Some(candidate_id) = input.candidate_id {
+                let candidate: Option<(Uuid, String)> = sqlx::query_as(
+                    "SELECT p.id, p.target_branch FROM current_pull_request_merge_candidates c
                      JOIN pull_requests p ON p.id = c.pull_request_id
                      WHERE c.id = $1 AND p.repository_id = $2 AND c.candidate_oid = $3
-                       AND p.state = 'open' AND NOT p.draft)",
+                       AND p.state = 'open' AND NOT p.draft",
                 )
                 .bind(candidate_id)
                 .bind(loaded.repo.id)
                 .bind(&sha)
-                .fetch_one(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
-                if !matches {
-                    return Err(crate::merge_candidates::moved());
+                let (pull_id, target_branch) = candidate.ok_or_else(crate::merge_candidates::moved)?;
+
+                // Policy writes take an exclusive repository row lock, so a
+                // context cannot become required before this transaction commits.
+                let rules = crate::protection::load_rules(&mut tx, loaded.repo.id).await?;
+                let target_ref = format!("refs/heads/{target_branch}");
+                if crate::protection::required_status_checks(&rules, &target_ref)
+                    .contains(&input.context)
+                {
+                    crate::merge::lock_publication(&mut tx, loaded.repo.id).await?;
                 }
-            }
+                Some(pull_id)
+            } else {
+                None
+            };
             let id = Uuid::new_v4();
             let status: StatusJson = sqlx::query_as(&format!(
                 "INSERT INTO commit_statuses \
@@ -241,6 +246,14 @@ async fn create(
                 state.config.housekeeping_pin_retention_days,
             )
             .await?;
+            crate::auto_merge::enqueue_status_trigger(
+                &mut tx,
+                loaded.repo.id,
+                &sha,
+                candidate_pull,
+                actor.id,
+            )
+            .await?;
             event_with(
                 &mut tx,
                 Some(loaded.org_id),
@@ -259,11 +272,9 @@ async fn create(
             if !idem.store(&mut tx, loaded.repo.id, created, &response).await? {
                 return Err(idempotency::claim_lost());
             }
-            repositories::commit_with_repository_lock(tx, guard).await?;
-            // A status may have just satisfied the last required check on a
-            // pull request with a pending auto-merge: re-drive it now so the
-            // intent is raised without waiting for another review or push.
-            let _ = crate::auto_merge::on_status(state, loaded.repo.id, &sha, input.candidate_id, actor.id).await;
+            // The evidence, receipt and trigger share the same commit. Let
+            // it finish if the request is cancelled while COMMIT is in flight.
+            repositories::commit_with_repository_lock(tx, ()).await?;
             Ok((created, response))
         },
     )

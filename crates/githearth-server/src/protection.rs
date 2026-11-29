@@ -398,7 +398,8 @@ pub(crate) async fn create_rule(
                 return Err(not_active());
             }
 
-            // Take the merge publication lock before any database row locks.
+            // Keep policy stable from push hook evaluation through ref publication.
+            // The exclusive row lock also keeps status relevance checks stable.
             let guard = state
                 .storage
                 .lock_repository(loaded.repo.id)
@@ -410,9 +411,10 @@ pub(crate) async fn create_rule(
                     )
                 })?;
             let mut tx = state.pool.begin().await?;
-            if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
+            if !repositories::lock_active(&mut tx, loaded.repo.id, true).await? {
                 return Err(not_active());
             }
+            crate::merge::lock_publication(&mut tx, loaded.repo.id).await?;
             let id = Uuid::new_v4();
             let inserted = sqlx::query(
                 "INSERT INTO branch_protection_rules \
@@ -557,7 +559,8 @@ async fn update(
                 return Err(not_active());
             }
 
-            // Take the merge publication lock before any database row locks.
+            // Keep policy stable from push hook evaluation through ref publication.
+            // The exclusive row lock also keeps status relevance checks stable.
             let guard = state
                 .storage
                 .lock_repository(loaded.repo.id)
@@ -569,9 +572,10 @@ async fn update(
                     )
                 })?;
             let mut tx = state.pool.begin().await?;
-            if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
+            if !repositories::lock_active(&mut tx, loaded.repo.id, true).await? {
                 return Err(not_active());
             }
+            crate::merge::lock_publication(&mut tx, loaded.repo.id).await?;
             let locked: Option<ProtectionRule> = sqlx::query_as(&format!(
                 "SELECT {RULE_COLUMNS} FROM branch_protection_rules \
                  WHERE id = $1 AND repository_id = $2 FOR UPDATE"
@@ -714,7 +718,8 @@ pub(crate) async fn delete_rule(
                 return Err(not_active());
             }
 
-            // Take the merge publication lock before any database row locks.
+            // Keep policy stable from push hook evaluation through ref publication.
+            // The exclusive row lock also keeps status relevance checks stable.
             let guard = state
                 .storage
                 .lock_repository(loaded.repo.id)
@@ -726,9 +731,10 @@ pub(crate) async fn delete_rule(
                     )
                 })?;
             let mut tx = state.pool.begin().await?;
-            if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
+            if !repositories::lock_active(&mut tx, loaded.repo.id, true).await? {
                 return Err(not_active());
             }
+            crate::merge::lock_publication(&mut tx, loaded.repo.id).await?;
             let deleted = sqlx::query(
                 "DELETE FROM branch_protection_rules WHERE id = $1 AND repository_id = $2",
             )
