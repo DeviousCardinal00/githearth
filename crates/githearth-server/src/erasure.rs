@@ -33,15 +33,13 @@ async fn delete_account(
     let mut tx = state.pool.begin().await?;
     account_admin::lock_enabled_admins(&mut tx).await?;
     require_current_administrator(&mut tx, &credential).await?;
-    let target: Option<(bool, bool, Option<String>)> = sqlx::query_as(
-        "SELECT is_admin, deleted_at IS NOT NULL,
-                CASE WHEN email_verified_at IS NOT NULL THEN lower(btrim(email)) END
-         FROM accounts WHERE id = $1 FOR UPDATE",
+    let target: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT is_admin, deleted_at IS NOT NULL FROM accounts WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let (is_admin, deleted, verified_email) = target.ok_or_else(not_found)?;
+    let (is_admin, deleted) = target.ok_or_else(not_found)?;
     if !deleted {
         if is_admin && !account_admin::another_enabled_admin(&mut tx, id).await? {
             return Err(ApiError(
@@ -74,6 +72,13 @@ async fn delete_account(
             )
                 .into_response());
         }
+        sqlx::query(
+            "SELECT lock_verified_email(email) FROM verified_email_history
+             WHERE account_id = $1 ORDER BY email",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE accounts SET deleted_at = clock_timestamp(), suspended = true,
              is_admin = false, must_change_password = false, username = NULL,
@@ -113,16 +118,27 @@ async fn delete_account(
                 .execute(&mut *tx)
                 .await?;
         }
+        sqlx::query("DELETE FROM pull_request_review_requests WHERE reviewer_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         // Remove redeemable tokens and addresses together. The append-only
         // audit rows and their outbox IDs survive invitation removal.
         sqlx::query(
-            "WITH erased AS (
-                 DELETE FROM invitations WHERE used_by = $1 OR email = $2 RETURNING id
+            "WITH addresses AS (
+                 SELECT h.email FROM verified_email_history h WHERE h.account_id = $1
+                 AND NOT EXISTS (
+                     SELECT 1 FROM accounts a WHERE a.id <> $1 AND a.email_verified_at IS NOT NULL
+                     AND lower(a.email) = h.email
+                 )
+             ), erased AS (
+                 DELETE FROM invitations WHERE used_by = $1 OR email IN (SELECT email FROM addresses)
+                 RETURNING id
              ), scrubbed AS (
                  UPDATE outbox_events e SET payload = e.payload - 'email'
                  WHERE e.kind = 'organization.invitation_created'
                    AND (e.payload->>'invitation_id' IN (SELECT id::text FROM erased)
-                        OR lower(btrim(e.payload->>'email')) = $2)
+                        OR lower(btrim(e.payload->>'email')) IN (SELECT email FROM addresses))
                  RETURNING e.id
              )
              UPDATE jobs j SET payload = j.payload #- '{event,email}'
@@ -130,12 +146,15 @@ async fn delete_account(
                AND (j.payload->>'event_id' IN (SELECT id::text FROM scrubbed)
                     OR (j.payload->>'event_kind' = 'organization.invitation_created'
                         AND (j.payload#>>'{event,invitation_id}' IN (SELECT id::text FROM erased)
-                             OR lower(btrim(j.payload#>>'{event,email}')) = $2)))",
+                             OR lower(btrim(j.payload#>>'{event,email}')) IN (SELECT email FROM addresses))))",
         )
         .bind(id)
-        .bind(verified_email)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM verified_email_history WHERE account_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         cancel_runs(&mut tx, "triggered_by", id).await?;
         remove_envelopes(&mut tx, "account", id).await?;
         event_with_audit_metadata(

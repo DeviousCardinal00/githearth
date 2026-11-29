@@ -398,3 +398,25 @@ on Btrfs.
 The manual `pg_dump` / `tar` / `SHA256SUMS` / `rsync` procedure in older
 releases did not fence writers. Do not combine it with these commands; use
 `backup` and `restore`.
+
+## Portable export and import
+
+Use `githearth-server export --archive EXPORT_DIR` for a portable snapshot.
+If the source has historical username reservations, export also requires
+`--reservation-key-file NEW_PRIVATE_FILE`. The exporter creates that file
+with mode 0600 at a new path outside the archive. Keep it in separate
+operator custody. Share the archive and key through separate channels
+when moving an installation.
+
+Use `githearth-server import --archive EXPORT_DIR --storage-root STORAGE_DIR`
+with `GITHEARTH_DATABASE_URL` set to the fresh destination. Supply the matching
+`--reservation-key-file PRIVATE_FILE` when the archive records historical
+reservations. A missing or mismatched key stops import before it creates
+the database or storage. Regenerate any pre-release v3 archive with the
+updated exporter.
+
+V3 preserves required federation. Import also suspends those organizations
+pending administrator review because this release cannot admit federated
+credentials. `reset-admin` restores local administration and leaves those
+organizations closed. Review federation readiness and the suspension before
+reopening an imported organization.

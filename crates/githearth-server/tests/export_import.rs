@@ -690,9 +690,11 @@ const SOURCE_METADATA_QUERIES: [(&str, &str); 10] = [
         "organization",
         r#"SELECT to_jsonb(t)::text FROM (
              SELECT 'organization'::text AS kind, id, slug, name, suspended,
+                    EXISTS (SELECT 1 FROM organization_identity_policies p
+                            WHERE p.organization_id = o.id AND p.policy = 'required') AS required_federation,
                     to_char(created_at AT TIME ZONE 'UTC',
                             'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
-             FROM organizations
+             FROM organizations o
            ) t"#,
     ),
     (
@@ -1849,6 +1851,18 @@ fn unknown_versions_and_non_empty_destinations_are_refused() {
     assert!(!destination.database.exists_on_server());
     assert!(!storage.exists());
 
+    rewrite_metadata(&archive, |records| {
+        for record in records
+            .iter_mut()
+            .filter(|record| record["kind"] == "organization")
+        {
+            record
+                .as_object_mut()
+                .unwrap()
+                .remove("required_federation");
+        }
+    });
+    changed = manifest(&archive);
     // Both earlier versions still import, including v1's implicit Hybrid mode.
     for version in [2, 1] {
         changed["format_version"] = Value::from(version);

@@ -390,6 +390,32 @@ async fn portable_import_keeps_erased_codeowner_reserved_and_service_grant_usabl
     )
     .await;
     let pull_path = format!("{base}/pulls/{}", pull["number"]);
+    let reviewer_path = format!("{pull_path}/requested_reviewers");
+    let pull_id: Uuid = sqlx::query_scalar("SELECT id FROM pull_requests WHERE repository_id = $1")
+        .bind(repository)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO pull_request_review_requests (pull_request_id, reviewer_id, requested_by)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(pull_id)
+    .bind(erased)
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let reviewers = api(
+        &app,
+        "GET",
+        &reviewer_path,
+        Some(&admin),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(reviewers[0]["username"], "erased-owner");
     api(
         &app,
         "DELETE",
@@ -399,6 +425,27 @@ async fn portable_import_keeps_erased_codeowner_reserved_and_service_grant_usabl
         StatusCode::NO_CONTENT,
     )
     .await;
+
+    assert_eq!(
+        api(
+            &app,
+            "GET",
+            &reviewer_path,
+            Some(&admin),
+            Value::Null,
+            StatusCode::OK
+        )
+        .await,
+        json!([])
+    );
+    let requests: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pull_request_review_requests WHERE reviewer_id = $1",
+    )
+    .bind(erased)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(requests, 0);
 
     let services = format!("{ORGANIZATIONS}/portable-org/service-accounts");
     let service = id(&api(
@@ -442,15 +489,39 @@ async fn portable_import_keeps_erased_codeowner_reserved_and_service_grant_usabl
     )
     .await;
 
+    let required = org(&app, &admin, "portable-federated").await;
+    repo(&app, &admin, "portable-federated", "target").await;
+    sqlx::query(
+        "INSERT INTO organization_identity_policies (organization_id, policy)
+         VALUES ($1, 'required')",
+    )
+    .bind(required)
+    .execute(&pool)
+    .await
+    .unwrap();
+
     let archive = installation.path.join("portable-export");
-    export::run_export(&export::ExportOptions {
+    let key_file = installation.path.join("reservation-key");
+    let mut options = export::ExportOptions {
         archive: archive.clone(),
+        reservation_key_file: None,
         database_url: installation.database.url.clone(),
         storage_root: installation.config.storage_root.clone(),
         installation_mode: installation.config.installation_mode,
-    })
-    .await
-    .unwrap();
+    };
+    let error = export::run_export(&options).await.err().unwrap();
+    assert!(error.to_string().contains("--reservation-key-file"));
+    assert!(!archive.exists());
+    options.reservation_key_file = Some(key_file.clone());
+    export::run_export(&options).await.unwrap();
+    let reservation_key = fs::read_to_string(&key_file).unwrap();
+    let metadata = fs::read_to_string(archive.join("metadata.jsonl")).unwrap();
+    assert!(!metadata.contains(&reservation_key));
+    assert!(
+        !fs::read_to_string(archive.join("manifest.json"))
+            .unwrap()
+            .contains(&reservation_key)
+    );
     let destination = Database::for_restore("portable-identity");
     let config = Config {
         database_url: destination.url.clone(),
@@ -458,13 +529,26 @@ async fn portable_import_keeps_erased_codeowner_reserved_and_service_grant_usabl
         data_key_directory: installation.path.join("imported-data-keys"),
         ..installation.config.clone()
     };
-    export::run_import(&export::ImportOptions {
+    let mut options = export::ImportOptions {
         archive,
+        reservation_key_file: None,
         database_url: config.database_url.clone(),
         storage_root: config.storage_root.clone(),
-    })
-    .await
-    .unwrap();
+    };
+    let wrong_key = installation.path.join("wrong-key");
+    fs::write(&wrong_key, "00".repeat(32)).unwrap();
+    for (path, expected) in [
+        (None, "--reservation-key-file"),
+        (Some(wrong_key), "does not match the export"),
+    ] {
+        options.reservation_key_file = path;
+        let error = export::run_import(&options).await.err().unwrap();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(!destination.exists().await);
+        assert!(!config.storage_root.exists());
+    }
+    options.reservation_key_file = Some(key_file);
+    export::run_import(&options).await.unwrap();
     let imported_pool = connect(&config).await.unwrap();
     let imported = router(AppState::new(imported_pool.clone(), config).await.unwrap());
     let reset = githearth_server::reset_admin(&imported_pool, "local-admin")
@@ -480,6 +564,33 @@ async fn portable_import_keeps_erased_codeowner_reserved_and_service_grant_usabl
     )
     .await;
     let admin = login(&imported, "local-admin", PASSWORD).await;
+    let (suspended, policy): (bool, String) = sqlx::query_as(
+        "SELECT o.suspended, p.policy FROM organizations o
+         JOIN organization_identity_policies p ON p.organization_id = o.id WHERE o.id = $1",
+    )
+    .bind(required)
+    .fetch_one(&imported_pool)
+    .await
+    .unwrap();
+    assert!(suspended);
+    assert_eq!(policy, "required");
+    api(
+        &imported,
+        "GET",
+        &format!("{ORGANIZATIONS}/{required}"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    git_http(
+        &imported,
+        "portable-federated/target",
+        "local-admin",
+        PASSWORD,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
 
     api(
         &imported,
@@ -1184,6 +1295,32 @@ async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backu
     let before = installation.backup().await;
     let before_copy = installation.path.join("before-deletion.ghbackup");
     fs::rename(before, &before_copy).unwrap();
+    // The original address is now unclaimed. Another former address has
+    // since been verified by a different account.
+    let reassigned = "reassigned@example.com";
+    for address in [reassigned, "current@example.com"] {
+        sqlx::query("UPDATE accounts SET email = $2, email_verified_at = now() WHERE id = $1")
+            .bind(account)
+            .bind(address)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let holder = insert_account(&pool, "reassigned-holder", reassigned).await;
+    sqlx::query("UPDATE accounts SET email_verified_at = now() WHERE id = $1")
+        .bind(holder)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reassigned_invitation = api(
+        &app,
+        "POST",
+        &invitations,
+        Some(&admin),
+        json!({"email": reassigned, "role": "member"}),
+        StatusCode::CREATED,
+    )
+    .await;
     api(
         &app,
         "DELETE",
@@ -1247,7 +1384,28 @@ async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backu
         StatusCode::OK,
     )
     .await;
-    assert_eq!(listed, json!([]));
+    let remaining = listed.as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["id"], reassigned_invitation["id"]);
+    assert_eq!(remaining[0]["email"], reassigned);
+    let history: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM verified_email_history WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(history, 0);
+    let holder_session = login(&app, "reassigned-holder", PASSWORD).await;
+    let reassigned_token = reassigned_invitation["token"].as_str().unwrap();
+    api(
+        &app,
+        "POST",
+        &format!("/api/v1/invitations/{reassigned_token}"),
+        Some(&holder_session),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
     let deliveries: Vec<(Value, Value)> = sqlx::query_as(
         "SELECT e.payload, j.payload FROM audit_events a
          JOIN outbox_events e ON e.id = a.id

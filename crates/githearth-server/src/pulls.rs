@@ -2516,7 +2516,7 @@ async fn list_review_requests_query(
     sqlx::query_as(&format!(
         "SELECT {REVIEW_REQUEST_COLUMNS} FROM pull_request_review_requests rr \
          JOIN accounts a ON a.id = rr.reviewer_id \
-         WHERE rr.pull_request_id = $1 ORDER BY rr.created_at"
+         WHERE rr.pull_request_id = $1 AND a.deleted_at IS NULL ORDER BY rr.created_at"
     ))
     .bind(pull_id)
     .fetch_all(&mut *conn)
@@ -2582,7 +2582,8 @@ pub(crate) async fn insert_review_request(
     let request_id = Uuid::new_v4();
     let inserted = sqlx::query(
         "INSERT INTO pull_request_review_requests (pull_request_id, reviewer_id, requested_by, id) \
-         VALUES ($1, $2, $3, $4) ON CONFLICT (pull_request_id, reviewer_id) DO NOTHING",
+         SELECT $1, id, $3, $4 FROM accounts WHERE id = $2 AND deleted_at IS NULL FOR SHARE \
+         ON CONFLICT (pull_request_id, reviewer_id) DO NOTHING",
     )
     .bind(pull_id)
     .bind(reviewer_id)

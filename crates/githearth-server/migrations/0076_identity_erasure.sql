@@ -171,3 +171,38 @@ CREATE INDEX invitations_used_by ON invitations (used_by) WHERE used_by IS NOT N
 
 -- Restore can create this gate for archives predating migration 0076.
 CREATE TABLE IF NOT EXISTS restore_access_pending (pending boolean PRIMARY KEY CHECK (pending));
+
+-- Keep verified addresses available for invitation erasure after pending
+-- email-change records have been invalidated during restore.
+CREATE TABLE verified_email_history (
+    account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    email text NOT NULL,
+    PRIMARY KEY (account_id, email)
+);
+
+INSERT INTO verified_email_history (account_id, email)
+SELECT id, lower(btrim(email)) FROM accounts WHERE email_verified_at IS NOT NULL AND email IS NOT NULL
+UNION
+-- Requests can only be made from an already verified previous address.
+SELECT account_id, lower(btrim(previous_email)) FROM email_changes;
+
+-- Erasure uses the same lock before checking whether an address was
+-- reassigned, so concurrent verification cannot race invitation scrubbing.
+CREATE FUNCTION lock_verified_email(address text) RETURNS void LANGUAGE sql AS $$
+    SELECT pg_advisory_xact_lock(hashtextextended(address, 762658517))
+$$;
+
+CREATE FUNCTION remember_verified_email() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.email_verified_at IS NOT NULL AND NEW.email IS NOT NULL THEN
+        PERFORM lock_verified_email(lower(btrim(NEW.email)));
+        INSERT INTO verified_email_history (account_id, email)
+        VALUES (NEW.id, lower(btrim(NEW.email))) ON CONFLICT DO NOTHING;
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER remember_verified_email AFTER INSERT OR UPDATE OF email, email_verified_at ON accounts
+    FOR EACH ROW EXECUTE FUNCTION remember_verified_email();
+
+CREATE INDEX pull_request_review_requests_reviewer ON pull_request_review_requests (reviewer_id);

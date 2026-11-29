@@ -174,7 +174,7 @@ pub struct AccountRecord {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UsernameReservationsRecord {
-    pub key: String,
+    pub key_sha256: String,
     pub reservations: Vec<UsernameReservation>,
 }
 
@@ -191,6 +191,8 @@ pub struct OrganizationRecord {
     pub id: Uuid,
     pub slug: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_federation: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<String>,
     pub suspended: bool,
@@ -392,7 +394,7 @@ fn excluded_parts() -> Vec<String> {
     vec![
         "credentials and other secrets: password hashes, session and access-token hashes, SSH keys, \
          push credentials, password-reset and email-verification tokens, the audit IP \
-         HMAC key, SMTP credentials and the database URL/configuration"
+         HMAC key, the username reservation key, SMTP credentials and the database URL/configuration"
             .into(),
         "audit retention rules: M4.2 persists none; IP pruning and IP-key dropping are \
          operator command arguments (`githearth audit prune-ips --older-than`, \
@@ -450,6 +452,7 @@ pub struct ImportReport {
 
 pub struct ExportOptions {
     pub archive: PathBuf,
+    pub reservation_key_file: Option<PathBuf>,
     pub database_url: String,
     pub storage_root: PathBuf,
     pub installation_mode: InstallationMode,
@@ -457,6 +460,7 @@ pub struct ExportOptions {
 
 pub struct ImportOptions {
     pub archive: PathBuf,
+    pub reservation_key_file: Option<PathBuf>,
     pub database_url: String,
     pub storage_root: PathBuf,
 }
@@ -545,7 +549,35 @@ async fn export_into(staging: &Path, options: &ExportOptions) -> Result<()> {
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let mut records = load_metadata(&mut tx).await?;
+    let (mut records, reservation_key) = load_metadata(&mut tx).await?;
+    let key_path = if reservation_key.is_some() {
+        let path = options
+            .reservation_key_file
+            .as_deref()
+            .context("historical username reservations require --reservation-key-file on export")?;
+        let parent = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        let filename = path
+            .file_name()
+            .context("invalid reservation key file path")?;
+        let archive_name = options
+            .archive
+            .file_name()
+            .context("invalid archive path")?;
+        let staging = staging.canonicalize()?;
+        let archive = staging.with_file_name(archive_name);
+        let path = parent.join(filename);
+        anyhow::ensure!(
+            !path.starts_with(archive) && !path.starts_with(staging),
+            "reservation key file must be outside the export directory"
+        );
+        Some(path)
+    } else {
+        None
+    };
     tx.rollback().await?;
     pool.close().await;
 
@@ -660,8 +692,8 @@ async fn export_into(staging: &Path, options: &ExportOptions) -> Result<()> {
                 .into(),
             "service accounts retain their grants; re-issue their access tokens and SSH keys after import"
                 .into(),
-            "historical username reservations include their fingerprint key so reserved names \
-             stay unavailable after import; protect the export from disclosure"
+            "historical username reservations require the separate operator-held \
+             --reservation-key-file to import"
                 .into(),
             "git/ contains native bare repositories, one per exported repository; a plain \
              `git clone` of one is the history"
@@ -673,10 +705,16 @@ async fn export_into(staging: &Path, options: &ExportOptions) -> Result<()> {
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     write_private_bytes(&staging.join(MANIFEST_FILE), &manifest_bytes)?;
+    if let (Some(path), Some(key)) = (key_path, reservation_key) {
+        write_private_bytes(&path, hex::encode(key).as_bytes())
+            .with_context(|| format!("cannot write reservation key file at {}", path.display()))?;
+    }
     Ok(())
 }
 
-async fn load_metadata(conn: &mut sqlx::PgConnection) -> Result<Vec<MetadataRecord>> {
+async fn load_metadata(
+    conn: &mut sqlx::PgConnection,
+) -> Result<(Vec<MetadataRecord>, Option<Vec<u8>>)> {
     let mut records = Vec::new();
 
     // Accounts are the identity mapping: stable id, username, email and its
@@ -716,13 +754,15 @@ async fn load_metadata(conn: &mut sqlx::PgConnection) -> Result<Vec<MetadataReco
     )
     .fetch_all(&mut *conn)
     .await?;
-    if !historical.is_empty() {
-        let key = sqlx::query_scalar("SELECT encode(secret, 'hex') FROM username_reservation_key")
+    let reservation_key = if historical.is_empty() {
+        None
+    } else {
+        let key: Vec<u8> = sqlx::query_scalar("SELECT secret FROM username_reservation_key")
             .fetch_one(&mut *conn)
             .await?;
         records.push(MetadataRecord::UsernameReservations(
             UsernameReservationsRecord {
-                key,
+                key_sha256: hex::encode(Sha256::digest(&key)),
                 reservations: historical
                     .into_iter()
                     .map(|(fingerprint, account_id)| UsernameReservation {
@@ -732,12 +772,15 @@ async fn load_metadata(conn: &mut sqlx::PgConnection) -> Result<Vec<MetadataReco
                     .collect(),
             },
         ));
-    }
+        Some(key)
+    };
 
     let organizations = sqlx::query(
         "SELECT id, slug, name, suspended, deleted_at::text AS deleted_at, \
-         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at \
-         FROM organizations ORDER BY id",
+         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at, \
+         EXISTS (SELECT 1 FROM organization_identity_policies p
+                   WHERE p.organization_id = o.id AND p.policy = 'required') AS required_federation
+         FROM organizations o ORDER BY id",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -747,6 +790,7 @@ async fn load_metadata(conn: &mut sqlx::PgConnection) -> Result<Vec<MetadataReco
             id,
             slug: row.try_get("slug")?,
             name: row.try_get("name")?,
+            required_federation: Some(row.try_get("required_federation")?),
             deleted_at: row.try_get("deleted_at")?,
             suspended: row.try_get("suspended")?,
             created_at: row.try_get("created_at")?,
@@ -989,7 +1033,7 @@ async fn load_metadata(conn: &mut sqlx::PgConnection) -> Result<Vec<MetadataReco
         }));
     }
 
-    Ok(records)
+    Ok((records, reservation_key))
 }
 
 async fn export_git(
@@ -1065,6 +1109,8 @@ pub async fn run_import(options: &ImportOptions) -> Result<ImportReport> {
     // Everything is validated before a database is created or a byte is
     // written to the destination.
     let inspected = inspect_export(&options.archive)?;
+    let reservation_key =
+        read_reservation_key(&inspected.records, options.reservation_key_file.as_deref())?;
     let manifest = &inspected.manifest;
     let database = database_name(&options.database_url)?;
     if crate::backup::destination_database_exists(&options.database_url, &database).await? {
@@ -1115,6 +1161,7 @@ pub async fn run_import(options: &ImportOptions) -> Result<ImportReport> {
         &storage_root,
         &options.database_url,
         &inspected,
+        reservation_key.as_deref(),
     )
     .await;
     if let Err(error) = result {
@@ -1166,7 +1213,7 @@ fn inspect_export(archive: &Path) -> Result<InspectedExport> {
     let (records, metadata_bytes) = read_metadata(archive, &manifest)?;
     let (objects, object_bytes) = read_object_manifest(archive, &manifest)?;
     check_counts(&manifest, &records)?;
-    validate_records(&records)?;
+    validate_records(&records, manifest.format_version)?;
     check_git_parts(archive, &manifest, &records)?;
 
     for object in &objects {
@@ -1259,12 +1306,35 @@ fn inspect_export(archive: &Path) -> Result<InspectedExport> {
     })
 }
 
+fn read_reservation_key(
+    records: &[MetadataRecord],
+    path: Option<&Path>,
+) -> Result<Option<Vec<u8>>> {
+    let Some(reservations) = username_reservations(records) else {
+        return Ok(None);
+    };
+    let path =
+        path.context("historical username reservations require --reservation-key-file on import")?;
+    let contents = fs::read_to_string(path)
+        .with_context(|| format!("cannot read reservation key file at {}", path.display()))?;
+    let key = hex::decode(contents.trim())
+        .ok()
+        .filter(|key| key.len() == 32)
+        .context("invalid reservation key file")?;
+    anyhow::ensure!(
+        hex::encode(Sha256::digest(&key)) == reservations.key_sha256,
+        "reservation key does not match the export"
+    );
+    Ok(Some(key))
+}
+
 async fn import_into(
     archive: &Path,
     staging: &Path,
     final_storage: &Path,
     database_url: &str,
     inspected: &InspectedExport,
+    reservation_key: Option<&[u8]>,
 ) -> Result<()> {
     let config = Config {
         database_url: database_url.to_owned(),
@@ -1288,7 +1358,7 @@ async fn import_into(
 
     let result = async {
         let mut tx = pool.begin().await?;
-        insert_metadata(&mut tx, &inspected.records).await?;
+        insert_metadata(&mut tx, &inspected.records, reservation_key).await?;
         verify_imported(&mut tx, &inspected.records).await?;
         tx.commit().await?;
         Ok::<(), anyhow::Error>(())
@@ -1465,15 +1535,22 @@ fn list_refs(repository: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-async fn insert_metadata(conn: &mut sqlx::PgConnection, records: &[MetadataRecord]) -> Result<()> {
-    let reservations = records.iter().find_map(|record| match record {
+fn username_reservations(records: &[MetadataRecord]) -> Option<&UsernameReservationsRecord> {
+    records.iter().find_map(|record| match record {
         MetadataRecord::UsernameReservations(reservations) => Some(reservations),
         _ => None,
-    });
+    })
+}
+
+async fn insert_metadata(
+    conn: &mut sqlx::PgConnection,
+    records: &[MetadataRecord],
+    reservation_key: Option<&[u8]>,
+) -> Result<()> {
     // The account insert trigger hashes current names with this same key.
-    if let Some(reservations) = reservations {
-        sqlx::query("UPDATE username_reservation_key SET secret = decode($1, 'hex')")
-            .bind(&reservations.key)
+    if let Some(key) = reservation_key {
+        sqlx::query("UPDATE username_reservation_key SET secret = $1")
+            .bind(key)
             .execute(&mut *conn)
             .await?;
     }
@@ -1499,7 +1576,7 @@ async fn insert_metadata(conn: &mut sqlx::PgConnection, records: &[MetadataRecor
             .await?;
         }
     }
-    if let Some(reservations) = reservations {
+    if let Some(reservations) = username_reservations(records) {
         for reservation in &reservations.reservations {
             sqlx::query(
                 "INSERT INTO reserved_usernames (fingerprint, account_id)
@@ -1520,11 +1597,20 @@ async fn insert_metadata(conn: &mut sqlx::PgConnection, records: &[MetadataRecor
             .bind(organization.id)
             .bind(&organization.slug)
             .bind(&organization.name)
-            .bind(organization.suspended)
+            .bind(organization.suspended || organization.required_federation == Some(true))
             .bind(&organization.created_at)
             .bind(&organization.deleted_at)
             .execute(&mut *conn)
             .await?;
+            if organization.required_federation == Some(true) {
+                sqlx::query(
+                    "INSERT INTO organization_identity_policies (organization_id, policy)
+                     VALUES ($1, 'required')",
+                )
+                .bind(organization.id)
+                .execute(&mut *conn)
+                .await?;
+            }
         }
     }
     for record in records {
@@ -1965,9 +2051,10 @@ fn count_records(records: &[MetadataRecord]) -> BTreeMap<String, u64> {
     counts
 }
 
-fn validate_records(records: &[MetadataRecord]) -> Result<()> {
+fn validate_records(records: &[MetadataRecord], format_version: u32) -> Result<()> {
     let mut accounts = HashSet::new();
     let mut has_username_reservations = false;
+    let mut tombstones = HashSet::new();
     let mut organizations = HashSet::new();
     let mut service_orgs = HashMap::new();
     let mut teams = HashSet::new();
@@ -1991,6 +2078,9 @@ fn validate_records(records: &[MetadataRecord]) -> Result<()> {
         let error = |message: String| anyhow::anyhow!("export metadata is invalid: {message}");
         match record {
             MetadataRecord::Account(account) => {
+                if account.deleted_at.is_some() {
+                    tombstones.insert(account.id);
+                }
                 if !accounts.insert(account.id) {
                     return Err(error(format!("duplicate account {}", account.id)));
                 }
@@ -2003,11 +2093,18 @@ fn validate_records(records: &[MetadataRecord]) -> Result<()> {
                     return Err(error("duplicate username reservations record".into()));
                 }
                 has_username_reservations = true;
-                if !hex::decode(&reservations.key).is_ok_and(|key| key.len() == 32) {
-                    return Err(error("invalid username reservation key".into()));
+                if reservations.reservations.is_empty()
+                    || !hex::decode(&reservations.key_sha256).is_ok_and(|digest| digest.len() == 32)
+                {
+                    return Err(error("invalid username reservations record".into()));
                 }
             }
             MetadataRecord::Organization(organization) => {
+                if format_version >= 3 && organization.required_federation.is_none() {
+                    return Err(error(
+                        "organization is missing its required federation policy setting".into(),
+                    ));
+                }
                 if !organizations.insert(organization.id) {
                     return Err(error(format!("duplicate organization {}", organization.id)));
                 }
@@ -2093,6 +2190,7 @@ fn validate_records(records: &[MetadataRecord]) -> Result<()> {
                     if !fingerprints.insert(fingerprint) {
                         return Err(error("duplicate username reservation fingerprint".into()));
                     }
+                    tombstones.remove(&reservation.account_id);
                     if !accounts.contains(&reservation.account_id) {
                         return Err(error(format!(
                             "username reservation names account {} which is not exported",
@@ -2343,6 +2441,10 @@ fn validate_records(records: &[MetadataRecord]) -> Result<()> {
             }
         }
     }
+    anyhow::ensure!(
+        tombstones.is_empty(),
+        "export metadata is missing username reservations for erased accounts"
+    );
     Ok(())
 }
 

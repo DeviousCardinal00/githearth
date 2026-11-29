@@ -123,6 +123,9 @@ enum Command {
     /// Write the versioned export contract (U30a): JSON Lines metadata, native
     /// Git history and an object manifest with checksums.
     Export {
+        /// New file outside the archive for the key needed to import historical username reservations.
+        #[arg(long)]
+        reservation_key_file: Option<PathBuf>,
         /// New directory to write; it must not exist or must be empty.
         #[arg(long)]
         archive: PathBuf,
@@ -132,6 +135,9 @@ enum Command {
     /// Import an export into a fresh installation. The destination database
     /// must not exist and the storage root must be missing or empty.
     Import {
+        /// Separate operator-held key file required for historical username reservations.
+        #[arg(long)]
+        reservation_key_file: Option<PathBuf>,
         #[arg(long)]
         archive: PathBuf,
         #[arg(long)]
@@ -297,9 +303,10 @@ async fn run(args: Args) -> Result<()> {
     if let Command::Import {
         archive,
         storage_root,
+        reservation_key_file,
     } = args.command
     {
-        return run_import(archive, storage_root).await;
+        return run_import(archive, storage_root, reservation_key_file).await;
     }
     if let Command::Restore {
         archive,
@@ -386,9 +393,10 @@ async fn run(args: Args) -> Result<()> {
     if let Command::Export {
         archive,
         storage_root,
+        reservation_key_file,
     } = args.command
     {
-        return run_export(config, archive, storage_root).await;
+        return run_export(config, archive, storage_root, reservation_key_file).await;
     }
     if let Command::Backup {
         output,
@@ -1086,9 +1094,15 @@ fn read_backup_key(config: &Config, key_file: Option<PathBuf>, key_stdin: bool) 
     Err(githearth_server::backup::ArchiveError::MissingKey.into())
 }
 
-async fn run_export(config: Config, archive: PathBuf, storage_root: Option<PathBuf>) -> Result<()> {
+async fn run_export(
+    config: Config,
+    archive: PathBuf,
+    storage_root: Option<PathBuf>,
+    reservation_key_file: Option<PathBuf>,
+) -> Result<()> {
     let options = githearth_server::export::ExportOptions {
         archive,
+        reservation_key_file,
         database_url: config.database_url.clone(),
         storage_root: storage_root.unwrap_or_else(|| config.storage_root.clone()),
         installation_mode: config.installation_mode,
@@ -1106,7 +1120,11 @@ async fn run_export(config: Config, archive: PathBuf, storage_root: Option<PathB
     Ok(())
 }
 
-async fn run_import(archive: PathBuf, storage_root: PathBuf) -> Result<()> {
+async fn run_import(
+    archive: PathBuf,
+    storage_root: PathBuf,
+    reservation_key_file: Option<PathBuf>,
+) -> Result<()> {
     let database_url = std::env::var("GITHEARTH_DATABASE_URL")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -1118,6 +1136,7 @@ async fn run_import(archive: PathBuf, storage_root: PathBuf) -> Result<()> {
         })?;
     let options = githearth_server::export::ImportOptions {
         archive,
+        reservation_key_file,
         database_url,
         storage_root,
     };
