@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use axum::{
     Json, Router,
@@ -13,7 +13,8 @@ use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::{
-    ApiError, AppState, authenticate, event, idempotency, invalid, repositories, repository_api,
+    ApiError, AppState, authenticate, event, event_with_audit_metadata, idempotency, invalid,
+    repositories, repository_api,
 };
 
 pub fn router() -> Router<AppState> {
@@ -53,6 +54,42 @@ pub struct CheckProducer {
 }
 
 pub type CheckProducers = BTreeMap<String, Vec<CheckProducer>>;
+
+fn producer_binding_changes<'a>(
+    before: &'a CheckProducers,
+    after: &'a CheckProducers,
+) -> BTreeMap<&'a str, serde_json::Value> {
+    let contexts: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    contexts
+        .into_iter()
+        .filter_map(|context| {
+            let before = before.get(context);
+            let after = after.get(context);
+            if before == after {
+                return None;
+            }
+            let added: Vec<_> = after
+                .into_iter()
+                .flatten()
+                .filter(|producer| before.is_none_or(|list| !list.contains(producer)))
+                .collect();
+            let removed: Vec<_> = before
+                .into_iter()
+                .flatten()
+                .filter(|producer| after.is_none_or(|list| !list.contains(producer)))
+                .collect();
+            Some((
+                context.as_str(),
+                serde_json::json!({
+                    "before": before,
+                    "after": after,
+                    "added": added,
+                    "removed": removed,
+                }),
+            ))
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct ProtectionRule {
@@ -635,7 +672,7 @@ async fn update(
                 validate_check_producers(&checks, &producers)?;
                 producers
             } else {
-                let mut producers = locked.required_check_producers;
+                let mut producers = locked.required_check_producers.clone();
                 producers.retain(|context, _| checks.contains(context));
                 producers
             };
@@ -694,11 +731,19 @@ async fn update(
                 return Err(e.into());
             }
             bump_generation(&mut tx, loaded.repo.id).await?;
-            event(
+            event_with_audit_metadata(
                 &mut tx,
                 Some(loaded.org_id),
                 actor.id,
                 "branch_protection.updated",
+                serde_json::json!({
+                    "repository_id": loaded.repo.id,
+                    "rule_id": id,
+                    "required_check_producers": producer_binding_changes(
+                        &locked.required_check_producers,
+                        &producers,
+                    ),
+                }),
             )
             .await?;
 

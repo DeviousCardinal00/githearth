@@ -680,6 +680,89 @@ async fn creates_validated_producer_bindings_and_displays_them_in_settings() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn audits_temporary_producer_binding_changes_and_restoration() {
+    let (app, pool, storage, owner, org_id, slug) = setup().await;
+    let repo = fixture_repository(&pool, org_id, "r", owner).await;
+    let token = fixture_session(&pool, owner).await;
+    let path = protection_path(&slug, "r");
+    let original = json!({"kind": "account", "id": owner});
+    let temporary = json!({"kind": "service_account", "id": Uuid::new_v4()});
+    let (status, rule) = request(
+        &app,
+        "POST",
+        &path,
+        Some(&token),
+        None,
+        json!({
+            "pattern": "main",
+            "required_status_checks": ["ci", "lint"],
+            "required_check_producers": {"ci": [original], "lint": []},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+    let rule_id = rule["id"].as_str().unwrap();
+    let path = format!("{path}/{rule_id}");
+    for bindings in [
+        json!({"ci": [temporary]}),
+        json!({"ci": [original], "lint": []}),
+    ] {
+        let (status, updated) = request(
+            &app,
+            "PATCH",
+            &path,
+            Some(&token),
+            None,
+            json!({"required_check_producers": bindings}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["required_check_producers"], bindings);
+    }
+
+    let metadata: Vec<Value> = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events \
+         WHERE organization_id = $1 AND kind = 'branch_protection.updated' ORDER BY seq",
+    )
+    .bind(org_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        metadata,
+        [
+            json!({
+                "repository_id": repo,
+                "rule_id": rule_id,
+                "required_check_producers": {
+                    "ci": {"before": [original], "after": [temporary],
+                           "added": [temporary], "removed": [original]},
+                    "lint": {"before": [], "after": null, "added": [], "removed": []},
+                },
+            }),
+            json!({
+                "repository_id": repo,
+                "rule_id": rule_id,
+                "required_check_producers": {
+                    "ci": {"before": [temporary], "after": [original],
+                           "added": [original], "removed": [temporary]},
+                    "lint": {"before": null, "after": [], "added": [], "removed": []},
+                },
+            }),
+        ]
+    );
+
+    let mut conn = pool.acquire().await.unwrap();
+    let verification = githearth_server::audit::verify(&mut conn, Some(org_id))
+        .await
+        .unwrap();
+    assert!(verification.ok);
+    assert_eq!(verification.rows, 3);
+    cleanup(&storage);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn conflicting_protection_edits_preserve_rules_and_allow_correction() {
     let (app, pool, storage, owner, org_id, slug) = setup().await;
     let token = fixture_session(&pool, owner).await;
