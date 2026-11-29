@@ -2053,8 +2053,6 @@ async fn transferred_name_tombstone_survives_a_duplicate_restore() {
         .execute(&env.pool)
         .await
         .unwrap();
-    fixture_membership(&env.pool, other_org, env.owner).await;
-    fixture_org_grant(&env.pool, other_org, env.owner, "read").await;
     let moved = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO repositories (id,organization_id,name,status,operation_id,created_by) \
@@ -2080,6 +2078,18 @@ async fn transferred_name_tombstone_survives_a_duplicate_restore() {
         .await
         .unwrap();
     }
+
+    let missing = restore_repo(&env, "missing", &env.owner_token, None).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        restore_repo(&env, &name, &env.owner_token, None).await,
+        missing
+    );
+    assert_eq!(row_status(&env, duplicate).await, "deleted");
+    assert_eq!(redirect_rows(&env, &name).await, 1);
+
+    fixture_membership(&env.pool, other_org, env.owner).await;
+    fixture_org_grant(&env.pool, other_org, env.owner, "read").await;
 
     // Restore must be refused while the tombstone holds the name, and it must
     // leave the trashed row alone.

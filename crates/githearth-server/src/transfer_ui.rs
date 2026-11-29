@@ -213,7 +213,11 @@ async fn transfer_page(
     let s = match session(&state, &headers).await {
         Ok(s) => s,
         Err(error) => {
-            if crate::git_admission::anonymous_can_read_moved(&state, &slug, &name).await {
+            use crate::git_admission::{FetchAuth, anonymous_repository};
+            if matches!(
+                anonymous_repository(&state, &slug, &name).await,
+                FetchAuth::Moved
+            ) {
                 return Err(ui::moved_away_page(None));
             }
             return Err(error);
@@ -272,7 +276,7 @@ async fn transfer_submit(
     .to_string();
     match transfer::run(
         &state,
-        s.account.id,
+        &s.account,
         s.auth_age,
         &slug,
         &name,

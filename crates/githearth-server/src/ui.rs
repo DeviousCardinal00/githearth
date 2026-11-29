@@ -1541,26 +1541,12 @@ async fn repository(
                 )
             }
             Err(e) if e.status_code() == StatusCode::UNAUTHORIZED => {
-                if crate::git_admission::anonymous_can_read_moved(&state, &slug, &name).await {
-                    return Err(moved_away_page(None));
-                }
-                // An anonymous visitor may read public repositories only. The
-                // live lookup comes first: a new public repository that reused
-                // a deleted name must still resolve, not inherit the old row's
-                // `410`. A private deleted row, or a private replacement, is
-                // the ordinary sign-in challenge — never a `410` that confirms
-                // the name existed.
-                match repository_api::load_public_anonymous(&state, &slug, &name).await {
-                    Some(repo) => (repo, None, None, None, None, false),
-                    None => {
-                        if crate::repository_restore::anonymous_gone(&state, &slug, &name).await {
-                            return Err(repository_gone_page(
-                                &state, &headers, None, None, &slug, &name,
-                            )
-                            .await);
-                        }
-                        return Err(auth_required());
-                    }
+                use crate::git_admission::{FetchAuth, anonymous_repository};
+                match anonymous_repository(&state, &slug, &name).await {
+                    FetchAuth::Admitted(repo) => (repo, None, None, None, None, false),
+                    FetchAuth::Moved => return Err(moved_away_page(None)),
+                    FetchAuth::Gone => return Err(gone_page(None)),
+                    _ => return Err(auth_required()),
                 }
             }
             Err(_) => return Err(unavailable_page(None)),

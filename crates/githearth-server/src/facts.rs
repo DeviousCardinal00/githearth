@@ -216,7 +216,7 @@ async fn account_row(
     )))
 }
 
-async fn account_snapshot(
+pub(crate) async fn account_snapshot(
     conn: &mut PgConnection,
     account_id: Uuid,
     organization_id: Uuid,

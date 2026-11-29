@@ -321,79 +321,75 @@ pub async fn find_by_operation(
     .map(|r| r.as_ref().map(row_to_repository))
 }
 
+pub(crate) enum PathLookup {
+    Moved(RepositoryRow, githearth_authz::Organization),
+    Repository { row: RepositoryRow, exact: bool },
+}
+
+/// Resolve the path in one statement snapshot. A transfer tombstone wins over
+/// every candidate. Live names and rename aliases take precedence over deleted
+/// rows, with the exact name winning within each status group.
+pub(crate) async fn lookup_path(
+    conn: &mut PgConnection,
+    organization_id: Uuid,
+    name: &str,
+) -> Result<Option<PathLookup>, sqlx::Error> {
+    sqlx::query(&format!(
+        "SELECT candidate.*, o.suspended \
+         FROM ( \
+             SELECT {REPO_COLS}, 1 AS priority FROM repositories \
+             WHERE organization_id = $1 AND lower(name) = lower($2) AND status <> 'deleted' \
+             UNION ALL \
+             SELECT * FROM ( \
+                 SELECT {REPO_COLS}, 3 AS priority FROM repositories \
+                 WHERE organization_id = $1 AND lower(name) = lower($2) AND status = 'deleted' \
+                 ORDER BY deleted_at DESC NULLS LAST, id LIMIT 1 \
+             ) deleted_name \
+             UNION ALL \
+             SELECT r.id, r.organization_id, r.name, r.description, r.visibility, r.archived, \
+                    r.status, r.operation_id, r.created_by, r.object_format, r.parent_repository_id, \
+                    CASE WHEN d.transferred_at IS NOT NULL THEN 0 \
+                         WHEN r.status = 'deleted' THEN 4 ELSE 2 END AS priority \
+             FROM repository_redirects d JOIN repositories r ON r.id = d.repository_id \
+             WHERE d.organization_id = $1 AND lower(d.name) = lower($2) \
+             ORDER BY priority LIMIT 1 \
+         ) candidate JOIN organizations o ON o.id = candidate.organization_id",
+    ))
+    .bind(organization_id)
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await
+    .map(|result| {
+        result.map(|result| {
+            let row = row_to_repository(&result);
+            match result.get::<i32, _>("priority") {
+                0 => {
+                    let organization = githearth_authz::Organization {
+                        id: row.organization_id,
+                        suspended: result.get("suspended"),
+                    };
+                    PathLookup::Moved(row, organization)
+                }
+                priority => PathLookup::Repository {
+                    row,
+                    exact: matches!(priority, 1 | 3),
+                },
+            }
+        })
+    })
+}
+
 pub async fn find_by_name(
     conn: &mut PgConnection,
     organization_id: Uuid,
     name: &str,
 ) -> Result<Option<RepositoryRow>, sqlx::Error> {
-    // ADR 0003: a path a repository left by a transfer is gone, not a redirect.
-    // It must be checked before the redirect fallback, and a name taken by a new
-    // repository retires the row (see `insert_creating_impl`), so the lookup can
-    // never answer a transferred name with a repository.
-    let retired: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM repository_redirects d WHERE d.organization_id=$1 \
-         AND lower(d.name)=lower($2) AND d.transferred_at IS NOT NULL)",
-    )
-    .bind(organization_id)
-    .bind(name)
-    .fetch_one(&mut *conn)
-    .await?;
-    if retired {
-        return Ok(None);
-    }
-    let row = sqlx::query(&format!(
-        "SELECT {REPO_COLS} FROM repositories WHERE organization_id=$1 AND lower(name)=lower($2) AND status <> 'deleted'"
-    ))
-    .bind(organization_id)
-    .bind(name)
-    .fetch_optional(&mut *conn)
-    .await?
-    .as_ref()
-    .map(row_to_repository);
-    if row.is_some() {
-        return Ok(row);
-    }
-    sqlx::query(
-        "SELECT r.id, r.organization_id, r.name, r.description, r.visibility, r.archived, r.status, r.operation_id, r.created_by, r.object_format, r.parent_repository_id \
-         FROM repository_redirects d JOIN repositories r ON r.id = d.repository_id WHERE d.organization_id=$1 AND lower(d.name)=lower($2) AND d.transferred_at IS NULL AND r.status <> 'deleted'",
-    )
-    .bind(organization_id)
-    .bind(name)
-    .fetch_optional(&mut *conn)
-    .await
-    .map(|r| r.as_ref().map(row_to_repository))
-}
-
-/// Find a repository by its current name whatever its status, and then any
-/// redirected name. Deleted and restoring rows are included so a caller can
-/// answer `410 Gone` for a path that still names one, instead of the `404` a
-/// never-existing name gets. Redirects stay a read convenience for a rename;
-/// the `410` rule is decided by the caller from the returned row.
-///
-/// A redirect row that represents a **transfer** tombstone
-/// (`transferred_at IS NOT NULL`) is never followed here, and its target lives
-/// in another organization by construction: resolving it would hand the caller
-/// a row from the target organization while the caller is authorized against
-/// the source one. Callers that must answer `410` for a moved-away path check
-/// the transfer tombstone **before** this lookup, so the tombstone wins over both
-/// the exact row and the redirect fallback; this filter is what keeps the
-/// fallback from resurrecting one.
-pub async fn find_by_name_any_status(
-    conn: &mut PgConnection,
-    organization_id: Uuid,
-    name: &str,
-) -> Result<Option<RepositoryRow>, sqlx::Error> {
-    if let Some(row) = find_exact_any_status(conn, organization_id, name).await? {
-        return Ok(Some(row));
-    }
-    sqlx::query(
-        "SELECT r.id, r.organization_id, r.name, r.description, r.visibility, r.archived, r.status, r.operation_id, r.created_by, r.object_format, r.parent_repository_id FROM repository_redirects d JOIN repositories r ON r.id = d.repository_id WHERE d.organization_id=$1 AND lower(d.name)=lower($2) AND d.transferred_at IS NULL",
-    )
-    .bind(organization_id)
-    .bind(name)
-    .fetch_optional(&mut *conn)
-    .await
-    .map(|r| r.as_ref().map(row_to_repository))
+    Ok(match lookup_path(conn, organization_id, name).await? {
+        Some(PathLookup::Repository { row, .. }) if row.status != RepositoryStatus::Deleted => {
+            Some(row)
+        }
+        _ => None,
+    })
 }
 
 /// The row with exactly this name, whatever its status, without following
@@ -428,25 +424,6 @@ pub async fn path_moved_away(
     .bind(name)
     .fetch_one(&mut *conn)
     .await
-}
-
-/// Get the target of a transfer tombstone so callers can authorize disclosure
-/// of the move against the repository in its current organization.
-pub(crate) async fn moved_repository(
-    conn: &mut PgConnection,
-    organization_id: Uuid,
-    name: &str,
-) -> Result<Option<RepositoryRow>, sqlx::Error> {
-    sqlx::query(&format!(
-        "SELECT {REPO_COLS} FROM repositories WHERE id = (SELECT repository_id \
-         FROM repository_redirects WHERE organization_id=$1 AND lower(name)=lower($2) \
-         AND transferred_at IS NOT NULL)"
-    ))
-    .bind(organization_id)
-    .bind(name)
-    .fetch_optional(&mut *conn)
-    .await
-    .map(|r| r.as_ref().map(row_to_repository))
 }
 
 /// Retire the rename redirect that still claims `name` for another repository

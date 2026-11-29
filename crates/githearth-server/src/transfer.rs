@@ -152,7 +152,7 @@ pub(crate) fn router() -> axum::Router<AppState> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     state: &AppState,
-    actor: Uuid,
+    account: &crate::Account,
     auth_age: u64,
     org_slug: &str,
     name: &str,
@@ -161,8 +161,9 @@ pub(crate) async fn run(
     body: &[u8],
     key: Option<&str>,
 ) -> Result<TransferJson, ApiError> {
+    let actor = account.id;
     let path = format!("/api/v1/organizations/{org_slug}/repositories/{name}/transfer");
-    let (_, value) = idempotency::run(
+    let (_, value, replayed) = idempotency::run_with_replay(
         &state.pool,
         actor,
         "POST",
@@ -402,7 +403,42 @@ pub(crate) async fn run(
         },
     )
     .await?;
-    Ok(serde_json::from_value(value).unwrap())
+    let result: TransferJson = serde_json::from_value(value).unwrap();
+    if replayed {
+        let mut tx = state
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let repo = repositories::get(&mut tx, result.id)
+            .await?
+            .ok_or_else(not_found)?;
+        // A later transfer can make the cached destination itself stale.
+        if repo.organization_id != result.organization_id {
+            return Err(not_found());
+        }
+        let org_id = repo.organization_id;
+        let facts = facts::account_snapshot(
+            &mut tx,
+            actor,
+            org_id,
+            account.is_read_only(),
+            account.confinement.clone(),
+        )
+        .await?
+        .ok_or_else(not_found)?;
+        let loaded = Loaded {
+            actor_id: actor,
+            auth_age,
+            org_id,
+            facts,
+            repo,
+        };
+        if !repository_api::permitted(state, &loaded, Action::RepositoryRead) {
+            return Err(not_found());
+        }
+        tx.commit().await?;
+    }
+    Ok(result)
 }
 
 /// `POST /api/v1/organizations/{org}/repositories/{name}/transfer`
@@ -429,7 +465,7 @@ pub(crate) async fn transfer(
     let key = idempotency::extract_key(&headers).transpose()?;
     let result = run(
         &state,
-        actor.id,
+        &actor,
         auth_age,
         &org_slug,
         &name,

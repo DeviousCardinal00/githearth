@@ -19,7 +19,7 @@
 use axum::{
     Router,
     body::Body,
-    http::{Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode},
 };
 use base64::Engine;
 use githearth_git::layout::ObjectFormat;
@@ -99,7 +99,7 @@ async fn raw(
     path: &str,
     headers: &[(&str, &str)],
     body: Vec<u8>,
-) -> (StatusCode, String) {
+) -> (StatusCode, String, HeaderMap) {
     let mut builder = Request::builder().method(method).uri(path);
     for (k, v) in headers {
         builder = builder.header(*k, *v);
@@ -110,8 +110,29 @@ async fn raw(
         .await
         .unwrap();
     let status = response.status();
+    let mut headers = HeaderMap::new();
+    for (name, value) in response.headers() {
+        if matches!(
+            name.as_str(),
+            "location"
+                | "www-authenticate"
+                | "cache-control"
+                | "pragma"
+                | "expires"
+                | "age"
+                | "vary"
+                | "etag"
+                | "last-modified"
+        ) {
+            headers.append(name.clone(), value.clone());
+        }
+    }
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (status, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        String::from_utf8_lossy(&bytes).into_owned(),
+        headers,
+    )
 }
 
 async fn get_page(app: &Router, path: &str, cookie: Option<&str>) -> (StatusCode, String) {
@@ -119,7 +140,8 @@ async fn get_page(app: &Router, path: &str, cookie: Option<&str>) -> (StatusCode
     if let Some(cookie) = cookie {
         headers.push(("cookie", cookie));
     }
-    raw(app, "GET", path, &headers, Vec::new()).await
+    let (status, html, _) = raw(app, "GET", path, &headers, Vec::new()).await;
+    (status, html)
 }
 
 fn hidden(html: &str, name: &str) -> String {
@@ -146,6 +168,16 @@ async fn post_form(
     cookie: &str,
     form: &[(&str, String)],
 ) -> (StatusCode, String) {
+    let (status, html, _) = post_form_response(app, path, cookie, form).await;
+    (status, html)
+}
+
+async fn post_form_response(
+    app: &Router,
+    path: &str,
+    cookie: &str,
+    form: &[(&str, String)],
+) -> (StatusCode, String, HeaderMap) {
     let body = form
         .iter()
         .map(|(k, v)| format!("{k}={}", urlencode(v)))
@@ -1849,6 +1881,23 @@ async fn the_old_path_is_gone_on_the_api_the_page_and_both_git_transports_even_a
         );
     }
 
+    let missing_page = format!("/organizations/{}/repositories/missing", f.org_slug);
+    for (moved, missing) in [
+        (page_path.clone(), missing_page.clone()),
+        (
+            format!("{page_path}/transfer"),
+            format!("{missing_page}/transfer"),
+        ),
+        (
+            format!("{page_path}/tree/main"),
+            format!("{missing_page}/tree/main"),
+        ),
+    ] {
+        let missing = raw(&f.app, "GET", &missing, &[], Vec::new()).await;
+        assert_eq!(missing.0, StatusCode::SEE_OTHER);
+        assert_eq!(raw(&f.app, "GET", &moved, &[], Vec::new()).await, missing);
+    }
+
     // SSH: the old path is `repository not found`.
     if has_ssh() {
         let mut cmd = Command::new("ssh");
@@ -2406,6 +2455,119 @@ async fn the_page_transfers_with_csrf_and_an_idempotency_key_and_masks_what_it_m
     let records = audit(&f.pool, f.org_id, "repository.transferred").await;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["fork_pull_requests"], json!("close"));
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn transfer_key_replay_requires_current_destination_read_access() {
+    let f = fixture("replay").await;
+    let cookie = f.owner.cookie();
+    let page_path = format!(
+        "/organizations/{}/repositories/{}/transfer",
+        f.org_slug, f.repo_name
+    );
+    let missing_page = format!(
+        "/organizations/{}/repositories/missing/transfer",
+        f.org_slug
+    );
+    let (status, html) = get_page(&f.app, &page_path, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let key = hidden(&html, "idempotency_key");
+    let form = [
+        ("csrf_token", hidden(&html, "csrf_token")),
+        ("idempotency_key", key.clone()),
+        ("organization", f.other_slug.clone()),
+        ("fork_pull_requests", "refuse".to_owned()),
+    ];
+    let path = f.transfer_path(&f.org_slug, &f.repo_name);
+    let missing_path = f.transfer_path(&f.org_slug, "missing");
+    let body = json!({"organization": f.other_slug, "fork_pull_requests": "refuse"});
+    let (status, cached) = api(
+        &f.app,
+        "POST",
+        &path,
+        Some(&f.owner.token),
+        Some(&key),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cached}");
+    assert_eq!(cached["id"], json!(f.repo_id));
+    assert_eq!(
+        api(
+            &f.app,
+            "POST",
+            &path,
+            Some(&f.owner.token),
+            Some(&key),
+            Some(&body)
+        )
+        .await,
+        (status, cached)
+    );
+    let (status, _, headers) = post_form_response(&f.app, &page_path, &cookie, &form).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers["location"].to_str().unwrap(),
+        format!(
+            "/organizations/{}/repositories/{}",
+            f.other_slug, f.repo_name
+        ),
+    );
+
+    // Preserve the source authority and the destination's other owner while
+    // removing the original caller's destination access.
+    add_membership(&f.pool, f.other_id, f.outsider.id, "owner").await;
+    sqlx::query("UPDATE grants SET revoked_at = now(), revoked_by = $2 WHERE scope_id = $1 AND subject_id = $2")
+        .bind(f.other_id)
+        .bind(f.owner.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM memberships WHERE organization_id = $1 AND account_id = $2")
+        .bind(f.other_id)
+        .bind(f.owner.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let missing = api(
+        &f.app,
+        "POST",
+        &missing_path,
+        Some(&f.owner.token),
+        None,
+        Some(&body),
+    )
+    .await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        api(
+            &f.app,
+            "POST",
+            &path,
+            Some(&f.owner.token),
+            Some(&key),
+            Some(&body)
+        )
+        .await,
+        missing
+    );
+    let mut missing_form = form.clone();
+    missing_form[1].1 = tag("missing");
+    let missing = post_form_response(&f.app, &missing_page, &cookie, &missing_form).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        post_form_response(&f.app, &page_path, &cookie, &form).await,
+        missing
+    );
+    assert_eq!(
+        audit(&f.pool, f.org_id, "repository.transferred")
+            .await
+            .len(),
+        1
+    );
     f.finish().await;
 }
 

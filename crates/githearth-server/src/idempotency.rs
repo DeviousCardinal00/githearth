@@ -170,6 +170,26 @@ where
     F: FnOnce(Idem) -> Fut,
     Fut: Future<Output = Result<(StatusCode, Value), ApiError>>,
 {
+    run_with_replay(pool, actor_id, method, path, raw_body, key, f)
+        .await
+        .map(|(status, body, _)| (status, body))
+}
+
+/// Reports whether the result came from a stored reply so the caller can
+/// reauthorize any resources the reply discloses.
+pub(crate) async fn run_with_replay<F, Fut>(
+    pool: &PgPool,
+    actor_id: Uuid,
+    method: &str,
+    path: &str,
+    raw_body: &[u8],
+    key: Option<&str>,
+    f: F,
+) -> Result<(StatusCode, Value, bool), ApiError>
+where
+    F: FnOnce(Idem) -> Fut,
+    Fut: Future<Output = Result<(StatusCode, Value), ApiError>>,
+{
     let Some(key) = key else {
         return f(Idem {
             actor_id,
@@ -177,7 +197,8 @@ where
             claim_id: Uuid::nil(),
             prior_operation_id: None,
         })
-        .await;
+        .await
+        .map(|(status, body)| (status, body, false));
     };
     let hash = request_hash(method, path, raw_body);
     let claimed = check(
@@ -189,7 +210,7 @@ where
     )
     .await?;
     match claimed {
-        Outcome::Reply(status, body) => Ok((status, body)),
+        Outcome::Reply(status, body) => Ok((status, body, true)),
         Outcome::Conflict => Err(ApiError(StatusCode::CONFLICT, KEY_CONFLICT)),
         Outcome::Unprocessable => Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, KEY_REUSED)),
         Outcome::Run {
@@ -206,15 +227,17 @@ where
             match result {
                 Err(ApiError(StatusCode::CONFLICT, LOST_CLAIM)) => {
                     // Re-claimed from under us: do not release, do not corrupt.
-                    resolve_lost(pool, actor_id, key, &hash).await
+                    resolve_lost(pool, actor_id, key, &hash)
+                        .await
+                        .map(|(status, body)| (status, body, true))
                 }
-                Err(_) => {
+                Err(error) => {
                     // Failing handler still releases the key (fenced by ownership).
                     let mut conn = pool.acquire().await?;
                     let _ = release(&mut conn, actor_id, key, claim_id).await;
-                    result
+                    Err(error)
                 }
-                ok => ok,
+                Ok((status, body)) => Ok((status, body, false)),
             }
         }
     }

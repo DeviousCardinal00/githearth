@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use crate::{
     ApiError, AppState, Page, authenticate, event, facts, has_nul, idempotency, invalid,
-    repositories, valid_path_param,
+    repositories::{self, PathLookup},
+    valid_path_param,
 };
 
 fn not_found() -> ApiError {
@@ -140,55 +141,31 @@ async fn load_repo_with_facts(
         .await?
         .ok_or_else(org_not_found)?;
 
-    // The tombstone takes precedence over any replacement at the old name.
-    // Authorize against the repository's current organization and the same
-    // principal (including token confinement) used for a live repository.
-    if let Some(repo) = repositories::moved_repository(&mut conn, org_id, name).await? {
-        let org_id = repo.organization_id;
-        let facts = load_facts(&mut conn, org_id).await?.ok_or_else(not_found)?;
-        let loaded = Loaded {
-            actor_id,
-            auth_age,
-            org_id,
-            facts,
-            repo,
-        };
+    let path = repositories::lookup_path(&mut conn, org_id, name).await?;
+    let (org_id, repo, moved) = match path {
+        Some(PathLookup::Moved(repo, _)) => (repo.organization_id, Some(repo), true),
+        Some(PathLookup::Repository { row, .. }) => (org_id, Some(row), false),
+        None => (org_id, None, false),
+    };
+    // Load the same principal (including token confinement) for the resolved
+    // organization. A tombstone is visible only to readers of its destination.
+    let facts = load_facts(&mut conn, org_id).await?.ok_or_else(not_found)?;
+    let loaded = Loaded {
+        actor_id,
+        auth_age,
+        org_id,
+        facts,
+        repo: repo.ok_or_else(not_found)?,
+    };
+    if moved {
         return if permitted(state, &loaded, Action::RepositoryRead) {
             Err(moved_away())
         } else {
             Err(not_found())
         };
     }
-    let Some(facts) = load_facts(&mut conn, org_id).await? else {
-        return Err(org_not_found());
-    };
 
-    let repo = match repositories::find_by_name(&mut conn, org_id, name).await? {
-        Some(repo) => repo,
-        None => {
-            // A deleted or restoring row still owns this path: `410 Gone` until
-            // the restore completes, never a redirect to another repository.
-            match repositories::find_by_name_any_status(&mut conn, org_id, name).await? {
-                Some(row) if is_gone(row.status) => row,
-                _ => return Err(not_found()),
-            }
-        }
-    };
-
-    if is_gone(repo.status) {
-        // `find_by_name` includes `restoring` (only `deleted` is excluded), so
-        // both gone states are checked here. The path is 410 until the row is
-        // active again — but only for a caller that could have seen the
-        // repository anyway: one that may read it (public, or a grant) or may
-        // restore it (owner, site administrator). Anyone else gets the shared
-        // 404, so `410` is not an existence oracle for a deleted private name.
-        let loaded = Loaded {
-            actor_id,
-            auth_age,
-            org_id,
-            facts,
-            repo,
-        };
+    if is_gone(loaded.repo.status) {
         return if may_see_gone(state, &loaded) {
             Err(gone())
         } else {
@@ -196,13 +173,7 @@ async fn load_repo_with_facts(
         };
     }
 
-    Ok(Loaded {
-        actor_id,
-        auth_age,
-        org_id,
-        facts,
-        repo,
-    })
+    Ok(loaded)
 }
 
 /// Whether a caller may learn that the path is gone rather than missing: it
@@ -272,21 +243,6 @@ async fn load_by_operation(
         facts,
         repo,
     })
-}
-
-/// Load a repository for an anonymous visitor. Only a public repository in a
-/// non-suspended organization is visible; anything else yields `None` so the
-/// caller can fall back to a sign-in prompt without revealing the repository.
-///
-/// The anonymous read decision is shared with the git fetch path: this calls
-/// [`crate::git_admission::anonymous_readable_repository`], which additionally
-/// requires the clone action before serving a fetch over HTTP or SSH.
-pub(crate) async fn load_public_anonymous(
-    state: &AppState,
-    org_slug: &str,
-    name: &str,
-) -> Option<repositories::RepositoryRow> {
-    crate::git_admission::anonymous_readable_repository(state, org_slug, name).await
 }
 
 pub(crate) fn require(state: &AppState, loaded: &Loaded, action: Action) -> Result<(), ApiError> {
@@ -1305,6 +1261,114 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
     use uuid::Uuid;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+    async fn transfer_commit_during_path_load_does_not_expose_deleted_duplicate() {
+        use super::*;
+        use crate::{MIGRATOR, config::Config, connect, git_admission};
+
+        let storage = tempfile::tempdir().unwrap();
+        let config = Config {
+            database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL")
+                .expect("set GITHEARTH_TEST_DATABASE_URL"),
+            storage_root: storage.path().to_owned(),
+            ..Config::default()
+        };
+        let pool = connect(&config).await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let state = AppState::new(pool.clone(), config).await.unwrap();
+        let actor = Uuid::new_v4();
+        let source = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let repo = Uuid::new_v4();
+        let slug = format!("src-{}", source.simple());
+        let name = "duplicate";
+        sqlx::query("INSERT INTO accounts (id,username,password_hash) VALUES ($1,$2,'hash')")
+            .bind(actor)
+            .bind(format!("actor-{}", actor.simple()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (id, slug) in [
+            (source, slug.clone()),
+            (target, format!("dst-{}", target.simple())),
+        ] {
+            sqlx::query("INSERT INTO organizations (id,slug,name) VALUES ($1,$2,$2)")
+                .bind(id)
+                .bind(slug)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for (id, status, visibility) in [
+            (repo, "active", "private"),
+            (Uuid::new_v4(), "deleted", "public"),
+        ] {
+            sqlx::query(
+                "INSERT INTO repositories (id,organization_id,name,status,operation_id,created_by,visibility) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7)",
+            )
+            .bind(id)
+            .bind(source)
+            .bind(name)
+            .bind(status)
+            .bind(Uuid::new_v4())
+            .bind(actor)
+            .bind(visibility)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let mut transfer = pool.begin().await.unwrap();
+        repositories::TransferRows {
+            old_name: name.to_owned(),
+            new_name: name.to_owned(),
+            source_org: source,
+            target_org: target,
+            repository_id: repo,
+            actor,
+        }
+        .apply(&mut transfer)
+        .await
+        .unwrap();
+
+        // Commit at the facts load, which used to sit between the tombstone
+        // check and the live lookup. The old code fell through to the public
+        // deleted duplicate and returned 410.
+        let before = load_repo_with_facts(&state, actor, 0, &slug, name, async move |conn, org| {
+            assert_eq!(org, source);
+            transfer.commit().await?;
+            facts::load(conn, actor, org).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(before.repo.id, repo);
+        assert_eq!(before.repo.status, RepositoryStatus::Active);
+
+        for path in [name, "missing"] {
+            let error = load_repo(&state, actor, 0, &slug, path)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.status_code(), StatusCode::NOT_FOUND);
+            assert_eq!(error.message(), "not found");
+            let error = git_admission::admit_account(
+                &state,
+                actor,
+                false,
+                git_admission::CredentialRef::Password,
+                &slug,
+                path,
+                git_admission::Want::Fetch,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.0, StatusCode::NOT_FOUND);
+            assert_eq!(error.1, "not found");
+        }
+    }
 
     /// The repository lock must live inside the blocking worker, not the
     /// awaiting task: if the awaiting task is cancelled the worker must keep
