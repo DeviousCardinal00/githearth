@@ -21,7 +21,6 @@ pub(crate) const CHECKPOINT_REQUEST_PREFIX: &str = "checkpoint-v1 ";
 const HOOK_TOKEN: &str = "GITHEARTH_HOOK_TOKEN";
 const HOOK_QUOTA_BYTES: &str = "GITHEARTH_QUOTA_BYTES";
 const HOOK_ORGANIZATION_QUOTA_BYTES: &str = "GITHEARTH_ORGANIZATION_QUOTA_BYTES";
-const HOOK_ORGANIZATION_OTHER_BYTES: &str = "GITHEARTH_ORGANIZATION_OTHER_BYTES";
 const REFUSE: &str = "ref updates must go through GitHearth";
 const RESPONSE_LIMIT: u64 = 4096;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
@@ -84,7 +83,7 @@ fn pre_receive(env: &HashMap<String, String>, stdin: &mut dyn Read, stderr: &mut
         let _ = writeln!(stderr, "{REFUSE}");
         return 1;
     }
-    let object_bytes = match check_quota(env) {
+    let (object_bytes, incoming_bytes) = match measure_objects(env) {
         Ok(bytes) => bytes,
         Err(message) => {
             let _ = writeln!(stderr, "{message}");
@@ -120,7 +119,14 @@ fn pre_receive(env: &HashMap<String, String>, stdin: &mut dyn Read, stderr: &mut
         let ff = !is_zero(old) && !is_zero(new) && fast_forward(old, new);
         updates.push((old.to_owned(), new.to_owned(), reference.to_owned(), ff));
     }
-    match query_policy(socket, token, object_dir, object_bytes, &updates) {
+    match query_policy(
+        socket,
+        token,
+        object_dir,
+        object_bytes,
+        incoming_bytes,
+        &updates,
+    ) {
         Ok(()) => 0,
         Err(reason) => {
             let _ = writeln!(stderr, "{reason}");
@@ -129,9 +135,9 @@ fn pre_receive(env: &HashMap<String, String>, stdin: &mut dyn Read, stderr: &mut
     }
 }
 
-/// Measure objects once, before Git can migrate quarantine. The checkpoint
-/// later adds the journal charge to these same object bytes.
-fn check_quota(env: &HashMap<String, String>) -> Result<u64, String> {
+/// Measure permanent and quarantined objects before asking the server to
+/// reserve the combined storage budget.
+fn measure_objects(env: &HashMap<String, String>) -> Result<(u64, u64), String> {
     let quota: u64 = env
         .get(HOOK_QUOTA_BYTES)
         .and_then(|v| v.parse().ok())
@@ -141,7 +147,7 @@ fn check_quota(env: &HashMap<String, String>) -> Result<u64, String> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     if quota == 0 && organization_quota == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let measured = |e: std::io::Error| format!("cannot measure repository size: {e}");
     let quarantine = env
@@ -154,33 +160,14 @@ fn check_quota(env: &HashMap<String, String>) -> Result<u64, String> {
         .canonicalize()
         .map_err(measured)?;
     // A receive-pack quarantine is under objects/. This walk counts it once.
-    let used =
-        githearth_git::layout::dir_size(&objects, quarantine.as_deref()).map_err(measured)?;
+    let used = githearth_git::layout::permanent_objects_size(&objects).map_err(measured)?;
     let incoming = quarantine
         .as_deref()
         .map(|path| githearth_git::layout::dir_size(path, None))
         .transpose()
         .map_err(measured)?
         .unwrap_or(0);
-    let used = used.saturating_add(incoming);
-    if quota > 0 && used > quota {
-        return Err(format!(
-            "repository storage quota exceeded: {used} of {quota} bytes"
-        ));
-    }
-    if organization_quota > 0 {
-        let other: u64 = env
-            .get(HOOK_ORGANIZATION_OTHER_BYTES)
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let organization = used + other;
-        if organization > organization_quota {
-            return Err(format!(
-                "organization storage quota exceeded: {organization} of {organization_quota} bytes"
-            ));
-        }
-    }
-    Ok(used)
+    Ok((used.saturating_add(incoming), incoming))
 }
 
 fn query_policy(
@@ -188,12 +175,15 @@ fn query_policy(
     token: &str,
     object_dir: &str,
     object_bytes: u64,
+    incoming_bytes: u64,
     updates: &[(String, String, String, bool)],
 ) -> Result<(), String> {
     let mut request = String::with_capacity(64 + 64 * updates.len());
     request.push_str(token);
     request.push('\n');
     request.push_str(&object_bytes.to_string());
+    request.push('\n');
+    request.push_str(&incoming_bytes.to_string());
     request.push('\n');
     request.push_str(object_dir);
     request.push('\n');
@@ -667,112 +657,33 @@ mod tests {
     }
 
     #[test]
-    fn quota_decisions() {
-        let mib = 1_048_576usize;
-        // (objects, incoming, GIT_DIR present, expected refusal substring)
-        let cases = [
-            (
-                900_000,
-                900_000,
-                true,
-                Some("repository storage quota exceeded: 1800000 of 1048576 bytes"),
-            ),
-            // The quarantine lives inside objects/ and must be counted once: 600k + 300k fits.
-            (600_000, 300_000, true, None),
-            (100_000, 50_000, true, None),
-            (2 * mib, 0, true, Some("repository storage quota exceeded")),
-            (100, 100, false, Some("cannot measure repository size")),
-        ];
-        for (objects, incoming, with_dir, refused) in cases {
-            let (repo, quarantine) = quota_repo(objects, incoming);
-            let (path, server) = mock_server("OK\n");
-            // A relative GIT_DIR like git's "."; run_with does not chdir, so use the absolute path
-            // with a "./" component instead.
-            let git_dir = format!("{}/.", repo.display());
-            let mut pairs = vec![
-                ("GITHEARTH_HOOK_SOCKET", path.as_str()),
-                ("GIT_QUARANTINE_PATH", quarantine.to_str().unwrap()),
-                (HOOK_QUOTA_BYTES, "1048576"),
-            ];
-            let missing = repo.join("missing").display().to_string();
-            pairs.push((
-                "GIT_DIR",
-                if with_dir {
-                    git_dir.as_str()
-                } else {
-                    missing.as_str()
-                },
-            ));
-            let (code, err) = run_with(
-                "pre-receive",
-                &[],
-                &env_with(&pairs),
-                &format!("{ZERO} {SHA} refs/heads/main\n"),
-            );
-            match refused {
-                Some(message) => {
-                    assert_eq!(code, 1, "{objects}/{incoming}: {err}");
-                    assert!(err.contains(message), "{objects}/{incoming}: {err}");
-                    drop(server); // the policy socket was never contacted
-                }
-                None => {
-                    server.join().unwrap();
-                    assert_eq!(code, 0, "{objects}/{incoming}: {err}");
-                }
-            }
-        }
-    }
+    fn quota_measures_permanent_and_quarantine_objects() {
+        let (repo, quarantine) = quota_repo(900_000, 900_000);
+        let git_dir = repo.join(".");
+        let env = env_with(&[
+            ("GIT_QUARANTINE_PATH", quarantine.to_str().unwrap()),
+            (HOOK_QUOTA_BYTES, "1048576"),
+            ("GIT_DIR", git_dir.to_str().unwrap()),
+        ]);
+        assert_eq!(measure_objects(&env).unwrap(), (1_800_000, 900_000));
 
-    #[test]
-    fn organization_quota_decisions() {
-        let mib = 1_048_576usize;
-        // (objects, incoming, other repositories, expected refusal substring)
-        let cases = [
-            // 600k in this repository + 300k incoming + 200k elsewhere = 1.1 MiB.
-            (
-                600_000,
-                300_000,
-                200_000,
-                Some("organization storage quota exceeded: 1100000 of 1048576 bytes"),
-            ),
-            (600_000, 300_000, 50_000, None),
-            (
-                2 * mib,
-                0,
-                5 * mib,
-                Some("organization storage quota exceeded"),
-            ),
-        ];
-        for (objects, incoming, other, refused) in cases {
-            let (repo, quarantine) = quota_repo(objects, incoming);
-            let (path, server) = mock_server("OK\n");
-            let git_dir = format!("{}/.", repo.display());
-            let other = other.to_string();
-            let pairs = vec![
-                ("GITHEARTH_HOOK_SOCKET", path.as_str()),
-                ("GIT_QUARANTINE_PATH", quarantine.to_str().unwrap()),
-                (HOOK_QUOTA_BYTES, "0"),
-                (HOOK_ORGANIZATION_QUOTA_BYTES, "1048576"),
-                (HOOK_ORGANIZATION_OTHER_BYTES, other.as_str()),
-                ("GIT_DIR", git_dir.as_str()),
-            ];
-            let (code, err) = run_with(
-                "pre-receive",
-                &[],
-                &env_with(&pairs),
-                &format!("{ZERO} {SHA} refs/heads/main\n"),
-            );
-            match refused {
-                Some(message) => {
-                    assert_eq!(code, 1, "{objects}/{incoming}/{other}: {err}");
-                    assert!(err.contains(message), "{objects}/{incoming}/{other}: {err}");
-                    drop(server);
-                }
-                None => {
-                    server.join().unwrap();
-                    assert_eq!(code, 0, "{objects}/{incoming}/{other}: {err}");
-                }
-            }
-        }
+        let mut missing = env;
+        missing.insert("GIT_DIR".into(), repo.join("missing").display().to_string());
+        assert!(
+            measure_objects(&missing)
+                .unwrap_err()
+                .contains("cannot measure repository size")
+        );
+
+        let organization_only = env_with(&[
+            ("GIT_QUARANTINE_PATH", quarantine.to_str().unwrap()),
+            (HOOK_ORGANIZATION_QUOTA_BYTES, "1048576"),
+            ("GIT_DIR", git_dir.to_str().unwrap()),
+        ]);
+        assert_eq!(
+            measure_objects(&organization_only).unwrap(),
+            (1_800_000, 900_000)
+        );
+        std::fs::remove_dir_all(repo).unwrap();
     }
 }

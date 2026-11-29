@@ -1250,21 +1250,69 @@ fn remove_lock_files_recursively(dir: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Whether all supplied objects are reachable from the repository's current
+/// refs. The walk uses the permanent object store and ignores replace refs.
+pub fn objects_already_reachable(
+    repo: &Path,
+    oids: &[String],
+    timeout: std::time::Duration,
+) -> Result<bool, StorageError> {
+    if oids
+        .iter()
+        .any(|oid| !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(StorageError::Invalid("expected full object ids".into()));
+    }
+    let mut command = crate::browse::cmd(repo);
+    command.env("GIT_NO_REPLACE_OBJECTS", "1").args([
+        "rev-list",
+        "--objects",
+        "--no-object-names",
+        "--not",
+        "--all",
+        "--not",
+        "--stdin",
+    ]);
+    let result = crate::browse::run_bounded_input(command, oids.join("\n").as_bytes(), 1, timeout)?;
+    if !result.success {
+        return Err(StorageError::Git(
+            String::from_utf8_lossy(&result.stderr).into_owned(),
+        ));
+    }
+    Ok(result.stdout.is_empty() && !result.truncated)
+}
+
+/// Size of an object directory excluding receive-pack quarantine directories.
+pub fn permanent_objects_size(objects: &Path) -> io::Result<u64> {
+    dir_size_filtered(objects, |entry| {
+        entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"tmp_objdir-incoming-")
+    })
+}
+
 /// Sum of regular-file lengths in `dir`, recursing into subdirectories.
 /// Symlinks are not followed; `excluded_subdir` (if Some) is skipped entirely.
 pub fn dir_size(dir: &Path, excluded_subdir: Option<&Path>) -> io::Result<u64> {
+    dir_size_filtered(dir, |entry| {
+        excluded_subdir.is_some_and(|ex| entry.path() == ex)
+    })
+}
+
+fn dir_size_filtered(dir: &Path, exclude: impl Fn(&fs::DirEntry) -> bool) -> io::Result<u64> {
     let mut total = 0u64;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        if exclude(&entry) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         let metadata = fs::symlink_metadata(entry.path())?;
         let ft = metadata.file_type();
         if ft.is_symlink() {
             continue;
         }
         if ft.is_dir() {
-            if excluded_subdir.is_some_and(|ex| entry.path() == ex) {
-                continue;
-            }
             total += dir_size(&entry.path(), None)?;
         } else {
             total += metadata.len();

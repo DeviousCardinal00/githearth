@@ -73,33 +73,27 @@ pub(crate) async fn measure_objects(
 
 pub(crate) async fn publication_objects(
     state: &AppState,
+    organization: Uuid,
     repository: Uuid,
 ) -> Result<OrganizationStorage, crate::pushes::ReplayError> {
-    if state.config.organization_quota_bytes == 0 {
-        if state.config.repository_quota_bytes == 0 {
-            return Ok(OrganizationStorage::default());
-        }
-        let path = state.storage.repository_path(repository);
-        let repository = tokio::task::spawn_blocking(move || objects_bytes(&path))
+    if state.config.organization_quota_bytes > 0 {
+        return measure_objects(state, organization, repository)
             .await
-            .context("storage accounting task panicked")
-            .and_then(|result| result.map_err(anyhow::Error::msg))
-            .map_err(accounting_error)?;
-        return Ok(OrganizationStorage {
-            repository,
-            other_repositories: 0,
-        });
+            .map_err(accounting_error);
     }
-    let organization = sqlx::query_scalar("SELECT organization_id FROM repositories WHERE id = $1")
-        .bind(repository)
-        .fetch_one(&state.pool)
-        .await?;
-    measure_objects(state, organization, repository)
+    let path = state.storage.repository_path(repository);
+    let repository = tokio::task::spawn_blocking(move || objects_bytes(&path))
         .await
-        .map_err(accounting_error)
+        .context("storage accounting task panicked")
+        .and_then(|result| result.map_err(anyhow::Error::msg))
+        .map_err(accounting_error)?;
+    Ok(OrganizationStorage {
+        repository,
+        other_repositories: 0,
+    })
 }
 
-fn accounting_error(error: anyhow::Error) -> crate::pushes::ReplayError {
+pub(crate) fn accounting_error(error: anyhow::Error) -> crate::pushes::ReplayError {
     match error.downcast::<sqlx::Error>() {
         Ok(error) => error.into(),
         Err(error) => crate::pushes::ReplayError::Storage(githearth_git::StorageError::Io(
@@ -109,8 +103,7 @@ fn accounting_error(error: anyhow::Error) -> crate::pushes::ReplayError {
 }
 
 /// Bytes of every repository in the organization except `repository`, for the
-/// push hook: the hook measures the target's own `objects/` (and quarantine)
-/// itself, so walking it twice would only slow the push down.
+/// push hook. The hook measures the target and its own quarantine separately.
 pub(crate) async fn other_repositories(
     state: &AppState,
     organization: Uuid,
@@ -134,7 +127,7 @@ async fn measure_inner(
         "SELECT id FROM repositories WHERE organization_id = $1 AND status <> 'deleted'",
     )
     .bind(organization)
-    .fetch_all(&state.pool)
+    .fetch_all(&state.checkpoint_pool)
     .await
     .context("cannot list repositories for storage accounting")?;
 
@@ -207,7 +200,7 @@ fn uninitialized() -> sqlx::Error {
 fn objects_bytes(repository: &std::path::Path) -> Result<u64, String> {
     let objects = repository.join("objects");
     match std::fs::symlink_metadata(&objects) {
-        Ok(meta) if meta.is_dir() => githearth_git::layout::dir_size(&objects, None)
+        Ok(meta) if meta.is_dir() => githearth_git::layout::permanent_objects_size(&objects)
             .map_err(|e| format!("cannot measure repository storage: {e}")),
         Ok(_) => Err("cannot measure repository storage: objects is not a directory".to_owned()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),

@@ -370,56 +370,33 @@ impl russh::server::Handler for SshHandler {
             }
         };
 
-        // A push is measured against the tenant total here; the hook cannot
-        // read PostgreSQL. A failed measurement refuses the push instead of
-        // treating the missing bytes as free (fail closed).
-        let storage = if want == Want::Push {
-            match crate::storage_quota::other_repositories(&state, admitted.organization, repo_id)
-                .await
-            {
-                Ok(measured) => Some(measured),
-                Err(e) => {
-                    return refuse(
-                        session,
-                        channel,
-                        format!("githearth: cannot measure storage quota: {e:#}\n").as_bytes(),
-                    );
-                }
-            }
-        } else {
-            None
-        };
-
         let operation = if want == Want::Push {
             Some(Uuid::new_v4())
         } else {
             None
         };
-        let object_usage = std::sync::Arc::new(std::sync::OnceLock::new());
-        let journal_guard = operation.zip(repo_guard.as_ref()).map(|(op_id, guard)| {
-            let (journal, _) = crate::journal_auth::Publication::register(
-                &state,
-                repo_id,
-                op_id,
-                admitted.account,
-                None,
-                None,
-                Arc::new((guard.clone(), maintenance_permit.clone())),
-                object_usage.clone(),
-            );
-            journal
-        });
-        let token_guard = storage.map(|other_objects| {
-            crate::git_http::register_push_admission(
-                &state,
-                admitted.clone(),
-                other_objects,
-                object_usage,
-            )
-        });
+        let (journal_guard, token_guard) =
+            operation
+                .zip(repo_guard.as_ref())
+                .map_or((None, None), |(op_id, guard)| {
+                    let (journal, publication) = crate::journal_auth::Publication::register(
+                        &state,
+                        repo_id,
+                        op_id,
+                        admitted.account,
+                        None,
+                        None,
+                        Arc::new((guard.clone(), maintenance_permit.clone())),
+                    );
+                    let token = crate::git_http::register_push_admission(
+                        &state,
+                        admitted.clone(),
+                        publication,
+                    );
+                    (Some(journal), Some(token))
+                });
         let mut hook_cmd = tokio::process::Command::from(cmd);
-        if let (Some(token), Some(storage), Some(journal)) = (&token_guard, storage, &journal_guard)
-        {
+        if let (Some(token), Some(journal)) = (&token_guard, &journal_guard) {
             hook_cmd
                 .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
                 .env("GITHEARTH_HOOK_TOKEN", token.token())
@@ -431,8 +408,7 @@ impl russh::server::Handler for SshHandler {
                 .env(
                     "GITHEARTH_ORGANIZATION_QUOTA_BYTES",
                     state.config.organization_quota_bytes.to_string(),
-                )
-                .env("GITHEARTH_ORGANIZATION_OTHER_BYTES", storage.to_string());
+                );
         }
         if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
             hook_cmd.env("LLVM_PROFILE_FILE", profile);

@@ -15,31 +15,30 @@ expiry. Expiry reclaims Git objects and preserves the existing journal charge.
 The object store's large objects use their own per-organization ledger
 (ADR 0014 §1).
 
-**When it is checked.** The pre-receive hook measures the target's Git objects
-and quarantine before Git moves them out of quarantine. The server measures
-the organization's other object trees before launching receive-pack. For
-merges and suggestions, the server measures the objects after building the
-candidate and before the ref update. A full fork's initial object copy is
-charged in subsequent quota checks.
+**When it is checked.** Pre-receive measures the target's permanent and
+quarantined objects. The server checks that usage together with the other
+repositories' permanent objects, the checkpointed journal totals, and space
+for the proposed preparations and outcomes. It reserves the combined budget
+before Git migrates quarantine. A quota refusal at pre-receive leaves the
+incoming objects in quarantine for Git to discard. Merges and suggestions
+measure objects after building the candidate and before the ref update. Any
+candidate objects written there can be reclaimed once they are unreachable
+and old enough. A full fork's initial object copy is charged in subsequent
+quota checks.
 
-Before publishing any ref transaction, including a tag-only push or ref
-deletion, the server adds the encoded preparation frame and a 512-byte
-reservation to the measured usage. The reservation covers the outcome or a
-recovery marker. The checkpoint transaction records the preparation and its
-reservation together. The outcome or recovery replaces the reservation with
-the actual marker bytes without another quota decision. A refused preparation
-leaves refs unchanged. Any objects already written by a refused publication
-become eligible for housekeeping once they are unreachable and old enough.
-A failed measurement refuses the write.
+A repository at either limit has a 4 MiB journal allowance for ref deletions
+and non-fast-forward updates to already reachable objects with no quarantined
+bytes. The checkpoint charges each preparation and its outcome reservation
+to this allowance. It starts unused at cutover and resets on a preparation
+that fits within the normal quotas. These frames still count toward total
+journal usage.
 
-**Cost.** Each publication measures the relevant object trees once. The
-PostgreSQL checkpoint increments the journal byte count by the encoded frame
-size. Quota checks read those counters without walking journal files or
-archives, and organization preparations serialize their journal charge with
-the checkpoint commit.
-
-Repacking changes the measured size of `objects/` and can bring the
-organization back under its quota.
+**Cost.** Each publication measures the relevant object trees once. Quota
+checks read PostgreSQL counters, and organization checks serialize from the
+quota measurement through the relevant Git outcomes. Each preparation adds
+the encoded frame and reserves 512 bytes for an outcome or recovery marker.
+The marker replaces this reservation with its actual size. The operation
+releases the remaining pre-receive reservation when it finishes or times out.
 
 **How to raise it:** increase `repository_quota_bytes` or
 `organization_quota_bytes` in configuration, or set either

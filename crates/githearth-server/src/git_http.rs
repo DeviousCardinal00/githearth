@@ -514,21 +514,6 @@ pub(crate) async fn receive_admitted(
     let git_protocol = extract_git_protocol(&headers);
     let hooks_dir = state.config.storage_root.join("hooks");
 
-    // The organization total is measured here, once, and handed to the hook:
-    // the hook cannot read PostgreSQL, and the target repository's own
-    // `objects/` (with the incoming quarantine) is what it measures directly.
-    // Either figure failing to measure refuses the push (fail closed).
-    let storage = crate::storage_quota::other_repositories(&state, admitted.organization, repo_id)
-        .await
-        .map_err(|e| {
-            tracing::error!(
-                category = "git",
-                repository_id = %repo_id,
-                "storage accounting failed: {e:#}"
-            );
-            GitHttpError::ServerError
-        })?;
-
     let cmd = state
         .storage
         .receive_pack(
@@ -558,7 +543,6 @@ pub(crate) async fn receive_admitted(
     };
     let repo_guard = Arc::new(repo_guard);
     let maintenance_permit = Arc::new(maintenance_permit);
-    let object_usage = Arc::new(std::sync::OnceLock::new());
     let (journal_guard, publication) = crate::journal_auth::Publication::register(
         &state,
         repo_id,
@@ -567,9 +551,8 @@ pub(crate) async fn receive_admitted(
         principal,
         None,
         Arc::new((repo_guard.clone(), maintenance_permit.clone())),
-        object_usage.clone(),
     );
-    let token_guard = register_push_admission(&state, admitted.clone(), storage, object_usage);
+    let token_guard = register_push_admission(&state, admitted.clone(), publication.clone());
     let mut hook_cmd = tokio::process::Command::from(cmd);
     hook_cmd
         .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
@@ -582,8 +565,7 @@ pub(crate) async fn receive_admitted(
         .env(
             "GITHEARTH_ORGANIZATION_QUOTA_BYTES",
             state.config.organization_quota_bytes.to_string(),
-        )
-        .env("GITHEARTH_ORGANIZATION_OTHER_BYTES", storage.to_string());
+        );
     // coverage: let the hook subprocess (the same instrumented binary) record
     // its own profile under the test harness.
     if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
@@ -786,6 +768,13 @@ pub(crate) async fn receive_admitted(
     if decode_failed.load(Ordering::SeqCst) {
         return Err(GitHttpError::BadRequest("invalid git request body"));
     }
+    // Internal edits use report-status without sideband. Admission has
+    // already decided quota when receive-pack emits its first status packet.
+    if edit_deadline.is_some()
+        && let Some(reason) = publication.quota_refusal()
+    {
+        return Err(GitHttpError::StorageQuota(reason.into()));
+    }
     if first_output.is_none() && matches!(done_rx.await, Ok(false)) {
         // A denied reference-transaction hook can make Git exit before
         // emitting a receive status. Preserve the definitive quota refusal.
@@ -829,16 +818,14 @@ pub enum HookCapability {
 #[doc(hidden)]
 pub struct PushAdmission {
     admitted: git_admission::Admitted,
-    other_objects: u64,
-    object_usage: Arc<std::sync::OnceLock<crate::storage_quota::OrganizationStorage>>,
+    publication: Arc<crate::journal_auth::Publication>,
 }
 
 /// Register a one-use pre-receive admission capability.
 pub(crate) fn register_push_admission(
     state: &AppState,
     admitted: git_admission::Admitted,
-    other_objects: u64,
-    object_usage: Arc<std::sync::OnceLock<crate::storage_quota::OrganizationStorage>>,
+    publication: Arc<crate::journal_auth::Publication>,
 ) -> HookTokenGuard {
     let token = new_hook_token();
     state
@@ -849,8 +836,7 @@ pub(crate) fn register_push_admission(
             token.clone(),
             HookCapability::Admission(Box::new(PushAdmission {
                 admitted,
-                other_objects,
-                object_usage,
+                publication,
             })),
         );
     HookTokenGuard::new(state.hook_tokens.clone(), token)
@@ -977,6 +963,10 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
         // directory where signature verification can read incoming commits.
         let (object_bytes, rest) = rest.split_once('\n').ok_or("missing object usage")?;
         let object_bytes = object_bytes.parse().map_err(|_| "invalid object usage")?;
+        let (incoming_bytes, rest) = rest.split_once('\n').ok_or("missing quarantine usage")?;
+        let incoming_bytes = incoming_bytes
+            .parse()
+            .map_err(|_| "invalid quarantine usage")?;
         let (object_dir, rest) = rest.split_once('\n').unwrap_or((rest, ""));
         let object_dir = object_dir.trim();
         let updates = parse_hook_updates(rest)?;
@@ -994,12 +984,15 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
         }
         verify_signed_commits(&state, &fresh, object_dir, &updates).await?;
         admitted
-            .object_usage
-            .set(crate::storage_quota::OrganizationStorage {
-                repository: object_bytes,
-                other_repositories: admitted.other_objects,
-            })
-            .map_err(|_| "object usage already recorded".to_owned())
+            .publication
+            .reserve_receive(
+                &state,
+                fresh.organization,
+                object_bytes,
+                incoming_bytes,
+                &updates,
+            )
+            .await
     })
     .await;
 

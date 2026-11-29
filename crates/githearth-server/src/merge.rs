@@ -680,18 +680,6 @@ pub async fn execute_intent(
     // same commit. The update is fenced on `executing`, so a cancelled intent
     // is not resurrected.
 
-    // Measure the candidate's objects before taking the publication fence.
-    // The hook uses this snapshot plus the current journal ledger.
-    let objects = crate::storage_quota::measure_objects(state, repo.organization_id, repository_id)
-        .await
-        .map_err(storage_accounting_error)?;
-    if let Some(reason) = objects.refusal(
-        state.config.repository_quota_bytes,
-        state.config.organization_quota_bytes,
-    ) {
-        return Ok(MergeOutcome::Failed { reason });
-    }
-
     let persisted = sqlx::query(
         "UPDATE merge_intents SET candidate_oid = $1, updated_at = now() \
          WHERE operation_id = $2 AND state = 'executing'",
@@ -754,7 +742,7 @@ pub async fn execute_intent(
     let state_for_update = state.clone();
     let update = tokio::task::spawn_blocking(move || {
         let _publication = publication;
-        crate::journal_auth::update_ref_expected_with_objects(
+        crate::journal_auth::update_ref_expected(
             &state_for_update,
             repository_id,
             &target_ref_for_update,
@@ -765,7 +753,6 @@ pub async fn execute_intent(
             githearth_git::journal::Origin::Merge,
             timeout,
             publication_guards,
-            objects,
         )
     })
     .await?;
