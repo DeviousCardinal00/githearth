@@ -941,6 +941,31 @@ async fn digest_changes_when_a_change_request_arrives_at_the_same_head() {
     finish(f).await;
 }
 
+async fn prepare_test_candidate(f: &Fixture, head: &str) -> Value {
+    let (status, result) = request(
+        &f.app,
+        "POST",
+        &format!(
+            "{}/{}/merge_candidate",
+            repo_href(&f.org_slug, &f.repo_name),
+            f.number
+        ),
+        Some(&f.token),
+        None,
+        json!({"method": "merge", "expected_head_oid": head, "expected_target_oid": f.head}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    result
+}
+
+async fn approve_test_candidate(f: &Fixture, candidate: &Value, token: &str) -> StatusCode {
+    request(
+        &f.app, "POST", &format!("{}/{}/reviews", repo_href(&f.org_slug, &f.repo_name), f.number),
+        Some(token), None, json!({"verdict": "approved", "commit_id": candidate["candidate_oid"], "candidate_id": candidate["id"]}),
+    ).await.0
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_status_for_a_different_sha_never_authorizes_the_merge() {
@@ -960,6 +985,7 @@ async fn a_status_for_a_different_sha_never_authorizes_the_merge() {
     )
     .await;
 
+    let candidate = prepare_test_candidate(&f, &f.feature_head).await;
     // A success status for a *different* commit must not satisfy the check.
     let other_sha = "e".repeat(40);
     let (status, _) = request(
@@ -978,17 +1004,19 @@ async fn a_status_for_a_different_sha_never_authorizes_the_merge() {
     let (status, _) = create_merge_intent(&f, "merge", &f.feature_head).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // A success status at the actual head does.
+    // A success status at the actual candidate satisfies the check.
     let (status, _) = request(
         &f.app,
         "POST",
         &format!(
             "/api/v1/organizations/{}/repositories/{}/commits/{}/statuses",
-            f.org_slug, f.repo_name, f.feature_head
+            f.org_slug,
+            f.repo_name,
+            candidate["candidate_oid"].as_str().unwrap()
         ),
         Some(&f.token),
         None,
-        json!({"context": "ci", "state": "success"}),
+        json!({"context": "ci", "state": "success", "candidate_id": candidate["id"]}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -1016,9 +1044,12 @@ async fn stale_approval_does_not_count_by_default() {
     let (status, _) = create_merge_intent(&f, "merge", &new_head).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Re-approving at the new head satisfies the rule.
-    let (status, _) = approve(&f, f.number, "approved", &new_head, &reviewer_token).await;
-    assert_eq!(status, StatusCode::CREATED);
+    // Approving the candidate for the new head satisfies the rule.
+    let candidate = prepare_test_candidate(&f, &new_head).await;
+    assert_eq!(
+        approve_test_candidate(&f, &candidate, &reviewer_token).await,
+        StatusCode::CREATED
+    );
     let (status, _) = create_merge_intent(&f, "merge", &new_head).await;
     assert_eq!(status, StatusCode::CREATED);
 
@@ -1071,15 +1102,19 @@ async fn a_stale_change_request_is_reported_and_blocks_when_dismissal_is_off() {
     // approval gate (403).
     let approver = add_member(&f.pool, f.org_id, "write").await;
     let approver_token = fixture_session(&f.pool, approver).await;
-    let (status, _) = approve(&f, f.number, "approved", &new_head, &approver_token).await;
-    assert_eq!(status, StatusCode::CREATED);
-
+    let candidate = prepare_test_candidate(&f, &new_head).await;
+    assert_eq!(
+        approve_test_candidate(&f, &candidate, &approver_token).await,
+        StatusCode::CREATED
+    );
     let (status, _) = create_merge_intent(&f, "merge", &new_head).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
     // A fresh approval from the same reviewer clears the request.
-    let (status, _) = approve(&f, f.number, "approved", &new_head, &reviewer_token).await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        approve_test_candidate(&f, &candidate, &reviewer_token).await,
+        StatusCode::CREATED
+    );
     let (status, _) = create_merge_intent(&f, "merge", &new_head).await;
     assert_eq!(status, StatusCode::CREATED);
 
@@ -1131,7 +1166,7 @@ async fn pull_detail_reports_the_latest_status_per_context() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn stale_approval_counts_when_dismissal_is_off() {
+async fn stale_head_approval_is_informational_when_dismissal_is_off() {
     let f = build_fixture().await;
 
     // The rule keeps older approvals: it opts out of dismissing stale ones.
@@ -1149,11 +1184,10 @@ async fn stale_approval_counts_when_dismissal_is_off() {
     let (status, _) = approve(&f, f.number, "approved", &f.feature_head, &reviewer_token).await;
     assert_eq!(status, StatusCode::CREATED);
 
-    // The approval on the older commit still counts after the head moves.
+    // Head approval information survives the head move.
     let new_head = advance_feature(&f).await;
 
-    // The pull request detail must agree with the merge gate: the stale
-    // approval still counts (not 0) when dismissal is off.
+    // The detail keeps showing the head review history.
     let (status, detail) = request(
         &f.app,
         "GET",
@@ -1167,7 +1201,20 @@ async fn stale_approval_counts_when_dismissal_is_off() {
     assert_eq!(detail["approvals"], 1, "{detail}");
 
     let (status, _) = create_merge_intent(&f, "merge", &new_head).await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let candidate = prepare_test_candidate(&f, &new_head).await;
+    assert_eq!(
+        create_merge_intent(&f, "merge", &new_head).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        approve_test_candidate(&f, &candidate, &reviewer_token).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        create_merge_intent(&f, "merge", &new_head).await.0,
+        StatusCode::CREATED
+    );
 
     finish(f).await;
 }

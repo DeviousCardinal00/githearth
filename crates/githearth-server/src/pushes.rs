@@ -119,12 +119,19 @@ pub async fn apply_committed(
             .await?;
         }
         // A push to a pull request's source branch re-targets or cancels any
-        // auto-merge on it (see `auto_merge::on_push`). The re-targeted ids are
+        // auto-merge on it (see `auto_merge::apply_source_update`). The re-targeted ids are
         // returned so the caller can re-drive their auto-merge afterward.
         for u in &prepared.updates {
             retargeted.extend(
-                crate::auto_merge::on_push(&mut tx, repository_id, &u.reference, &u.new, actor)
-                    .await?,
+                crate::auto_merge::apply_source_update(
+                    &mut tx,
+                    repository_id,
+                    &u.reference,
+                    &u.old,
+                    &u.new,
+                    actor,
+                )
+                .await?,
             );
         }
 
@@ -332,6 +339,29 @@ pub async fn replay(
     state: &crate::AppState,
     repository: Uuid,
 ) -> Result<ReplaySummary, ReplayError> {
+    let (summary, retargeted) = replay_metadata(state, repository).await?;
+    redrive_auto_merges(state, retargeted).await;
+    Ok(summary)
+}
+
+/// Use when the caller may hold the target repository lock needed to fetch
+/// a fork head during auto-merge.
+pub(crate) async fn replay_with_deferred_auto_merge(
+    state: &crate::AppState,
+    repository: Uuid,
+) -> Result<ReplaySummary, ReplayError> {
+    let (summary, retargeted) = replay_metadata(state, repository).await?;
+    if !retargeted.is_empty() {
+        let state = state.clone();
+        tokio::spawn(async move { redrive_auto_merges(&state, retargeted).await });
+    }
+    Ok(summary)
+}
+
+async fn replay_metadata(
+    state: &crate::AppState,
+    repository: Uuid,
+) -> Result<(ReplaySummary, Vec<Uuid>), ReplayError> {
     let mut conn = state.pool.acquire().await?;
     let applied = applied_through(&mut conn, repository).await?;
     drop(conn);
@@ -351,7 +381,7 @@ pub async fn replay(
     .map_err(|_| ReplayError::Invalid("journal task panicked"))??;
 
     let mut summary = ReplaySummary::default();
-    let mut retargeted: Vec<(Uuid, Uuid)> = Vec::new();
+    let mut retargeted = Vec::new();
     let mut conn = state.pool.acquire().await?;
     let mut i = 0;
     while i < records.len() {
@@ -385,11 +415,8 @@ pub async fn replay(
                             .await?;
                     }
                     None => {
-                        collect_retargeted(
-                            &mut retargeted,
-                            prepared.actor,
-                            apply_committed(&mut conn, repository, &prepared).await?,
-                        );
+                        retargeted
+                            .extend(apply_committed(&mut conn, repository, &prepared).await?.1);
                     }
                 }
                 let seq = marker
@@ -426,11 +453,8 @@ pub async fn replay(
                             .await?;
                     }
                     None => {
-                        collect_retargeted(
-                            &mut retargeted,
-                            prepared.actor,
-                            apply_committed(&mut conn, repository, &prepared).await?,
-                        );
+                        retargeted
+                            .extend(apply_committed(&mut conn, repository, &prepared).await?.1);
                     }
                 }
                 advance(&mut conn, repository, prepared.sequence).await?;
@@ -467,29 +491,15 @@ pub async fn replay(
             }
         }
     }
-    drop(conn);
-
-    // A push that re-targeted an auto-merge (the enabler's own push) must
-    // re-drive it so a now-mergeable pull request raises its intent right away
-    // instead of waiting for the next review or manual re-enable. Best-effort:
-    // the merge worker re-checks everything anyway.
-    for (actor, pull_request_id) in retargeted {
-        let _ = crate::auto_merge::maybe_auto_merge(state, actor, pull_request_id).await;
-    }
-
-    Ok(summary)
+    Ok((summary, retargeted))
 }
 
-/// Folds the pull request ids re-targeted by one applied push into `out`,
-/// paired with the push's actor (validated by [`apply_committed`]).
-fn collect_retargeted(
-    out: &mut Vec<(Uuid, Uuid)>,
-    actor: Option<Uuid>,
-    applied: (bool, Vec<Uuid>),
-) {
-    let (_inserted, ids) = applied;
-    if let Some(actor) = actor {
-        out.extend(ids.into_iter().map(|id| (actor, id)));
+async fn redrive_auto_merges(state: &crate::AppState, retargeted: Vec<Uuid>) {
+    // A push that re-targeted an auto-merge (the enabler's own push) must
+    // re-drive it so a now-mergeable pull request raises its intent right away
+    // instead of waiting for a merge worker pass.
+    for pull_request_id in retargeted {
+        crate::merge_worker::recheck_pull(state, pull_request_id).await;
     }
 }
 

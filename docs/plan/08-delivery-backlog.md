@@ -10,7 +10,7 @@ Add ✓ to the existing backlog item in its PR as soon as its named checks pass.
 
 ## Live qualification before every merge
 
-Run the standard local gates on the integrated candidate. The reviewer also runs that candidate on the private application VM with PostgreSQL on the separate database VM. Record the exact prospective merge commit, current target tip, configuration and migration versions, ARM artifact checksum, test outcomes and disposition. A newer base, a new head or a different merge result requires new candidate evidence. Until the merge queue implements U39, the reviewer verifies the candidate manually and promotes the tested commit without recreating it. [Merge candidate correction](../verification/m3-signoff.md#the-candidate-binding-gap)
+Run the standard local gates on the integrated candidate. The reviewer also runs that candidate on the private application VM with PostgreSQL on the separate database VM. Record the exact prospective merge commit, current target tip, configuration and migration versions, ARM artifact checksum, test outcomes and disposition. A newer base, a new head or a different merge result requires new candidate evidence. For private staging, the reviewer verifies the artifact and candidate identity before promoting the tested commit. The Phase 10 merge gate consumes candidate-scoped reviews and statuses. Phase 13 qualifies their production by isolated CI. [Merge candidate correction](../verification/m3-signoff.md#the-candidate-binding-gap)
 
 1. Build the candidate in an isolated build environment. Use a separately configured staging service on the app VM, with its own OS user, port, key material, repository root and resource limits. It connects with dedicated credentials restricted to its staging database on the DB VM. Use synthetic data and disposable clones. Review candidate code before admitting it to the private staging hosts. Execute untrusted contributor workloads on isolated runners outside the live data network.
 2. For every candidate, exercise readiness, authenticated and denied access to a private repository and one real read/write or clone on the supported path. Run the scenarios affected by the change. For documentation-only changes with identical runtime inputs, compare the artifact identity, exercise the relevant live smoke and test the changed runbook steps in staging.
@@ -409,6 +409,10 @@ On the private two-VM staging installation, a signed-in account read a file by f
 | 10.2.a | Bring forward U39 | A changed target or a failure visible only on the merged tree blocks the earlier candidate. |
 | 10.2.b | Cross the client boundary | A Git client fetches the API change, an API user reviews a Git push, and restore reproduces both. |
 | 10.2.c | Recover after a server interruption | A restored or reconciled review still points to the commit that passed the protected checks. If the implementation uses a derived source API index, rebuilding it returns the same results at that revision. |
+
+The Phase 10.2.a gate accepts reviews and check results on a prepared commit.
+It invalidates old evidence when either tip changes. Phase 13 runs the same
+gate with real workflow jobs. [Candidate review contract](../decisions/0004-merge-execution.md#preparing-and-evaluating-a-protected-candidate)
 
 **Task is finished when** the exact tested commit is the one published on the protected target.
 

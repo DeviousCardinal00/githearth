@@ -543,6 +543,27 @@ pub async fn pending(
     .collect())
 }
 
+/// Keep the filesystem lock until PostgreSQL finishes COMMIT, even if the
+/// request is cancelled after sending it.
+pub(crate) async fn commit_with_repository_lock(
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    guard: impl Send + 'static,
+) -> Result<(), crate::ApiError> {
+    tokio::spawn(async move {
+        let _guard = guard;
+        tx.commit().await
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "repository transaction task failed");
+        crate::ApiError(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "storage operation failed",
+        )
+    })??;
+    Ok(())
+}
+
 /// Locks the row if it is `active`, so a concurrent delete (which updates the
 /// status) waits for the caller's transaction to commit. Call it inside the
 /// mutation's transaction; false means the repository is no longer active.

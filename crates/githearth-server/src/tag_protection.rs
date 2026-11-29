@@ -351,6 +351,12 @@ pub(crate) async fn create_rule(
                 return Err(not_active());
             }
 
+            // Take the merge publication lock before any database row locks.
+            let guard = state
+                .storage
+                .lock_repository(loaded.repo.id)
+                .await
+                .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage operation failed"))?;
             let mut tx = state.pool.begin().await?;
             if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
                 return Err(not_active());
@@ -398,7 +404,7 @@ pub(crate) async fn create_rule(
             if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
-            tx.commit().await?;
+            repositories::commit_with_repository_lock(tx, guard).await?;
             Ok((status, body))
         },
     )
@@ -450,6 +456,17 @@ pub(crate) async fn delete_rule(
                 return Err(not_active());
             }
 
+            // Take the merge publication lock before any database row locks.
+            let guard = state
+                .storage
+                .lock_repository(loaded.repo.id)
+                .await
+                .map_err(|_| {
+                    ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "storage operation failed",
+                    )
+                })?;
             let mut tx = state.pool.begin().await?;
             if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
                 return Err(not_active());
@@ -477,7 +494,7 @@ pub(crate) async fn delete_rule(
             if !idem.store(&mut tx, loaded.repo.id, status, &body).await? {
                 return Err(idempotency::claim_lost());
             }
-            tx.commit().await?;
+            repositories::commit_with_repository_lock(tx, guard).await?;
             Ok((status, body))
         },
     )

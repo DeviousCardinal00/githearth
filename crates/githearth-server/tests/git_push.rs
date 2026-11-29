@@ -3947,3 +3947,99 @@ async fn push_credentials_insert_failure_http_refused() {
 
 #[path = "git_push/edits.rs"]
 mod edit_tests;
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn ordinary_status_completes_while_an_unrelated_push_streams_its_pack() {
+    use axum::{
+        body::{Body, Bytes},
+        http::{Request, StatusCode},
+    };
+    use futures_util::{StreamExt, stream};
+    use http_body_util::BodyExt;
+
+    let fx = setup(10 * 1024 * 1024).await;
+    let work = tempfile::tempdir().unwrap();
+    let tw = work.path().to_str().unwrap();
+    git_ok(git_cmd(&["-C", tw, "clone", "--", fx.repo_path_str(), "."])).await;
+    std::fs::write(work.path().join("next"), "pushed to main").unwrap();
+    git_ok(git_cmd(&["-C", tw, "add", "next"])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        tw,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-m",
+        "next",
+    ]))
+    .await;
+
+    let session = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, account_id, expires_at)
+         SELECT sha256($1::bytea), id, now() + interval '1 hour' FROM accounts WHERE username = $2",
+    )
+    .bind(&session)
+    .bind(&fx.username)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+
+    let mut pack = receive_pack_request_body(&fx, tw, "refs/heads/main").await;
+    let remaining = pack.split_off(pack.len() / 2);
+    let (streaming, began) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    let body = Body::from_stream(
+        stream::iter([Ok::<_, std::io::Error>(Bytes::from(pack))]).chain(stream::once(
+            async move {
+                streaming.send(()).unwrap();
+                paused.await.unwrap();
+                Ok(Bytes::from(remaining))
+            },
+        )),
+    );
+    let push = tokio::spawn(
+        fx.app.clone().oneshot(
+            Request::post(format!(
+                "/{}/{}.git/git-receive-pack",
+                fx.org_slug, fx.repo_name
+            ))
+            .header("authorization", basic_auth(&fx.username, "testpass"))
+            .header("content-type", "application/x-git-receive-pack-request")
+            .body(body)
+            .unwrap(),
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(10), began)
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, response) = tokio::time::timeout(
+        Duration::from_secs(20),
+        request(
+            &fx.app,
+            "POST",
+            &format!(
+                "/api/v1/organizations/{}/repositories/{}/commits/{}/statuses",
+                fx.org_slug, fx.repo_name, fx.base_commit,
+            ),
+            Some(&session),
+            serde_json::json!({"context": "ci", "state": "success"}),
+        ),
+    )
+    .await
+    .unwrap();
+    resume.send(()).unwrap();
+    let pushed = push.await.unwrap().unwrap();
+    assert_eq!(pushed.status(), StatusCode::OK);
+    let bytes = pushed.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("ok refs/heads/main"),
+        "{bytes:?}"
+    );
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    cleanup(&fx.storage_root);
+}

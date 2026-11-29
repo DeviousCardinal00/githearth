@@ -27,6 +27,8 @@ fn holder() -> Uuid {
 struct Claim {
     operation_id: Uuid,
     state: String,
+    pull_request_id: Uuid,
+    source_oid: String,
     attempt: i32,
     actor_id: Uuid,
     organization_id: Uuid,
@@ -60,7 +62,7 @@ async fn claim_intent(
             ORDER BY created_at, operation_id \
             FOR UPDATE SKIP LOCKED \
            LIMIT 1) \
-         RETURNING operation_id, repository_id, state, lease_attempt, actor_id",
+         RETURNING operation_id, repository_id, pull_request_id, source_oid, state, lease_attempt, actor_id",
     )
     .bind(holder)
     .bind(lease.as_secs_f64())
@@ -80,6 +82,8 @@ async fn claim_intent(
     Ok(Some(Claim {
         operation_id,
         state: row.get("state"),
+        pull_request_id: row.get("pull_request_id"),
+        source_oid: row.get("source_oid"),
         attempt: row.get("lease_attempt"),
         actor_id: row.get("actor_id"),
         organization_id,
@@ -128,18 +132,36 @@ async fn apply_outcome(
             "UPDATE merge_intents SET expected_target_oid = $1, state = 'queued', \
              lease_holder = NULL, lease_expires_at = NULL, updated_at = now() \
              WHERE operation_id = $2 AND state = 'executing' \
-             AND lease_holder = $3 AND lease_attempt = $4",
+             AND lease_holder = $3 AND lease_attempt = $4 AND source_oid = $5",
         )
         .bind(new_target)
         .bind(claim.operation_id)
         .bind(holder())
         .bind(claim.attempt)
+        .bind(&claim.source_oid)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         return Ok(());
     }
 
+    let recheck_delay = match &outcome {
+        MergeOutcome::Stale { reason }
+            if matches!(
+                reason.as_str(),
+                "source moved"
+                    | "target moved"
+                    | "branch protection changed"
+                    | "prepared candidate required or changed"
+                    | "approvals or checks changed"
+                    | "an outstanding change request blocks the merge"
+            ) =>
+        {
+            0
+        }
+        // Give failures such as an unavailable candidate time to recover.
+        _ => 10,
+    };
     let (new_state, failure_reason, kind) = match outcome {
         MergeOutcome::Merged { .. } | MergeOutcome::AlreadyMerged { .. } => {
             // No transition: `record_merge_result` owns `merged`. If replay
@@ -161,22 +183,33 @@ async fn apply_outcome(
     };
 
     let mut tx = state.pool.begin().await?;
-    let rows = sqlx::query(
+    if new_state == "stale" {
+        // Match close and intent creation, which lock the pull before the intent.
+        sqlx::query("SELECT id FROM pull_requests WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(claim.pull_request_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let pull_id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE merge_intents SET state = $1, failure_reason = $2, updated_at = now() \
          WHERE operation_id = $3 AND state = 'executing' \
-         AND lease_holder = $4 AND lease_attempt = $5",
+         AND lease_holder = $4 AND lease_attempt = $5 AND source_oid = $6 RETURNING pull_request_id",
     )
     .bind(new_state)
     .bind(failure_reason)
     .bind(claim.operation_id)
     .bind(holder())
     .bind(claim.attempt)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .bind(&claim.source_oid)
+    .fetch_optional(&mut *tx)
+    .await?;
 
-    if rows > 0 {
+    if let Some(pull_id) = pull_id {
         crate::event(&mut tx, Some(claim.organization_id), claim.actor_id, kind).await?;
+        if new_state == "stale" {
+            crate::auto_merge::enqueue_recheck(&mut tx, pull_id, claim.actor_id, recheck_delay)
+                .await?;
+        }
     }
     tx.commit().await?;
     Ok(())
@@ -253,6 +286,89 @@ async fn run_intent(state: &AppState, claim: &Claim) -> Result<(), MergeError> {
         .map_err(MergeError::Database)
 }
 
+/// Lease one due auto-merge trigger without holding a database connection while
+/// raising the intent. On crash the lease expires, and a newer status can
+/// schedule a fresh version immediately.
+async fn run_auto_merge_trigger(
+    state: &AppState,
+    repository: Option<Uuid>,
+    pull_request: Option<Uuid>,
+    lease: Duration,
+) -> Result<bool, sqlx::Error> {
+    let trigger: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "UPDATE auto_merge_triggers t
+         SET version = gen_random_uuid(), run_after = now() + $2 * interval '1 second'
+         WHERE pull_request_id = (
+           SELECT q.pull_request_id FROM auto_merge_triggers q
+           JOIN pull_requests p ON p.id = q.pull_request_id
+           WHERE ($1::uuid IS NULL OR p.repository_id = $1) AND q.run_after <= now()
+             AND ($3::uuid IS NULL OR q.pull_request_id = $3)
+           ORDER BY q.run_after, q.pull_request_id
+           LIMIT 1 FOR UPDATE OF q SKIP LOCKED
+         )
+         RETURNING t.pull_request_id, t.actor_id, t.version",
+    )
+    .bind(repository)
+    .bind(lease.as_secs_f64())
+    .bind(pull_request)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((pull_id, actor, version)) = trigger else {
+        return Ok(false);
+    };
+
+    let waiting_generation = match crate::auto_merge::maybe_auto_merge(
+        state, actor, pull_id, version,
+    )
+    .await
+    {
+        Ok(crate::auto_merge::Recheck::Queued) => return Ok(true),
+        Ok(crate::auto_merge::Recheck::Done) => {
+            let consumed = sqlx::query(
+                "DELETE FROM auto_merge_triggers WHERE pull_request_id = $1 AND version = $2
+                 AND NOT EXISTS (SELECT 1 FROM auto_merges WHERE pull_request_id = $1)",
+            )
+            .bind(pull_id)
+            .bind(version)
+            .execute(&state.pool)
+            .await?
+            .rows_affected();
+            if consumed > 0 {
+                return Ok(true);
+            }
+            None
+        }
+        Ok(crate::auto_merge::Recheck::Waiting(generation)) => Some(generation),
+        Ok(crate::auto_merge::Recheck::Retry) => None,
+        Err(error) => {
+            tracing::warn!(%pull_id, error = error.message(), "auto-merge trigger failed; will retry");
+            None
+        }
+    };
+    // Replace the claimed version atomically with a delayed recheck. New
+    // evidence or a stale intent can make the recheck due immediately.
+    sqlx::query(
+        "UPDATE auto_merge_triggers SET version = gen_random_uuid(),
+           run_after = now() + CASE WHEN $3 = (SELECT generation FROM auto_merges WHERE pull_request_id = $1)
+                                   THEN interval '60 seconds' ELSE interval '10 seconds' END
+         WHERE pull_request_id = $1 AND version = $2",
+    )
+    .bind(pull_id)
+    .bind(version)
+    .bind(waiting_generation)
+    .execute(&state.pool)
+    .await?;
+    Ok(true)
+}
+
+/// Best-effort immediate evaluation after a request or journal replay.
+pub(crate) async fn recheck_pull(state: &AppState, pull_request_id: Uuid) {
+    let lease = Duration::from_secs(state.config.git_timeout_seconds * 6);
+    if let Err(error) = run_auto_merge_trigger(state, None, Some(pull_request_id), lease).await {
+        tracing::warn!(%pull_request_id, %error, "auto-merge recheck failed");
+    }
+}
+
 /// Claims and runs intents until none is claimable, returning how many ran.
 /// `repository` scopes the pass to one repository (tests pass their own);
 /// `spawn` passes `None` to claim from every repository.
@@ -271,11 +387,15 @@ pub async fn run_once(state: &AppState, repository: Option<Uuid>) -> Result<usiz
             tracing::debug!("merge worker paused; maintenance fence is up");
             break;
         };
+        let triggered = run_auto_merge_trigger(state, repository, None, lease).await?;
         let mut conn = state.pool.acquire().await?;
         let claim = claim_intent(&mut conn, holder, lease, repository).await?;
         drop(conn);
 
         let Some(claim) = claim else {
+            if triggered {
+                continue;
+            }
             break;
         };
 

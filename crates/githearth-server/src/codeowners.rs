@@ -416,7 +416,7 @@ async fn approving_reviewers(
     let rows: Vec<Uuid> = sqlx::query_scalar(
         "SELECT reviewer_id FROM (\
            SELECT DISTINCT ON (reviewer_id) verdict, reviewer_id FROM pull_request_reviews \
-           WHERE pull_request_id = $1 AND commit_id = $2 AND verdict <> 'commented' \
+           WHERE pull_request_id = $1 AND commit_id = $2 AND candidate_id IS NULL AND verdict <> 'commented' \
            ORDER BY reviewer_id, seq DESC\
          ) latest WHERE verdict = 'approved'",
     )
@@ -508,17 +508,15 @@ async fn resolve_owners(
 /// Computes the code-owner requirements for a pull request at `head` against
 /// `base`: the changed files' owners and whether every changed file with
 /// owners already has an approving review from one of them.
-pub(crate) async fn compute_review(
+async fn compute_review(
     conn: &mut PgConnection,
     org_id: Uuid,
     org_slug: &str,
     pull_id: Uuid,
-    head: &str,
+    mut approvers: HashSet<Uuid>,
     rules: &[Rule],
     paths: &[String],
 ) -> Result<CodeOwnerReview, sqlx::Error> {
-    let mut approvers = approving_reviewers(conn, pull_id, head).await?;
-
     // The author is treated as satisfying their own code ownership: a sole code
     // owner who authored the change cannot self-review, and self-approval is
     // forbidden, so without this the gate could never be satisfied (#137). Any
@@ -607,8 +605,17 @@ pub(crate) async fn review_loaded(
         return Ok(review);
     }
     let paths = loaded.paths.as_ref().expect("checked above");
-    let mut review =
-        compute_review(conn, org_id, org_slug, pull_id, head, &loaded.rules, paths).await?;
+    let approvers = approving_reviewers(conn, pull_id, head).await?;
+    let mut review = compute_review(
+        conn,
+        org_id,
+        org_slug,
+        pull_id,
+        approvers,
+        &loaded.rules,
+        paths,
+    )
+    .await?;
     review.errors = loaded.errors;
     Ok(review)
 }
@@ -632,6 +639,37 @@ pub(crate) async fn review(
     }
     let mut conn = state.pool.acquire().await?;
     Ok(review_loaded(&mut conn, org_id, org_slug, pull_id, head, loaded).await?)
+}
+
+/// Resolve owners from the target and evaluate the paths actually changed by
+/// the prepared commit, using the same candidate approvals as the merge gate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn candidate_review_satisfied(
+    state: &AppState,
+    repo_id: Uuid,
+    org_id: Uuid,
+    org_slug: &str,
+    pull_id: Uuid,
+    candidate: &str,
+    target: &str,
+    approvers: HashSet<Uuid>,
+) -> Result<bool, ApiError> {
+    let loaded = load(state, org_id, repo_id, target, candidate).await?;
+    if fail_closed_review(&loaded).is_some() {
+        return Ok(false);
+    }
+    let mut conn = state.pool.acquire().await?;
+    let review = compute_review(
+        &mut conn,
+        org_id,
+        org_slug,
+        pull_id,
+        approvers,
+        &loaded.rules,
+        loaded.paths.as_deref().expect("checked above"),
+    )
+    .await?;
+    Ok(review.satisfied)
 }
 
 // ---------------------------------------------------------------------------

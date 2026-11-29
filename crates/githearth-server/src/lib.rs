@@ -38,6 +38,7 @@ pub mod maintenance;
 pub mod membership;
 mod membership_ui;
 pub mod merge;
+mod merge_candidates;
 pub mod merge_intents;
 pub mod merge_worker;
 mod mergeability;
@@ -506,6 +507,7 @@ pub fn router(state: AppState) -> Router {
         .merge(forks::router())
         .merge(pulls::router())
         .merge(merge_intents::router())
+        .merge(merge_candidates::router())
         .merge(auto_merge::router())
         .merge(membership::router())
         .merge(protection::router())
