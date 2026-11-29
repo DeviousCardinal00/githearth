@@ -576,6 +576,11 @@ fn run_legacy_bounded(
     drop(stdout_pipe);
 
     let cleanup_deadline = if output_complete_early {
+        // Give stderr a short window to drain, then cancel and scan the bytes
+        // already queued. Fatal diagnostics captured this way still fail the
+        // read. A surviving helper can emit a later fatal diagnostic after we
+        // close stderr. Returning the completed output avoids waiting for that
+        // helper until the original deadline.
         Instant::now() + POST_KILL_CLEANUP_GRACE
     } else {
         deadline
@@ -3959,7 +3964,7 @@ mod tests {
         assert!(
             Command::new("mkfifo")
                 .current_dir(&dir)
-                .args(["ready", "probe", "status"])
+                .args(["ready", "probe"])
                 .status()
                 .unwrap()
                 .success()
@@ -3988,15 +3993,83 @@ mod tests {
 
         // The separate group's helper still owns stderr. A broken pipe
         // confirms the worker has released its read end before return.
-        let mut probe = fs::OpenOptions::new()
-            .write(true)
-            .open(dir.join("probe"))
-            .unwrap();
+        let probe_deadline = Instant::now() + Duration::from_secs(2);
+        let mut probe = loop {
+            match rustix::fs::open(
+                dir.join("probe"),
+                OFlags::WRONLY | OFlags::NONBLOCK,
+                rustix::fs::Mode::empty(),
+            ) {
+                Ok(fd) => break fs::File::from(fd),
+                Err(Errno::NXIO) => thread::sleep(
+                    remaining(probe_deadline)
+                        .expect("helper did not open the probe FIFO")
+                        .min(PIPE_POLL_INTERVAL),
+                ),
+                Err(err) => panic!("opening probe FIFO: {err}"),
+            }
+        };
         writeln!(probe, "probe").unwrap();
-        let status = fs::read_to_string(dir.join("status")).unwrap();
+        let status = loop {
+            match fs::read_to_string(dir.join("status")) {
+                Ok(status) if status.ends_with('\n') => break status,
+                Ok(_) => (),
+                Err(err) if err.kind() == ErrorKind::NotFound => (),
+                Err(err) => panic!("reading probe status: {err}"),
+            }
+            thread::sleep(
+                remaining(probe_deadline)
+                    .expect("helper did not report the probe status")
+                    .min(PIPE_POLL_INTERVAL),
+            );
+        };
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(status.trim(), "closed");
         assert_eq!(result.unwrap().stdout, b"x");
+    }
+
+    #[test]
+    fn legacy_blob_prefix_bounds_the_wait_for_helper_fatal_stderr() {
+        let dir = std::env::temp_dir().join(format!("gh-prefix-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .current_dir(&dir)
+                .arg("leader")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let read = |delay| {
+            let mut command = Command::new("/bin/bash");
+            command.current_dir(&dir).args([
+                "-c",
+                r#"
+                    set -m
+                    (
+                        # EOF arrives when the runner kills the leader.
+                        read -r unused < leader
+                        if [ "$1" != 0 ]; then sleep "$1"; fi
+                        printf 'fatal: helper failed\n' >&2
+                    ) >/dev/null &
+                    exec 3> leader
+                    printf x
+                    wait
+                "#,
+                "legacy-prefix",
+                delay,
+            ]);
+            read_legacy_blob(command, "unused", 2, 1, Duration::from_secs(5))
+        };
+        let immediate = read("0");
+        let delayed = read("1");
+        fs::remove_dir_all(dir).unwrap();
+
+        assert!(matches!(
+            immediate,
+            Err(StorageError::Git(message)) if message == "fatal: helper failed"
+        ));
+        assert_eq!(delayed.unwrap().stdout, b"x");
     }
 
     #[test]
