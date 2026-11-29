@@ -406,45 +406,6 @@ pub(crate) async fn authorize_name_conflict(
     Ok(())
 }
 
-async fn receipt_path(
-    conn: &mut PgConnection,
-    org_slug: &str,
-    name: &str,
-) -> Result<repositories::RepositoryRow, ApiError> {
-    if !valid_path_param(org_slug) || !valid_path_param(name) {
-        return Err(invalid());
-    }
-    let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
-        .bind(org_slug)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(not_found)?;
-    match repositories::lookup_path(conn, org_id, name).await? {
-        Some(PathLookup::Moved(row, _) | PathLookup::Repository { row, .. }) => Ok(row),
-        None => Err(not_found()),
-    }
-}
-
-pub(crate) async fn authorize_key_refusal<T>(
-    state: &AppState,
-    actor: &crate::Account,
-    auth_age: u64,
-    org_slug: &str,
-    name: &str,
-    result: Result<T, ApiError>,
-) -> Result<T, ApiError> {
-    if result.as_ref().is_err_and(idempotency::is_key_refusal) {
-        let mut tx = state
-            .pool
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .await?;
-        let row = receipt_path(&mut tx, org_slug, name).await?;
-        require_destination_read(state, &mut tx, actor, auth_age, &row).await?;
-        tx.commit().await?;
-    }
-    result
-}
-
 /// How to recover the repository identity from responses stored before it was
 /// recorded separately. An empty legacy receipt has no trustworthy identity.
 pub(crate) enum LegacyRepositoryReceipt {
@@ -510,14 +471,12 @@ pub(crate) fn receipt_id(value: &serde_json::Value, field: &str) -> Result<Uuid,
         .ok_or_else(not_found)
 }
 
-/// Run a repository-scoped mutation. A completed receipt follows its original
-/// repository id. A key refusal can be shown only to a reader of the requested
-/// repository. In both cases read the repository and grants in one snapshot.
+/// Run a repository-scoped mutation. Reauthorize completed receipts against
+/// their original repository, reading the repository and grants in one snapshot.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_idempotent<F, Fut>(
     state: &AppState,
     actor_id: Uuid,
-    (org_slug, name): (&str, &str),
     method: &str,
     path: &str,
     body: &[u8],
@@ -529,35 +488,25 @@ where
     F: FnOnce(idempotency::RepositoryIdem) -> Fut,
     Fut: std::future::Future<Output = Result<(StatusCode, serde_json::Value), ApiError>>,
 {
-    let result =
+    let (status, body, replay) =
         idempotency::run_with_replay(&state.pool, actor_id, method, path, body, key, |idem| {
             mutate(idempotency::RepositoryIdem(idem))
         })
-        .await;
-    match &result {
-        Ok((_, _, None)) => return result.map(|(status, body, _)| (status, body)),
-        Err(error) if !idempotency::is_key_refusal(error) => {
-            return result.map(|(status, body, _)| (status, body));
-        }
-        _ => (),
+        .await?;
+    let Some(replay) = replay else {
+        return Ok((status, body));
     };
     let mut tx = state
         .pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let repo = match &result {
-        Ok((_, value, Some(replay))) => {
-            let id = match replay.repository_id {
-                Some(id) => id,
-                None => legacy.repository_id(&mut tx, value).await?,
-            };
-            repositories::get(&mut tx, id)
-                .await?
-                .ok_or_else(not_found)?
-        }
-        Err(_) => receipt_path(&mut tx, org_slug, name).await?,
-        Ok((_, _, None)) => unreachable!("fresh response already returned"),
+    let id = match replay.repository_id {
+        Some(id) => id,
+        None => legacy.repository_id(&mut tx, &body).await?,
     };
+    let repo = repositories::get(&mut tx, id)
+        .await?
+        .ok_or_else(not_found)?;
     let facts = facts::load_in_transaction(&mut tx, actor_id, repo.organization_id)
         .await?
         .ok_or_else(not_found)?;
@@ -565,7 +514,7 @@ where
         return Err(not_found());
     }
     tx.commit().await?;
-    result.map(|(status, body, _)| (status, body))
+    Ok((status, body))
 }
 
 /// Completed repository mutations identify their target by its stable id.
@@ -794,7 +743,7 @@ pub(crate) async fn create(
     let state = &state;
     let key = idempotency::extract_key(&headers).transpose()?;
     let name = input.name.as_str();
-    let result = idempotency::run_with_replay(
+    let (status, value, replay) = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "POST",
@@ -943,11 +892,7 @@ pub(crate) async fn create(
             Ok((status, body))
         },
     )
-    .await;
-    if result.as_ref().is_err_and(idempotency::is_key_refusal) {
-        authorize_name_conflict(state, actor, auth_age, org_id, name).await?;
-    }
-    let (status, value, replay) = result?;
+    .await?;
     authorize_replay(state, actor, &value, replay, None).await?;
     Ok((status, Json(serde_json::from_value(value).unwrap())))
 }
@@ -1114,7 +1059,7 @@ pub(crate) async fn update(
     let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{name}");
 
     let (org_slug, name) = (org_slug.as_str(), name.as_str());
-    let result = idempotency::run_with_replay(
+    let (_, value, replay) = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "PATCH",
@@ -1190,9 +1135,7 @@ pub(crate) async fn update(
             Ok((status, body))
         },
     )
-    .await;
-    let (_, value, replay) =
-        authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+    .await?;
     authorize_replay(state, actor, &value, replay, None).await?;
     Ok(Json(serde_json::from_value(value).unwrap()))
 }
@@ -1213,7 +1156,7 @@ macro_rules! archive_handler {
             let key = idempotency::extract_key(&headers).transpose()?;
 
             let (org_slug, name) = (org_slug.as_str(), name.as_str());
-            let result = idempotency::run_with_replay(
+            let (status, value, replay) = idempotency::run_with_replay(
                 &state.pool,
                 actor.id,
                 "POST",
@@ -1284,8 +1227,7 @@ macro_rules! archive_handler {
                     Ok((status, body))
                 },
             )
-            .await;
-            let (status, value, replay) = authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+            .await?;
             authorize_replay(state, actor, &value, replay, None).await?;
             Ok((status, Json(serde_json::from_value(value).unwrap())))
         }
@@ -1307,7 +1249,7 @@ pub(crate) async fn delete(
     let key = idempotency::extract_key(&headers).transpose()?;
 
     let (org_slug, name) = (org_slug.as_str(), name.as_str());
-    let result = idempotency::run_with_replay(
+    let (status, value, replay) = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "DELETE",
@@ -1443,9 +1385,7 @@ pub(crate) async fn delete(
             }
         },
     )
-    .await;
-    let (status, value, replay) =
-        authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+    .await?;
     authorize_replay(state, actor, &value, replay, None).await?;
     Ok(status)
 }
@@ -1465,7 +1405,7 @@ pub(crate) async fn restore(
     let key = idempotency::extract_key(&headers).transpose()?;
 
     let (org_slug, name) = (org_slug.as_str(), name.as_str());
-    let result = idempotency::run_with_replay(
+    let (status, value, replay) = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "POST",
@@ -1494,9 +1434,7 @@ pub(crate) async fn restore(
             Ok((status, body))
         },
     )
-    .await;
-    let (status, value, replay) =
-        authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+    .await?;
     let receipt: RepositoryJson = serde_json::from_value(value).unwrap();
     if replay.is_some() {
         let mut tx = state
@@ -1636,7 +1574,7 @@ pub(crate) async fn grant_access(
     let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{name}/access");
 
     let (org_slug, name) = (org_slug.as_str(), name.as_str());
-    let result = idempotency::run_with_replay(
+    let (status, value, replay) = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "POST",
@@ -1733,9 +1671,7 @@ pub(crate) async fn grant_access(
             Ok((status, body))
         },
     )
-    .await;
-    let (status, value, replay) =
-        authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+    .await?;
     let grant: AccessGrant = serde_json::from_value(value.clone()).unwrap();
     authorize_replay(state, actor, &value, replay, Some(grant.id)).await?;
     Ok((status, Json(grant)))
@@ -1754,7 +1690,7 @@ pub(crate) async fn revoke_access(
     let key = idempotency::extract_key(&headers).transpose()?;
 
     let (org_slug, name) = (org_slug.as_str(), name.as_str());
-    let result = idempotency::run_with_replay(
+    let (status, value, replay) = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "DELETE",
@@ -1798,9 +1734,7 @@ pub(crate) async fn revoke_access(
             Ok((status, body))
         },
     )
-    .await;
-    let (status, value, replay) =
-        authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+    .await?;
     authorize_replay(state, actor, &value, replay, Some(grant_id)).await?;
     Ok(status)
 }

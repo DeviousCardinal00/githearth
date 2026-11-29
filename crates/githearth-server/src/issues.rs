@@ -229,7 +229,6 @@ pub(crate) async fn create_issue(
     repository_api::run_idempotent(
         state,
         actor_id,
-        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
@@ -458,7 +457,6 @@ pub(crate) async fn update_issue(
     let (_, value) = repository_api::run_idempotent(
         state,
         actor_id,
-        (org_slug, repo_name),
         "PATCH",
         &path_str,
         &raw_body,
@@ -600,7 +598,6 @@ pub(crate) async fn create_issue_comment(
     repository_api::run_idempotent(
         state,
         actor_id,
-        (org_slug, repo_name),
         "POST",
         &path_str,
         body,

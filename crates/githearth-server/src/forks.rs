@@ -247,7 +247,7 @@ pub(crate) async fn create_fork(
     let description = input.description.unwrap_or_default();
 
     let fork_name = fork_name.as_str();
-    let result = idempotency::run_with_replay(
+    let (status, value, replay) = idempotency::run_with_replay(
         &state.pool,
         actor_id,
         "POST",
@@ -412,12 +412,7 @@ pub(crate) async fn create_fork(
             Ok((status, body))
         },
     )
-    .await;
-    if result.as_ref().is_err_and(idempotency::is_key_refusal) {
-        repository_api::authorize_name_conflict(state, actor, auth_age, target_org_id, fork_name)
-            .await?;
-    }
-    let (status, value, replay) = result?;
+    .await?;
     repository_api::authorize_replay(state, actor, &value, replay, None).await?;
     Ok((status, value))
 }

@@ -335,7 +335,6 @@ pub(crate) async fn create_rule(
     repository_api::run_idempotent(
         state,
         actor_id,
-        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
@@ -437,7 +436,6 @@ pub(crate) async fn delete_rule(
     repository_api::run_idempotent(
         state,
         actor_id,
-        (org_slug, repo_name),
         "DELETE",
         &path_str,
         b"",

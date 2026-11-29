@@ -511,7 +511,6 @@ pub(crate) async fn create_intent(
     let (status, value) = repository_api::run_idempotent(
         state,
         actor_id,
-        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
@@ -913,7 +912,6 @@ pub(crate) async fn cancel_intent(
     let (_, value) = repository_api::run_idempotent(
         state,
         actor_id,
-        (org_slug, repo_name),
         "DELETE",
         &path_str,
         b"",

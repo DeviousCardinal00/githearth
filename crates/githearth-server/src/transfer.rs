@@ -162,7 +162,7 @@ pub(crate) async fn run(
 ) -> Result<TransferJson, ApiError> {
     let actor = account.id;
     let path = format!("/api/v1/organizations/{org_slug}/repositories/{name}/transfer");
-    let result = idempotency::run_with_replay(
+    let (_, value, replayed) = idempotency::run_with_replay(
         &state.pool,
         actor,
         "POST",
@@ -396,10 +396,7 @@ pub(crate) async fn run(
             Ok((status, body))
         },
     )
-    .await;
-    let (_, value, replayed) =
-        repository_api::authorize_key_refusal(state, account, auth_age, org_slug, name, result)
-            .await?;
+    .await?;
     let result: TransferJson = serde_json::from_value(value).unwrap();
     if replayed.is_some() {
         let mut tx = state

@@ -3013,14 +3013,12 @@ async fn repository_lifecycle_receipts_follow_the_repository_across_a_transfer()
     assert_eq!(missing.0, StatusCode::NOT_FOUND);
     for (method, path, key, body) in [
         ("POST", collection.as_str(), "creation", Some(&create_body)),
-        ("POST", collection.as_str(), "update", Some(&create_body)),
         ("PATCH", path.as_str(), "update", Some(&update_body)),
         ("POST", archive.as_str(), "archive", None),
         ("POST", unarchive.as_str(), "unarchive", None),
         ("POST", access.as_str(), "grant", Some(&grant_body)),
         ("DELETE", grant_path.as_str(), "revoke", None),
         ("DELETE", path.as_str(), "delete", None),
-        ("PATCH", path.as_str(), "update", Some(&create_body)),
         (
             "POST",
             collection.as_str(),
@@ -3037,16 +3035,125 @@ async fn repository_lifecycle_receipts_follow_the_repository_across_a_transfer()
     let parent = format!("{collection}/{}", f.repo_name);
     let forks = format!("{parent}/forks");
     let fork_body = json!({"name": name, "organization": f.org_slug});
-    for key in ["new-fork", "update"] {
-        assert_eq!(
-            request("POST", &forks, key, Some(&fork_body)).await,
-            missing
-        );
-    }
+    assert_eq!(
+        request("POST", &forks, "new-fork", Some(&fork_body)).await,
+        missing,
+    );
     assert_eq!(
         request("PATCH", &parent, "rename", Some(&create_body)).await,
         missing,
     );
+    f.finish().await;
+}
+
+async fn seed_in_flight_key(f: &Fixture) {
+    sqlx::query(
+        "INSERT INTO operations (actor_id, key, request_hash, status, claim_id, expires_at) \
+         VALUES ($1, 'in-flight', $2, 'running', $3, now() + interval '24 hours')",
+    )
+    .bind(f.owner.id)
+    .bind(vec![0_u8; 32])
+    .bind(Uuid::new_v4())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn create_and_fork_key_refusals_do_not_disclose_retired_names() {
+    let f = fixture("name-key").await;
+    let collection = format!("/api/v1/organizations/{}/repositories", f.org_slug);
+    let retired = f.repo_name.as_str();
+    let unused = "unused";
+    let parent = "fork-parent";
+    let completed_key = "completed";
+    let (status, body, _) = f
+        .owner_request(
+            "POST",
+            &collection,
+            completed_key,
+            Some(&json!({"name": parent})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, body) = f
+        .transfer(
+            &f.owner.token,
+            &f.org_slug,
+            retired,
+            &f.other_slug,
+            "refuse",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    add_membership(&f.pool, f.other_id, f.outsider.id, "owner").await;
+    let (status, body) = api(
+        &f.app,
+        "DELETE",
+        &format!(
+            "/api/v1/organizations/{}/members/{}",
+            f.other_slug, f.owner.username
+        ),
+        Some(&f.outsider.token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    seed_in_flight_key(&f).await;
+
+    for (method, retired_path, unused_path, retired_body, unused_body) in [
+        (
+            "POST",
+            collection.clone(),
+            collection.clone(),
+            json!({"name": retired}),
+            json!({"name": unused}),
+        ),
+        (
+            "POST",
+            format!("{collection}/{parent}/forks"),
+            format!("{collection}/{parent}/forks"),
+            json!({"name": retired, "organization": f.org_slug}),
+            json!({"name": unused, "organization": f.org_slug}),
+        ),
+        (
+            "PATCH",
+            format!("{collection}/{retired}"),
+            format!("{collection}/{unused}"),
+            json!({"description": "updated"}),
+            json!({"description": "updated"}),
+        ),
+        (
+            "POST",
+            f.transfer_path(&f.org_slug, retired),
+            f.transfer_path(&f.org_slug, unused),
+            json!({"organization": f.other_slug, "fork_pull_requests": "refuse"}),
+            json!({"organization": f.other_slug, "fork_pull_requests": "refuse"}),
+        ),
+    ] {
+        for (key, expected) in [
+            (completed_key, StatusCode::UNPROCESSABLE_ENTITY),
+            ("in-flight", StatusCode::CONFLICT),
+        ] {
+            let response = f
+                .owner_request(method, &retired_path, key, Some(&retired_body))
+                .await;
+            assert_eq!(
+                response.0, expected,
+                "{method} {retired_path} {key}: {response:?}"
+            );
+            assert_eq!(
+                response,
+                f.owner_request(method, &unused_path, key, Some(&unused_body))
+                    .await,
+                "{method} {retired_path} {key}"
+            );
+        }
+    }
+    f.finish().await;
 }
 
 #[tokio::test]
@@ -3201,16 +3308,7 @@ async fn repository_mutation_receipts_require_current_read_access() {
     .await
     .unwrap();
 
-    sqlx::query(
-        "INSERT INTO operations (actor_id, key, request_hash, status, claim_id, expires_at) \
-         VALUES ($1, 'in-flight', $2, 'running', $3, now() + interval '24 hours')",
-    )
-    .bind(f.owner.id)
-    .bind(vec![0_u8; 32])
-    .bind(Uuid::new_v4())
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    seed_in_flight_key(&f).await;
 
     let mut receipts = Vec::new();
     for (method, suffix, key, body, status) in &cases {
@@ -3267,30 +3365,33 @@ async fn repository_mutation_receipts_require_current_read_access() {
             )
             .await;
         assert_eq!(baseline.0, StatusCode::NOT_FOUND, "{baseline:?}");
-        let completed_collision = if *key == "issue" { "pull" } else { "issue" };
-        for key in [*key, completed_collision, "in-flight"] {
+        assert_eq!(
+            f.owner_request(method, &format!("{path}{suffix}"), key, body.as_ref())
+                .await,
+            baseline,
+            "{method} {suffix} {key}",
+        );
+
+        let completed_key = if *key == "issue" { "pull" } else { "issue" };
+        for (key, expected) in [
+            (completed_key, StatusCode::UNPROCESSABLE_ENTITY),
+            ("in-flight", StatusCode::CONFLICT),
+        ] {
+            let response = f
+                .owner_request(method, &format!("{path}{suffix}"), key, body.as_ref())
+                .await;
             assert_eq!(
-                f.owner_request(method, &format!("{path}{suffix}"), key, body.as_ref())
+                response.0, expected,
+                "{method} {suffix} {key}: {response:?}"
+            );
+            assert_eq!(
+                response,
+                f.owner_request(method, &format!("{missing}{suffix}"), key, body.as_ref())
                     .await,
-                baseline,
                 "{method} {suffix} {key}",
             );
         }
     }
-
-    let collision =
-        json!({"title": "Changed title", "source_branch": "feature", "target_branch": "main"});
-    assert_eq!(
-        f.owner_request("POST", &format!("{path}/pulls"), "pull", Some(&collision))
-            .await,
-        f.owner_request(
-            "POST",
-            &format!("{missing}/pulls"),
-            "unused",
-            Some(&collision)
-        )
-        .await,
-    );
     f.finish().await;
 }
 
@@ -3359,7 +3460,31 @@ async fn team_repository_grant_receipts_require_current_repository_read_access()
         let missing = f.owner_request(method, path, "unused", body).await;
         assert_eq!(missing.0, StatusCode::NOT_FOUND, "{missing:?}");
         assert_eq!(f.owner_request(method, path, key, body).await, missing);
-        assert_eq!(f.owner_request(method, path, "team", body).await, missing);
+    }
+
+    seed_in_flight_key(&f).await;
+    let unused_body = json!({"repository": "unused", "role": "write"});
+    let unused_grant = format!("{grants}/{}", Uuid::new_v4());
+    for (key, expected) in [
+        ("team", StatusCode::UNPROCESSABLE_ENTITY),
+        ("in-flight", StatusCode::CONFLICT),
+    ] {
+        let response = f
+            .owner_request("POST", &grants, key, Some(&grant_body))
+            .await;
+        assert_eq!(response.0, expected, "{response:?}");
+        assert_eq!(
+            response,
+            f.owner_request("POST", &grants, key, Some(&unused_body))
+                .await
+        );
+
+        let response = f.owner_request("DELETE", &grant, key, None).await;
+        assert_eq!(response.0, expected, "{response:?}");
+        assert_eq!(
+            response,
+            f.owner_request("DELETE", &unused_grant, key, None).await
+        );
     }
     f.finish().await;
 }

@@ -165,7 +165,6 @@ async fn create(
     let (status, value) = repository_api::run_idempotent(
         state,
         actor.id,
-        (org_slug, repo_name),
         "POST",
         &path_str,
         body,

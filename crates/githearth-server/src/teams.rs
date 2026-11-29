@@ -865,7 +865,7 @@ pub(crate) async fn add_grant(
         org.slug, loaded.team_slug
     );
     let repository = input.repository.as_deref();
-    let result = idempotency::run_with_replay(
+    let (_, value, replay) = idempotency::run_with_replay(
         &state.pool,
         org.account.id,
         "POST",
@@ -944,26 +944,10 @@ pub(crate) async fn add_grant(
             Ok((status, body))
         },
     )
-    .await;
-    if let (Some(name), Err(error)) = (repository, &result)
-        && idempotency::is_key_refusal(error)
-    {
-        let mut tx = state
-            .pool
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .await?;
-        let id = grant_repository(&mut tx, org.org_id, name).await?;
-        let repo = repositories::get(&mut tx, id)
-            .await?
-            .ok_or_else(not_found)?;
-        repository_api::require_destination_read(state, &mut tx, &org.account, org.auth_age, &repo)
-            .await?;
-        tx.commit().await?;
-    }
-    let (_, value, replay) = result?;
+    .await?;
     if replay.is_some() {
         let grant_id = repository_api::receipt_id(&value, "id")?;
-        authorize_grant_receipt(state, loaded, grant_id, false, not_found).await?;
+        authorize_grant_receipt(state, loaded, grant_id, not_found).await?;
     }
     Ok(serde_json::from_value(value).unwrap())
 }
@@ -994,7 +978,6 @@ async fn authorize_grant_receipt(
     state: &AppState,
     loaded: &Loaded,
     grant_id: Uuid,
-    active_only: bool,
     missing: fn() -> ApiError,
 ) -> Result<(), ApiError> {
     let mut tx = state
@@ -1003,11 +986,10 @@ async fn authorize_grant_receipt(
         .await?;
     let (repo_id,): (Option<Uuid>,) = sqlx::query_as(
         "SELECT repository_id FROM grants WHERE id = $1 AND subject_kind = 'team' \
-         AND subject_id = $2 AND (NOT $3 OR revoked_at IS NULL)",
+         AND subject_id = $2",
     )
     .bind(grant_id)
     .bind(loaded.team_id)
-    .bind(active_only)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(missing)?;
@@ -1055,7 +1037,7 @@ pub(crate) async fn revoke_grant(
         "/api/v1/organizations/{}/teams/{}/grants/{grant_id}",
         org.slug, loaded.team_slug
     );
-    let result = idempotency::run_with_replay(
+    let (_, _, replay) = idempotency::run_with_replay(
         &state.pool,
         org.account.id,
         "DELETE",
@@ -1115,13 +1097,9 @@ pub(crate) async fn revoke_grant(
             Ok((status, body))
         },
     )
-    .await;
-    if result.as_ref().is_err_and(idempotency::is_key_refusal) {
-        authorize_grant_receipt(state, loaded, grant_id, true, no_such_grant).await?;
-    }
-    let (_, _, replay) = result?;
+    .await?;
     if replay.is_some() {
-        authorize_grant_receipt(state, loaded, grant_id, false, no_such_grant).await?;
+        authorize_grant_receipt(state, loaded, grant_id, no_such_grant).await?;
     }
     Ok(())
 }

@@ -1012,7 +1012,6 @@ pub(crate) async fn create_pull(
     repository_api::run_idempotent(
         state,
         actor_id,
-        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
@@ -1470,7 +1469,6 @@ async fn update(
     let (_, value) = repository_api::run_idempotent(
         state,
         actor.id,
-        (org_slug, repo_name),
         "PATCH",
         &path_str,
         &body,
@@ -1703,7 +1701,6 @@ pub(crate) async fn set_draft(
     let (_, value) = repository_api::run_idempotent(
         state,
         actor_id,
-        (org_slug, repo_name),
         "POST",
         &path_str,
         body.as_bytes(),
@@ -1909,7 +1906,6 @@ pub(crate) async fn create_pull_comment(
     repository_api::run_idempotent(
         state,
         actor_id,
-        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
@@ -2254,7 +2250,6 @@ pub(crate) async fn create_pull_review(
     repository_api::run_idempotent(
         state,
         actor_id,
-        (org_slug, repo_name),
         "POST",
         &path_str,
         body,
