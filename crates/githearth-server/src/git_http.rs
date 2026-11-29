@@ -570,6 +570,7 @@ pub(crate) async fn receive_admitted(
         }
     };
     let repo_guard = Arc::new(repo_guard);
+    let maintenance_permit = Arc::new(maintenance_permit);
     let journal_guard = crate::journal_auth::Publication::register(
         &state,
         repo_id,
@@ -577,7 +578,7 @@ pub(crate) async fn receive_admitted(
         actor.id,
         principal,
         None,
-        repo_guard.clone(),
+        Arc::new((repo_guard.clone(), maintenance_permit.clone())),
     );
     let mut hook_cmd = tokio::process::Command::from(cmd);
     hook_cmd
@@ -928,8 +929,8 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
             };
             let updates = serde_json::from_str(payload).map_err(|_| "malformed journal updates")?;
             // The socket deadline can expire independently of the database
-            // operation. The callback bounds PostgreSQL I/O and keeps its
-            // guard through disk writes so a later replay can recover safely.
+            // operation. The callback owns the repository and maintenance
+            // guards through its disk writes so replay and backup can wait.
             let state = state.clone();
             return tokio::spawn(async move { publication.journal(&state, kind, updates).await })
                 .await

@@ -1394,6 +1394,45 @@ async fn retry_cleans_ref_lock_left_by_killed_prepared_transaction() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and pg_dump"]
+async fn stopped_backup_authenticates_and_recovers_checkpointed_tail() {
+    let f = Fixture::new(false).await;
+    let (_candidate, _op) = f.ready().await;
+    assert_eq!(f.drain().await, 1);
+    let bare = f.bare();
+    let path = bare.join("githearth/journal");
+    let original = std::fs::read(&path).unwrap();
+    let journal = Journal::inspect(&bare, false).unwrap();
+    let prepared = &journal.live_frames()[0];
+    let prefix_len = prepared.bytes().len();
+
+    let mut forged = prepared.record().clone();
+    forged.operation = Uuid::new_v4();
+    let forged = journal::Frame::encode(forged).unwrap();
+    std::fs::write(&path, forged.bytes()).unwrap();
+    let archive = f.temp.path().join("forged-tail.backup");
+    let error = run_backup(&f.config, None, b"test passphrase", &archive)
+        .await
+        .err()
+        .expect("backup accepted a forged prefix");
+    assert!(format!("{error:#}").contains("journal authentication failed"));
+    assert_eq!(std::fs::read(&path).unwrap(), forged.bytes());
+    assert!(!archive.exists());
+
+    for (label, len) in [("absent", prefix_len), ("torn", original.len() - 1)] {
+        std::fs::write(&path, &original[..len]).unwrap();
+        let archive = f.temp.path().join(format!("{label}-tail.backup"));
+        let report = run_backup(&f.config, None, b"test passphrase", &archive)
+            .await
+            .unwrap();
+        assert_eq!(report.repositories, 1);
+        assert!(archive.is_file());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and pg_dump"]
 async fn deletes_repair_checkpointed_tail_before_format_five_backup() {
     for (reconcile_delete, already_trashed) in [(false, false), (true, false), (true, true)] {
         let f = Fixture::new(false).await;

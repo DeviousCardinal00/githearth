@@ -2140,7 +2140,9 @@ fn stalled_checkpoint_callback_defers_replay_until_it_releases_the_repository() 
 
     let mut installation = Installation::new("stalled-checkpoint");
     installation.setup();
-    installation.append_config("git_timeout_seconds = 10\nreconcile_interval_seconds = 5");
+    installation.append_config(
+        "backup_snapshot_mode = \"fence\"\ngit_timeout_seconds = 10\nreconcile_interval_seconds = 3600",
+    );
     let marker = installation.path.join("checkpoint.marker");
     installation.start_with(|command| {
         command.env("GITHEARTH_TEST_HOLD_JOURNAL_COMMITTED_CHECKPOINT", &marker);
@@ -2183,8 +2185,24 @@ fn stalled_checkpoint_callback_defers_replay_until_it_releases_the_repository() 
     );
     assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 1);
 
+    let status = installation.maintenance("POST", githearth_server::maintenance::START_PATH);
+    assert_eq!(status.phase, githearth_server::maintenance::Phase::Draining);
+    let archive = installation.path.join("stalled.backup");
+    let key = key_file(&installation.path, "backup.key", "stalled callback test");
+    let output = installation.backup(&archive, &key);
+    assert!(!output.status.success(), "{}", both(&output));
+    assert!(both(&output).contains("maintenance mode is draining"));
+    assert!(!archive.exists());
+
     release(&marker);
     push_thread.join().unwrap();
+    wait_drained(&installation);
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 2);
+    let output = installation.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+
+    installation.stop();
+    installation.start();
     assert_eq!(
         wait_for_metadata_push(&installation.database, repo_id, 0),
         1

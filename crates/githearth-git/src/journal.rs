@@ -382,10 +382,13 @@ impl Journal {
         self.frames.last().map_or(0, |frame| frame.record.sequence)
     }
 
-    /// Make the inspected live frames durable before advancing a checkpoint.
+    /// Make the inspected live frames and their directory entry durable.
     pub fn sync_live(&self) -> Result<(), JournalError> {
         if let Some(file) = &self.file {
             file.sync_data()?;
+            // A previous process may have died after creating or renaming the
+            // live file, before it could sync the directory.
+            sync_dir(self.path.parent().expect("journal has a parent"))?;
         }
         Ok(())
     }

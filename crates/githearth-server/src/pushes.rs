@@ -588,7 +588,11 @@ pub(crate) async fn replay_with_deferred_auto_merge(
     let (summary, retargeted) = replay_metadata(state, repository).await?;
     if !retargeted.is_empty() {
         let state = state.clone();
-        tokio::spawn(async move { redrive_auto_merges(&state, retargeted).await });
+        let write = state.maintenance.track_write();
+        tokio::spawn(async move {
+            let _write = write;
+            redrive_auto_merges(&state, retargeted).await;
+        });
     }
     Ok(summary)
 }

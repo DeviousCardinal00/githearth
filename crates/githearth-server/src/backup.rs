@@ -1905,7 +1905,8 @@ async fn build_backup(
         exported_snapshot: Some(exported.clone()),
     };
 
-    let before_snapshot = repository_positions(config, &mut conn).await?;
+    let repair_tail = matches!(fence, crate::maintenance::Fence::NotRunning { .. });
+    let before_snapshot = repository_positions(config, &mut conn, repair_tail).await?;
     // The ref digest is read from the live root now, while the gate (or the
     // fence) still holds writers, so it is the expected ref set of everything
     // that follows: the clone, the archive and the restore. It covers a ref
@@ -1937,7 +1938,7 @@ async fn build_backup(
         crate::testseam::hold("BACKUP_AFTER_SNAPSHOT").await;
     }
 
-    let after_snapshot = repository_positions(config, &mut conn).await?;
+    let after_snapshot = repository_positions(config, &mut conn, false).await?;
     let objects_after = object_positions(&snapshot_root)?;
     if before_snapshot != after_snapshot {
         let changed = before_snapshot
@@ -2248,6 +2249,7 @@ fn archived_configuration(root: &Path, storage: &Path, manifest: &Manifest) -> R
 async fn repository_positions(
     config: &Config,
     conn: &mut sqlx::PgConnection,
+    repair_tail: bool,
 ) -> Result<Vec<RepositoryPosition>> {
     let rows: Vec<(Uuid, String, String, i64, i64)> = sqlx::query_as(
         "SELECT r.id, r.status, r.object_format, r.journal_applied, \
@@ -2275,8 +2277,18 @@ async fn repository_positions(
         let checkpoint = head.checkpoint()?;
         let path = snapshot_repository_path(&storage, id, &status)?;
         let journal_position = if let Some(path) = &path {
-            let sequence = journal::verify(path)
-                .with_context(|| format!("repository {id} has an unreadable journal"))?;
+            let verified = journal::verify(path);
+            let sequence = match verified {
+                Ok(sequence) if sequence == checkpoint.sequence => sequence,
+                Ok(_) | Err(journal::JournalError::TornTail { .. }) if repair_tail => {
+                    let _guard = storage.lock_repository(id).await?;
+                    crate::journal_auth::repair_snapshot(path, id, &head, checkpoint)
+                        .with_context(|| format!("cannot repair repository {id} journal"))?
+                }
+                result => {
+                    result.with_context(|| format!("repository {id} has an unreadable journal"))?
+                }
+            };
             if sequence != checkpoint.sequence {
                 bail!(
                     "repository {id} journal authentication failed at sequence {sequence}; PostgreSQL checkpoint is at {}",

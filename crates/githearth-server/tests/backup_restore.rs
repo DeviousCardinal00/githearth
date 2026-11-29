@@ -1543,7 +1543,11 @@ fn backup_refuses_a_database_and_repository_tree_that_disagree() {
     let journal = repo.join("githearth/journal");
     let original = fs::read(&journal).unwrap();
     let mut corrupt = original.clone();
-    *corrupt.last_mut().unwrap() ^= 1;
+    // PostgreSQL can reconstruct the final frame. Damage the earlier
+    // preparation to exercise corruption outside the recoverable tail.
+    let inspected = githearth_git::journal::Journal::inspect(&repo, false).unwrap();
+    assert!(inspected.live_frames().len() > 1);
+    corrupt[inspected.live_frames()[0].bytes().len() - 1] ^= 1;
     fs::write(&journal, corrupt).unwrap();
     let output = source.backup(&archive, &key);
     assert!(!output.status.success());

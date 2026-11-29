@@ -212,15 +212,61 @@ pub(crate) fn verify_snapshot(
     if let Some(offset) = journal.torn_tail() {
         return Err(JournalError::TornTail { offset });
     }
+    authenticate_snapshot(&mut journal, repository, checkpoint, None)?;
+    Ok(journal)
+}
+
+fn authenticate_snapshot(
+    journal: &mut Journal,
+    repository: Uuid,
+    checkpoint: Checkpoint,
+    missing: Option<&Frame>,
+) -> Result<(), JournalError> {
     let archives = journal.all_archived_frames()?;
     verify_chain(
         repository,
-        archives.iter().chain(journal.live_frames()),
+        archives.iter().chain(journal.live_frames()).chain(missing),
         Checkpoint::default(),
         checkpoint,
     )?;
     journal.use_verified_archive(archives);
-    Ok(journal)
+    Ok(())
+}
+
+fn missing_frame(head: &Head, last: u64, expected: u64) -> Result<Option<Frame>, JournalError> {
+    match expected.checked_sub(last) {
+        Some(0) => Ok(None),
+        Some(1) => Frame::decode(
+            head.last_frame
+                .as_deref()
+                .ok_or_else(|| unauthenticated(expected))?,
+        )
+        .map(Some),
+        _ => Err(unauthenticated(last.max(expected))),
+    }
+}
+
+fn repair_tail(journal: &mut Journal, missing: Option<Frame>) -> Result<(), JournalError> {
+    journal.discard_torn_tail()?;
+    if let Some(frame) = missing {
+        journal.append_frame(frame)?;
+    }
+    Ok(())
+}
+
+/// Repair under the stopped-server backup fence using its exported head.
+pub(crate) fn repair_snapshot(
+    path: &Path,
+    repository: Uuid,
+    head: &Head,
+    checkpoint: Checkpoint,
+) -> Result<u64, JournalError> {
+    let mut journal = Journal::inspect(path, true)?;
+    let missing = missing_frame(head, journal.last_sequence(), checkpoint.sequence)?;
+    authenticate_snapshot(&mut journal, repository, checkpoint, missing.as_ref())?;
+    repair_tail(&mut journal, missing)?;
+    journal.sync_live()?;
+    Ok(journal.last_sequence())
 }
 
 async fn inspect(path: PathBuf) -> Result<Journal, ReplayError> {
@@ -245,7 +291,7 @@ async fn open_locked(
     head: &Head,
     applied: u64,
     include_marker_targets: bool,
-) -> Result<(CheckpointTransaction, Journal), ReplayError> {
+) -> Result<(CheckpointTransaction, Journal, Option<Frame>), ReplayError> {
     if head.legacy {
         return Err(ReplayError::Invalid(
             "legacy journal requires first-start re-anchoring",
@@ -253,22 +299,10 @@ async fn open_locked(
     }
     let checkpoint = head.checkpoint()?;
     let journal = inspect(path).await?;
-    let last = journal.last_sequence();
-    if last > checkpoint.sequence || applied > checkpoint.sequence {
-        return Err(unauthenticated(last.max(applied)).into());
+    if applied > checkpoint.sequence {
+        return Err(unauthenticated(applied).into());
     }
-    let missing = if last < checkpoint.sequence {
-        if last + 1 != checkpoint.sequence {
-            return Err(unauthenticated(checkpoint.sequence).into());
-        }
-        Some(Frame::decode(
-            head.last_frame
-                .as_deref()
-                .ok_or_else(|| unauthenticated(checkpoint.sequence))?,
-        )?)
-    } else {
-        None
-    };
+    let missing = missing_frame(head, journal.last_sequence(), checkpoint.sequence)?;
     let live = journal.live_frames().iter().chain(missing.as_ref());
     let first = live
         .clone()
@@ -288,41 +322,24 @@ async fn open_locked(
     };
     let prior =
         before_deadline(tx.deadline, prefix(tx.connection(), repository, start - 1)).await?;
-    // Finish filesystem writes before releasing the row lock, even if the
-    // request that initiated the hook is no longer waiting for the response.
-    let (tx, journal, result) = tokio::task::spawn_blocking(move || {
+    let (journal, missing) = tokio::task::spawn_blocking(move || {
         let mut journal = journal;
-        let result = (|| {
-            let archives = journal.archived_frames_from(start)?;
-            verify_chain(
-                repository,
-                archives
-                    .iter()
-                    .chain(journal.live_frames())
-                    .chain(missing.as_ref()),
-                prior,
-                checkpoint,
-            )?;
-            journal.use_verified_archive(archives);
-            journal.discard_torn_tail()?;
-            if let Some(frame) = missing {
-                journal.append_frame(frame)?;
-            } else if !include_marker_targets {
-                // A complete frame can survive a process crash in page cache.
-                // Make it durable before COMMIT replaces its recovery bytes.
-                journal.sync_live()?;
-            }
-            if !include_marker_targets {
-                journal.rotate(LIVE_JOURNAL_LIMIT, applied)?;
-            }
-            Ok::<_, JournalError>(())
-        })();
-        (tx, journal, result)
+        let archives = journal.archived_frames_from(start)?;
+        verify_chain(
+            repository,
+            archives
+                .iter()
+                .chain(journal.live_frames())
+                .chain(missing.as_ref()),
+            prior,
+            checkpoint,
+        )?;
+        journal.use_verified_archive(archives);
+        Ok::<_, JournalError>((journal, missing))
     })
     .await
-    .map_err(|_| ReplayError::Invalid("journal recovery task panicked"))?;
-    result?;
-    Ok((tx, journal))
+    .map_err(|_| ReplayError::Invalid("journal verification task panicked"))??;
+    Ok((tx, journal, missing))
 }
 
 async fn load_locked(
@@ -359,7 +376,11 @@ pub(crate) async fn repair_checkpoint(
 ) -> Result<(u64, Journal), ReplayError> {
     let mut tx = CheckpointTransaction::begin(pool).await?;
     let (head, applied) = load_locked(&mut tx, repository).await?;
-    let (tx, journal) = open_locked(tx, path, repository, &head, applied, true).await?;
+    let (tx, mut journal, missing) =
+        open_locked(tx, path, repository, &head, applied, true).await?;
+    // Replay can be cancelled. Apply the exceptional disk repair while the
+    // caller still owns its maintenance permit and repository lock.
+    repair_tail(&mut journal, missing)?;
     tx.commit().await?;
     Ok((applied, journal))
 }
@@ -369,13 +390,34 @@ async fn checkpoint_frame(
     path: PathBuf,
     repository: Uuid,
     mut record: Record,
+    write_guards: Option<Arc<dyn Send + Sync>>,
 ) -> Result<(Journal, Frame), ReplayError> {
     let mut tx = CheckpointTransaction::begin(pool).await?;
     // The head row lock makes an earlier ambiguous COMMIT settle before we
     // pick a sequence. Recover its frame before checkpointing anything new.
     // A failed prepare stays denied, even if its COMMIT actually succeeded.
     let (head, applied) = load_locked(&mut tx, repository).await?;
-    let (mut tx, journal) = open_locked(tx, path, repository, &head, applied, false).await?;
+    let (tx, mut journal, missing) =
+        open_locked(tx, path, repository, &head, applied, false).await?;
+    let prepare = move || {
+        repair_tail(&mut journal, missing)?;
+        // A complete frame or a new journal directory entry can survive a
+        // process crash in cache. Sync both before replacing recovery bytes.
+        journal.sync_live()?;
+        journal.rotate(LIVE_JOURNAL_LIMIT, applied)?;
+        Ok::<_, JournalError>((tx, journal))
+    };
+    let (mut tx, journal) = if let Some(guards) = write_guards {
+        tokio::task::spawn_blocking(move || {
+            let _guards = guards;
+            prepare()
+        })
+        .await
+        .map_err(|_| ReplayError::Invalid("journal recovery task panicked"))??
+    } else {
+        // The recovery marker caller holds the guards across this write.
+        prepare()?
+    };
     let mut checkpoint = head.checkpoint()?;
     record.sequence = checkpoint.sequence + 1;
     let sequence = i64::try_from(record.sequence)
@@ -405,7 +447,7 @@ pub(crate) async fn append_recovery_marker(
     repository: Uuid,
     record: Record,
 ) -> Result<(), ReplayError> {
-    let (mut journal, frame) = checkpoint_frame(pool, path, repository, record).await?;
+    let (mut journal, frame) = checkpoint_frame(pool, path, repository, record, None).await?;
     // Replay owns the repository guard. Finish this exceptional write inline
     // so cancellation cannot leave an unguarded filesystem task behind.
     journal.append_frame(frame)?;
@@ -559,6 +601,7 @@ async fn anchor_legacy(
         if first > applied as u64 + 1 || journal.last_sequence() < applied.max(max_push) as u64 {
             return Err(unauthenticated(journal.last_sequence()));
         }
+        journal.sync_live()?;
         let archives = journal.recover_legacy_archives()?;
         let mut checkpoint = Checkpoint::default();
         let mut sequences = Vec::new();
@@ -597,9 +640,9 @@ pub struct Publication {
     origin: Option<githearth_git::journal::Origin>,
     closed: AtomicBool,
     transaction: tokio::sync::Mutex<TransactionState>,
-    // An in-flight hook can outlive its Git child on timeout. Keep its
-    // repository lock until no pending callback can write a checkpoint.
-    repository_guard: Arc<dyn Send + Sync>,
+    // An in-flight hook can outlive its Git child on timeout. The callback
+    // owns both the repository lock and maintenance permit through its writes.
+    write_guards: Arc<dyn Send + Sync>,
 }
 
 pub(crate) enum PublicationFinish {
@@ -627,7 +670,7 @@ impl Publication {
         actor: Uuid,
         principal: Option<githearth_git::journal::Principal>,
         origin: Option<githearth_git::journal::Origin>,
-        repository_guard: Arc<dyn Send + Sync>,
+        write_guards: Arc<dyn Send + Sync>,
     ) -> crate::git_http::HookTokenGuard {
         let token = crate::git_http::new_hook_token();
         state
@@ -644,7 +687,7 @@ impl Publication {
                     origin,
                     closed: AtomicBool::new(false),
                     transaction: tokio::sync::Mutex::default(),
-                    repository_guard,
+                    write_guards,
                 })),
             );
         crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token)
@@ -655,8 +698,8 @@ impl Publication {
         match timeout(DATABASE_DEADLINE, self.transaction.lock()).await {
             Ok(mut transaction) => PublicationFinish::Drained(transaction.prepared_error.take()),
             Err(_) => {
-                // The callback still owns a clone of the repository guard.
-                // Reconciliation must acquire its own guard before replay.
+                // The callback still holds the repository lock and the
+                // maintenance permit through its last write.
                 tracing::warn!(
                     repository_id = %self.repository,
                     operation_id = %self.operation,
@@ -737,6 +780,7 @@ impl Publication {
             state.storage.repository_path(self.repository),
             self.repository,
             record,
+            Some(self.write_guards.clone()),
         )
         .await?;
         if frame.record().kind == githearth_git::journal::Kind::Committed {
@@ -744,9 +788,9 @@ impl Publication {
         }
         // Reuse the verified journal under the repository guard after the
         // checkpoint commits. A crash here leaves a recoverable final frame.
-        let guard = self.repository_guard.clone();
+        let guards = self.write_guards.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+            let _guards = guards;
             journal.append_frame(frame)
         })
         .await
@@ -756,7 +800,7 @@ impl Publication {
 }
 
 /// Publish a server-created ref update through the same checkpointed Git hook
-/// as receive-pack. Run on a blocking worker and supply the held repository lock.
+/// as receive-pack. Run on a blocking worker with the held repository and write guards.
 #[allow(clippy::too_many_arguments)]
 pub fn update_ref_expected(
     state: &AppState,
@@ -768,7 +812,7 @@ pub fn update_ref_expected(
     actor: Uuid,
     origin: githearth_git::journal::Origin,
     timeout: std::time::Duration,
-    repository_guard: Arc<dyn Send + Sync>,
+    write_guards: Arc<dyn Send + Sync>,
 ) -> Result<ReplayDisposition, ReplayError> {
     let journal = Publication::register(
         state,
@@ -777,7 +821,7 @@ pub fn update_ref_expected(
         actor,
         None,
         Some(origin),
-        repository_guard,
+        write_guards,
     );
     let result = githearth_git::merge::update_ref_expected_with_journal(
         &state.storage.repository_path(repository),

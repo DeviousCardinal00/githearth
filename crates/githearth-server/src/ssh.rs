@@ -276,7 +276,7 @@ impl russh::server::Handler for SshHandler {
         // until receive-pack has exited and the journal has been replayed.
         let maintenance_permit = if want == Want::Push {
             match state.maintenance.admit_write() {
-                Some(permit) => Some(permit),
+                Some(permit) => Some(Arc::new(permit)),
                 None => {
                     return refuse(
                         session,
@@ -421,7 +421,7 @@ impl russh::server::Handler for SshHandler {
                 admitted.account,
                 None,
                 None,
-                guard.clone(),
+                Arc::new((guard.clone(), maintenance_permit.clone())),
             )
         });
         let mut hook_cmd = tokio::process::Command::from(cmd);

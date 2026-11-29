@@ -3256,7 +3256,7 @@ pub(crate) async fn apply_pull_suggestion(
         let head = head.clone();
         let state = state.clone();
         let repository = loaded.repo.id;
-        let guard = guard.clone();
+        let write_guards = std::sync::Arc::new((guard.clone(), state.maintenance.track_write()));
         tokio::task::spawn_blocking(move || {
             crate::journal_auth::update_ref_expected(
                 &state,
@@ -3268,7 +3268,7 @@ pub(crate) async fn apply_pull_suggestion(
                 actor_id,
                 Origin::Suggestion,
                 timeout,
-                guard,
+                write_guards,
             )
         })
         .await

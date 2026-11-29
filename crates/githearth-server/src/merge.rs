@@ -760,7 +760,7 @@ pub async fn execute_intent(
     let expected_old = intent.expected_target_oid.clone();
     let new_oid_for_update = new_oid.clone();
     let actor_id = intent.actor_id;
-    let publication_guards = guards.clone();
+    let publication_guards = Arc::new((guards.clone(), state.maintenance.track_write()));
     let state_for_update = state.clone();
     let update = tokio::task::spawn_blocking(move || {
         let _publication = publication;
