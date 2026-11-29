@@ -32,7 +32,7 @@ pub const MAX_DIFF_FILES: usize = 300;
 pub const MAX_LOG_LIMIT: usize = 100;
 /// Most commits reported by a comparison's commit list.
 pub const MAX_COMPARE_COMMITS: usize = 250;
-const OVERFLOW_CLEANUP_GRACE: Duration = Duration::from_millis(100);
+const POST_KILL_CLEANUP_GRACE: Duration = Duration::from_millis(100);
 const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub fn valid_rev(rev: &str) -> bool {
@@ -571,11 +571,17 @@ fn run_legacy_bounded(
     let capped = matches!(mode, LegacyOutput::Capped)
         && stdout.as_ref().is_ok_and(|bytes| bytes.len() > max_output);
     let prefix = matches!(mode, LegacyOutput::Prefix);
+    let output_complete_early = capped || (prefix && stdout.is_ok());
     let sent_kill_to_running_leader = (capped || prefix) && terminate_group()?;
     drop(stdout_pipe);
 
-    let cleanup_deadline = if capped {
-        Instant::now() + OVERFLOW_CLEANUP_GRACE
+    let cleanup_deadline = if output_complete_early {
+        // Give stderr a short window to drain, then cancel and scan the bytes
+        // already queued. Fatal diagnostics captured this way still fail the
+        // read. A surviving helper can emit a later fatal diagnostic after we
+        // close stderr. Returning the completed output avoids waiting for that
+        // helper until the original deadline.
+        Instant::now() + POST_KILL_CLEANUP_GRACE
     } else {
         deadline
     };
@@ -587,7 +593,7 @@ fn run_legacy_bounded(
             break Some(status);
         }
         let Ok(left) = remaining(cleanup_deadline) else {
-            if capped {
+            if output_complete_early {
                 break child.try_wait()?;
             }
             return timeout(&mut child);
@@ -612,7 +618,7 @@ fn run_legacy_bounded(
             stderr_error(&stderr)
         }
     })?;
-    if !capped {
+    if !output_complete_early {
         remaining(deadline)?;
     }
     Ok(RunResult {
@@ -3949,6 +3955,129 @@ mod tests {
         ]);
         let deadline = Instant::now() + Duration::from_secs(5);
         assert_eq!(read_prefix(command, 1, deadline).unwrap(), b"x");
+    }
+
+    #[test]
+    fn legacy_blob_prefix_joins_stderr_reader_with_live_helper() {
+        let dir = std::env::temp_dir().join(format!("gh-prefix-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .current_dir(&dir)
+                .args(["ready", "probe"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut command = Command::new("/bin/bash");
+        command.current_dir(&dir).args([
+            "-c",
+            r#"
+                set -m
+                (
+                    trap '' PIPE
+                    printf 'ready\n' > ready
+                    read -r probe < probe
+                    if dd if=/dev/zero bs=1 count=1 >&2 2>/dev/null; then
+                        echo open
+                    else
+                        echo closed
+                    fi > status
+                ) >/dev/null &
+                read -r ready < ready || exit 1
+                printf x
+                wait
+            "#,
+        ]);
+        let result = read_legacy_blob(command, "unused", 2, 1, Duration::from_secs(10));
+
+        // The separate group's helper still owns stderr. A broken pipe
+        // confirms the worker has released its read end before return.
+        let probe_deadline = Instant::now() + Duration::from_secs(2);
+        let mut probe = loop {
+            match rustix::fs::open(
+                dir.join("probe"),
+                OFlags::WRONLY | OFlags::NONBLOCK,
+                rustix::fs::Mode::empty(),
+            ) {
+                Ok(fd) => break fs::File::from(fd),
+                Err(Errno::NXIO) => thread::sleep(
+                    remaining(probe_deadline)
+                        .expect("helper did not open the probe FIFO")
+                        .min(PIPE_POLL_INTERVAL),
+                ),
+                Err(err) => panic!("opening probe FIFO: {err}"),
+            }
+        };
+        writeln!(probe, "probe").unwrap();
+        let status = loop {
+            match fs::read_to_string(dir.join("status")) {
+                Ok(status) if status.ends_with('\n') => break status,
+                Ok(_) => (),
+                Err(err) if err.kind() == ErrorKind::NotFound => (),
+                Err(err) => panic!("reading probe status: {err}"),
+            }
+            thread::sleep(
+                remaining(probe_deadline)
+                    .expect("helper did not report the probe status")
+                    .min(PIPE_POLL_INTERVAL),
+            );
+        };
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(status.trim(), "closed");
+        assert_eq!(result.unwrap().stdout, b"x");
+    }
+
+    #[test]
+    fn legacy_blob_prefix_bounds_the_wait_for_helper_fatal_stderr() {
+        let dir = std::env::temp_dir().join(format!("gh-prefix-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .current_dir(&dir)
+                .args(["ready", "leader"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let read = |delay| {
+            let mut command = Command::new("/bin/bash");
+            command.current_dir(&dir).args([
+                "-c",
+                r#"
+                    set -m
+                    (
+                        if [ "$1" = 0 ]; then
+                            printf 'fatal: helper failed\n' >&2 || exit 1
+                        fi
+                        printf 'ready\n' > ready
+                        # EOF arrives when the runner kills the leader.
+                        read -r unused < leader
+                        if [ "$1" != 0 ]; then
+                            sleep "$1"
+                            printf 'fatal: helper failed\n' >&2
+                        fi
+                    ) >/dev/null &
+                    # The prefix starts cleanup only after the helper signals readiness.
+                    read -r ready < ready || exit 1
+                    exec 3> leader
+                    printf x
+                    wait
+                "#,
+                "legacy-prefix",
+                delay,
+            ]);
+            read_legacy_blob(command, "unused", 2, 1, Duration::from_secs(5))
+        };
+        let immediate = read("0");
+        let delayed = read("1");
+        fs::remove_dir_all(dir).unwrap();
+
+        assert!(matches!(
+            immediate,
+            Err(StorageError::Git(message)) if message == "fatal: helper failed"
+        ));
+        assert_eq!(delayed.unwrap().stdout, b"x");
     }
 
     #[test]

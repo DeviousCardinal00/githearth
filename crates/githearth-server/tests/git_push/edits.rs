@@ -126,6 +126,66 @@ async fn outbox_count(fx: &Fixture, operation: Uuid) -> i64 {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn same_content_edit_publishes_unchanged_tree_and_replays_receipt() {
+    let fx = setup(PUSH_LIMIT).await;
+    let credential = session(&fx).await;
+    let base = &fx.base_commit;
+    let git_dir = fx.repo_path_str();
+    let blob = git_run(git_cmd(&[
+        "--git-dir",
+        git_dir,
+        "cat-file",
+        "blob",
+        &format!("{base}:README.md"),
+    ]))
+    .await;
+    assert!(blob.status.success(), "{blob:?}");
+    let input = edit(
+        base,
+        json!([{"op":"modify", "path":"README.md", "content":STANDARD.encode(blob.stdout)}]),
+    );
+    let key = Some("same-content");
+    let (status, body) = publish(&fx, &credential, key, &input).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let commit = body["commit"].as_str().unwrap();
+    assert_ne!(commit, base);
+    assert_eq!(body["revision"], format!("git:sha1:{commit}"));
+    assert_eq!(body["ref"], "refs/heads/main");
+    let operation = Uuid::parse_str(body["operation_id"].as_str().unwrap()).unwrap();
+    assert_eq!(tip(&fx).await, commit);
+
+    let tree = git_output(git_cmd(&[
+        "--git-dir",
+        git_dir,
+        "rev-parse",
+        &format!("{base}^{{tree}}"),
+    ]))
+    .await;
+    assert_eq!(
+        git_output(git_cmd(&[
+            "--git-dir",
+            git_dir,
+            "show",
+            "-s",
+            "--format=%T %P",
+            commit,
+        ]))
+        .await,
+        format!("{tree} {base}"),
+    );
+
+    assert_eq!(
+        publish(&fx, &credential, key, &input).await,
+        (status, body.clone()),
+    );
+    assert_eq!(tip(&fx).await, commit);
+    wait_for_journal_applied(&fx.pool, fx.repo_id, 2).await;
+    assert_eq!(outbox_count(&fx, operation).await, 1);
+    cleanup(&fx.storage_root);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn edit_and_ordinary_push_hooks_inherit_the_same_resource_limits() {
     let fx = setup(PUSH_LIMIT).await;
     let hook = fx.storage_root.join("hooks/reference-transaction");

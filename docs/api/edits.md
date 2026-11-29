@@ -49,6 +49,12 @@ leaves no collision.
 | `delete` | `path` | Remove an existing file, symlink, or submodule entry. |
 | `rename` | `from`, `to` | Move an existing file, symlink, or submodule entry to an absent path, preserving its object ID and mode. |
 
+A valid edit set that leaves the tree unchanged still creates a commit
+with the base as its single parent and the same tree ID. For example, a
+`modify` can supply the file's existing bytes. Publishing edits explicitly
+requests a commit, so the endpoint permits an unchanged tree as
+`git commit --allow-empty` does.
+
 Send file bytes as standard padded Base64. Use an empty string for an empty
 file. The commit message can be up to 64 KiB. The server's API body and Git
 push limits apply, with an 8 MiB maximum for the generated Git RPC. The
@@ -75,7 +81,8 @@ the same subject. The key is 1 to 128 visible ASCII characters and expires
 after 24 hours. Receipt replay checks current read and push authority against
 the original repository, even if the repository moved or its name was reused.
 The receipt returns the original operation and commit even if another writer
-moved the branch. An in-flight attempt returns 409. After an interrupted
+moved the branch. This also applies to commits with an unchanged tree.
+An in-flight attempt returns 409. After an interrupted
 attempt's 60-second lease expires, the retry can resolve the operation from
 the original repository's journal. Reusing a completed key with a different
 request returns 422.
