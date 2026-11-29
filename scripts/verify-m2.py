@@ -206,6 +206,30 @@ class Harness:
         self.wait_ready(proc, port, phase)
         return server
 
+    def start_restored_server(self, db, storage_root, config, env):
+        cli = [self.binary, "--config", str(config)]
+        recovered = subprocess.run(
+            cli + ["recover-restored-access", "--confirm-access-reviewed"],
+            env=env, capture_output=True, text=True, timeout=120)
+        if recovered.returncode != 0:
+            raise HarnessError(f"restore access recovery failed: {recovered.stderr[:400]}")
+        reset = subprocess.run(
+            cli + ["reset-admin", "--username", self.admin_username],
+            env=env, capture_output=True, text=True, timeout=120)
+        if reset.returncode != 0:
+            raise HarnessError(f"restored administrator reset failed: {reset.stderr[:400]}")
+        prefix = "single-use credential (shown once): "
+        code = next((line[len(prefix):] for line in reset.stdout.splitlines()
+                     if line.startswith(prefix)), None)
+        if not code:
+            raise HarnessError("restored administrator reset did not produce a code")
+        self.start_server(db, storage_root, "restored")
+        status, _ = self.api_json("POST", "/api/v1/password-reset/redeem", {
+            "username": self.admin_username, "code": code, "new_password": self.admin_password,
+        })
+        if status != 204:
+            raise HarnessError(f"restored administrator redemption status {status}")
+
     def wait_ready(self, proc, port, phase):
         base = f"http://127.0.0.1:{port}"
         for _ in range(300):

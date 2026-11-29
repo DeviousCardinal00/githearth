@@ -745,26 +745,24 @@ class M4Harness(_m2.Harness):
                 raise HarnessError(f"restore did not publish {path.name}")
 
         self.ssh_host_key_path = restored_host_key
-        self.start_server(RESTORE_DB, ns, "restored")
+        self.start_restored_server(RESTORE_DB, ns, restored_config, restore_env)
         rtok = self.api_session(self.admin_username, self.admin_password)
         r1 = self._try_clone_http(self.admin_username, self.admin_password)
         if "ALLOWED" not in r1:
             raise HarnessError(f"restore: owner HTTP clone denied: {r1}")
 
-        try: self.api_register_ssh_key(rtok, self.admin_ssh_key.with_suffix(".pub"))
-        except HarnessError as e:
-            if "already registered" not in str(e) and "409" not in str(e): raise
+        self.api_register_ssh_key(rtok, self.admin_ssh_key.with_suffix(".pub"))
         r2 = self._try_clone_ssh(self.admin_ssh_key)
         if "ALLOWED" not in r2:
             raise HarnessError(f"restore: owner SSH clone denied: {r2}")
 
         nmr = self._try_clone_http("m4-outsider", self.admin_password)
-        if "not-found" not in nmr and "forbidden" not in nmr:
+        if not nmr.startswith("DENIED"):
             raise HarnessError(f"restore: nonmember should be denied: {nmr}")
 
         if self.nonmember_ssh_key:
             nmr2 = self._try_clone_ssh(self.nonmember_ssh_key)
-            if "not-found" not in nmr2:
+            if not nmr2.startswith("DENIED"):
                 raise HarnessError(f"restore: nonmember SSH should be denied: {nmr2}")
 
         # The racing push is either in the restore or was refused before it

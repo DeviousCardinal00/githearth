@@ -280,7 +280,6 @@ pub(crate) async fn create(
         "organization.invitation_created",
         serde_json::json!({
             "invitation_id": id,
-            "email": email,
             "role": input.role,
             "team_id": team_id,
             "expires_in_days": days,
@@ -445,7 +444,8 @@ async fn verified_email(
     account_id: Uuid,
 ) -> Result<Option<String>, ApiError> {
     let email = sqlx::query_scalar::<_, String>(
-        "SELECT email FROM accounts WHERE id = $1 AND email_verified_at IS NOT NULL",
+        "SELECT email FROM accounts WHERE id = $1 AND email_verified_at IS NOT NULL
+         AND NOT suspended AND NOT must_change_password FOR SHARE",
     )
     .bind(account_id)
     .fetch_optional(conn)
@@ -564,11 +564,13 @@ async fn accept_in(
     account_id: Uuid,
     hash: &[u8],
 ) -> Result<Accepted, ApiError> {
+    // Match erasure's account-before-organization lock order. Even an
+    // acceptance that reuses an existing membership must wait for erasure.
     let Some(email) = verified_email(tx, account_id).await? else {
         return Err(refused());
     };
-    // The organization lock first, in the same order membership mutations take
-    // it, so an acceptance and a removal of the same member cannot interleave.
+    // Take the organization lock before the invitation and membership locks,
+    // following the order of other membership mutations.
     let Some(org_id) = sqlx::query_scalar::<_, Uuid>(
         "SELECT organization_id FROM invitations \
          WHERE token_hash = $1 AND email = $2 AND used_at IS NULL AND revoked_at IS NULL \

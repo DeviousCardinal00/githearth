@@ -979,6 +979,42 @@ fn a_push_racing_the_snapshot_is_in_the_restore_or_was_refused() {
     );
 }
 
+fn recover_access(config: &Path) -> String {
+    let mut recover = server();
+    recover
+        .arg("--config")
+        .arg(config)
+        .args(["recover-restored-access", "--confirm-access-reviewed"]);
+    let output = run(recover);
+    assert!(output.status.success(), "recover access: {}", both(&output));
+    let mut reset = server();
+    reset
+        .arg("--config")
+        .arg(config)
+        .args(["reset-admin", "--username", "admin"]);
+    let output = run(reset);
+    assert!(output.status.success(), "reset admin: {}", both(&output));
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("single-use credential (shown once): "))
+        .unwrap()
+        .to_owned()
+}
+
+fn redeem_admin(installation: &Installation, code: &str) {
+    let (status, body) = installation.http(
+        "POST",
+        "/api/v1/password-reset/redeem",
+        None,
+        Some(
+            &serde_json::json!({"username":"admin","code":code,"new_password":PASSWORD})
+                .to_string(),
+        ),
+    );
+    assert_eq!(status, 204, "redeem admin: {body}");
+}
+
 #[test]
 fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let mut installation = Installation::new("reproduce");
@@ -1028,6 +1064,9 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     wait_drained(&installation);
     let output = installation.backup(&archive, &key);
     assert!(output.status.success(), "{}", both(&output));
+    installation.maintenance("POST", githearth_server::maintenance::STOP_PATH);
+    let (status, body) = installation.http("POST", "/api/v1/logout", Some(&token), None);
+    assert_eq!(status, 204, "revoke after backup: {body}");
     installation.stop();
 
     let mut destination = Installation::reserve("reproduce-dest");
@@ -1060,6 +1099,13 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
         b"operator data\n"
     );
 
+    let mut blocked = server();
+    blocked.arg("--config").arg(&restored_config).arg("serve");
+    let blocked = run(blocked);
+    assert!(!blocked.status.success());
+    assert!(both(&blocked).contains("restored installation is isolated"));
+    let code = recover_access(&restored_config);
+
     // Start the restored installation and read the relationships back. The
     // restored configuration already names the restored database and storage;
     // it uses the archived bind address, which is free now.
@@ -1080,6 +1126,9 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     destination.child = Some(child);
     destination.http_port = installation.http_port;
 
+    let (status, body) = destination.http("GET", "/api/v1/me", Some(&token), None);
+    assert_eq!(status, 401, "restored session: {body}");
+    redeem_admin(&destination, &code);
     let token = destination.login();
     let (status, body) = destination.http("GET", "/api/v1/organizations", Some(&token), None);
     assert_eq!(status, 200, "{body}");

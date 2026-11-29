@@ -356,7 +356,7 @@ impl russh::server::Handler for SshHandler {
             if let Err(e) = state.storage.remove_stale_locks(repo_id) {
                 tracing::warn!(repository_id = %repo_id, error = %e, "cannot remove stale ref locks");
             }
-            if let Err(_e) = pushes::replay(&state, repo_id).await {
+            if let Err(_e) = pushes::replay_with_deferred_auto_merge(&state, repo_id).await {
                 return refuse(
                     session,
                     channel,
@@ -395,22 +395,16 @@ impl russh::server::Handler for SshHandler {
             None
         };
 
-        let hook_token = if want == Want::Push {
+        let operation = (want == Want::Push).then(Uuid::new_v4);
+        let hook_token = operation.map(|operation| {
             let token = crate::git_http::new_hook_token();
             state
                 .hook_tokens
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(token.clone(), admitted.clone());
-            Some(token)
-        } else {
-            None
-        };
-        let operation = if want == Want::Push {
-            Some(Uuid::new_v4())
-        } else {
-            None
-        };
+                .insert(token.clone(), (operation, admitted.clone()));
+            token
+        });
         let token_guard = hook_token
             .clone()
             .map(|token| crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token));
@@ -421,7 +415,6 @@ impl russh::server::Handler for SshHandler {
                 .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
                 .env("GITHEARTH_HOOK_TOKEN", token)
                 .env("GITHEARTH_OPERATION", op_id.to_string())
-                .env("GITHEARTH_ACTOR", admitted.account.to_string())
                 .env(
                     "GITHEARTH_QUOTA_BYTES",
                     state.config.repository_quota_bytes.to_string(),
@@ -431,6 +424,7 @@ impl russh::server::Handler for SshHandler {
                     state.config.organization_quota_bytes.to_string(),
                 )
                 .env("GITHEARTH_ORGANIZATION_OTHER_BYTES", storage.to_string());
+            crate::git_hooks::set_actor(&mut hook_cmd, admitted.actor.audit_actor());
         }
         if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
             hook_cmd.env("LLVM_PROFILE_FILE", profile);
@@ -531,13 +525,12 @@ impl russh::server::Handler for SshHandler {
                 .await;
 
                 if want == Want::Push {
-                    drop(repo_guard);
                     // Only a replayed journal proves the push was accepted (and
                     // then a `repository_pushes` row exists). On a replay error
                     // the reconciler will apply it later, so keeping the
                     // credential preserves provenance; removing it here would
                     // strip the credential from a push that did land.
-                    match pushes::replay(&state, repo_id).await {
+                    match pushes::replay_with_deferred_auto_merge(&state, repo_id).await {
                         Ok(_) => {
                             // A refused push leaves no `repository_pushes` row;
                             // remove the credential recorded before spawning so
@@ -567,6 +560,7 @@ impl russh::server::Handler for SshHandler {
                     }
                 }
 
+                drop(repo_guard);
                 // exit-status, then EOF, then close: OpenSSH waits for the close.
                 let _ = handle.exit_status_request(channel, exit_code).await;
                 let _ = handle.eof(channel).await;

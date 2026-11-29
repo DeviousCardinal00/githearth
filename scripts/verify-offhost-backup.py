@@ -665,7 +665,7 @@ class B28Harness(_m2.Harness):
 
         # Start the restored installation with the restored host key.
         self.server_host_key = restored_host_key
-        self.start_server(RESTORE_DB, restored_storage, "restored")
+        self.start_restored_server(RESTORE_DB, restored_storage, restored_config, env)
         self.http_port = self.server.port
 
         st, sess = self.api_json(

@@ -210,7 +210,7 @@ pub async fn fan_out_batch(state: &AppState, limit: i64) -> Result<u64, sqlx::Er
         .fetch_all(&state.pool)
         .await?;
     let mut created = 0u64;
-    for pair in &pairs {
+    for mut pair in pairs {
         let job_key = fanout_key(pair.event_id, pair.consumer_id);
         let mut tx = state.pool.begin().await?;
         let inserted = sqlx::query(
@@ -236,6 +236,13 @@ pub async fn fan_out_batch(state: &AppState, limit: i64) -> Result<u64, sqlx::Er
             continue;
         }
         if let Some(job_kind) = &pair.job_kind {
+            // Legacy invitation events carried email. A relay that read the
+            // event before account erasure must never make a new copy of it.
+            if pair.kind == "organization.invitation_created"
+                && let Some(payload) = pair.event_payload.as_object_mut()
+            {
+                payload.remove("email");
+            }
             jobs::enqueue_with(
                 &mut tx,
                 pair.organization_id,

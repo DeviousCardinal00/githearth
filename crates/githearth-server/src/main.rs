@@ -30,6 +30,12 @@ enum Command {
         repository: uuid::Uuid,
     },
     Migrate,
+    /// Invalidate restored credentials and release the restore isolation gate.
+    RecoverRestoredAccess {
+        /// Confirm that restored identities, permissions and public visibility were reviewed.
+        #[arg(long, required = true)]
+        confirm_access_reviewed: bool,
+    },
     /// Run read-only preflight checks against configuration, storage, database, and Git.
     Doctor,
     /// Create the first admin; password is read from stdin (never command arguments).
@@ -357,6 +363,7 @@ async fn run(args: Args) -> Result<()> {
             println!("rebuilt {revisions} Scion revisions in {repository}");
             return Ok(());
         }
+        githearth_server::backup::require_restored_access_clear(&pool).await?;
         let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
         githearth_server::secrets::startup_with_data_keys(
             &pool,
@@ -504,10 +511,30 @@ async fn run(args: Args) -> Result<()> {
             }
         }
         Command::SshKeygen => unreachable!("handled above"),
+        Command::RecoverRestoredAccess {
+            confirm_access_reviewed: _,
+        } => {
+            if let Err(message) = doctor::schema_check(&pool).await {
+                bail!("database schema does not match this binary: {message}");
+            }
+            githearth_server::backup::recover_restored_access(&pool)
+                .await
+                .map_err(|error| {
+                    if error.is::<sqlx::Error>() {
+                        anyhow::anyhow!("restored access recovery failed; inspect the database")
+                    } else {
+                        error
+                    }
+                })?;
+            println!(
+                "restored credentials invalidated; reset a verified administrator before serving"
+            );
+        }
         Command::Serve => {
             if let Err(message) = doctor::schema_check(&pool).await {
                 bail!("database schema does not match this binary: {message}");
             }
+            githearth_server::backup::require_restored_access_clear(&pool).await?;
             // A wrong or missing installation key must stop start-up here,
             // before a listener accepts a request: starting with unreadable
             // secrets would be silent data loss. A fresh installation with no
@@ -1154,6 +1181,9 @@ async fn run_restore(
         report.key_id
     );
     println!("database-to-storage consistency verified; nothing was published before it passed");
+    println!(
+        "restored installation is isolated; review restored access and run recover-restored-access"
+    );
     if report.shredded_data_keys > 0 {
         println!(
             "{} per-account/organization data key(s) were shredded before this archive was taken; \

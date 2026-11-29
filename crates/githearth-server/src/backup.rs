@@ -2395,6 +2395,47 @@ fn restored_data_key_directory(archived: &Config) -> PathBuf {
         .unwrap_or_else(|| archived.data_key_directory())
 }
 
+pub async fn require_restored_access_clear(pool: &PgPool) -> Result<()> {
+    let pending: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM restore_access_pending)")
+        .fetch_one(pool)
+        .await?;
+    anyhow::ensure!(
+        !pending,
+        "restored installation is isolated; review restored access and run recover-restored-access"
+    );
+    Ok(())
+}
+
+/// Fallback when post-snapshot revocations cannot be replayed. The operator
+/// reviews restored authorization separately before allowing service to resume.
+pub async fn recover_restored_access(pool: &PgPool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let claimed = sqlx::query("DELETE FROM restore_access_pending")
+        .execute(&mut *tx)
+        .await?;
+    anyhow::ensure!(
+        claimed.rows_affected() == 1,
+        "no restored access recovery is pending"
+    );
+    sqlx::raw_sql(
+        "DELETE FROM sessions;
+         UPDATE access_tokens SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
+         UPDATE ssh_keys SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
+         UPDATE service_accounts SET disabled_at = clock_timestamp() WHERE disabled_at IS NULL;
+         UPDATE accounts SET suspended = true, must_change_password = true WHERE deleted_at IS NULL;
+         DELETE FROM password_reset_tokens;
+         DELETE FROM email_verifications;
+         DELETE FROM email_changes;
+         DELETE FROM email_intents;
+         UPDATE invitations SET expires_at = statement_timestamp()
+            WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > statement_timestamp();",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
     if options.passphrase.is_empty() {
         return Err(ArchiveError::MissingKey.into());
@@ -2505,6 +2546,13 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
             ..Config::default()
         })
         .await?;
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS restore_access_pending (pending boolean PRIMARY KEY CHECK (pending));
+             INSERT INTO restore_access_pending VALUES (true) ON CONFLICT DO NOTHING;",
+        )
+        .execute(&pool)
+        .await
+        .context("cannot isolate the restored database")?;
         let verification = verify_restored(&pool, &storage, &manifest).await;
         let verification = match verification {
             Ok(()) => {

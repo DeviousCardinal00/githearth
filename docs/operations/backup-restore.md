@@ -267,10 +267,45 @@ None of these publishes storage or configuration, and none leaves a database
 behind. `restore` never starts a server; `serve` repeats the same check at
 start-up and refuses to listen with unreadable secrets.
 
-After a restore, start `serve` with the published configuration and do a
-representative clone. The reconciler replays any journal records newer than the
-metadata position; repositories created after the backup appear under
-`orphans/`.
+### Recover access before serving
+
+The restored database starts with an isolation gate. The server refuses to
+start while the gate is set. Keep the restored host off client networks
+throughout recovery, including any validation after the gate is cleared.
+
+While isolated, reconcile the snapshot with any retained post-snapshot
+revocation and erasure records. Apply later tombstones for accounts,
+organizations and repositories, and reconcile grants, memberships, service
+identities and repository visibility. Where history is missing, establish
+current access from a trusted source. Keep any unverified identity disabled
+and any unverified organization, repository or public visibility quarantined.
+Review restored recovery addresses and external identity links before enabling
+their accounts. Key custody protects stored secrets. The access review covers
+permissions and plaintext identity records restored from the archive.
+
+After that review, run the local recovery command. Run `migrate` first if
+the archive predates the installed schema.
+
+```sh
+githearth-server --config /etc/githearth/config.toml recover-restored-access \
+  --confirm-access-reviewed
+githearth-server --config /etc/githearth/config.toml reset-admin --username VERIFIED_ADMIN
+```
+
+The recovery command atomically invalidates all restored sessions, API tokens
+(including service and run tokens), password reset codes, email challenges and
+pending invitations as it clears the gate. It revokes restored SSH keys, disables
+restored service accounts and suspends restored user accounts pending password
+reset and access review. Re-enroll validated SSH keys and issue new credentials.
+Create replacement service accounts and grant only their verified permissions.
+Select a verified administrator for `reset-admin`, then start `serve` on the
+isolated host and redeem the new single-use credential. Enable other accounts
+and issue password resets after verifying their identities and permissions.
+
+Before exposing the host to clients, confirm that old credentials are refused
+and perform a representative clone with newly issued credentials. The
+reconciler replays journal records newer than the metadata position.
+Repositories created after the backup appear under `orphans/`.
 
 ## Off-host copy
 

@@ -11,7 +11,7 @@ use githearth_server::{
     config::Config,
     connect, data_keys,
     git_admission::{self, CredentialRef, Want},
-    router, secrets, ssh, ssh_keys,
+    outbox, pushes, router, secrets, ssh, ssh_keys,
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -264,14 +264,25 @@ async fn browser(app: &Router, path: &str, session: &str, expected: StatusCode) 
 
 async fn restored_state(installation: &Installation, label: &str) -> (Database, AppState) {
     let archive = installation.backup().await;
+    restore_archive(installation, &archive, label).await
+}
+
+async fn restore_archive(
+    installation: &Installation,
+    archive: &std::path::Path,
+    label: &str,
+) -> (Database, AppState) {
     let db = Database::for_restore(label);
-    let options = installation.restore_options(&archive, &db, label);
+    let options = installation.restore_options(archive, &db, label);
     backup::run_restore(&options).await.unwrap();
     let mut config = Config::load(Some(&options.config_path)).unwrap();
     config.database_url = db.url.clone();
     config.ssh_bind = "127.0.0.1:0".parse().unwrap();
     config.hook_program = installation.config.hook_program.clone();
     let pool = connect(&config).await.unwrap();
+    assert!(backup::require_restored_access_clear(&pool).await.is_err());
+    backup::recover_restored_access(&pool).await.unwrap();
+    backup::require_restored_access_clear(&pool).await.unwrap();
     (db, AppState::new(pool, config).await.unwrap())
 }
 
@@ -470,6 +481,104 @@ async fn service_lifecycle_denies_all_protocols_after_restart_and_restore() {
     )
     .await;
     ssh_probe(&state, &key, "service-org/target", true).await;
+    let bare = state.storage.repository_path(repository);
+    let work = installation
+        .path
+        .join(format!("source-{}", repository.simple()));
+    let (listener, port) = ssh::spawn(state.clone(), ssh_keys::authenticator(pool.clone()));
+    let remote = format!(
+        "ssh://git@127.0.0.1:{}/service-org/target.git",
+        port.await.unwrap().port()
+    );
+    let push = || {
+        let mut git = tokio::process::Command::new("git");
+        git.current_dir(&work)
+            .env("GIT_SSH_COMMAND", format!(
+                "ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -i {}",
+                key.display()
+            ))
+            .args(["push", &remote, "HEAD:refs/heads/via-ssh"]);
+        git
+    };
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_admission() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture refuses the audit write'; END $$;
+         CREATE TRIGGER reject_admission BEFORE INSERT ON audit_events
+         FOR EACH ROW WHEN (NEW.kind = 'repository.push_admitted')
+         EXECUTE FUNCTION reject_admission();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = push().output().await.unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("cannot audit push admission"));
+    assert!(
+        !Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/via-ssh"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    sqlx::query("DROP TRIGGER reject_admission ON audit_events")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let pushed = push().output().await.unwrap();
+    assert!(
+        pushed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+    listener.abort();
+    let _ = listener.await;
+    let repo_lock = state.storage.lock_repository(repository).await.unwrap();
+    let journal = githearth_git::journal::Journal::open(&bare).unwrap();
+    let prepared = journal
+        .records_after(0)
+        .find(|record| {
+            record
+                .updates
+                .iter()
+                .any(|update| update.reference == "refs/heads/via-ssh")
+        })
+        .unwrap();
+    assert_eq!(prepared.actor, Some(service));
+    assert_eq!(
+        prepared.principal,
+        Some(githearth_git::journal::Principal::ServiceAccount)
+    );
+    pushes::replay(&state, repository).await.unwrap();
+    let push_events: Vec<(String, Uuid, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT a.kind, a.actor_id, a.actor_kind, a.actor_account_id
+         FROM audit_events a JOIN outbox_events e ON e.id = a.id
+         WHERE e.payload->>'operation_id' = $1 ORDER BY a.seq",
+    )
+    .bind(prepared.operation.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        push_events,
+        [
+            (
+                "repository.push_admitted".to_owned(),
+                service,
+                "service_account".to_owned(),
+                None
+            ),
+            (
+                "repository.pushed".to_owned(),
+                service,
+                "service_account".to_owned(),
+                None
+            ),
+        ]
+    );
+    drop(repo_lock);
+
     api(
         &app,
         "POST",
@@ -479,6 +588,7 @@ async fn service_lifecycle_denies_all_protocols_after_restart_and_restore() {
         StatusCode::CREATED,
     )
     .await;
+    let before_revocation = installation.backup().await;
     api(
         &app,
         "DELETE",
@@ -516,7 +626,7 @@ async fn service_lifecycle_denies_all_protocols_after_restart_and_restore() {
         .await
         .unwrap();
     probe.denied(&restarted).await;
-    let (_db, restored) = restored_state(&installation, "service").await;
+    let (_db, restored) = restore_archive(&installation, &before_revocation, "service").await;
     probe.denied(&restored).await;
     api(
         &router(restored.clone()),
@@ -524,7 +634,7 @@ async fn service_lifecycle_denies_all_protocols_after_restart_and_restore() {
         &base,
         Some(&admin),
         Value::Null,
-        StatusCode::OK,
+        StatusCode::UNAUTHORIZED,
     )
     .await;
     let audit_events: Vec<String> = sqlx::query_scalar(
@@ -533,7 +643,7 @@ async fn service_lifecycle_denies_all_protocols_after_restart_and_restore() {
          ORDER BY e.seq",
     )
     .bind(service)
-    .fetch_all(&restored.pool)
+    .fetch_all(&restarted.pool)
     .await
     .unwrap();
     for kind in [
@@ -546,7 +656,7 @@ async fn service_lifecycle_denies_all_protocols_after_restart_and_restore() {
             "missing {kind}"
         );
     }
-    let mut conn = restored.pool.acquire().await.unwrap();
+    let mut conn = restarted.pool.acquire().await.unwrap();
     assert!(audit::verify(&mut conn, Some(org_id)).await.unwrap().ok);
 }
 
@@ -558,7 +668,67 @@ async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backu
     let (state, admin, admin_id) = admin(&installation, &pool).await;
     let app = router(state.clone());
     let account = insert_account(&pool, "erased-owner", "erased@example.com").await;
+    sqlx::query("UPDATE accounts SET email_verified_at = now() WHERE id = $1")
+        .bind(account)
+        .execute(&pool)
+        .await
+        .unwrap();
     let account_session = login(&app, "erased-owner", PASSWORD).await;
+    let invitation_org = org(&app, &admin, "erase-invitations").await;
+    outbox::register(
+        &pool,
+        &outbox::Consumer::new("invitation-erasure-test", "test.invitation")
+            .with_kinds(&["organization.invitation_created"]),
+    )
+    .await
+    .unwrap();
+    let invitations = format!("{ORGANIZATIONS}/erase-invitations/invitations");
+    let invitation = api(
+        &app,
+        "POST",
+        &invitations,
+        Some(&admin),
+        json!({"email": "erased@example.com", "role": "member"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let invitation_token = invitation["token"].as_str().unwrap();
+    api(
+        &app,
+        "POST",
+        &format!("/api/v1/invitations/{invitation_token}"),
+        Some(&account_session),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    let listed = api(
+        &app,
+        "GET",
+        &invitations,
+        Some(&admin),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(listed[0]["email"], "erased@example.com");
+    // Simulate an invitation event and its durable delivery from before this fix.
+    let invitation_event: Uuid = sqlx::query_scalar(
+        "UPDATE outbox_events SET payload = payload || jsonb_build_object('email', 'erased@example.com')
+         WHERE organization_id = $1 AND kind = 'organization.invitation_created' RETURNING id",
+    ).bind(invitation_org).fetch_one(&pool).await.unwrap();
+    assert_eq!(outbox::fan_out_batch(&state, 10).await.unwrap(), 1);
+    let legacy_jobs = sqlx::query(
+        "UPDATE jobs SET payload = jsonb_set(payload, '{event,email}', to_jsonb($2::text))
+         WHERE payload->>'event_id' = $1 AND NOT ((payload->'event') ? 'email')",
+    )
+    .bind(invitation_event.to_string())
+    .bind("erased@example.com")
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(legacy_jobs, 1, "new fan-out must omit the legacy email");
     let org_id = org(&app, &account_session, "owner-fixture").await;
     let repository = repo(&app, &account_session, "owner-fixture", "target").await;
     let run = Uuid::new_v4();
@@ -791,6 +961,46 @@ async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backu
             .await
             .is_err()
     );
+    // CODEOWNERS resolves names exactly, so no new account can inherit this
+    // name even if it would later be granted access to the repository.
+    api(
+        &app,
+        "POST",
+        "/api/v1/admin/accounts",
+        Some(&admin),
+        json!({"username": "erased-owner", "password": PASSWORD}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let listed = api(
+        &app,
+        "GET",
+        &invitations,
+        Some(&admin),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(listed, json!([]));
+    let (event, job): (Value, Value) = sqlx::query_as(
+        "SELECT e.payload, j.payload FROM outbox_events e
+         JOIN jobs j ON j.payload->>'event_id' = e.id::text WHERE e.id = $1",
+    )
+    .bind(invitation_event)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(event["invitation_id"], invitation["id"]);
+    assert_eq!(job["event"], event);
+    assert!(event.get("email").is_none());
+    let mut audit_conn = pool.acquire().await.unwrap();
+    assert!(
+        audit::verify(&mut audit_conn, Some(invitation_org))
+            .await
+            .unwrap()
+            .ok
+    );
+    drop(audit_conn);
     assert!(!temporary_key.exists(), "orphaned wrapped key copy");
     let history = browser(&app, &issue_page, &admin, StatusCode::OK).await;
     assert!(history.contains("Retained history"));

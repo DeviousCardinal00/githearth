@@ -551,19 +551,16 @@ pub(crate) async fn receive_admitted(
         .hook_tokens
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(hook_token.clone(), admitted.clone());
+        .insert(hook_token.clone(), (operation, admitted.clone()));
     // RAII: a cancelled request or an aborted supervisor still releases the
     // one-use token.
     let token_guard = HookTokenGuard::new(state.hook_tokens.clone(), hook_token.clone());
 
-    let actor = admitted.actor.audit_actor();
     let mut hook_cmd = tokio::process::Command::from(cmd);
     hook_cmd
         .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
         .env("GITHEARTH_HOOK_TOKEN", &hook_token)
         .env("GITHEARTH_OPERATION", operation.to_string())
-        .env("GITHEARTH_ACTOR", actor.id.to_string())
-        .env("GITHEARTH_ACTOR_KIND", actor.kind)
         .env(
             "GITHEARTH_QUOTA_BYTES",
             state.config.repository_quota_bytes.to_string(),
@@ -573,9 +570,7 @@ pub(crate) async fn receive_admitted(
             state.config.organization_quota_bytes.to_string(),
         )
         .env("GITHEARTH_ORGANIZATION_OTHER_BYTES", storage.to_string());
-    if let Some(account) = actor.account {
-        hook_cmd.env("GITHEARTH_ACTOR_ACCOUNT", account.to_string());
-    }
+    crate::git_hooks::set_actor(&mut hook_cmd, admitted.actor.audit_actor());
     // coverage: let the hook subprocess (the same instrumented binary) record
     // its own profile under the test harness.
     if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
@@ -801,22 +796,18 @@ pub(crate) fn new_hook_token() -> String {
     hex::encode(bytes)
 }
 
+pub type HookTokens =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, (Uuid, git_admission::Admitted)>>>;
+
 /// Removes a one-use hook token when dropped, so a cancelled request or an
 /// aborted supervisor cannot leak the admitted principal.
 pub(crate) struct HookTokenGuard {
-    tokens: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, git_admission::Admitted>>,
-    >,
+    tokens: HookTokens,
     token: String,
 }
 
 impl HookTokenGuard {
-    pub(crate) fn new(
-        tokens: std::sync::Arc<
-            std::sync::Mutex<std::collections::HashMap<String, git_admission::Admitted>>,
-        >,
-        token: String,
-    ) -> Self {
+    pub(crate) fn new(tokens: HookTokens, token: String) -> Self {
         Self { tokens, token }
     }
 }
@@ -867,7 +858,7 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
         let text = String::from_utf8_lossy(&buf);
         let (token, rest) = text.split_once('\n').unwrap_or((text.as_ref(), ""));
         // One use: removed here even if the hook never runs again.
-        let admitted = state
+        let (operation, admitted) = state
             .hook_tokens
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -893,6 +884,33 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
             }
         }
         verify_signed_commits(&state, &fresh, object_dir, &updates).await?;
+        if let (crate::Actor::ServiceAccount { .. }, git_admission::CredentialRef::SshKey(key)) =
+            (&fresh.actor, &fresh.credential)
+        {
+            // Record admission before receive-pack can move any refs. The
+            // pushed event is still emitted only for a committed transaction.
+            let audit = async {
+                let mut tx = state.pool.begin().await?;
+                crate::event_with_actor(
+                    &mut tx,
+                    Some(fresh.organization),
+                    fresh.actor.audit_actor(),
+                    "repository.push_admitted",
+                    serde_json::json!({
+                        "repository_id": fresh.repository.id,
+                        "operation_id": operation,
+                        "credential_kind": "ssh_key",
+                        "credential_id": key,
+                    }),
+                )
+                .await?;
+                tx.commit().await
+            };
+            audit.await.map_err(|error| {
+                tracing::warn!(%operation, %error, "cannot audit service SSH push admission");
+                "cannot audit push admission".to_owned()
+            })?;
+        }
         Ok(())
     })
     .await;

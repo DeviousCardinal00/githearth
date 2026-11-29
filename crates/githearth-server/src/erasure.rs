@@ -111,6 +111,22 @@ async fn delete_account(
                 .execute(&mut *tx)
                 .await?;
         }
+        sqlx::query(
+            "WITH erased AS (
+                 DELETE FROM invitations WHERE used_by = $1 RETURNING id
+             ), scrubbed AS (
+                 UPDATE outbox_events e SET payload = e.payload - 'email'
+                 FROM erased WHERE e.kind = 'organization.invitation_created'
+                   AND e.payload->>'invitation_id' = erased.id::text
+                 RETURNING e.id
+             )
+             UPDATE jobs j SET payload = j.payload #- '{event,email}'
+             FROM scrubbed WHERE j.payload->>'event_id' = scrubbed.id::text
+               AND (j.payload->'event') ? 'email'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         cancel_runs(&mut tx, "triggered_by", id).await?;
         remove_envelopes(&mut tx, "account", id).await?;
         event_with_audit_metadata(

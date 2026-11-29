@@ -168,7 +168,7 @@ pub struct AppState {
     /// `<storage_root>/objects`, so the storage backup carries it.
     pub objects: Arc<dyn githearth_git::object_store::ObjectStore + Send + Sync>,
     // pub so the disconnect integration test can assert the token is released.
-    pub hook_tokens: Arc<std::sync::Mutex<HashMap<String, git_admission::Admitted>>>,
+    pub hook_tokens: git_http::HookTokens,
     pub(crate) hook_socket_path: std::path::PathBuf,
     pub(crate) trusted_proxies: Vec<TrustedProxy>,
     /// Outbound mail. `DisabledTransport` unless SMTP is configured; tests

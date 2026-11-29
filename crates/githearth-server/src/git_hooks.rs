@@ -31,6 +31,15 @@ const REFUSE: &str = "ref updates must go through GitHearth";
 const RESPONSE_LIMIT: u64 = 4096;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(crate) fn set_actor(command: &mut tokio::process::Command, actor: crate::AuditActor) {
+    command
+        .env(HOOK_ACTOR, actor.id.to_string())
+        .env(HOOK_ACTOR_KIND, actor.kind);
+    if let Some(account) = actor.account {
+        command.env(HOOK_ACTOR_ACCOUNT, account.to_string());
+    }
+}
+
 /// Entry point for the `git-hook` subcommand: forwards process stdio.
 pub fn run_process(name: &str, args: &[String]) -> i32 {
     let env: HashMap<String, String> = std::env::vars().collect();

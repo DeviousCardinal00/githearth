@@ -120,3 +120,54 @@ $$;
 CREATE TRIGGER require_live_secret_owner
     BEFORE INSERT OR UPDATE OF owner_kind, owner_id ON secret_data_keys
     FOR EACH ROW EXECUTE FUNCTION require_live_secret_owner();
+
+-- Keep name reservations across erasure so name-based CODEOWNERS rules can
+-- never resolve to a replacement account. The unique index serializes claims
+-- even when creation races erasure of the account with that name.
+CREATE TABLE username_reservation_key (secret bytea NOT NULL);
+INSERT INTO username_reservation_key
+VALUES (uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()));
+
+CREATE TABLE reserved_usernames (
+    fingerprint bytea PRIMARY KEY,
+    account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE
+);
+CREATE INDEX reserved_usernames_account_id ON reserved_usernames (account_id);
+
+-- HMAC-SHA256 using PostgreSQL's built-in SHA-256, without an extension.
+CREATE FUNCTION username_fingerprint(username text) RETURNS bytea
+LANGUAGE sql STABLE STRICT AS $$
+    SELECT sha256(pad.outer_pad || sha256(pad.inner_pad || convert_to(username, 'UTF8')))
+    FROM username_reservation_key
+    CROSS JOIN LATERAL (
+        SELECT decode(string_agg(lpad(to_hex(octet # 92), 2, '0'), '' ORDER BY i), 'hex') AS outer_pad,
+               decode(string_agg(lpad(to_hex(octet # 54), 2, '0'), '' ORDER BY i), 'hex') AS inner_pad
+        FROM generate_series(0, 63) AS idx(i)
+        CROSS JOIN LATERAL (
+            SELECT get_byte(secret || decode(repeat('00', 32), 'hex'), i) AS octet
+        ) AS key_byte
+    ) AS pad
+$$;
+
+INSERT INTO reserved_usernames
+SELECT username_fingerprint(username), id FROM accounts;
+
+CREATE FUNCTION reserve_account_username() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.username IS NULL THEN
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.username IS NOT DISTINCT FROM OLD.username THEN
+        RETURN NEW;
+    END IF;
+    INSERT INTO reserved_usernames VALUES (username_fingerprint(NEW.username), NEW.id);
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER reserve_account_username AFTER INSERT OR UPDATE OF username ON accounts
+    FOR EACH ROW EXECUTE FUNCTION reserve_account_username();
+
+CREATE INDEX invitations_used_by ON invitations (used_by) WHERE used_by IS NOT NULL;
+
+-- Restore can create this gate for archives predating migration 0076.
+CREATE TABLE IF NOT EXISTS restore_access_pending (pending boolean PRIMARY KEY CHECK (pending));
