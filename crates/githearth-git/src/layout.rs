@@ -853,13 +853,14 @@ impl Storage {
     }
 
     /// Removes stale `*.lock` files under the repository's `refs/` and its
-    /// `packed-refs.lock`, left behind by a receive-pack killed mid-update.
+    /// `HEAD.lock` and `packed-refs.lock`, left behind by a killed ref writer.
     ///
     /// Safe because the caller holds the per-repository lock: pushes and
     /// replay are serialized by it and nothing else writes refs.  Never
     /// follows symlinks; a lock that happens to be a symlink is unlinked.
     pub fn remove_stale_locks(&self, repository: Uuid) -> Result<(), StorageError> {
         let path = self.verified_dir(&self.repository_path(repository))?;
+        remove_lock_file(&path.join("HEAD.lock"))?;
         remove_lock_file(&path.join("packed-refs.lock"))?;
         remove_lock_files_recursively(&path.join("refs"))
     }

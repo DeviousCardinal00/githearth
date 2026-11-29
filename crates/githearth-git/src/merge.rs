@@ -136,15 +136,15 @@ pub fn update_ref_expected_with_journal(
             .arg("-c")
             .arg(format!("core.hooksPath={}", hooks_dir.display()));
     }
-    command
-        .arg("update-ref")
-        .arg("--stdin")
-        .env("GITHEARTH_OPERATION", operation.to_string())
-        .env("GITHEARTH_ACTOR", actor.to_string());
+    command.arg("update-ref").arg("--stdin");
     if let Some((socket, token)) = journal_hook {
         command
             .env("GITHEARTH_HOOK_SOCKET", socket)
             .env("GITHEARTH_JOURNAL_TOKEN", token);
+    } else {
+        command
+            .env("GITHEARTH_OPERATION", operation.to_string())
+            .env("GITHEARTH_ACTOR", actor.to_string());
     }
     match origin {
         Origin::Merge => {

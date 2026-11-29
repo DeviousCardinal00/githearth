@@ -533,6 +533,45 @@ impl Journal {
         Self::read_archive_suffix(1, live, &segments)
     }
 
+    /// Recover an interrupted legacy rotation while the old live file still
+    /// contains every byte the archive was meant to preserve.
+    pub fn recover_legacy_archives(&self) -> Result<Vec<Frame>, JournalError> {
+        if let Some(first) = self.frames.first() {
+            let dir = self.path.parent().expect("journal has a parent");
+            let path = dir.join(format!("journal.{}", first.record.sequence));
+            if let Some(mut duplicate) = match fs::File::open(&path) {
+                Ok(file) => Some(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            } {
+                let mut remaining = duplicate.metadata()?.len();
+                // Rotation always leaves at least the newest frame live.
+                for frame in &self.frames[..self.frames.len() - 1] {
+                    let length = remaining.min(frame.bytes.len() as u64) as usize;
+                    let bytes = read_chunk(&mut duplicate, length)?;
+                    if bytes != frame.bytes[..length] {
+                        return Err(JournalError::Unauthenticated {
+                            sequence: frame.record.sequence,
+                        });
+                    }
+                    remaining -= length as u64;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                if remaining != 0 {
+                    return Err(JournalError::Unauthenticated {
+                        sequence: first.record.sequence,
+                    });
+                }
+                drop(duplicate);
+                fs::remove_file(path)?;
+                sync_dir(dir)?;
+            }
+        }
+        self.all_archived_frames()
+    }
+
     fn archive_segments(&self) -> Result<Vec<(u64, PathBuf)>, JournalError> {
         let dir = self.path.parent().expect("journal path has a parent");
         let mut segments = Vec::new();

@@ -215,11 +215,7 @@ async fn apply_outcome(
     Ok(())
 }
 
-/// Runs one claimed intent through the ADR 0004 worker steps. Returns Ok on
-/// any business outcome (including a lost fence); only infrastructure failures
-/// return Err.
-/// A database failure (including one nested in a journal replay) keeps the
-/// full lease: an outage must not consume the bounded retry budget.
+/// Database failures keep the full lease for backoff.
 fn keeps_lease(error: &MergeError) -> bool {
     matches!(error, MergeError::Database(_))
         || matches!(
@@ -228,6 +224,7 @@ fn keeps_lease(error: &MergeError) -> bool {
         )
 }
 
+/// Runs one claimed intent through the ADR 0004 worker steps.
 async fn run_intent(state: &AppState, claim: &Claim) -> Result<(), MergeError> {
     // 1. Move `validating` -> `executing`, fenced. A reclaimed `executing`
     // intent goes straight to step 2. If the fence lost (e.g. a cancel won),
@@ -253,25 +250,25 @@ async fn run_intent(state: &AppState, claim: &Claim) -> Result<(), MergeError> {
     // 2. Execute. `execute_intent` revalidates everything.
     let outcome = match execute_intent(state, claim.operation_id).await {
         Ok(outcome) => outcome,
-        // 3. Err(MergeError): log and leave the row. A database outage keeps
-        // the full lease so attempts are not burned. Other failures retry
-        // after a short delay (10 s) instead of the full lease, so a
-        // deterministic storage failure fails within MAX_ATTEMPTS instead of
-        // stranding the intent for hours. The next pass picks it up; the
-        // caller breaks out of the pass so it is not reclaimed immediately.
+        // Database failures keep the full lease and refund the attempt when
+        // the database permits. Other errors retry after 10 seconds and
+        // count toward the attempt cap.
         Err(error) => {
-            if !keeps_lease(&error) {
-                let _ = sqlx::query(
-                    "UPDATE merge_intents SET lease_expires_at = now() + interval '10 seconds', \
-                     updated_at = now() \
-                     WHERE operation_id = $1 AND lease_holder = $2 AND lease_attempt = $3",
-                )
+            let update = if keeps_lease(&error) {
+                "UPDATE merge_intents SET lease_attempt = lease_attempt - 1, \
+                 lease_holder = NULL, updated_at = now() \
+                 WHERE operation_id = $1 AND lease_holder = $2 AND lease_attempt = $3"
+            } else {
+                "UPDATE merge_intents SET lease_expires_at = now() + interval '10 seconds', \
+                 updated_at = now() \
+                 WHERE operation_id = $1 AND lease_holder = $2 AND lease_attempt = $3"
+            };
+            let _ = sqlx::query(update)
                 .bind(claim.operation_id)
                 .bind(holder())
                 .bind(claim.attempt)
                 .execute(&state.pool)
                 .await;
-            }
             tracing::warn!(
                 operation_id = %claim.operation_id,
                 error = %error,

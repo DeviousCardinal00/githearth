@@ -27,7 +27,7 @@ use githearth_git::{journal, layout::Storage};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{ConnectOptions, PgPool, postgres::PgPoolOptions};
+use sqlx::{ConnectOptions, Connection, PgPool, postgres::PgPoolOptions};
 use std::{
     collections::HashMap,
     ffi::OsStr,
@@ -1164,7 +1164,12 @@ fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -
             path.is_dir().then_some(path)
         };
         let Some(path) = path else {
-            if position.status == "active" || position.journal_position > 0 {
+            if position.status == "active"
+                || position.journal_position > 0
+                || position
+                    .journal_checkpoint
+                    .is_some_and(|head| head.sequence > 0)
+            {
                 bail!(
                     "repository {} has no directory in the storage snapshot at the recorded position",
                     position.id
@@ -1873,11 +1878,19 @@ async fn build_backup(
     // the WAL position, and reads every repository's journal position. The
     // transaction stays open while the dump runs, so the dump is exactly that
     // position even though writers resume before it starts.
-    let mut conn = pool.acquire().await?;
-    sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    // Keep the exporter separate so the pre-dump secret check still has a
+    // pool slot on installations configured with a single connection.
+    let mut exporter = pool.acquire().await?.detach();
+    let mut conn = exporter.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *conn)
         .await
         .context("cannot start the metadata snapshot transaction")?;
+    // Inventory and clone work between queries can exceed the pool default.
+    // This transaction is scoped to the storage snapshot and the dump.
+    sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
+        .execute(&mut *conn)
+        .await?;
     let (database, version, lsn, exported): (String, String, String, String) = sqlx::query_as(
         "SELECT current_database(), current_setting('server_version'), \
                 pg_current_wal_lsn()::text, pg_export_snapshot()",
@@ -1953,15 +1966,6 @@ async fn build_backup(
             .context("the online snapshot gate could not be released after the snapshot")?;
     }
 
-    // The snapshot must carry every repository's client-visible refs at the
-    // recorded journal position, not just a set of files that happen to exist.
-    verify_snapshot_refs(&snapshot_root, &recorded)?;
-    let refs_verified = recorded
-        .iter()
-        .all(|position| position.refs_digest.is_some());
-    let repositories = recorded;
-    let objects = objects_after;
-
     // A test holds here to make a write land after the gate release and before
     // the dump: the dump is pinned to the exported snapshot, so the write is
     // absent from the archive even though it was acknowledged.
@@ -1988,8 +1992,19 @@ async fn build_backup(
         &staging.join("database.dump"),
         Some(&exported),
     )?;
-    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-    drop(conn);
+    conn.rollback().await?;
+    drop(exporter);
+
+    // Full-history hashing can take longer than the exporter's idle timeout.
+    // The dump has already imported the snapshot and released the exporter.
+    // The snapshot must carry every repository's client-visible refs at the
+    // recorded journal position, not just a set of files that happen to exist.
+    verify_snapshot_refs(&snapshot_root, &recorded)?;
+    let refs_verified = recorded
+        .iter()
+        .all(|position| position.refs_digest.is_some());
+    let repositories = recorded;
+    let objects = objects_after;
 
     // A test holds here to lift the fence between the dump and the snapshot.
     crate::testseam::hold("BACKUP_AFTER_DUMP").await;
@@ -2271,8 +2286,10 @@ async fn repository_positions(
             sequence
         } else if status == "active" {
             bail!(
-                "repository {id} is active but has no storage directory; refusing to back up an                  inconsistent installation"
+                "repository {id} is active but has no storage directory; refusing to back up an inconsistent installation"
             );
+        } else if checkpoint.sequence > 0 {
+            bail!("repository {id} has a nonempty journal checkpoint but its storage is missing");
         } else {
             0
         };

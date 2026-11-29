@@ -374,6 +374,7 @@ pub async fn execute_intent(
 
     // 3. Journal lookup: apply any committed-but-unapplied record first (a
     // crash, or an earlier worker), then re-read the intent.
+    state.storage.remove_stale_locks(repository_id)?;
     crate::pushes::replay_with_deferred_auto_merge(state, repository_id).await?;
     let intent = match load_intent(&state.pool, operation_id).await? {
         Some(intent) => intent,
@@ -776,12 +777,14 @@ pub async fn execute_intent(
     .await?;
     match update {
         Ok(()) => {}
-        Err(githearth_git::StorageError::RefMoved(_)) => {
+        Err(ReplayError::Storage(githearth_git::StorageError::RefMoved(_))) => {
             return Ok(MergeOutcome::Stale {
                 reason: "target moved".into(),
             });
         }
-        Err(error) => return Err(MergeError::Storage(error)),
+        Err(ReplayError::Storage(error)) => return Err(MergeError::Storage(error)),
+        Err(ReplayError::Database(error)) => return Err(MergeError::Database(error)),
+        Err(error) => return Err(MergeError::Replay(error)),
     }
 
     // 8. Apply the journaled merge to metadata. A replay failure after the ref

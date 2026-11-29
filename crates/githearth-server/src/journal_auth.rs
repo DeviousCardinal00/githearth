@@ -247,16 +247,27 @@ pub(crate) async fn open_replay(
     Ok((applied, journal))
 }
 
-pub(crate) async fn append(
+async fn checkpoint_transaction(
+    pool: &PgPool,
+) -> Result<Transaction<'static, Postgres>, ReplayError> {
+    let mut tx = pool.begin().await?;
+    // The prepared hook cannot authorize a ref move until local WAL is durable.
+    sqlx::query("SET LOCAL synchronous_commit = on")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+async fn checkpoint_frame(
     pool: &PgPool,
     path: PathBuf,
     repository: Uuid,
     mut record: Record,
-) -> Result<u64, ReplayError> {
-    let mut tx = pool.begin().await?;
+) -> Result<(Journal, Frame), ReplayError> {
+    let mut tx = checkpoint_transaction(pool).await?;
     let head = read_head(&mut tx, repository, true).await?;
     let applied = crate::pushes::applied_through(&mut tx, repository).await?;
-    let (mut tx, _) = open_locked(tx, path.clone(), repository, &head, applied, false).await?;
+    let (mut tx, journal) = open_locked(tx, path, repository, &head, applied, false).await?;
     let mut checkpoint = head.checkpoint()?;
     record.sequence = checkpoint.sequence + 1;
     let sequence = i64::try_from(record.sequence)
@@ -273,14 +284,20 @@ pub(crate) async fn append(
     .await?;
     write_head(&mut tx, repository, checkpoint, Some(&frame)).await?;
     tx.commit().await?;
+    Ok((journal, frame))
+}
 
-    // The checkpoint is durable before writing bytes. Recovery can recreate
-    // this exact frame if the process or disk write is interrupted here.
-    let mut tx = pool.begin().await?;
-    let head = read_head(&mut tx, repository, true).await?;
-    let (tx, _) = open_locked(tx, path, repository, &head, applied, false).await?;
-    tx.commit().await?;
-    Ok(sequence as u64)
+pub(crate) async fn append_recovery_marker(
+    pool: &PgPool,
+    path: PathBuf,
+    repository: Uuid,
+    record: Record,
+) -> Result<(), ReplayError> {
+    let (mut journal, frame) = checkpoint_frame(pool, path, repository, record).await?;
+    // Replay owns the repository guard. Finish this exceptional write inline
+    // so cancellation cannot leave an unguarded filesystem task behind.
+    journal.append_frame(frame)?;
+    Ok(())
 }
 
 async fn write_head(
@@ -302,9 +319,68 @@ async fn write_head(
     Ok(())
 }
 
-/// Trusts the legacy bytes once, before the first upgraded server accepts
-/// traffic. The database flag cannot be created by modifying a journal.
-pub async fn anchor_legacy_journals(state: &AppState) -> anyhow::Result<()> {
+/// Refuse cutover if a legacy server can still hand out write operations.
+pub async fn require_legacy_cutover(
+    pool: &PgPool,
+    storage_root: &Path,
+    legacy_writers_stopped: bool,
+) -> anyhow::Result<()> {
+    let run = storage_root.join("run");
+    match std::fs::read_dir(&run) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("hook-") && name.ends_with(".sock") {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        tokio::net::UnixStream::connect(entry.path()),
+                    )
+                    .await
+                    {
+                        Ok(Err(error))
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound
+                                    | std::io::ErrorKind::ConnectionRefused
+                            ) => {}
+                        _ => anyhow::bail!(
+                            "cannot fence legacy hook service at {}",
+                            entry.path().display()
+                        ),
+                    }
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let pending: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM repository_journal_heads WHERE legacy)")
+            .fetch_one(pool)
+            .await?;
+    if pending && !legacy_writers_stopped {
+        anyhow::bail!(
+            "legacy journals require an offline cutover; stop all legacy writers and Git children, \
+             then run serve --legacy-writers-stopped (ADR 0017)"
+        );
+    }
+    Ok(())
+}
+
+/// Trust legacy bytes once, before the upgraded server accepts traffic.
+/// Eligibility lives in PostgreSQL and cannot be reset by editing files.
+pub async fn anchor_legacy_journals(
+    state: &AppState,
+    legacy_writers_stopped: bool,
+) -> anyhow::Result<()> {
+    require_legacy_cutover(
+        &state.pool,
+        &state.config.storage_root,
+        legacy_writers_stopped,
+    )
+    .await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT repository_id FROM repository_journal_heads WHERE legacy ORDER BY repository_id",
     )
@@ -321,7 +397,7 @@ pub async fn anchor_legacy_journals(state: &AppState) -> anyhow::Result<()> {
                 .find_trash(repository)?
                 .map(|entry| entry.path)
         };
-        let mut tx = state.pool.begin().await?;
+        let mut tx = checkpoint_transaction(&state.pool).await?;
         let head = read_head(&mut tx, repository, true).await?;
         if !head.legacy {
             continue;
@@ -368,7 +444,7 @@ async fn anchor_legacy(
         if first > applied as u64 + 1 || journal.last_sequence() < applied.max(max_push) as u64 {
             return Err(unauthenticated(journal.last_sequence()));
         }
-        let archives = journal.all_archived_frames()?;
+        let archives = journal.recover_legacy_archives()?;
         let mut checkpoint = Checkpoint::default();
         let mut sequences = Vec::new();
         let mut digests = Vec::new();
@@ -407,13 +483,14 @@ pub struct Publication {
     transaction: tokio::sync::Mutex<TransactionState>,
     // An in-flight hook can outlive its Git child on timeout. Keep its
     // repository lock until no pending callback can write a checkpoint.
-    _repository_guard: Arc<dyn Send + Sync>,
+    repository_guard: Arc<dyn Send + Sync>,
 }
 
 #[derive(Default)]
 struct TransactionState {
     closed: bool,
     pending: Option<Vec<githearth_git::journal::Update>>,
+    prepared_error: Option<ReplayError>,
 }
 
 impl Publication {
@@ -440,14 +517,16 @@ impl Publication {
                     principal,
                     origin,
                     transaction: tokio::sync::Mutex::default(),
-                    _repository_guard: repository_guard,
+                    repository_guard,
                 })),
             );
         crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token)
     }
 
-    pub(crate) async fn close(&self) {
-        self.transaction.lock().await.closed = true;
+    pub(crate) async fn close(&self) -> Option<ReplayError> {
+        let mut transaction = self.transaction.lock().await;
+        transaction.closed = true;
+        transaction.prepared_error.take()
     }
 
     pub(crate) async fn journal(
@@ -488,24 +567,49 @@ impl Publication {
             }
             (None, None, None, Vec::new())
         };
-        append(
+        let result = self
+            .append(
+                state,
+                Record {
+                    sequence: 0,
+                    operation: self.operation,
+                    kind,
+                    prepared_sequence: None,
+                    actor,
+                    principal,
+                    origin,
+                    updates: record_updates,
+                },
+            )
+            .await;
+        if let Err(error) = result {
+            let message = error.to_string();
+            if kind == Kind::Prepared {
+                transaction.prepared_error = Some(error);
+            }
+            return Err(message);
+        }
+        transaction.pending = (kind == Kind::Prepared).then_some(updates);
+        Ok(())
+    }
+
+    async fn append(&self, state: &AppState, record: Record) -> Result<(), ReplayError> {
+        let (mut journal, frame) = checkpoint_frame(
             &state.pool,
             state.storage.repository_path(self.repository),
             self.repository,
-            Record {
-                sequence: 0,
-                operation: self.operation,
-                kind,
-                prepared_sequence: None,
-                actor,
-                principal,
-                origin,
-                updates: record_updates,
-            },
+            record,
         )
+        .await?;
+        // Reuse the verified journal under the repository guard after the
+        // checkpoint commits. A crash here leaves a recoverable final frame.
+        let guard = self.repository_guard.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            journal.append_frame(frame)
+        })
         .await
-        .map_err(|error| error.to_string())?;
-        transaction.pending = (kind == Kind::Prepared).then_some(updates);
+        .map_err(|_| ReplayError::Invalid("journal write task panicked"))??;
         Ok(())
     }
 }
@@ -524,7 +628,7 @@ pub fn update_ref_expected(
     origin: githearth_git::journal::Origin,
     timeout: std::time::Duration,
     repository_guard: Arc<dyn Send + Sync>,
-) -> Result<(), githearth_git::StorageError> {
+) -> Result<(), ReplayError> {
     let journal = Publication::register(
         state,
         repository,
@@ -546,6 +650,6 @@ pub fn update_ref_expected(
         timeout,
         Some((&state.hook_socket_path, journal.token())),
     );
-    tokio::runtime::Handle::current().block_on(journal.finish());
-    result
+    let prepared_error = tokio::runtime::Handle::current().block_on(journal.finish());
+    result.map_err(|error| prepared_error.unwrap_or(ReplayError::Storage(error)))
 }

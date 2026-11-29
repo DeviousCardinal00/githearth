@@ -787,21 +787,54 @@ async fn legacy_journal_is_anchored_once_and_a_rotated_torn_frame_is_restored() 
             .await
             .unwrap();
     }
-    journal.rotate(0, prepared).unwrap();
-    drop(journal);
-    assert!(repo.join("githearth/journal.1").is_file());
-    let original = std::fs::read(repo.join("githearth/journal")).unwrap();
     let file = repo.join("githearth/journal");
+    let original = std::fs::read(&file).unwrap();
+    let duplicate = repo.join("githearth/journal.1");
+    // Legacy rotation wrote directly to journal.1 before renaming the live
+    // file. The archive is torn while the full preparation is still live.
+    std::fs::write(&duplicate, &original[..20]).unwrap();
     std::fs::OpenOptions::new()
         .append(true)
         .open(&file)
         .unwrap()
         .write_all(&[2, 0])
         .unwrap();
+    drop(journal);
+
     MIGRATOR.run(&pool).await.unwrap();
-    githearth_server::journal_auth::anchor_legacy_journals(&state)
+    let error = githearth_server::journal_auth::anchor_legacy_journals(&state, false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("require an offline cutover"));
+    let legacy_socket = storage
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("run/hook-legacy.sock");
+    let legacy = tokio::net::UnixListener::bind(&legacy_socket).unwrap();
+    let error = githearth_server::journal_auth::anchor_legacy_journals(&state, true)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot fence legacy hook service")
+    );
+    drop(legacy);
+    assert_eq!(std::fs::read(&duplicate).unwrap(), &original[..20]);
+
+    let mut corrupt = original[..20].to_vec();
+    corrupt[19] ^= 1;
+    std::fs::write(&duplicate, corrupt).unwrap();
+    let error = githearth_server::journal_auth::anchor_legacy_journals(&state, true)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("journal authentication failed"));
+    std::fs::write(&duplicate, &original[..20]).unwrap();
+    githearth_server::journal_auth::anchor_legacy_journals(&state, true)
         .await
         .unwrap();
+    assert!(!duplicate.exists());
     assert_eq!(std::fs::read(&file).unwrap(), original);
     {
         let _guard = state.storage.lock_repository(repository).await.unwrap();
@@ -873,7 +906,7 @@ async fn legacy_journal_is_anchored_once_and_a_rotated_torn_frame_is_restored() 
         .unwrap()
         .append_prepared(op3, Some(actor), vec![], None)
         .unwrap();
-    githearth_server::journal_auth::anchor_legacy_journals(&state)
+    githearth_server::journal_auth::anchor_legacy_journals(&state, false)
         .await
         .unwrap();
     {

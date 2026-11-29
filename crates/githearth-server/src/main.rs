@@ -21,7 +21,11 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
-    Serve,
+    Serve {
+        /// Confirm that all legacy writers and their Git children are stopped.
+        #[arg(long)]
+        legacy_writers_stopped: bool,
+    },
     Migrate,
     /// Run read-only preflight checks against configuration, storage, database, and Git.
     Doctor,
@@ -456,7 +460,9 @@ async fn run(args: Args) -> Result<()> {
             }
         }
         Command::SshKeygen => unreachable!("handled above"),
-        Command::Serve => {
+        Command::Serve {
+            legacy_writers_stopped,
+        } => {
             if let Err(message) = doctor::schema_check(&pool).await {
                 bail!("database schema does not match this binary: {message}");
             }
@@ -479,10 +485,16 @@ async fn run(args: Args) -> Result<()> {
                     "encrypted existing plaintext audit IP keys"
                 );
             }
+            githearth_server::journal_auth::require_legacy_cutover(
+                &pool,
+                &config.storage_root,
+                legacy_writers_stopped,
+            )
+            .await?;
             let mut state = AppState::new(pool, config.clone())
                 .await
                 .context("cannot initialize authentication")?;
-            githearth_server::journal_auth::anchor_legacy_journals(&state)
+            githearth_server::journal_auth::anchor_legacy_journals(&state, legacy_writers_stopped)
                 .await
                 .context("cannot initialize journal checkpoints")?;
             // The one pin 0046 cannot write (a base is not stored in

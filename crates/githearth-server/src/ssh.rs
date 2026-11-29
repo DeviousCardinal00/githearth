@@ -425,15 +425,12 @@ impl russh::server::Handler for SshHandler {
             )
         });
         let mut hook_cmd = tokio::process::Command::from(cmd);
-        if let (Some(token), Some(op_id), Some(storage), Some(journal)) =
-            (&hook_token, operation, storage, &journal_guard)
+        if let (Some(token), Some(storage), Some(journal)) = (&hook_token, storage, &journal_guard)
         {
             hook_cmd
                 .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
                 .env("GITHEARTH_HOOK_TOKEN", token)
                 .env("GITHEARTH_JOURNAL_TOKEN", journal.token())
-                .env("GITHEARTH_OPERATION", op_id.to_string())
-                .env("GITHEARTH_ACTOR", admitted.account.to_string())
                 .env(
                     "GITHEARTH_QUOTA_BYTES",
                     state.config.repository_quota_bytes.to_string(),
@@ -545,7 +542,7 @@ impl russh::server::Handler for SshHandler {
 
                 if want == Want::Push {
                     if let Some(journal) = journal_guard {
-                        journal.finish().await;
+                        let _ = journal.finish().await;
                     }
                     // Only a replayed journal proves the push was accepted (and
                     // then a `repository_pushes` row exists). On a replay error

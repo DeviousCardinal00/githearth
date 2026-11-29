@@ -252,9 +252,20 @@ pub async fn reconcile_once(
         let status = repositories::get(&mut conn, entry.repository)
             .await?
             .map(|row| row.status);
-        drop(conn);
         if status == Some(RepositoryStatus::Restoring) {
             // The restore owns this entry; leave it for the next pass.
+            continue;
+        }
+        let retain_journal: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM repository_journal_heads
+             WHERE repository_id = $1 AND (legacy OR sequence > 0))",
+        )
+        .bind(entry.repository)
+        .fetch_one(&mut *conn)
+        .await?;
+        drop(conn);
+        // Format 5 requires the entire chain for every checkpointed journal.
+        if retain_journal {
             continue;
         }
         let repository_id = entry.repository;

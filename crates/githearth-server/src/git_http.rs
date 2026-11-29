@@ -583,8 +583,6 @@ pub(crate) async fn receive_admitted(
     hook_cmd
         .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
         .env("GITHEARTH_HOOK_TOKEN", &hook_token)
-        .env("GITHEARTH_OPERATION", operation.to_string())
-        .env("GITHEARTH_ACTOR", actor.id.to_string())
         .env("GITHEARTH_JOURNAL_TOKEN", journal_guard.token())
         .env(
             "GITHEARTH_QUOTA_BYTES",
@@ -715,7 +713,7 @@ pub(crate) async fn receive_admitted(
             let _guard = repo_guard;
             let _token_guard = token_guard;
             let _maintenance_permit = maintenance_permit;
-            journal_guard.finish().await;
+            let _ = journal_guard.finish().await;
             // Tests hold here to prove the permit outlives the client's
             // response and the journal replay; a no-op unless set.
             crate::testseam::hold("HTTP_PUSH_AFTER_EXIT").await;
@@ -846,10 +844,11 @@ impl HookTokenGuard {
 }
 
 impl HookTokenGuard {
-    pub(crate) async fn finish(self) {
+    pub(crate) async fn finish(self) -> Option<crate::pushes::ReplayError> {
         if let Some(HookCapability::Journal(publication)) = self.remove() {
-            publication.close().await;
+            return publication.close().await;
         }
+        None
     }
 
     fn remove(&self) -> Option<HookCapability> {
@@ -903,7 +902,7 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
 
         let text = String::from_utf8_lossy(&buf);
         let (token, rest) = text.split_once('\n').unwrap_or((text.as_ref(), ""));
-        if let Some(token) = token.strip_prefix("journal ") {
+        if let Some(token) = token.strip_prefix(crate::git_hooks::CHECKPOINT_REQUEST_PREFIX) {
             is_journal = true;
             let publication = {
                 let tokens = state
@@ -923,7 +922,13 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
                 _ => return Err("invalid journal stage".into()),
             };
             let updates = serde_json::from_str(payload).map_err(|_| "malformed journal updates")?;
-            return publication.journal(&state, kind, updates).await;
+            // The socket deadline can expire independently of the database
+            // operation. Finish the callback under its guard so the caller
+            // can retrieve the typed error and replay the durable outcome.
+            let state = state.clone();
+            return tokio::spawn(async move { publication.journal(&state, kind, updates).await })
+                .await
+                .map_err(|_| "journal callback panicked".to_owned())?;
         }
         // Admission capabilities are single use, even when admission fails.
         let Some(HookCapability::Admission(admitted)) = state

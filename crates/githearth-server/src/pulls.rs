@@ -3281,8 +3281,19 @@ pub(crate) async fn apply_pull_suggestion(
     };
     match update {
         Ok(()) => {}
-        Err(githearth_git::StorageError::RefMoved(_)) => return Err(head_moved()),
-        Err(error) => return Err(suggestion_storage_error(error)),
+        Err(crate::pushes::ReplayError::Storage(githearth_git::StorageError::RefMoved(_))) => {
+            return Err(head_moved());
+        }
+        Err(crate::pushes::ReplayError::Storage(error)) => {
+            return Err(suggestion_storage_error(error));
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "cannot checkpoint suggestion");
+            return Err(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cannot checkpoint suggestion",
+            ));
+        }
     }
 
     // Record the push + audit event from the journal; the reconciler retries.

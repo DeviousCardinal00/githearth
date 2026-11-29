@@ -24,9 +24,9 @@ before upgrading.
 writes anything. On a filesystem that supports it, the **online** path is used:
 the command briefly gates the running server, drains the writers already in
 flight, records a PostgreSQL snapshot position and one journal position per
-repository, clones the storage root, and releases the gate. Journal and ref
-verification, the database dump, storage tar, encryption and archive verification
-then run while writers continue. There is no operator
+repository, clones the storage root, and releases the gate. The database dump
+imports the exported snapshot before full journal and ref verification starts.
+The dump, verification, storage tar and encryption run while writers continue. There is no operator
 maintenance window.
 
 On a filesystem without copy-on-write (or with `backup_snapshot_mode =

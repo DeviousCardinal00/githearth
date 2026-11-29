@@ -17,9 +17,8 @@ use githearth_git::journal::Update;
 
 const HOOK_SOCKET: &str = "GITHEARTH_HOOK_SOCKET";
 const JOURNAL_TOKEN: &str = "GITHEARTH_JOURNAL_TOKEN";
+pub(crate) const CHECKPOINT_REQUEST_PREFIX: &str = "checkpoint-v1 ";
 const HOOK_TOKEN: &str = "GITHEARTH_HOOK_TOKEN";
-const HOOK_OPERATION: &str = "GITHEARTH_OPERATION";
-const HOOK_ACTOR: &str = "GITHEARTH_ACTOR";
 const HOOK_QUOTA_BYTES: &str = "GITHEARTH_QUOTA_BYTES";
 const HOOK_ORGANIZATION_QUOTA_BYTES: &str = "GITHEARTH_ORGANIZATION_QUOTA_BYTES";
 const HOOK_ORGANIZATION_OTHER_BYTES: &str = "GITHEARTH_ORGANIZATION_OTHER_BYTES";
@@ -63,10 +62,7 @@ pub fn run(
 }
 
 fn has_hook_env(env: &HashMap<String, String>) -> bool {
-    env.contains_key(HOOK_SOCKET)
-        && env.contains_key(HOOK_TOKEN)
-        && env.contains_key(HOOK_OPERATION)
-        && env.contains_key(HOOK_ACTOR)
+    env.contains_key(HOOK_SOCKET) && env.contains_key(HOOK_TOKEN)
 }
 
 fn is_zero(oid: &str) -> bool {
@@ -316,7 +312,10 @@ fn reference_transaction(
         return 0;
     }
     let payload = serde_json::to_string(&updates).expect("journal updates serialize");
-    match query_service(socket, &format!("journal {token}\n{state}\n{payload}")) {
+    match query_service(
+        socket,
+        &format!("{CHECKPOINT_REQUEST_PREFIX}{token}\n{state}\n{payload}"),
+    ) {
         Ok(()) => 0,
         Err(message) if state == "prepared" => {
             let _ = writeln!(stderr, "cannot record ref transaction: {message}");
@@ -340,8 +339,6 @@ mod tests {
         env.insert(HOOK_SOCKET.into(), "/nonexistent/hook.sock".into());
         env.insert(HOOK_TOKEN.into(), "a".repeat(64));
         env.insert(JOURNAL_TOKEN.into(), "b".repeat(64));
-        env.insert(HOOK_OPERATION.into(), Uuid::new_v4().to_string());
-        env.insert(HOOK_ACTOR.into(), Uuid::new_v4().to_string());
         for (k, v) in extra {
             env.insert((*k).into(), (*v).into());
         }
@@ -401,7 +398,7 @@ mod tests {
 
     #[test]
     fn missing_env_refuses() {
-        for missing in [HOOK_SOCKET, HOOK_TOKEN, HOOK_OPERATION, HOOK_ACTOR] {
+        for missing in [HOOK_SOCKET, HOOK_TOKEN] {
             let mut env = env_with(&[]);
             env.remove(missing);
             let (code, err) = run_with("pre-receive", &[], &env, "");
