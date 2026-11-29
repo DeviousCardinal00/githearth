@@ -344,6 +344,18 @@ fn check_disk(config: &Config, checks: &mut Vec<Check>) {
         .ancestors()
         .find(|p| p.exists())
         .unwrap_or(Path::new("."));
+    #[cfg(target_os = "linux")]
+    if config.installation_mode == crate::config::InstallationMode::ScionOnly
+        && rustix::fs::statfs(path).is_ok_and(|stat| stat.f_type == rustix::fs::NFS_SUPER_MAGIC)
+    {
+        checks.push(Check::warn(
+            "storage",
+            format_args!(
+                "{} is on NFS. Run Scion writers on one host only.",
+                path.display()
+            ),
+        ));
+    }
     checks.push(match rustix::fs::statvfs(path) {
         Ok(stat) => {
             let (warn, free) = disk_status(

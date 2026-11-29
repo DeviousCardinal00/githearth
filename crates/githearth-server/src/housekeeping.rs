@@ -902,3 +902,64 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
         }
     }))
 }
+
+/// Scion sweeps keep an in-memory observation window across runs and use the
+/// same maintenance gate as snapshot writers.
+pub fn spawn_scion(
+    state: AppState,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    use futures_util::{StreamExt, stream};
+
+    tokio::spawn(async move {
+        let Some(store) = state
+            .scion
+            .as_ref()
+            .filter(|_| state.config.housekeeping_enabled)
+        else {
+            return;
+        };
+        let grace = Duration::from_secs(state.config.housekeeping_grace_seconds);
+        let mut tick = tokio::time::interval(Duration::from_secs(
+            state.config.housekeeping_interval_seconds,
+        ));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            let repositories: Vec<Uuid> = match sqlx::query_scalar(
+                "SELECT id FROM repositories WHERE status IN ('active', 'deleted') ORDER BY id",
+            )
+            .fetch_all(&state.pool)
+            .await
+            {
+                Ok(ids) => ids,
+                Err(error) => {
+                    tracing::warn!(%error, "Scion housekeeping could not list repositories");
+                    continue;
+                }
+            };
+            let maintenance = &state.maintenance;
+            let root = &state.config.storage_root;
+            let shutdown = &shutdown;
+            stream::iter(repositories)
+                .for_each_concurrent(state.config.housekeeping_concurrency, |repository| async move {
+                    if shutdown.is_cancelled() {
+                        return;
+                    }
+                    let Some(_permit) = maintenance.admit_write() else {
+                        return;
+                    };
+                    let Ok(_snapshot_lock) = crate::changesets::operations::command_lock(root, false) else {
+                        return;
+                    };
+                    if let Err(error) = store.sweep(repository, grace).await {
+                        tracing::warn!(%repository, status = %error.status_code(), "Scion housekeeping failed");
+                    }
+                })
+                .await;
+        }
+    })
+}

@@ -2,6 +2,7 @@
 
 mod contents;
 mod index;
+pub mod operations;
 pub(crate) mod source;
 
 use std::{
@@ -32,6 +33,8 @@ pub struct ChangesetStore {
     authz: Engine,
     root: Arc<File>,
     observations: Arc<Mutex<HashMap<Uuid, Observations>>>,
+    repository_quota: u64,
+    organization_quota: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -175,12 +178,21 @@ impl ChangesetStore {
             "Scion-only storage requires an installation marker"
         );
         contents::init(&directory)?;
+        let config = crate::config::Config::default();
         Ok(Self {
             pool,
             authz: Engine::new()?,
             root: Arc::new(directory),
             observations: Arc::default(),
+            repository_quota: config.repository_quota_bytes,
+            organization_quota: config.organization_quota_bytes,
         })
+    }
+
+    pub fn with_quotas(mut self, repository: u64, organization: u64) -> Self {
+        self.repository_quota = repository;
+        self.organization_quota = organization;
+        self
     }
 
     /// Publish a new revision and its optional ref update, or replay the
@@ -509,7 +521,54 @@ impl ChangesetStore {
         };
         apply_changes(&mut files, edits)?;
 
-        tokio::task::spawn_blocking({
+        let organization_quota = self.organization_quota;
+        let repository_quota = self.repository_quota;
+        let writes_payload = !objects.is_empty() || rename_uploads.is_some();
+        let (quota_lock, peers): (_, Vec<Uuid>) = if organization_quota != 0 && writes_payload {
+            // Keep the storage lock alive even when PostgreSQL times out the
+            // publication transaction or the request is cancelled.
+            let organization = repo.organization_id;
+            let lock_deadline = Instant::now() + Duration::from_secs(3);
+            let lock = tokio::time::timeout_at(
+                deadline
+                    .map_or(lock_deadline, |end| end.min(lock_deadline))
+                    .into(),
+                async {
+                    loop {
+                        let root = self.root.clone();
+                        let lock = tokio::task::spawn_blocking(move || {
+                            contents::try_quota_lock(&root, organization)
+                        })
+                        .await
+                        .map_err(storage_error)?
+                        .map_err(storage_error)?;
+                        if let Some(lock) = lock {
+                            return Ok::<_, ApiError>(lock);
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                },
+            )
+            .await
+            .map_err(|_| {
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    PUBLICATION_TIMEOUT
+                } else {
+                    storage_error("Scion organization quota lock timeout")
+                }
+            })??;
+            let peers = sqlx::query_scalar(
+                "SELECT id FROM repositories WHERE organization_id = $1 AND id <> $2 AND status <> 'deleted'",
+            )
+            .bind(organization)
+            .bind(repository)
+            .fetch_all(&mut *tx)
+            .await?;
+            (Some(lock), peers)
+        } else {
+            (None, Vec::new())
+        };
+        let (mut tx, quota_lock) = tokio::task::spawn_blocking({
             let guard = guard.clone();
             let root = self.root.clone();
             move || {
@@ -525,7 +584,37 @@ impl ChangesetStore {
                         objects.insert(entry.sha256, bytes);
                     }
                 }
-                guard.publish(&root, objects).map_err(storage_error)
+                if writes_payload && (repository_quota != 0 || organization_quota != 0) {
+                    let own = contents::measure(&root, repository, Some(&objects))
+                        .map_err(storage_error)?;
+                    if repository_quota != 0 && own > repository_quota {
+                        return Err(ApiError(
+                            StatusCode::INSUFFICIENT_STORAGE,
+                            "repository storage quota exceeded",
+                        ));
+                    }
+                    if organization_quota != 0 {
+                        let total = peers
+                            .into_iter()
+                            .try_fold(own, |total, id| {
+                                contents::measure(&root, id, None)
+                                    .map(|bytes| total.saturating_add(bytes))
+                            })
+                            .map_err(storage_error)?;
+                        if total > organization_quota {
+                            return Err(ApiError(
+                                StatusCode::INSUFFICIENT_STORAGE,
+                                "organization storage quota exceeded",
+                            ));
+                        }
+                    }
+                }
+                if writes_payload && organization_quota != 0 {
+                    tokio::runtime::Handle::current()
+                        .block_on(crate::testseam::hold("SCION_QUOTA_BEFORE_WRITE"));
+                }
+                guard.publish(&root, objects).map_err(storage_error)?;
+                Ok((tx, quota_lock))
             }
         })
         .await
@@ -566,7 +655,7 @@ impl ChangesetStore {
             json!({"repository_id": repository, "operation_id": operation_id, "revision": receipt.revision.to_string(),
                 "ref": reference, "previous_revision": target.and_then(|t| t.expected_tip).map(|id| id.to_string())}),
         ).await?;
-        repositories::commit_with_repository_lock(tx, guard).await?;
+        repositories::commit_with_repository_lock(tx, (guard, quota_lock)).await?;
         Ok(receipt)
     }
 
@@ -654,11 +743,12 @@ impl ChangesetStore {
     }
 
     /// Operator sweep. A busy repository is deferred to the next sweep.
-    /// Every accepted revision is retained, including revisions with no ref.
+    /// Active repositories keep every accepted revision. Deleted repositories
+    /// keep only the history reachable from live pins after the grace period.
     /// Keep this store open across sweeps to accumulate the observation interval.
     pub async fn sweep(&self, repository: Uuid, grace: Duration) -> ApiResult<Sweep> {
         let guard = match self.try_lock(repository, LockMode::Sweep).await? {
-            Lock::Acquired(guard) => guard,
+            Lock::Acquired(guard) => Arc::new(guard),
             Lock::Missing => return Ok(Sweep::Removed(0)),
             Lock::Busy => return Ok(Sweep::Busy),
         };
@@ -666,16 +756,48 @@ impl ChangesetStore {
             .pool
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
-        repositories::lock_row(&mut tx, repository, true)
+        let repo = repositories::lock_row(&mut tx, repository, true)
             .await?
             .ok_or(NOT_FOUND)?;
-        Self::require_index(&mut tx, repository).await?;
-        let live: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT digest FROM scion_changeset_files WHERE repository_id = $1",
-        )
-        .bind(repository)
-        .fetch_all(&mut *tx)
-        .await?;
+        let (live, grace) = if repo.status == RepositoryStatus::Deleted {
+            let expired: bool = sqlx::query_scalar(
+                "SELECT coalesce(deleted_at <= clock_timestamp() - make_interval(secs => $2), false)
+                 FROM repositories WHERE id = $1",
+            )
+            .bind(repository)
+            .bind(grace.as_secs_f64())
+            .fetch_one(&mut *tx)
+            .await?;
+            if !expired {
+                return Ok(Sweep::Removed(0));
+            }
+            let live = Self::prune_deleted_history(&mut tx, repository).await?;
+            // A crash after this transaction can leave only unreferenced files.
+            sqlx::query("SET LOCAL synchronous_commit = on")
+                .execute(&mut *tx)
+                .await?;
+            (live, Duration::ZERO)
+        } else if repo.status == RepositoryStatus::Active {
+            Self::require_index(&mut tx, repository).await?;
+            let live = sqlx::query_scalar(
+                "SELECT DISTINCT digest FROM scion_changeset_files WHERE repository_id = $1",
+            )
+            .bind(repository)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+            (live, grace)
+        } else {
+            return Ok(Sweep::Removed(0));
+        };
+        // Both paths retain the directory flock across commit and removal.
+        let tx = if repo.status == RepositoryStatus::Deleted {
+            repositories::commit_with_repository_lock(tx, guard.clone()).await?;
+            None
+        } else {
+            Some(tx)
+        };
         let observations = self.observations.clone();
         let (guard, removed) = tokio::task::spawn_blocking(move || {
             let previous = observations
@@ -683,8 +805,7 @@ impl ChangesetStore {
                 .unwrap()
                 .remove(&repository)
                 .unwrap_or_default();
-            let (removed, observed) =
-                guard.sweep(live.into_iter().collect(), previous, grace, Instant::now)?;
+            let (removed, observed) = guard.sweep(live, previous, grace, Instant::now)?;
             if !observed.is_empty() {
                 observations.lock().unwrap().insert(repository, observed);
             }
@@ -693,9 +814,83 @@ impl ChangesetStore {
         .await
         .map_err(storage_error)?
         .map_err(storage_error)?;
-        tx.commit().await?;
+        if let Some(tx) = tx {
+            tx.commit().await?;
+        }
         drop(guard);
         Ok(Sweep::Removed(removed))
+    }
+
+    async fn prune_deleted_history(
+        conn: &mut PgConnection,
+        repository: Uuid,
+    ) -> ApiResult<HashSet<String>> {
+        let roots: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT c.revision FROM pinned_commits p
+             JOIN scion_changesets c ON c.repository_id = p.repository_id AND c.revision = p.commit_oid
+             WHERE p.repository_id = $1 AND (p.retain_until IS NULL OR p.retain_until > statement_timestamp())",
+        )
+        .bind(repository)
+        .fetch_all(&mut *conn)
+        .await?;
+        // Rebuilds can leave the indexes empty. Walk authoritative manifests
+        // and keep every payload they name, including superseded file versions.
+        let mut kept: HashSet<_> = roots.iter().cloned().collect();
+        let mut pending = roots;
+        let mut live = HashSet::new();
+        while !pending.is_empty() {
+            let batch = pending.split_off(pending.len().saturating_sub(64));
+            let manifests: Vec<(String, Vec<u8>)> = sqlx::query_as(
+                "SELECT revision, manifest FROM scion_changesets WHERE repository_id = $1 AND revision = ANY($2)",
+            )
+            .bind(repository)
+            .bind(&batch)
+            .fetch_all(&mut *conn)
+            .await?;
+            if manifests.len() != batch.len() {
+                return Err(storage_error(
+                    "missing ancestor of a pinned Scion changeset",
+                ));
+            }
+            for (revision, bytes) in manifests {
+                let manifest = index::IndexManifest::decode(repository, &revision, &bytes)?;
+                pending.extend(
+                    manifest
+                        .parents
+                        .into_iter()
+                        .filter(|id| kept.insert(id.clone())),
+                );
+                live.extend(manifest.changes.into_values().flatten().map(|(id, _)| id));
+            }
+        }
+
+        sqlx::query("DELETE FROM scion_edit_bindings WHERE repository_id = $1")
+            .bind(repository)
+            .execute(&mut *conn)
+            .await?;
+        let kept: Vec<_> = kept.into_iter().collect();
+        for table in [
+            "scion_operations",
+            "scion_refs",
+            "scion_changeset_parents",
+            "scion_changeset_files",
+            "scion_changesets",
+        ] {
+            sqlx::query(&format!(
+                "DELETE FROM {table} WHERE repository_id = $1 AND revision <> ALL($2)"
+            ))
+            .bind(repository)
+            .bind(&kept)
+            .execute(&mut *conn)
+            .await?;
+        }
+        if kept.is_empty() {
+            sqlx::query("DELETE FROM scion_index_rebuilds WHERE repository_id = $1")
+                .bind(repository)
+                .execute(conn)
+                .await?;
+        }
+        Ok(live)
     }
 
     async fn try_lock(&self, repository: Uuid, mode: LockMode) -> ApiResult<Lock> {

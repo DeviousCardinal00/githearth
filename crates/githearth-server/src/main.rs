@@ -127,6 +127,9 @@ enum Command {
         archive: PathBuf,
         #[arg(long)]
         storage_root: Option<PathBuf>,
+        /// Require native Git history in the export.
+        #[arg(long)]
+        git: bool,
     },
     /// Import an export into a fresh installation. The destination database
     /// must not exist and the storage root must be missing or empty.
@@ -135,6 +138,9 @@ enum Command {
         archive: PathBuf,
         #[arg(long)]
         storage_root: PathBuf,
+        /// Require the archive to match this destination mode.
+        #[arg(long, value_parser = ["hybrid", "scion_only"])]
+        installation_mode: Option<String>,
     },
     /// Restore a backup on a fresh host and verify database-to-storage
     /// consistency before publishing anything.
@@ -368,9 +374,10 @@ async fn run(args: Args) -> Result<()> {
     if let Command::Import {
         archive,
         storage_root,
+        installation_mode,
     } = args.command
     {
-        return run_import(archive, storage_root).await;
+        return run_import(archive, storage_root, installation_mode.as_deref()).await;
     }
     if let Command::Restore {
         archive,
@@ -423,6 +430,10 @@ async fn run(args: Args) -> Result<()> {
             bail!("database schema does not match this binary: {message}");
         }
         if let Command::RebuildScionIndex { repository } = args.command {
+            let _lock = githearth_server::changesets::operations::command_lock(
+                &config.storage_root,
+                false,
+            )?;
             let store = githearth_server::changesets::ChangesetStore::open(
                 pool,
                 config.installation_mode,
@@ -444,21 +455,41 @@ async fn run(args: Args) -> Result<()> {
         .await?;
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
         let state = AppState::for_scion_preview(pool, config).await?;
-        axum::serve(
+        let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
+        let housekeeping = githearth_server::housekeeping::spawn_scion(
+            state.clone(),
+            housekeeping_shutdown.clone(),
+        );
+        let result = axum::serve(
             listener,
             router(state).into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(shutdown())
-        .await?;
+        .await;
+        housekeeping_shutdown.cancel();
+        housekeeping.await?;
+        result?;
         return Ok(());
     }
-    let config = Config::load(args.config.as_deref())?;
+    let config = if matches!(
+        args.command,
+        Command::Backup { .. }
+            | Command::Maintenance { .. }
+            | Command::Housekeeping { .. }
+            | Command::Export { .. }
+            | Command::ResetAdmin { .. }
+    ) {
+        Config::load_operations(args.config.as_deref())?
+    } else {
+        Config::load(args.config.as_deref())?
+    };
     if let Command::Export {
         archive,
         storage_root,
+        git,
     } = args.command
     {
-        return run_export(config, archive, storage_root).await;
+        return run_export(config, archive, storage_root, git).await;
     }
     if let Command::Backup {
         output,
@@ -480,11 +511,44 @@ async fn run(args: Args) -> Result<()> {
         // Its errors already name the path and the reason.
         return ssh::generate_host_key(&config.ssh_host_key_path);
     }
-    config.check_storage_mode()?;
     if let Command::Maintenance { action } = args.command {
+        if config.installation_mode == githearth_server::config::InstallationMode::Hybrid {
+            config.check_storage_mode()?;
+        }
         return run_maintenance(&config, action).await;
     }
-    let pool = connect(&config).await?;
+    if let Command::Housekeeping { repository } = args.command
+        && config.installation_mode == githearth_server::config::InstallationMode::ScionOnly
+    {
+        let _lock =
+            githearth_server::changesets::operations::command_lock(&config.storage_root, false)?;
+        let pool = connect_scion_preview(&config).await?;
+        let store = githearth_server::changesets::ChangesetStore::open(
+            pool,
+            config.installation_mode,
+            &config.storage_root,
+        )?;
+        let grace = std::time::Duration::from_secs(config.housekeeping_grace_seconds);
+        match store.sweep(repository, grace).await.map_err(|error| {
+            anyhow::anyhow!("Scion housekeeping failed ({})", error.status_code())
+        })? {
+            githearth_server::changesets::Sweep::Busy => {
+                println!("Scion housekeeping deferred for {repository}: busy")
+            }
+            githearth_server::changesets::Sweep::Removed(count) => println!(
+                "Scion housekeeping completed for {repository}: {count} expired object(s) removed"
+            ),
+        }
+        return Ok(());
+    }
+    let scion_reset = matches!(args.command, Command::ResetAdmin { .. })
+        && config.installation_mode == githearth_server::config::InstallationMode::ScionOnly;
+    let pool = if scion_reset {
+        connect_scion_preview(&config).await?
+    } else {
+        config.check_storage_mode()?;
+        connect(&config).await?
+    };
     match args.command {
         Command::Doctor | Command::ServeScionPreview | Command::RebuildScionIndex { .. } => {
             unreachable!("handled above")
@@ -563,10 +627,14 @@ async fn run(args: Args) -> Result<()> {
                     tracing::info!(id = %credential.id, "administrator reset");
                     println!("single-use credential (shown once): {}", credential.code);
                     println!("redeem before: {}", credential.expires_at);
+                    let browser = if scion_reset {
+                        ""
+                    } else {
+                        " or /reset in the browser"
+                    };
                     println!(
                         "redeem with: POST /api/v1/password-reset/redeem \
-                         {{\"username\":\"{username}\",\"code\":\"<credential>\",\"new_password\":\"…\"}} \
-                         or /reset in the browser"
+                         {{\"username\":\"{username}\",\"code\":\"<credential>\",\"new_password\":\"…\"}}{browser}"
                     );
                 }
                 Err(error) => {
@@ -1082,7 +1150,6 @@ async fn run_backup(
     key_file: Option<PathBuf>,
     key_stdin: bool,
 ) -> Result<()> {
-    config.check_storage_mode()?;
     let key = read_backup_key(&config, key_file, key_stdin)?;
     let output = match output {
         Some(path) => path,
@@ -1141,7 +1208,18 @@ fn read_backup_key(config: &Config, key_file: Option<PathBuf>, key_stdin: bool) 
     Err(githearth_server::backup::ArchiveError::MissingKey.into())
 }
 
-async fn run_export(config: Config, archive: PathBuf, storage_root: Option<PathBuf>) -> Result<()> {
+async fn run_export(
+    config: Config,
+    archive: PathBuf,
+    storage_root: Option<PathBuf>,
+    git: bool,
+) -> Result<()> {
+    if git {
+        githearth_server::export::check_interchange(
+            config.installation_mode,
+            githearth_server::config::InstallationMode::Hybrid,
+        )?;
+    }
     let options = githearth_server::export::ExportOptions {
         archive,
         database_url: config.database_url.clone(),
@@ -1161,7 +1239,13 @@ async fn run_export(config: Config, archive: PathBuf, storage_root: Option<PathB
     Ok(())
 }
 
-async fn run_import(archive: PathBuf, storage_root: PathBuf) -> Result<()> {
+async fn run_import(archive: PathBuf, storage_root: PathBuf, mode: Option<&str>) -> Result<()> {
+    use githearth_server::config::InstallationMode;
+    let mode = mode.map(|mode| match mode {
+        "hybrid" => InstallationMode::Hybrid,
+        "scion_only" => InstallationMode::ScionOnly,
+        _ => unreachable!("clap validates the destination mode"),
+    });
     let database_url = std::env::var("GITHEARTH_DATABASE_URL")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -1176,7 +1260,7 @@ async fn run_import(archive: PathBuf, storage_root: PathBuf) -> Result<()> {
         database_url,
         storage_root,
     };
-    let report = githearth_server::export::run_import(&options).await?;
+    let report = githearth_server::export::run_import_for_mode(&options, mode).await?;
     println!(
         "import complete: database {}, storage {} (format version {}, {} metadata records, {} repositories, {} objects)",
         report.database,
