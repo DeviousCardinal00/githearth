@@ -294,22 +294,17 @@ pub(crate) async fn repository_gone_page(
     let username = account.map(|account| account.username.as_str());
     let is_admin = account.is_some_and(|account| account.is_admin);
     let csrf = account.and_then(|_| browser_token_hash(headers).map(|hash| csrf_expected(&hash)));
-    let mut restoring = false;
-    let mut can_restore = false;
-    if let (Some(account), Some(auth_age), Some(_)) = (account, auth_age, &csrf)
-        && let Some((org_id, row)) =
-            crate::repository_restore::deleted_row(state, org_slug, name).await
+    let restore_status = if let (Some(account), Some(auth_age), Some(_)) =
+        (account, auth_age, &csrf)
     {
-        restoring = row.status == githearth_core::RepositoryStatus::Restoring;
-        if let Ok(mut conn) = state.pool.acquire().await
-            && let Ok(Some(facts)) = facts::load(&mut conn, account.id, org_id).await
-        {
-            can_restore = crate::repository_restore::may_restore(state, &facts, &row, auth_age);
-        }
-    }
+        crate::repository_restore::restorable_status(state, account.id, auth_age, org_slug, name)
+            .await
+    } else {
+        None
+    };
     let mut action = String::new();
-    if can_restore {
-        if restoring {
+    if let Some(status) = restore_status {
+        if status == githearth_core::RepositoryStatus::Restoring {
             action.push_str(
                 "<p class=\"muted\">A restore is already in progress. Reload in a moment.</p>",
             );
@@ -878,7 +873,7 @@ async fn organization(
     }
     let mut conn = state
         .pool
-        .acquire()
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
         .map_err(|_| unavailable_page(Some(&account.username)))?;
     let org_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM organizations WHERE slug=$1")
@@ -887,7 +882,7 @@ async fn organization(
         .await
         .map_err(|_| unavailable_page(Some(&account.username)))?;
     let org_id = org_id.ok_or_else(|| not_found_page(Some(&account.username)))?;
-    let facts = facts::load(&mut conn, account.id, org_id)
+    let facts = facts::load_in_transaction(&mut conn, account.id, org_id)
         .await
         .map_err(|_| unavailable_page(Some(&account.username)))?
         .ok_or_else(|| not_found_page(Some(&account.username)))?;
@@ -1449,6 +1444,9 @@ async fn restore_submit(
             url_encode(&name)
         ))
         .into_response()),
+        Err(e) if e.status_code() == StatusCode::NOT_FOUND => {
+            Err(not_found_page(Some(&account.username)))
+        }
         Err(e) if e.status_code() == StatusCode::GONE => Err(repository_gone_page(
             &state,
             &headers,
@@ -1713,7 +1711,11 @@ async fn repository(
     // same rule in forks.rs); an unreadable parent is omitted entirely.
     let fork_note = match (repo.parent_repository_id, account_id, auth_age) {
         (Some(parent_id), Some(actor_id), Some(age)) => {
-            let mut conn = match state.pool.acquire().await {
+            let mut conn = match state
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await
+            {
                 Ok(conn) => conn,
                 Err(_) => return Err(unavailable_page(username.as_deref())),
             };
@@ -1732,20 +1734,22 @@ async fn repository(
                 None => None,
             };
             let readable = match (&parent, &parent_slug) {
-                (Some(parent), Some(_)) => facts::load(&mut conn, actor_id, parent.organization_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|f| {
-                        state
-                            .authz
-                            .authorize(&f.request(
-                                Action::RepositoryRead,
-                                Resource::Repository(&repositories::authz_repository(parent)),
-                                Some(Duration::from_secs(age)),
-                            ))
-                            .is_allowed()
-                    }),
+                (Some(parent), Some(_)) => {
+                    facts::load_in_transaction(&mut conn, actor_id, parent.organization_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|f| {
+                            state
+                                .authz
+                                .authorize(&f.request(
+                                    Action::RepositoryRead,
+                                    Resource::Repository(&repositories::authz_repository(parent)),
+                                    Some(Duration::from_secs(age)),
+                                ))
+                                .is_allowed()
+                        })
+                }
                 _ => false,
             };
             drop(conn);
@@ -1854,7 +1858,7 @@ async fn fork_submit(
     .to_string();
     let result = forks::create_fork(
         &state,
-        account.id,
+        &account,
         auth_age,
         &slug,
         &name,

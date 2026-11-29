@@ -363,6 +363,7 @@ fn fetch_may_see_gone(
 /// returned enum so each caller maps it to its own status code.
 async fn authorize_fetch(
     state: &AppState,
+    conn: &mut sqlx::PgConnection,
     requester: Requester<'_>,
     org_slug: &str,
     repo_name: &str,
@@ -370,7 +371,6 @@ async fn authorize_fetch(
 ) -> Result<FetchAuth, AuthError> {
     reject_nul_path(org_slug, repo_name)?;
     let unavailable = |_| AuthError(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
-    let mut conn = state.pool.acquire().await.map_err(unavailable)?;
 
     // The account path already loaded its facts, and therefore the organization;
     // the anonymous path looks the organization up by slug.
@@ -391,7 +391,7 @@ async fn authorize_fetch(
     };
 
     let browser = !clone && matches!(requester, Requester::Anonymous);
-    let (repo, exact) = match repositories::lookup_path(&mut conn, organization.id, repo_name)
+    let (repo, exact) = match repositories::lookup_path(conn, organization.id, repo_name)
         .await
         .map_err(unavailable)?
     {
@@ -409,7 +409,9 @@ async fn authorize_fetch(
             return Ok(FetchAuth::Denied);
         }
         return Ok(
-            if fetch_may_see_gone(state, requester, &organization, &repo) {
+            if (exact && fetch_may_see_gone(state, requester, &organization, &repo))
+                || (!exact && fetch_may_read(state, requester, &organization, &repo))
+            {
                 FetchAuth::Gone
             } else {
                 FetchAuth::Denied
@@ -452,6 +454,31 @@ async fn authorize_fetch(
     Ok(FetchAuth::Admitted(repo))
 }
 
+async fn authorize_anonymous_fetch(
+    state: &AppState,
+    org_slug: &str,
+    repo_name: &str,
+    clone: bool,
+) -> Result<FetchAuth, AuthError> {
+    let unavailable = |_| AuthError(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(unavailable)?;
+    let result = authorize_fetch(
+        state,
+        &mut tx,
+        Requester::Anonymous,
+        org_slug,
+        repo_name,
+        clone,
+    )
+    .await?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(result)
+}
+
 /// An anonymous visitor may fetch a public repository only; push is never
 /// anonymous.
 ///
@@ -465,7 +492,7 @@ async fn admit_anonymous(
 ) -> Result<RepositoryRow, AuthError> {
     reject_nul_path(org_slug, repo_name)?;
     let unauthorized = || AuthError(StatusCode::UNAUTHORIZED, "invalid or expired credentials");
-    match authorize_fetch(state, Requester::Anonymous, org_slug, repo_name, true).await? {
+    match authorize_anonymous_fetch(state, org_slug, repo_name, true).await? {
         FetchAuth::Admitted(repo) => Ok(repo),
         FetchAuth::Gone => Err(AuthError(StatusCode::GONE, "repository is gone")),
         FetchAuth::Denied | FetchAuth::Moved | FetchAuth::NotClonable => Err(unauthorized()),
@@ -479,7 +506,7 @@ pub(crate) async fn anonymous_repository(
     org_slug: &str,
     repo_name: &str,
 ) -> FetchAuth {
-    authorize_fetch(state, Requester::Anonymous, org_slug, repo_name, false)
+    authorize_anonymous_fetch(state, org_slug, repo_name, false)
         .await
         .unwrap_or(FetchAuth::Denied)
 }
@@ -567,7 +594,11 @@ pub async fn admit_account_scoped(
 ) -> Result<Admitted, AuthError> {
     reject_nul_path(org_slug, repo_name)?;
     let unavailable = |_| AuthError(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
-    let mut conn = state.pool.acquire().await.map_err(unavailable)?;
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(unavailable)?;
     // An account that must change its password after an administrator reset may
     // take no Git action, whatever credential admitted it. Sign-in, sessions,
     // access tokens and SSH keys already refuse it; this keeps the transport
@@ -592,13 +623,22 @@ pub async fn admit_account_scoped(
         .ok_or(AuthError(StatusCode::NOT_FOUND, "not found"))?;
 
     let Some(facts) =
-        crate::facts::load_scoped_confined(&mut conn, account_id, org_id, read_only, confinement)
+        crate::facts::account_snapshot(&mut conn, account_id, org_id, read_only, confinement)
             .await
             .map_err(unavailable)?
     else {
         return Err(AuthError(StatusCode::NOT_FOUND, "not found"));
     };
-    drop(conn);
+    let repo = authorize_account_fetch(
+        state,
+        &mut conn,
+        &facts,
+        org_slug,
+        repo_name,
+        want == Want::Fetch,
+    )
+    .await?;
+    conn.commit().await.map_err(unavailable)?;
     let actor = crate::Actor::Account {
         account: crate::Account {
             id: account_id,
@@ -610,7 +650,7 @@ pub async fn admit_account_scoped(
         confinement: facts.account.confinement.clone(),
     };
     admit_facts(
-        state, facts, actor, account_id, read_only, credential, org_slug, repo_name, want,
+        state, facts, actor, account_id, read_only, credential, repo, want,
     )
     .await
 }
@@ -633,7 +673,11 @@ async fn admit_subject(
         crate::Actor::Run { organization, .. } => *organization,
         crate::Actor::Account { .. } => unreachable!("account goes through admit_account"),
     };
-    let mut conn = state.pool.acquire().await.map_err(unavailable)?;
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(unavailable)?;
     let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
         .bind(org_slug)
         .fetch_optional(&mut *conn)
@@ -643,18 +687,50 @@ async fn admit_subject(
     if org_id != subject_org {
         return Err(AuthError(StatusCode::NOT_FOUND, "not found"));
     }
-    let Some(facts) = crate::facts::load_actor(&mut conn, &actor, org_id)
+    let Some(facts) = crate::facts::load_actor_in_transaction(&mut conn, &actor, org_id)
         .await
         .map_err(unavailable)?
     else {
         return Err(AuthError(StatusCode::NOT_FOUND, "not found"));
     };
-    drop(conn);
-    let account = actor.account_id().unwrap_or(Uuid::nil());
-    admit_facts(
-        state, facts, actor, account, false, credential, org_slug, repo_name, want,
+    let repo = authorize_account_fetch(
+        state,
+        &mut conn,
+        &facts,
+        org_slug,
+        repo_name,
+        want == Want::Fetch,
     )
-    .await
+    .await?;
+    conn.commit().await.map_err(unavailable)?;
+    let account = actor.account_id().unwrap_or(Uuid::nil());
+    admit_facts(state, facts, actor, account, false, credential, repo, want).await
+}
+
+async fn authorize_account_fetch(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    facts: &crate::facts::Facts,
+    org_slug: &str,
+    repo_name: &str,
+    clone: bool,
+) -> Result<RepositoryRow, AuthError> {
+    // Archived repositories stay readable; the engine refuses their ref updates.
+    match authorize_fetch(
+        state,
+        conn,
+        Requester::Account(facts),
+        org_slug,
+        repo_name,
+        clone,
+    )
+    .await?
+    {
+        FetchAuth::Admitted(repo) => Ok(repo),
+        FetchAuth::Gone => Err(AuthError(StatusCode::GONE, "repository is gone")),
+        FetchAuth::Denied | FetchAuth::Moved => Err(AuthError(StatusCode::NOT_FOUND, "not found")),
+        FetchAuth::NotClonable => Err(AuthError(StatusCode::FORBIDDEN, "not permitted")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -665,30 +741,11 @@ async fn admit_facts(
     account: Uuid,
     read_only: bool,
     credential: CredentialRef,
-    org_slug: &str,
-    repo_name: &str,
+    repo: RepositoryRow,
     want: Want,
 ) -> Result<Admitted, AuthError> {
     let unavailable = |_| AuthError(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
     let org_id = facts.organization.id;
-
-    // Archived repositories stay readable; the engine refuses their ref updates.
-    let repo = match authorize_fetch(
-        state,
-        Requester::Account(&facts),
-        org_slug,
-        repo_name,
-        want == Want::Fetch,
-    )
-    .await?
-    {
-        FetchAuth::Admitted(repo) => repo,
-        FetchAuth::Gone => return Err(AuthError(StatusCode::GONE, "repository is gone")),
-        FetchAuth::Denied | FetchAuth::Moved => {
-            return Err(AuthError(StatusCode::NOT_FOUND, "not found"));
-        }
-        FetchAuth::NotClonable => return Err(AuthError(StatusCode::FORBIDDEN, "not permitted")),
-    };
 
     let mut conn = state.pool.acquire().await.map_err(unavailable)?;
     let rules = crate::protection::load_rules(&mut conn, repo.id)
@@ -737,15 +794,23 @@ async fn admit_facts(
 /// uploaded, so call this before `decide_ref` to honour an archive or revoke made meanwhile.
 pub async fn reload(state: &AppState, admitted: &Admitted) -> Result<Admitted, AuthError> {
     let unavailable = |_| AuthError(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
-    let mut conn = state.pool.acquire().await.map_err(unavailable)?;
-    let facts = crate::facts::load_actor(&mut conn, &admitted.actor, admitted.organization)
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
-        .map_err(unavailable)?
-        .ok_or(AuthError(StatusCode::NOT_FOUND, "not found"))?;
+        .map_err(unavailable)?;
+    let facts =
+        crate::facts::load_actor_in_transaction(&mut conn, &admitted.actor, admitted.organization)
+            .await
+            .map_err(unavailable)?
+            .ok_or(AuthError(StatusCode::NOT_FOUND, "not found"))?;
     let repository = match repositories::get(&mut conn, admitted.repository.id)
         .await
         .map_err(unavailable)?
     {
+        Some(row) if row.organization_id != admitted.organization => {
+            return Err(AuthError(StatusCode::NOT_FOUND, "not found"));
+        }
         Some(row) if row.status == githearth_core::RepositoryStatus::Active => row,
         Some(row)
             if matches!(
@@ -754,7 +819,16 @@ pub async fn reload(state: &AppState, admitted: &Admitted) -> Result<Admitted, A
                     | githearth_core::RepositoryStatus::Restoring
             ) =>
         {
-            return Err(AuthError(StatusCode::GONE, "repository is gone"));
+            return if fetch_may_see_gone(
+                state,
+                Requester::Account(&facts),
+                &facts.organization,
+                &row,
+            ) {
+                Err(AuthError(StatusCode::GONE, "repository is gone"))
+            } else {
+                Err(AuthError(StatusCode::NOT_FOUND, "not found"))
+            };
         }
         _ => return Err(AuthError(StatusCode::NOT_FOUND, "not found")),
     };
@@ -764,6 +838,7 @@ pub async fn reload(state: &AppState, admitted: &Admitted) -> Result<Admitted, A
     let tag_rules = crate::tag_protection::load_rules(&mut conn, admitted.repository.id)
         .await
         .map_err(unavailable)?;
+    conn.commit().await.map_err(unavailable)?;
     Ok(Admitted {
         account: admitted.account,
         organization: admitted.organization,

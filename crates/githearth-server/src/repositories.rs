@@ -567,6 +567,26 @@ pub async fn lock_active(
     .is_some())
 }
 
+/// Lock a row for a lifecycle mutation so callers can verify its current path.
+pub(crate) async fn lock_row(
+    conn: &mut PgConnection,
+    id: Uuid,
+    writes_row: bool,
+) -> Result<Option<RepositoryRow>, sqlx::Error> {
+    let mode = if writes_row {
+        "FOR NO KEY UPDATE"
+    } else {
+        "FOR SHARE"
+    };
+    sqlx::query(&format!(
+        "SELECT {REPO_COLS} FROM repositories WHERE id = $1 {mode}"
+    ))
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+    .map(|row| row.as_ref().map(row_to_repository))
+}
+
 /// Starts its own transaction on `conn`, so inside a caller's transaction it acts as a savepoint.
 pub async fn rename(
     conn: &mut PgConnection,

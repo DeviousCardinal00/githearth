@@ -118,7 +118,7 @@ pub(crate) async fn load_repo(
         auth_age,
         org_slug,
         name,
-        async |conn, org_id| facts::load(conn, actor_id, org_id).await,
+        async |conn, org_id| facts::load_in_transaction(conn, actor_id, org_id).await,
     )
     .await
 }
@@ -131,25 +131,45 @@ async fn load_repo_with_facts(
     name: &str,
     load_facts: impl AsyncFnOnce(&mut PgConnection, Uuid) -> Result<Option<facts::Facts>, sqlx::Error>,
 ) -> Result<Loaded, ApiError> {
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let loaded = load_repo_from_snapshot(
+        state, &mut conn, actor_id, auth_age, org_slug, name, load_facts,
+    )
+    .await?;
+    conn.commit().await?;
+    Ok(loaded)
+}
+
+pub(crate) async fn load_repo_from_snapshot(
+    state: &AppState,
+    conn: &mut PgConnection,
+    actor_id: Uuid,
+    auth_age: u64,
+    org_slug: &str,
+    name: &str,
+    load_facts: impl AsyncFnOnce(&mut PgConnection, Uuid) -> Result<Option<facts::Facts>, sqlx::Error>,
+) -> Result<Loaded, ApiError> {
     if !valid_path_param(org_slug) || !valid_path_param(name) {
         return Err(invalid());
     }
-    let mut conn = state.pool.acquire().await?;
     let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
         .bind(org_slug)
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(org_not_found)?;
 
-    let path = repositories::lookup_path(&mut conn, org_id, name).await?;
-    let (org_id, repo, moved) = match path {
-        Some(PathLookup::Moved(repo, _)) => (repo.organization_id, Some(repo), true),
-        Some(PathLookup::Repository { row, .. }) => (org_id, Some(row), false),
-        None => (org_id, None, false),
+    let path = repositories::lookup_path(conn, org_id, name).await?;
+    let (org_id, repo, moved, exact) = match path {
+        Some(PathLookup::Moved(repo, _)) => (repo.organization_id, Some(repo), true, false),
+        Some(PathLookup::Repository { row, exact }) => (org_id, Some(row), false, exact),
+        None => (org_id, None, false, false),
     };
     // Load the same principal (including token confinement) for the resolved
     // organization. A tombstone is visible only to readers of its destination.
-    let facts = load_facts(&mut conn, org_id).await?.ok_or_else(not_found)?;
+    let facts = load_facts(conn, org_id).await?.ok_or_else(not_found)?;
     let loaded = Loaded {
         actor_id,
         auth_age,
@@ -157,12 +177,11 @@ async fn load_repo_with_facts(
         facts,
         repo: repo.ok_or_else(not_found)?,
     };
+    if !exact && !permitted(state, &loaded, Action::RepositoryRead) {
+        return Err(not_found());
+    }
     if moved {
-        return if permitted(state, &loaded, Action::RepositoryRead) {
-            Err(moved_away())
-        } else {
-            Err(not_found())
-        };
+        return Err(moved_away());
     }
 
     if is_gone(loaded.repo.status) {
@@ -219,30 +238,240 @@ pub(crate) async fn load_current(
     Ok(loaded)
 }
 
+pub(crate) async fn load_current_account(
+    state: &AppState,
+    actor: &crate::Account,
+    auth_age: u64,
+    org_slug: &str,
+    name: &str,
+) -> Result<Loaded, ApiError> {
+    let loaded = load_repo_with_facts(
+        state,
+        actor.id,
+        auth_age,
+        org_slug,
+        name,
+        async |conn, org_id| {
+            facts::account_snapshot(
+                conn,
+                actor.id,
+                org_id,
+                actor.is_read_only(),
+                actor.confinement.clone(),
+            )
+            .await
+        },
+    )
+    .await?;
+    if !loaded.repo.name.eq_ignore_ascii_case(name) {
+        return Err(not_found());
+    }
+    Ok(loaded)
+}
+
 /// Resolve a repository by its immutable creation operation id, for resuming a
 /// crashed mutation against the exact row it started on (never a newer repository
 /// that has since reused the name).
-async fn load_by_operation(
+pub(crate) async fn load_by_operation(
     state: &AppState,
-    actor_id: Uuid,
+    actor: &crate::Account,
     auth_age: u64,
     operation_id: Uuid,
 ) -> Result<Loaded, ApiError> {
-    let mut conn = state.pool.acquire().await?;
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
     let Some(repo) = repositories::find_by_operation(&mut conn, operation_id).await? else {
         return Err(ApiError(StatusCode::NOT_FOUND, "not found"));
     };
     let org_id = repo.organization_id;
-    let Some(facts) = facts::load(&mut conn, actor_id, org_id).await? else {
+    let Some(facts) = facts::account_snapshot(
+        &mut conn,
+        actor.id,
+        org_id,
+        actor.is_read_only(),
+        actor.confinement.clone(),
+    )
+    .await?
+    else {
         return Err(org_not_found());
     };
+    conn.commit().await?;
     Ok(Loaded {
-        actor_id,
+        actor_id: actor.id,
         auth_age,
         org_id,
         facts,
         repo,
     })
+}
+
+pub(crate) async fn require_destination_read(
+    state: &AppState,
+    conn: &mut PgConnection,
+    actor: &crate::Account,
+    auth_age: u64,
+    repo: &repositories::RepositoryRow,
+) -> Result<(), ApiError> {
+    let facts = facts::account_snapshot(
+        conn,
+        actor.id,
+        repo.organization_id,
+        actor.is_read_only(),
+        actor.confinement.clone(),
+    )
+    .await?
+    .ok_or_else(not_found)?;
+    let resource = repositories::authz_repository(repo);
+    state
+        .authz
+        .authorize(&facts.request(
+            Action::RepositoryRead,
+            Resource::Repository(&resource),
+            Some(Duration::from_secs(auth_age)),
+        ))
+        .is_allowed()
+        .then_some(())
+        .ok_or_else(not_found)
+}
+
+pub(crate) async fn lock_requested_repository(
+    conn: &mut PgConnection,
+    loaded: &Loaded,
+    writes_row: bool,
+) -> Result<repositories::RepositoryRow, ApiError> {
+    repositories::lock_row(conn, loaded.repo.id, writes_row)
+        .await?
+        .filter(|row| {
+            row.organization_id == loaded.org_id && row.name.eq_ignore_ascii_case(&loaded.repo.name)
+        })
+        .ok_or_else(not_found)
+}
+
+pub(crate) async fn read_creation_state(
+    state: &AppState,
+    actor: &crate::Account,
+    auth_age: u64,
+    id: Uuid,
+    org_id: Uuid,
+    name: &str,
+) -> Result<RepositoryStatus, ApiError> {
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let row = repositories::get(&mut tx, id)
+        .await?
+        .ok_or_else(not_found)?;
+    if row.organization_id != org_id || !row.name.eq_ignore_ascii_case(name) {
+        return Err(not_found());
+    }
+    // Creating is an unfinished mutation. An active row is a recovered
+    // success, and any other status can produce a conflict.
+    if row.status != RepositoryStatus::Creating {
+        require_destination_read(state, &mut tx, actor, auth_age, &row).await?;
+    }
+    tx.commit().await?;
+    Ok(row.status)
+}
+
+pub(crate) async fn authorize_name_conflict(
+    state: &AppState,
+    actor: &crate::Account,
+    auth_age: u64,
+    org_id: Uuid,
+    name: &str,
+) -> Result<(), ApiError> {
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    match repositories::lookup_path(&mut tx, org_id, name).await? {
+        Some(PathLookup::Moved(row, _) | PathLookup::Repository { row, .. }) => {
+            require_destination_read(state, &mut tx, actor, auth_age, &row).await?;
+        }
+        None => {}
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn authorize_key_refusal<T>(
+    state: &AppState,
+    actor: &crate::Account,
+    auth_age: u64,
+    org_slug: &str,
+    name: &str,
+    result: Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    if let Err(error) = &result
+        && matches!(
+            error.message(),
+            idempotency::KEY_CONFLICT | idempotency::KEY_REUSED
+        )
+    {
+        let mut tx = state
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+            .bind(org_slug)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(not_found)?;
+        let row = match repositories::lookup_path(&mut tx, org_id, name).await? {
+            Some(PathLookup::Moved(row, _) | PathLookup::Repository { row, .. }) => row,
+            None => return Err(not_found()),
+        };
+        require_destination_read(state, &mut tx, actor, auth_age, &row).await?;
+        tx.commit().await?;
+    }
+    result
+}
+
+/// Completed repository mutations identify their target by its stable id.
+/// Delete receipts carry the creation operation id and access receipts use the
+/// grant id, including for operations recorded before replay authorization.
+pub(crate) async fn authorize_replay(
+    state: &AppState,
+    actor: &crate::Account,
+    auth_age: u64,
+    value: &serde_json::Value,
+    replay: Option<idempotency::Replay>,
+    grant_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let Some(replay) = replay else {
+        return Ok(());
+    };
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let repo = if let Some(grant_id) = grant_id {
+        let id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT repository_id FROM grants WHERE id = $1 AND repository_id IS NOT NULL",
+        )
+        .bind(grant_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(not_found)?;
+        repositories::get(&mut tx, id).await?
+    } else if let Some(id) = value.get("id") {
+        let id = id
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .ok_or_else(not_found)?;
+        repositories::get(&mut tx, id).await?
+    } else if let Some(operation_id) = replay.operation_id {
+        repositories::find_by_operation(&mut tx, operation_id).await?
+    } else {
+        None
+    }
+    .ok_or_else(not_found)?;
+    require_destination_read(state, &mut tx, actor, auth_age, &repo).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub(crate) fn require(state: &AppState, loaded: &Loaded, action: Action) -> Result<(), ApiError> {
@@ -295,7 +524,7 @@ pub(crate) async fn load_repo_actor(
         auth_age,
         org_slug,
         name,
-        async |conn, org_id| facts::load_actor(conn, actor, org_id).await,
+        async |conn, org_id| facts::load_actor_in_transaction(conn, actor, org_id).await,
     )
     .await
 }
@@ -328,8 +557,12 @@ pub(crate) async fn create(
         return Err(invalid());
     }
     let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
+    let actor = &actor;
 
-    let mut conn = state.pool.acquire().await?;
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
     let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
         .bind(&org_slug)
         .fetch_optional(&mut *conn)
@@ -339,7 +572,15 @@ pub(crate) async fn create(
     // The per-organization API budget is charged by the `/api/v1` middleware,
     // after resolving this path's organization, so every route is charged once.
 
-    let Some(facts) = facts::load(&mut conn, actor.id, org_id).await? else {
+    let Some(facts) = facts::account_snapshot(
+        &mut conn,
+        actor.id,
+        org_id,
+        actor.is_read_only(),
+        actor.confinement.clone(),
+    )
+    .await?
+    else {
         return Err(org_not_found());
     };
     let decision = state.authz.authorize(&facts.request(
@@ -357,10 +598,10 @@ pub(crate) async fn create(
         return Err(org_not_found());
     }
 
-    drop(conn);
+    conn.commit().await?;
     let state = &state;
     let key = idempotency::extract_key(&headers).transpose()?;
-    idempotency::run(
+    let (status, value, replay) = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "POST",
@@ -380,6 +621,11 @@ pub(crate) async fn create(
                     let repo = repositories::find_by_operation(&mut tx, operation_id)
                         .await?
                         .ok_or_else(not_found)?;
+                    if repo.organization_id != org_id
+                        || !repo.name.eq_ignore_ascii_case(&input.name)
+                    {
+                        return Err(not_found());
+                    }
                     // A previously deleted repository must never be resurrected.
                     if matches!(
                         repo.status,
@@ -420,6 +666,15 @@ pub(crate) async fn create(
                                 .is_some_and(|d| d.code().as_deref() == Some("23505"))
                                 || matches!(e, sqlx::Error::RowNotFound)
                             {
+                                tx.rollback().await?;
+                                authorize_name_conflict(
+                                    state,
+                                    actor,
+                                    auth_age,
+                                    org_id,
+                                    &input.name,
+                                )
+                                .await?;
                                 return Err(name_taken());
                             }
                             return Err(e.into());
@@ -447,14 +702,8 @@ pub(crate) async fn create(
                 .lock_repository(repo_id)
                 .await
                 .map_err(|_| storage_error())?;
-            let current_status = {
-                let mut conn = state.pool.acquire().await?;
-                let row = repositories::get(&mut conn, repo_id)
-                    .await?
-                    .ok_or(ApiError(StatusCode::NOT_FOUND, "not found"))?;
-                drop(conn);
-                row.status
-            };
+            let current_status =
+                read_creation_state(state, actor, auth_age, repo_id, org_id, &input.name).await?;
             match current_status {
                 RepositoryStatus::Creating => {
                     tokio::task::spawn_blocking(move || {
@@ -496,6 +745,9 @@ pub(crate) async fn create(
             let row = repositories::get(&mut tx, repo.id)
                 .await?
                 .ok_or(ApiError(StatusCode::NOT_FOUND, "not found"))?;
+            if row.organization_id != org_id || !row.name.eq_ignore_ascii_case(&input.name) {
+                return Err(not_found());
+            }
             let result = RepositoryJson::from(&row);
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&result).unwrap();
@@ -506,13 +758,9 @@ pub(crate) async fn create(
             Ok((status, body))
         },
     )
-    .await
-    .map(|(_, value)| {
-        (
-            StatusCode::CREATED,
-            Json(serde_json::from_value(value).unwrap()),
-        )
-    })
+    .await?;
+    authorize_replay(state, actor, auth_age, &value, replay, None).await?;
+    Ok((status, Json(serde_json::from_value(value).unwrap())))
 }
 
 pub(crate) async fn list(
@@ -530,14 +778,25 @@ pub(crate) async fn list(
         return Err(invalid());
     }
 
-    let mut conn = state.pool.acquire().await?;
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
     let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
         .bind(&org_slug)
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(org_not_found)?;
 
-    let Some(facts) = facts::load(&mut conn, actor.id, org_id).await? else {
+    let Some(facts) = facts::account_snapshot(
+        &mut conn,
+        actor.id,
+        org_id,
+        actor.is_read_only(),
+        actor.confinement.clone(),
+    )
+    .await?
+    else {
         return Err(org_not_found());
     };
     if !state
@@ -565,6 +824,7 @@ pub(crate) async fn list(
             result.push(RepositoryJson::from(row));
         }
     }
+    conn.commit().await?;
     Ok(Json(result))
 }
 
@@ -658,12 +918,14 @@ pub(crate) async fn update(
     body: Bytes,
 ) -> Result<Json<RepositoryJson>, ApiError> {
     let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
+    let actor = &actor;
     let state = &state;
     let body = &body;
     let key = idempotency::extract_key(&headers).transpose()?;
     let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{name}");
 
-    idempotency::run(
+    let (org_slug, name) = (org_slug.as_str(), name.as_str());
+    let result = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "PATCH",
@@ -684,15 +946,19 @@ pub(crate) async fn update(
                 return Err(invalid());
             }
 
-            let loaded = load_current(state, actor.id, auth_age, &org_slug, &name).await?;
+            let loaded = load_current_account(state, actor, auth_age, org_slug, name).await?;
             require(state, &loaded, Action::RepositoryUpdate)?;
 
             if loaded.repo.status != RepositoryStatus::Active {
+                require(state, &loaded, Action::RepositoryRead)?;
                 return Err(not_active());
             }
 
             let mut tx = state.pool.begin().await?;
-            if !repositories::lock_active(&mut tx, loaded.repo.id, true).await? {
+            let current = lock_requested_repository(&mut tx, &loaded, true).await?;
+            if current.status != RepositoryStatus::Active {
+                tx.rollback().await?;
+                authorize_name_conflict(state, actor, auth_age, loaded.org_id, name).await?;
                 return Err(not_active());
             }
             if let Some(ref new_name) = input.name {
@@ -702,6 +968,9 @@ pub(crate) async fn update(
                             .is_some_and(|d| d.code().as_deref() == Some("23505"))
                             || matches!(e, sqlx::Error::RowNotFound) =>
                     {
+                        tx.rollback().await?;
+                        authorize_name_conflict(state, actor, auth_age, loaded.org_id, new_name)
+                            .await?;
                         return Err(name_taken());
                     }
                     Err(e) => return Err(e.into()),
@@ -729,8 +998,11 @@ pub(crate) async fn update(
             Ok((status, body))
         },
     )
-    .await
-    .map(|(_, value)| Json(serde_json::from_value(value).unwrap()))
+    .await;
+    let (_, value, replay) =
+        authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+    authorize_replay(state, actor, auth_age, &value, replay, None).await?;
+    Ok(Json(serde_json::from_value(value).unwrap()))
 }
 
 macro_rules! archive_handler {
@@ -741,13 +1013,15 @@ macro_rules! archive_handler {
             Path((org_slug, name)): Path<(String, String)>,
         ) -> Result<(StatusCode, Json<RepositoryJson>), ApiError> {
             let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
+            let actor = &actor;
 
             let suffix = if $archived { "archive" } else { "unarchive" };
             let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{name}/{suffix}");
             let state = &state;
             let key = idempotency::extract_key(&headers).transpose()?;
 
-            idempotency::run(
+            let (org_slug, name) = (org_slug.as_str(), name.as_str());
+            let result = idempotency::run_with_replay(
                 &state.pool,
                 actor.id,
                 "POST",
@@ -755,7 +1029,7 @@ macro_rules! archive_handler {
                 b"",
                 key,
                 |idem| async move {
-                    let loaded = load_current(state, actor.id, auth_age, &org_slug, &name).await?;
+                    let loaded = load_current_account(state, actor, auth_age, org_slug, name).await?;
                     let action = if $archived {
                         Action::RepositoryArchive
                     } else {
@@ -764,12 +1038,19 @@ macro_rules! archive_handler {
                     require(state, &loaded, action)?;
 
                     if loaded.repo.status != RepositoryStatus::Active {
+                        require(state, &loaded, Action::RepositoryRead)?;
                         return Err(not_active());
                     }
 
-                    if loaded.repo.archived == $archived {
-                        let result_json = RepositoryJson::from(&loaded.repo);
-                        let mut tx = state.pool.begin().await?;
+                    let mut tx = state.pool.begin().await?;
+                    let current = lock_requested_repository(&mut tx, &loaded, true).await?;
+                    if current.status != RepositoryStatus::Active {
+                        tx.rollback().await?;
+                        authorize_name_conflict(state, actor, auth_age, loaded.org_id, name).await?;
+                        return Err(not_active());
+                    }
+                    if current.archived == $archived {
+                        let result_json = RepositoryJson::from(&current);
                         let status = StatusCode::OK;
                         let body = serde_json::to_value(&result_json).unwrap();
                         if !idem.store(&mut tx, status, &body).await? {
@@ -779,10 +1060,6 @@ macro_rules! archive_handler {
                         return Ok((status, body));
                     }
 
-                    let mut tx = state.pool.begin().await?;
-                    if !repositories::lock_active(&mut tx, loaded.repo.id, true).await? {
-                        return Err(not_active());
-                    }
                     repositories::set_archived(&mut tx, loaded.repo.id, $archived).await?;
                     let event_kind = if $archived {
                         "repository.archived"
@@ -815,8 +1092,10 @@ macro_rules! archive_handler {
                     Ok((status, body))
                 },
             )
-            .await
-            .map(|(_, value)| (StatusCode::OK, Json(serde_json::from_value(value).unwrap())))
+            .await;
+            let (status, value, replay) = authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+            authorize_replay(state, actor, auth_age, &value, replay, None).await?;
+            Ok((status, Json(serde_json::from_value(value).unwrap())))
         }
     };
 }
@@ -830,11 +1109,13 @@ pub(crate) async fn delete(
     Path((org_slug, name)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
+    let actor = &actor;
     let state = &state;
     let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{name}");
     let key = idempotency::extract_key(&headers).transpose()?;
 
-    let (status, _) = idempotency::run(
+    let (org_slug, name) = (org_slug.as_str(), name.as_str());
+    let result = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "DELETE",
@@ -848,11 +1129,15 @@ pub(crate) async fn delete(
             let resuming = idem.prior_operation_id.is_some();
             let loaded = match idem.prior_operation_id {
                 Some(operation_id) => {
-                    load_by_operation(state, actor.id, auth_age, operation_id).await?
+                    load_by_operation(state, actor, auth_age, operation_id).await?
                 }
-                None => load_current(state, actor.id, auth_age, &org_slug, &name).await?,
+                None => load_current_account(state, actor, auth_age, org_slug, name).await?,
             };
             require(state, &loaded, Action::RepositoryDelete)?;
+
+            if resuming {
+                require(state, &loaded, Action::RepositoryRead)?;
+            }
 
             let mut was_failed = false;
             if !resuming {
@@ -861,11 +1146,13 @@ pub(crate) async fn delete(
                     loaded.repo.status,
                     RepositoryStatus::Active | RepositoryStatus::Failed
                 ) {
+                    require(state, &loaded, Action::RepositoryRead)?;
                     return Err(not_active());
                 }
                 was_failed = loaded.repo.status == RepositoryStatus::Failed;
 
                 let mut tx = state.pool.begin().await?;
+                lock_requested_repository(&mut tx, &loaded, true).await?;
                 if !repositories::set_status(
                     &mut tx,
                     loaded.repo.id,
@@ -874,6 +1161,8 @@ pub(crate) async fn delete(
                 )
                 .await?
                 {
+                    tx.rollback().await?;
+                    authorize_name_conflict(state, actor, auth_age, loaded.org_id, name).await?;
                     return Err(not_active());
                 }
                 if !idem
@@ -895,6 +1184,7 @@ pub(crate) async fn delete(
                     loaded.repo.status,
                     RepositoryStatus::Deleting | RepositoryStatus::Deleted
                 ) {
+                    require(state, &loaded, Action::RepositoryRead)?;
                     return Err(not_active());
                 }
                 // Refresh updated_at before storage so the reconciler (which
@@ -961,7 +1251,10 @@ pub(crate) async fn delete(
             }
         },
     )
-    .await?;
+    .await;
+    let (status, value, replay) =
+        authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+    authorize_replay(state, actor, auth_age, &value, replay, None).await?;
     Ok(status)
 }
 
@@ -974,11 +1267,13 @@ pub(crate) async fn restore(
     Path((org_slug, name)): Path<(String, String)>,
 ) -> Result<(StatusCode, Json<RepositoryJson>), ApiError> {
     let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
+    let actor = &actor;
     let state = &state;
     let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{name}/restore");
     let key = idempotency::extract_key(&headers).transpose()?;
 
-    idempotency::run(
+    let (org_slug, name) = (org_slug.as_str(), name.as_str());
+    let result = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "POST",
@@ -986,12 +1281,12 @@ pub(crate) async fn restore(
         b"",
         key,
         |idem| async move {
-            let row = crate::repository_restore::restore_repository(
+            let row = crate::repository_restore::restore_repository_scoped(
                 state,
-                actor.id,
+                actor,
                 auth_age,
-                &org_slug,
-                &name,
+                org_slug,
+                name,
                 idem.prior_operation_id,
                 Some(&idem),
             )
@@ -1007,8 +1302,11 @@ pub(crate) async fn restore(
             Ok((status, body))
         },
     )
-    .await
-    .map(|(_, value)| (StatusCode::OK, Json(serde_json::from_value(value).unwrap())))
+    .await;
+    let (status, value, replay) =
+        authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+    authorize_replay(state, actor, auth_age, &value, replay, None).await?;
+    Ok((status, Json(serde_json::from_value(value).unwrap())))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1057,7 +1355,29 @@ pub(crate) async fn list_access(
     Query(page): Query<Page>,
 ) -> Result<Json<Vec<AccessGrant>>, ApiError> {
     let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
-    let loaded = load_repo(&state, actor.id, auth_age, &org_slug, &name).await?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let loaded = load_repo_from_snapshot(
+        &state,
+        &mut tx,
+        actor.id,
+        auth_age,
+        &org_slug,
+        &name,
+        async |conn, org_id| {
+            facts::account_snapshot(
+                conn,
+                actor.id,
+                org_id,
+                actor.is_read_only(),
+                actor.confinement.clone(),
+            )
+            .await
+        },
+    )
+    .await?;
     require(&state, &loaded, Action::RepositoryManageAccess)?;
 
     let limit = page.limit.unwrap_or(50);
@@ -1074,9 +1394,10 @@ pub(crate) async fn list_access(
     .bind(loaded.repo.id)
     .bind(page.after)
     .bind(limit)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     let grants = rows.iter().map(AccessGrant::from_row).collect();
     Ok(Json(grants))
 }
@@ -1088,12 +1409,14 @@ pub(crate) async fn grant_access(
     body: Bytes,
 ) -> Result<(StatusCode, Json<AccessGrant>), ApiError> {
     let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
+    let actor = &actor;
     let state = &state;
     let body = &body;
     let key = idempotency::extract_key(&headers).transpose()?;
     let path_str = format!("/api/v1/organizations/{org_slug}/repositories/{name}/access");
 
-    idempotency::run(
+    let (org_slug, name) = (org_slug.as_str(), name.as_str());
+    let result = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "POST",
@@ -1114,15 +1437,19 @@ pub(crate) async fn grant_access(
                 return Err(invalid());
             }
 
-            let loaded = load_current(state, actor.id, auth_age, &org_slug, &name).await?;
+            let loaded = load_current_account(state, actor, auth_age, org_slug, name).await?;
             require(state, &loaded, Action::RepositoryManageAccess)?;
 
             if loaded.repo.status != RepositoryStatus::Active {
+                require(state, &loaded, Action::RepositoryRead)?;
                 return Err(not_active());
             }
 
             let mut tx = state.pool.begin().await?;
-            if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
+            let current = lock_requested_repository(&mut tx, &loaded, false).await?;
+            if current.status != RepositoryStatus::Active {
+                tx.rollback().await?;
+                authorize_name_conflict(state, actor, auth_age, loaded.org_id, name).await?;
                 return Err(not_active());
             }
 
@@ -1186,13 +1513,12 @@ pub(crate) async fn grant_access(
             Ok((status, body))
         },
     )
-    .await
-    .map(|(_, value)| {
-        (
-            StatusCode::CREATED,
-            Json(serde_json::from_value(value).unwrap()),
-        )
-    })
+    .await;
+    let (status, value, replay) =
+        authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+    let grant: AccessGrant = serde_json::from_value(value.clone()).unwrap();
+    authorize_replay(state, actor, auth_age, &value, replay, Some(grant.id)).await?;
+    Ok((status, Json(grant)))
 }
 
 pub(crate) async fn revoke_access(
@@ -1201,12 +1527,14 @@ pub(crate) async fn revoke_access(
     Path((org_slug, name, grant_id)): Path<(String, String, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
+    let actor = &actor;
     let state = &state;
     let path_str =
         format!("/api/v1/organizations/{org_slug}/repositories/{name}/access/{grant_id}");
     let key = idempotency::extract_key(&headers).transpose()?;
 
-    let (status, _) = idempotency::run(
+    let (org_slug, name) = (org_slug.as_str(), name.as_str());
+    let result = idempotency::run_with_replay(
         &state.pool,
         actor.id,
         "DELETE",
@@ -1214,11 +1542,12 @@ pub(crate) async fn revoke_access(
         b"",
         key,
         |idem| async move {
-            let loaded = load_current(state, actor.id, auth_age, &org_slug, &name).await?;
+            let loaded = load_current_account(state, actor, auth_age, org_slug, name).await?;
             require(state, &loaded, Action::RepositoryManageAccess)?;
 
             // Unlike granting, revoking is allowed while the repository is `deleting`: removing access is always safe.
             let mut tx = state.pool.begin().await?;
+            lock_requested_repository(&mut tx, &loaded, false).await?;
             let result = sqlx::query(
                 "UPDATE grants SET revoked_at = clock_timestamp(), revoked_by = $1 \
                  WHERE id = $2 AND repository_id = $3 AND revoked_at IS NULL",
@@ -1249,7 +1578,10 @@ pub(crate) async fn revoke_access(
             Ok((status, body))
         },
     )
-    .await?;
+    .await;
+    let (status, value, replay) =
+        authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
+    authorize_replay(state, actor, auth_age, &value, replay, Some(grant_id)).await?;
     Ok(status)
 }
 
@@ -1340,7 +1672,7 @@ mod tests {
         let before = load_repo_with_facts(&state, actor, 0, &slug, name, async move |conn, org| {
             assert_eq!(org, source);
             transfer.commit().await?;
-            facts::load(conn, actor, org).await
+            facts::load_in_transaction(conn, actor, org).await
         })
         .await
         .unwrap();
@@ -1368,6 +1700,100 @@ mod tests {
             assert_eq!(error.0, StatusCode::NOT_FOUND);
             assert_eq!(error.1, "not found");
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+    async fn tombstone_resolution_and_destination_grants_share_a_snapshot() {
+        use super::*;
+        use crate::{MIGRATOR, config::Config, connect};
+
+        let storage = tempfile::tempdir().unwrap();
+        let config = Config {
+            database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap(),
+            storage_root: storage.path().to_owned(),
+            ..Config::default()
+        };
+        let pool = connect(&config).await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let state = AppState::new(pool.clone(), config).await.unwrap();
+        let actor = Uuid::new_v4();
+        let source = Uuid::new_v4();
+        let intermediate = Uuid::new_v4();
+        let destination = Uuid::new_v4();
+        let repo = Uuid::new_v4();
+        let slug = format!("org-{}", source.simple());
+        let name = "snapshot";
+        sqlx::query("INSERT INTO accounts (id,username,password_hash) VALUES ($1,$2,'hash')")
+            .bind(actor)
+            .bind(format!("actor-{}", actor.simple()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        for id in [source, intermediate, destination] {
+            sqlx::query("INSERT INTO organizations (id,slug,name) VALUES ($1,$2,$2)")
+                .bind(id)
+                .bind(format!("org-{}", id.simple()))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO repositories (id,organization_id,name,status,operation_id,created_by,visibility) \
+             VALUES ($1,$2,$3,'active',$4,$5,'private')",
+        )
+        .bind(repo)
+        .bind(source)
+        .bind(name)
+        .bind(Uuid::new_v4())
+        .bind(actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let transfer = |source_org, target_org| repositories::TransferRows {
+            old_name: name.to_owned(),
+            new_name: name.to_owned(),
+            source_org,
+            target_org,
+            repository_id: repo,
+            actor,
+        };
+        let mut tx = pool.begin().await.unwrap();
+        transfer(source, intermediate).apply(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let error = load_repo_with_facts(&state, actor, 0, &slug, name, async |conn, org_id| {
+            assert_eq!(org_id, intermediate);
+            let mut tx = pool.begin().await?;
+            transfer(intermediate, destination).apply(&mut tx).await?;
+            tx.commit().await?;
+            sqlx::query("INSERT INTO memberships (organization_id,account_id,role) VALUES ($1,$2,'member')")
+                .bind(intermediate)
+                .bind(actor)
+                .execute(&pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO grants (id,role,subject_kind,subject_id,scope_kind,scope_id,granted_by) \
+                 VALUES ($1,'read','account',$2,'organization',$3,$2)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(actor)
+            .bind(intermediate)
+            .execute(&pool)
+            .await?;
+            facts::load_in_transaction(conn, actor, org_id).await
+        })
+        .await
+        .err()
+        .expect("the tombstone is hidden throughout the move");
+
+        let missing = load_repo(&state, actor, 0, &slug, "missing")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(missing.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(error.status_code(), missing.status_code());
+        assert_eq!(error.message(), missing.message());
     }
 
     /// The repository lock must live inside the blocking worker, not the

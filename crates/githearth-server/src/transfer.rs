@@ -44,9 +44,8 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use githearth_authz::{Action, Resource};
+use githearth_authz::Action;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 use uuid::Uuid;
 
 use crate::{
@@ -163,7 +162,7 @@ pub(crate) async fn run(
 ) -> Result<TransferJson, ApiError> {
     let actor = account.id;
     let path = format!("/api/v1/organizations/{org_slug}/repositories/{name}/transfer");
-    let (_, value, replayed) = idempotency::run_with_replay(
+    let result = idempotency::run_with_replay(
         &state.pool,
         actor,
         "POST",
@@ -172,17 +171,21 @@ pub(crate) async fn run(
         key,
         |idem| async move {
             let loaded =
-                repository_api::load_current(state, actor, auth_age, org_slug, name).await?;
+                repository_api::load_current_account(state, account, auth_age, org_slug, name).await?;
             // The source-side decision is the repository's own administration.
             repository_api::require(state, &loaded, Action::RepositoryTransfer)?;
             if loaded.repo.status != githearth_core::RepositoryStatus::Active {
+                repository_api::require(state, &loaded, Action::RepositoryRead)?;
                 return Err(not_active());
             }
 
             // Resolve the target and decide the target side before anything is
             // claimed, so a caller who may not create there learns nothing and
             // leaves nothing behind.
-            let mut conn = state.pool.acquire().await?;
+            let mut conn = state
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await?;
             let target_org: Option<Uuid> =
                 sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
                     .bind(target)
@@ -198,12 +201,12 @@ pub(crate) async fn run(
                 return Err(same_organization());
             }
             let access =
-                repository_api::target_access(&mut conn, state, actor, auth_age, target_org, false)
+                repository_api::target_access(&mut conn, state, actor, auth_age, target_org, true)
                     .await?;
             if access != TargetAccess::MayCreate {
                 return Err(repository_api::target_refusal(access));
             }
-            drop(conn);
+            conn.commit().await?;
 
             // The storage directory is the repository's history, and the move
             // cannot repair it. Refuse before writing anything. The check is
@@ -238,28 +241,18 @@ pub(crate) async fn run(
             if free {
                 repositories::claim_name(&mut tx, target_org, &requested).await?;
             }
-            if !repositories::lock_active(&mut tx, repo_id, true).await? {
+            let current = repository_api::lock_requested_repository(&mut tx, &loaded, true).await?;
+            // Re-read the source authority after taking its row lock.
+            let facts = facts::account_snapshot(
+                &mut tx, actor, loaded.org_id, account.is_read_only(), account.confinement.clone(),
+            )
+            .await?
+            .ok_or_else(not_found)?;
+            let loaded = Loaded { repo: current, facts, ..loaded };
+            repository_api::require(state, &loaded, Action::RepositoryRead)?;
+            repository_api::require(state, &loaded, Action::RepositoryTransfer)?;
+            if loaded.repo.status != githearth_core::RepositoryStatus::Active {
                 return Err(not_active());
-            }
-            // Re-authorize the source side against the locked state: a demotion
-            // or grant revocation that committed while this request waited must
-            // not let it finish with the authority it had before the lock.
-            let Some(facts) = facts::load_in_transaction(&mut tx, actor, loaded.org_id).await?
-            else {
-                return Err(not_found());
-            };
-            let authz_repo = repositories::authz_repository(&loaded.repo);
-            let request = facts.request(
-                Action::RepositoryTransfer,
-                Resource::Repository(&authz_repo),
-                Some(Duration::from_secs(auth_age)),
-            );
-            let decision = state.authz.authorize(&request);
-            if !decision.is_allowed() {
-                if decision.denied_for_fresh_auth() && state.authz.allows_if_fresh(&request) {
-                    return Err(crate::reauthentication_required());
-                }
-                return Err(ApiError(StatusCode::FORBIDDEN, "not permitted"));
             }
             // And the target: a membership or create grant revoked meanwhile is
             // a refusal, not a move into an organization the caller has left.
@@ -328,6 +321,10 @@ pub(crate) async fn run(
             // grants, its pulls and its forks are all untouched. Renaming first
             // is the operator's step, never the transfer's.
             if !free {
+                tx.rollback().await?;
+                repository_api::authorize_name_conflict(
+                    state, account, auth_age, target_org, &requested,
+                ).await?;
                 return Err(name_taken_at_target());
             }
             let new_name = requested.clone();
@@ -352,7 +349,11 @@ pub(crate) async fn run(
                     if e.as_database_error()
                         .is_some_and(|d| d.code().as_deref() == Some("23505"))
                     {
-                        return Err(name_taken_at_target());
+                        tx.rollback().await?;
+                repository_api::authorize_name_conflict(
+                    state, account, auth_age, target_org, &requested,
+                ).await?;
+                return Err(name_taken_at_target());
                     }
                     return Err(e.into());
                 }
@@ -402,9 +403,12 @@ pub(crate) async fn run(
             Ok((status, body))
         },
     )
-    .await?;
+    .await;
+    let (_, value, replayed) =
+        repository_api::authorize_key_refusal(state, account, auth_age, org_slug, name, result)
+            .await?;
     let result: TransferJson = serde_json::from_value(value).unwrap();
-    if replayed {
+    if replayed.is_some() {
         let mut tx = state
             .pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -416,26 +420,7 @@ pub(crate) async fn run(
         if repo.organization_id != result.organization_id {
             return Err(not_found());
         }
-        let org_id = repo.organization_id;
-        let facts = facts::account_snapshot(
-            &mut tx,
-            actor,
-            org_id,
-            account.is_read_only(),
-            account.confinement.clone(),
-        )
-        .await?
-        .ok_or_else(not_found)?;
-        let loaded = Loaded {
-            actor_id: actor,
-            auth_age,
-            org_id,
-            facts,
-            repo,
-        };
-        if !repository_api::permitted(state, &loaded, Action::RepositoryRead) {
-            return Err(not_found());
-        }
+        repository_api::require_destination_read(state, &mut tx, account, auth_age, &repo).await?;
         tx.commit().await?;
     }
     Ok(result)

@@ -151,7 +151,7 @@ enum Outcome {
         claim_id: Uuid,
         prior_operation_id: Option<Uuid>,
     },
-    Reply(StatusCode, Value),
+    Reply(StatusCode, Value, Replay),
     Conflict,
     Unprocessable,
 }
@@ -175,6 +175,11 @@ where
         .map(|(status, body, _)| (status, body))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Replay {
+    pub(crate) operation_id: Option<Uuid>,
+}
+
 /// Reports whether the result came from a stored reply so the caller can
 /// reauthorize any resources the reply discloses.
 pub(crate) async fn run_with_replay<F, Fut>(
@@ -185,7 +190,7 @@ pub(crate) async fn run_with_replay<F, Fut>(
     raw_body: &[u8],
     key: Option<&str>,
     f: F,
-) -> Result<(StatusCode, Value, bool), ApiError>
+) -> Result<(StatusCode, Value, Option<Replay>), ApiError>
 where
     F: FnOnce(Idem) -> Fut,
     Fut: Future<Output = Result<(StatusCode, Value), ApiError>>,
@@ -198,7 +203,7 @@ where
             prior_operation_id: None,
         })
         .await
-        .map(|(status, body)| (status, body, false));
+        .map(|(status, body)| (status, body, None));
     };
     let hash = request_hash(method, path, raw_body);
     let claimed = check(
@@ -210,7 +215,7 @@ where
     )
     .await?;
     match claimed {
-        Outcome::Reply(status, body) => Ok((status, body, true)),
+        Outcome::Reply(status, body, replay) => Ok((status, body, Some(replay))),
         Outcome::Conflict => Err(ApiError(StatusCode::CONFLICT, KEY_CONFLICT)),
         Outcome::Unprocessable => Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, KEY_REUSED)),
         Outcome::Run {
@@ -229,7 +234,7 @@ where
                     // Re-claimed from under us: do not release, do not corrupt.
                     resolve_lost(pool, actor_id, key, &hash)
                         .await
-                        .map(|(status, body)| (status, body, true))
+                        .map(|(status, body, replay)| (status, body, Some(replay)))
                 }
                 Err(error) => {
                     // Failing handler still releases the key (fenced by ownership).
@@ -237,7 +242,7 @@ where
                     let _ = release(&mut conn, actor_id, key, claim_id).await;
                     Err(error)
                 }
-                Ok((status, body)) => Ok((status, body, false)),
+                Ok((status, body)) => Ok((status, body, None)),
             }
         }
     }
@@ -250,7 +255,7 @@ async fn resolve_lost(
     actor_id: Uuid,
     key: &str,
     hash: &[u8],
-) -> Result<(StatusCode, Value), ApiError> {
+) -> Result<(StatusCode, Value, Replay), ApiError> {
     let mut conn = pool.acquire().await?;
     let row: Option<StoredRow> = sqlx::query_as(
         "SELECT request_hash, status, response_status, response_body, operation_id FROM operations WHERE actor_id = $1 AND key = $2",
@@ -260,10 +265,10 @@ async fn resolve_lost(
     .fetch_optional(&mut *conn)
     .await?;
     match row {
-        Some((request_hash, status, Some(code), Some(body), _)) if status == "done" => {
+        Some((request_hash, status, Some(code), Some(body), operation_id)) if status == "done" => {
             if request_hash.as_slice() == hash {
                 let code = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::OK);
-                Ok((code, body))
+                Ok((code, body, Replay { operation_id }))
             } else {
                 Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, KEY_REUSED))
             }
@@ -282,6 +287,7 @@ struct ClaimRow {
     response_status: Option<i32>,
     response_body: Option<Value>,
     claim_id: Uuid,
+    operation_id: Option<Uuid>,
     age_seconds: f64,
 }
 
@@ -319,7 +325,7 @@ async fn check(
     }
 
     let row: Option<ClaimRow> = sqlx::query_as(
-        "SELECT request_hash, status, response_status, response_body, claim_id, \
+        "SELECT request_hash, status, response_status, response_body, claim_id, operation_id, \
                 EXTRACT(EPOCH FROM (clock_timestamp() - created_at))::float8 AS age_seconds \
          FROM operations WHERE actor_id = $1 AND key = $2",
     )
@@ -339,7 +345,13 @@ async fn check(
                 .and_then(|s| StatusCode::from_u16(s as u16).ok())
                 .unwrap_or(StatusCode::OK);
             let body = row.response_body.unwrap_or(Value::Null);
-            return Ok(Outcome::Reply(status, body));
+            return Ok(Outcome::Reply(
+                status,
+                body,
+                Replay {
+                    operation_id: row.operation_id,
+                },
+            ));
         }
         return Ok(Outcome::Unprocessable);
     }

@@ -48,6 +48,18 @@ async fn api(
     key: Option<&str>,
     body: Option<&Value>,
 ) -> (StatusCode, Value) {
+    let (status, body, _) = api_response(app, method, path, token, key, body).await;
+    (status, body)
+}
+
+async fn api_response(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    key: Option<&str>,
+    body: Option<&Value>,
+) -> (StatusCode, Value, HeaderMap) {
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
@@ -65,10 +77,12 @@ async fn api(
         .await
         .unwrap();
     let status = response.status();
+    let headers = response.headers().clone();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        headers,
     )
 }
 
@@ -2532,7 +2546,7 @@ async fn transfer_key_replay_requires_current_destination_read_access() {
         .await
         .unwrap();
 
-    let missing = api(
+    let missing = api_response(
         &f.app,
         "POST",
         &missing_path,
@@ -2543,7 +2557,7 @@ async fn transfer_key_replay_requires_current_destination_read_access() {
     .await;
     assert_eq!(missing.0, StatusCode::NOT_FOUND);
     assert_eq!(
-        api(
+        api_response(
             &f.app,
             "POST",
             &path,
@@ -2693,4 +2707,95 @@ async fn git_admission_refuses_the_moved_away_path_and_the_revoked_grant() {
     .expect_err("a stranger reached the repository at the target");
     assert_eq!(err.0, StatusCode::NOT_FOUND);
     f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn repository_lifecycle_receipts_follow_the_repository_across_a_transfer() {
+    let f = fixture("lifecycle-replay").await;
+    let name = tag("project");
+    let collection = format!("/api/v1/organizations/{}/repositories", f.org_slug);
+    let path = format!("{collection}/{name}");
+    let access = format!("{path}/access");
+    let archive = format!("{path}/archive");
+    let missing = format!("{collection}/missing");
+    let create_body = json!({"name": name});
+    let update_body = json!({"description": "A project"});
+    let grant_body = json!({"subject_kind": "account", "subject_id": f.member.id, "role": "read"});
+    let request =
+        |method, path, key, body| api(&f.app, method, path, Some(&f.owner.token), Some(key), body);
+
+    let (status, body) = request("POST", &collection, "creation", Some(&create_body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = request("PATCH", &path, "update", Some(&update_body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = request("POST", &archive, "archive", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let unarchive = format!("{path}/unarchive");
+    let (status, body) = request("POST", &unarchive, "unarchive", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, grant) = request("POST", &access, "grant", Some(&grant_body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{grant}");
+    let grant_path = format!("{access}/{}", grant["id"].as_str().unwrap());
+    assert_eq!(
+        request("DELETE", &grant_path, "revoke", None).await.0,
+        StatusCode::NO_CONTENT,
+    );
+    assert_eq!(
+        request("DELETE", &path, "delete", None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let restore = format!("{path}/restore");
+    assert_eq!(
+        request("POST", &restore, "restore", None).await.0,
+        StatusCode::OK
+    );
+
+    let (status, body) = f
+        .transfer(&f.owner.token, &f.org_slug, &name, &f.other_slug, "refuse")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    add_membership(&f.pool, f.other_id, f.outsider.id, "owner").await;
+    sqlx::query("UPDATE grants SET revoked_at = now(), revoked_by = $2 WHERE scope_id = $1 AND subject_id = $2")
+        .bind(f.other_id)
+        .bind(f.owner.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM memberships WHERE organization_id = $1 AND account_id = $2")
+        .bind(f.other_id)
+        .bind(f.owner.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let missing = request("GET", &missing, "missing", None).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    for (method, path, key, body) in [
+        ("POST", collection.as_str(), "creation", Some(&create_body)),
+        ("PATCH", path.as_str(), "update", Some(&update_body)),
+        ("POST", archive.as_str(), "archive", None),
+        ("POST", unarchive.as_str(), "unarchive", None),
+        ("POST", access.as_str(), "grant", Some(&grant_body)),
+        ("DELETE", grant_path.as_str(), "revoke", None),
+        ("DELETE", path.as_str(), "delete", None),
+        ("PATCH", path.as_str(), "update", Some(&create_body)),
+        (
+            "POST",
+            collection.as_str(),
+            "new-create",
+            Some(&create_body),
+        ),
+    ] {
+        assert_eq!(
+            request(method, path, key, body).await,
+            missing,
+            "{method} {path} {key}"
+        );
+    }
+    let rename_from = format!("{collection}/{}", f.repo_name);
+    assert_eq!(
+        request("PATCH", &rename_from, "rename", Some(&create_body)).await,
+        missing,
+    );
 }

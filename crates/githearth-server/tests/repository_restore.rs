@@ -8,7 +8,7 @@
 use axum::{
     Router,
     body::Body,
-    http::{Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode},
 };
 use githearth_server::{
     AppState, MIGRATOR, config::Config, connect, hash_password, reconcile, router, ssh,
@@ -269,6 +269,20 @@ async fn post_form(
     cookie: &str,
     fields: &[(&str, &str)],
 ) -> (StatusCode, Option<String>) {
+    let (status, headers, _) = post_form_response(app, path, cookie, fields).await;
+    let location = headers
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    (status, location)
+}
+
+async fn post_form_response(
+    app: &Router,
+    path: &str,
+    cookie: &str,
+    fields: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, String) {
     let body = fields
         .iter()
         .map(|(k, v)| format!("{k}={}", urlencode(v)))
@@ -288,12 +302,9 @@ async fn post_form(
         .await
         .unwrap();
     let status = response.status();
-    let location = response
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    (status, location)
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
 fn urlencode(value: &str) -> String {
@@ -2388,4 +2399,125 @@ async fn ssh_old_path_is_gone_then_resolves_after_restore() {
     assert!(refs.contains(&main), "SSH path did not resolve: {refs}");
 
     let _ = std::fs::remove_dir_all(&key_dir);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn restoring_through_a_private_rename_alias_matches_a_missing_path() {
+    let env = setup_with(false).await;
+    let alias = tag("alias");
+    let renamed = tag("renamed");
+    create_repo(&env, &alias).await;
+    let (status, body) = api(
+        &env.app,
+        "PATCH",
+        &env.api_path(&format!("/{alias}")),
+        Some(&env.owner_token),
+        None,
+        Some(json!({"name": &renamed})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let member = fixture_account(&env.pool, &tag("member"), false).await;
+    fixture_membership(&env.pool, env.org_id, member).await;
+    let token = fixture_session(&env.pool, member).await;
+    let missing = restore_repo(&env, "missing", &token, None).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(restore_repo(&env, &alias, &token, None).await, missing);
+    assert_eq!(
+        restore_repo(&env, &alias, &env.owner_token, None).await.0,
+        StatusCode::CONFLICT,
+    );
+
+    // Restore authority over the exact trash row does not make its alias readable.
+    delete_repo(&env, &renamed).await;
+    let admin = fixture_account(&env.pool, &tag("admin"), true).await;
+    let admin_token = fixture_session(&env.pool, admin).await;
+    for (name, status) in [
+        (&alias, StatusCode::NOT_FOUND),
+        (&renamed, StatusCode::GONE),
+    ] {
+        let response = api(
+            &env.app,
+            "GET",
+            &env.api_path(&format!("/{name}")),
+            Some(&admin_token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(response.0, status, "{}", response.1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn restore_replay_requires_current_destination_read_access() {
+    let env = setup_with(false).await;
+    let name = tag("restore-replay");
+    let id = create_repo(&env, &name).await;
+    delete_repo(&env, &name).await;
+    let cookie = format!("githearth_session={}", env.owner_token);
+    let (status, html) = page(&env.app, &env.web_path(&name), Some(&cookie)).await;
+    assert_eq!(status, StatusCode::GONE);
+    let csrf = hidden(&html, "csrf_token");
+    let key = hidden(&html, "idempotency_key");
+    let form = [
+        ("csrf_token", csrf.as_str()),
+        ("idempotency_key", key.as_str()),
+    ];
+    let web_path = format!("{}/restore", env.web_path(&name));
+    let success = restore_repo(&env, &name, &env.owner_token, Some(&key)).await;
+    assert_eq!(success.0, StatusCode::OK, "{}", success.1);
+    assert_eq!(success.1["id"], json!(id));
+    assert_eq!(
+        post_form(&env.app, &web_path, &cookie, &form).await.0,
+        StatusCode::SEE_OTHER
+    );
+
+    let other_org = Uuid::new_v4();
+    sqlx::query("INSERT INTO organizations (id,slug,name) VALUES ($1,$2,'Other Org')")
+        .bind(other_org)
+        .bind(tag("other-org"))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let mut tx = env.pool.begin().await.unwrap();
+    githearth_server::repositories::TransferRows {
+        old_name: name.clone(),
+        new_name: name.clone(),
+        target_org: other_org,
+        source_org: env.org_id,
+        repository_id: id,
+        actor: env.owner,
+    }
+    .apply(&mut tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let missing = restore_repo(&env, "missing", &env.owner_token, None).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        restore_repo(&env, &name, &env.owner_token, Some(&key)).await,
+        missing,
+    );
+    let missing_form = [
+        ("csrf_token", csrf.as_str()),
+        ("idempotency_key", "missing-key"),
+    ];
+    let missing = post_form_response(
+        &env.app,
+        &format!("{}/restore", env.web_path("missing")),
+        &cookie,
+        &missing_form,
+    )
+    .await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert!(!missing.1.contains_key("location"));
+    assert_eq!(
+        post_form_response(&env.app, &web_path, &cookie, &form).await,
+        missing
+    );
 }
