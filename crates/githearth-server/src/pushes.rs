@@ -1,4 +1,4 @@
-use githearth_git::journal::{Kind, Origin, Record, classify};
+use githearth_git::journal::{Kind, Origin, Principal, Record, classify};
 use sqlx::{Connection, PgConnection};
 use std::fmt;
 use uuid::Uuid;
@@ -63,9 +63,14 @@ pub async fn apply_committed(
     if prepared.updates.is_empty() {
         return Err(PushError::Invalid("updates must not be empty"));
     }
-    let actor = prepared
+    let actor_id = prepared
         .actor
         .ok_or(PushError::Invalid("actor is required"))?;
+    let actor = match prepared.principal {
+        None => crate::AuditActor::account(actor_id),
+        Some(Principal::ServiceAccount) => crate::AuditActor::service_account(actor_id),
+        Some(Principal::Run { account }) => crate::AuditActor::run(actor_id, account),
+    };
     for u in &prepared.updates {
         if !valid_oid(&u.old) {
             return Err(PushError::Invalid("invalid old OID"));
@@ -92,7 +97,7 @@ pub async fn apply_committed(
     .bind(repository_id)
     .bind(prepared.sequence as i64)
     .bind(prepared.operation)
-    .bind(actor)
+    .bind(actor.id)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -160,12 +165,14 @@ pub async fn apply_committed(
         }
         let audit_id = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO audit_events (id, organization_id, actor_id, kind)
-             SELECT $1, r.organization_id, $2, 'repository.pushed'
-             FROM repositories r WHERE r.id = $3",
+            "INSERT INTO audit_events (id, organization_id, actor_id, actor_kind, actor_account_id, kind)
+             SELECT $1, r.organization_id, $2, $3, $4, 'repository.pushed'
+             FROM repositories r WHERE r.id = $5",
         )
         .bind(audit_id)
-        .bind(actor)
+        .bind(actor.id)
+        .bind(actor.kind)
+        .bind(actor.account)
         .bind(repository_id)
         .execute(&mut *tx)
         .await?;
@@ -189,7 +196,9 @@ pub async fn apply_committed(
             "repository_id": repository_id,
             "journal_sequence": prepared.sequence,
             "operation_id": prepared.operation,
-            "actor_id": actor,
+            "actor_id": actor.id,
+            "actor_kind": actor.kind,
+            "actor_account_id": actor.account,
             "credential_kind": credential_kind,
             "credential_id": credential_id,
             "updates": prepared.updates.iter().map(|u| serde_json::json!({

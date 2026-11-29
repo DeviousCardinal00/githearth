@@ -68,6 +68,15 @@ pub struct Update {
     pub reference: String,
 }
 
+/// Subject information for non-account writers. An omitted principal is an
+/// account, including in journals written before scoped tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Principal {
+    ServiceAccount,
+    Run { account: Uuid },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub sequence: u64,
@@ -75,6 +84,8 @@ pub struct Record {
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Principal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -267,11 +278,23 @@ impl Journal {
         updates: Vec<Update>,
         origin: Option<Origin>,
     ) -> Result<u64, JournalError> {
+        self.append_prepared_as(operation, actor, None, updates, origin)
+    }
+
+    pub fn append_prepared_as(
+        &mut self,
+        operation: Uuid,
+        actor: Option<Uuid>,
+        principal: Option<Principal>,
+        updates: Vec<Update>,
+        origin: Option<Origin>,
+    ) -> Result<u64, JournalError> {
         self.append(Record {
             sequence: 0,
             operation,
             kind: Kind::Prepared,
             actor,
+            principal,
             updates,
             origin,
         })
@@ -284,6 +307,7 @@ impl Journal {
             operation,
             kind,
             actor: None,
+            principal: None,
             updates: Vec::new(),
             origin: None,
         })

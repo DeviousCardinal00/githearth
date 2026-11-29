@@ -237,12 +237,18 @@ enum SecretsCommand {
         batch: usize,
     },
 }
-#[tokio::main]
-async fn main() {
+fn main() {
     let args = Args::parse();
+    // Hooks inherit receive-pack's limits. They use blocking I/O and need no
+    // runtime, so dispatch them before allocating Tokio's worker stacks.
     if let Command::GitHook { name, args } = &args.command {
         std::process::exit(githearth_server::git_hooks::run_process(name, args));
     }
+    run_cli(args);
+}
+
+#[tokio::main]
+async fn run_cli(args: Args) {
     tracing_subscriber::fmt()
         .json()
         .with_env_filter("githearth_server=info")

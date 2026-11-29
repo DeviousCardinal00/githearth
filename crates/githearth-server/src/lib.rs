@@ -14,6 +14,7 @@ pub mod config;
 pub mod data_keys;
 pub mod dns;
 pub mod doctor;
+mod edits;
 pub mod email_verification;
 pub mod export;
 pub mod facts;
@@ -513,6 +514,7 @@ pub fn router(state: AppState) -> Router {
         .merge(audit::router())
         .merge(ui::router())
         .merge(browse::router())
+        .merge(edits::router())
         .merge(tokens::router())
         .merge(account_admin::router())
         .merge(email_verification::router())

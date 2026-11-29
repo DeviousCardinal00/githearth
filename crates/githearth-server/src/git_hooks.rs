@@ -14,12 +14,14 @@ use std::process::Command;
 use std::time::Duration;
 use uuid::Uuid;
 
-use githearth_git::journal::{Journal, Kind, Origin, Update};
+use githearth_git::journal::{Journal, Kind, Origin, Principal, Update};
 
 const HOOK_SOCKET: &str = "GITHEARTH_HOOK_SOCKET";
 const HOOK_TOKEN: &str = "GITHEARTH_HOOK_TOKEN";
 const HOOK_OPERATION: &str = "GITHEARTH_OPERATION";
 const HOOK_ACTOR: &str = "GITHEARTH_ACTOR";
+const HOOK_ACTOR_KIND: &str = "GITHEARTH_ACTOR_KIND";
+const HOOK_ACTOR_ACCOUNT: &str = "GITHEARTH_ACTOR_ACCOUNT";
 const HOOK_MERGE: &str = "GITHEARTH_MERGE";
 const HOOK_SUGGESTION: &str = "GITHEARTH_SUGGESTION";
 const HOOK_QUOTA_BYTES: &str = "GITHEARTH_QUOTA_BYTES";
@@ -370,6 +372,17 @@ fn append_prepared(
     let operation =
         Uuid::parse_str(&env[HOOK_OPERATION]).map_err(|e| format!("invalid operation: {e}"))?;
     let actor = Uuid::parse_str(&env[HOOK_ACTOR]).map_err(|e| format!("invalid actor: {e}"))?;
+    let principal = match env.get(HOOK_ACTOR_KIND).map(String::as_str) {
+        None | Some("account") => None,
+        Some("service_account") => Some(Principal::ServiceAccount),
+        Some("run") => Some(Principal::Run {
+            account: env
+                .get(HOOK_ACTOR_ACCOUNT)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or("invalid run account")?,
+        }),
+        Some(_) => return Err("invalid actor kind".into()),
+    };
     let origin = if env.get(HOOK_MERGE).is_some_and(|v| v == "1") {
         Some(Origin::Merge)
     } else if env.get(HOOK_SUGGESTION).is_some_and(|v| v == "1") {
@@ -379,7 +392,7 @@ fn append_prepared(
     };
     let mut journal = Journal::open(repo).map_err(|e| e.to_string())?;
     journal
-        .append_prepared(operation, Some(actor), updates, origin)
+        .append_prepared_as(operation, Some(actor), principal, updates, origin)
         .map_err(|e| e.to_string())?;
     Ok(())
 }

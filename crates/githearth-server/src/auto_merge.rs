@@ -667,7 +667,7 @@ pub(crate) async fn on_push(
     repository_id: Uuid,
     ref_name: &str,
     new_oid: &str,
-    actor: Uuid,
+    actor: crate::AuditActor,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     let Some(branch) = ref_name.strip_prefix("refs/heads/") else {
         return Ok(Vec::new());
@@ -683,7 +683,7 @@ pub(crate) async fn on_push(
     .bind(new_oid)
     .bind(repository_id)
     .bind(branch)
-    .bind(actor)
+    .bind(actor.id)
     .fetch_all(&mut **tx)
     .await?;
 
@@ -697,7 +697,7 @@ pub(crate) async fn on_push(
     )
     .bind(repository_id)
     .bind(branch)
-    .bind(actor)
+    .bind(actor.id)
     .fetch_all(&mut **tx)
     .await?;
 
@@ -713,7 +713,7 @@ pub(crate) async fn on_push(
             .bind(pull_request_id)
             .fetch_one(&mut **tx)
             .await?;
-            crate::event_with(
+            crate::event_with_actor(
                 tx,
                 Some(org_id),
                 actor,

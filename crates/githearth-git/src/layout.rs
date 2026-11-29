@@ -827,6 +827,7 @@ impl Storage {
         Ok(cmd)
     }
 
+    /// Launch receive-pack and its hooks with the server's inherited resource limits.
     pub fn receive_pack(
         &self,
         repository: Uuid,

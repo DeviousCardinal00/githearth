@@ -11,6 +11,35 @@ use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[test]
+fn git_hook_dispatches_without_tokio_workers() {
+    let server = env!("CARGO_BIN_EXE_githearth-server");
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#"ulimit -Sv 262144 || exit 125; exec "$@""#, "sh"])
+            .arg(server)
+            .env("TOKIO_WORKER_THREADS", "128")
+            .env("RUST_MIN_STACK", "2097152");
+        command
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut command = {
+        let mut command = Command::new(server);
+        // Tokio's default multi-threaded runtime rejects zero workers.
+        command.env("TOKIO_WORKER_THREADS", "0");
+        command
+    };
+    let output = command
+        .env_remove("GITHEARTH_HOOK_SOCKET")
+        .args(["git-hook", "pre-receive"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stderr, b"ref updates must go through GitHearth\n");
+}
+
 // ---------------------------------------------------------------------------
 // JSON API helpers (for token creation in push_credentials tests)
 // ---------------------------------------------------------------------------
@@ -292,6 +321,14 @@ async fn setup(git_push_limit_bytes: usize) -> Fixture {
 }
 
 async fn setup_with_concurrency(git_push_limit_bytes: usize, git_concurrency: usize) -> Fixture {
+    setup_with_format(git_push_limit_bytes, git_concurrency, ObjectFormat::Sha1).await
+}
+
+async fn setup_with_format(
+    git_push_limit_bytes: usize,
+    git_concurrency: usize,
+    format: ObjectFormat,
+) -> Fixture {
     let storage_root = std::env::temp_dir().join(format!("githearth-push-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&storage_root).unwrap();
     let config = Config {
@@ -322,14 +359,25 @@ async fn setup_with_concurrency(git_push_limit_bytes: usize, git_concurrency: us
     let state = AppState::new(pool.clone(), config).await.unwrap();
     let repo_path = state
         .storage
-        .create(repo_id, Uuid::new_v4(), ObjectFormat::Sha1)
+        .create(repo_id, Uuid::new_v4(), format)
         .unwrap();
 
     // Seed one commit on main without running the hooks.
     let work = std::env::temp_dir().join(format!("githearth-push-seed-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&work).unwrap();
     let tw = work.to_str().unwrap();
-    git_ok(git_cmd(&["-C", tw, "init", "-b", "main"])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        tw,
+        "init",
+        "-b",
+        "main",
+        match format {
+            ObjectFormat::Sha1 => "--object-format=sha1",
+            ObjectFormat::Sha256 => "--object-format=sha256",
+        },
+    ]))
+    .await;
     std::fs::write(work.join("README.md"), "# Hello\n").unwrap();
     git_ok(git_cmd(&["-C", tw, "add", "README.md"])).await;
     git_ok(git_cmd(&[
@@ -3583,6 +3631,7 @@ async fn apply_record(pool: &PgPool, repo_id: Uuid, operation: Uuid, actor: Uuid
         operation,
         kind: Kind::Prepared,
         actor: Some(actor),
+        principal: None,
         origin: None,
         updates: vec![Update {
             old: "a".repeat(40),
@@ -3895,3 +3944,6 @@ async fn push_credentials_insert_failure_http_refused() {
     cleanup(&fx.storage_root);
     fx.pool.close().await;
 }
+
+#[path = "git_push/edits.rs"]
+mod edit_tests;

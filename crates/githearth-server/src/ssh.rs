@@ -439,6 +439,7 @@ impl russh::server::Handler for SshHandler {
         if let Some(op_id) = operation {
             let (kind, cred_id) = match &admitted.credential {
                 crate::git_admission::CredentialRef::Password => ("password", None),
+                crate::git_admission::CredentialRef::Session => ("session", None),
                 crate::git_admission::CredentialRef::Token(id) => ("token", Some(*id)),
                 crate::git_admission::CredentialRef::SshKey(id) => ("ssh_key", Some(*id)),
             };

@@ -328,7 +328,7 @@ pub(crate) async fn require_destination_read(
         .ok_or_else(not_found)
 }
 
-fn repository_read_allowed(
+pub(crate) fn repository_read_allowed(
     state: &AppState,
     facts: &facts::Facts,
     repo: &repositories::RepositoryRow,
@@ -493,27 +493,14 @@ where
             mutate(idempotency::RepositoryIdem(idem))
         })
         .await?;
-    let Some(replay) = replay else {
-        return Ok((status, body));
-    };
-    let mut tx = state
-        .pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .await?;
-    let id = match replay.repository_id {
-        Some(id) => id,
-        None => legacy.repository_id(&mut tx, &body).await?,
-    };
-    let repo = repositories::get(&mut tx, id)
-        .await?
-        .ok_or_else(not_found)?;
-    let facts = facts::load_in_transaction(&mut tx, actor_id, repo.organization_id)
-        .await?
-        .ok_or_else(not_found)?;
-    if !repository_read_allowed(state, &facts, &repo, None) {
-        return Err(not_found());
-    }
-    tx.commit().await?;
+    idempotency::authorize_repository_replay(
+        state,
+        replay,
+        async |conn| legacy.repository_id(conn, &body).await,
+        async |conn, org_id| facts::load_in_transaction(conn, actor_id, org_id).await,
+        |_, _, _| Ok(()),
+    )
+    .await?;
     Ok((status, body))
 }
 

@@ -759,6 +759,7 @@ async fn a_push_by_someone_else_cancels_auto_merge() {
         operation: Uuid::new_v4(),
         kind: Kind::Prepared,
         actor: Some(other),
+        principal: None,
         origin: None,
         updates: vec![Update {
             old: f.feature_head.clone(),

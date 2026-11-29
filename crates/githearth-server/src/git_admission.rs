@@ -19,6 +19,7 @@ pub enum Want {
 #[derive(Clone)]
 pub enum CredentialRef {
     Password,
+    Session,
     Token(Uuid),
     SshKey(Uuid),
 }
@@ -744,50 +745,117 @@ async fn admit_facts(
     repo: RepositoryRow,
     want: Want,
 ) -> Result<Admitted, AuthError> {
-    let unavailable = |_| AuthError(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
     let org_id = facts.organization.id;
 
-    let mut conn = state.pool.acquire().await.map_err(unavailable)?;
-    let rules = crate::protection::load_rules(&mut conn, repo.id)
-        .await
-        .map_err(unavailable)?;
-    let tag_rules = crate::tag_protection::load_rules(&mut conn, repo.id)
-        .await
-        .map_err(unavailable)?;
+    complete_admission(
+        state,
+        Admitted {
+            account,
+            organization: org_id,
+            repository: repo,
+            facts,
+            rules: Vec::new(),
+            tag_rules: Vec::new(),
+            read_only,
+            credential,
+            actor,
+        },
+        want,
+    )
+    .await
+}
 
-    // Refuse a push at admission, before the client uploads a pack. The
-    // synthetic unprotected ref asks the same policy engine whether this
-    // principal may push at all; per-branch protection is still decided by the
-    // pre-receive hook once the actual updates are known.
+pub(crate) async fn admit_api_push(
+    state: &AppState,
+    actor: crate::Actor,
+    auth_age: u64,
+    credential: CredentialRef,
+    org_slug: &str,
+    name: &str,
+) -> crate::ApiResult<Admitted> {
+    use crate::repository_api;
+    let loaded = repository_api::load_repo_actor(state, &actor, auth_age, org_slug, name).await?;
+    repository_api::require(state, &loaded, Action::RepositoryRead)?;
+    if loaded.repo.status != githearth_core::RepositoryStatus::Active
+        || !loaded.repo.name.eq_ignore_ascii_case(name)
+    {
+        return Err(crate::ApiError(StatusCode::NOT_FOUND, "not found"));
+    }
+    let read_only = loaded.facts.read_only;
+    complete_admission(
+        state,
+        Admitted {
+            account: loaded.actor_id,
+            organization: loaded.org_id,
+            repository: loaded.repo,
+            facts: loaded.facts,
+            rules: Vec::new(),
+            tag_rules: Vec::new(),
+            read_only,
+            credential,
+            actor,
+        },
+        Want::Push,
+    )
+    .await
+    .map_err(|err| crate::ApiError(err.0, err.1))
+}
+
+async fn complete_admission(
+    state: &AppState,
+    mut admitted: Admitted,
+    want: Want,
+) -> Result<Admitted, AuthError> {
     if want == Want::Push {
-        let authz_repo = repositories::authz_repository(&repo);
-        let reference = Ref {
-            repository: repo.id,
-            name: "refs/heads/githearth-admission".to_owned(),
-            protection: None,
-            exists: true,
-        };
-        let decision = state.authz.authorize(&facts.request(
-            Action::RefPush,
-            Resource::Ref(&authz_repo, &reference),
-            Some(Duration::from_secs(0)),
-        ));
-        if !decision.is_allowed() {
-            return Err(AuthError(StatusCode::FORBIDDEN, "not permitted"));
-        }
+        require_push(state, &admitted.facts, &admitted.repository)?;
     }
 
-    Ok(Admitted {
-        account,
-        organization: org_id,
-        repository: repo,
-        facts,
-        rules,
-        tag_rules,
-        read_only,
-        credential,
-        actor,
-    })
+    let unavailable = |_| AuthError(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
+    let mut conn = state.pool.acquire().await.map_err(unavailable)?;
+    admitted.rules = crate::protection::load_rules(&mut conn, admitted.repository.id)
+        .await
+        .map_err(unavailable)?;
+    admitted.tag_rules = crate::tag_protection::load_rules(&mut conn, admitted.repository.id)
+        .await
+        .map_err(unavailable)?;
+    Ok(admitted)
+}
+
+/// Check general push authority before accepting or building a pack. The
+/// pre-receive hook reloads facts and decides the actual ref update.
+fn require_push(
+    state: &AppState,
+    facts: &crate::facts::Facts,
+    repository: &RepositoryRow,
+) -> Result<(), AuthError> {
+    let authz_repo = repositories::authz_repository(repository);
+    let reference = Ref {
+        repository: repository.id,
+        name: "refs/heads/githearth-admission".to_owned(),
+        protection: None,
+        exists: true,
+    };
+    let decision = state.authz.authorize(&facts.request(
+        Action::RefPush,
+        Resource::Ref(&authz_repo, &reference),
+        Some(Duration::from_secs(0)),
+    ));
+    if decision.is_allowed() {
+        Ok(())
+    } else {
+        Err(AuthError(StatusCode::FORBIDDEN, "not permitted"))
+    }
+}
+
+pub(crate) fn authorize_edit_replay(
+    state: &AppState,
+    facts: &crate::facts::Facts,
+    repository: &RepositoryRow,
+) -> crate::ApiResult<()> {
+    if repository.status != githearth_core::RepositoryStatus::Active {
+        return Err(crate::ApiError(StatusCode::NOT_FOUND, "not found"));
+    }
+    require_push(state, facts, repository).map_err(|err| crate::ApiError(err.0, err.1))
 }
 
 /// Re-reads the repository row and facts. The pre-receive hook runs after the whole pack has
