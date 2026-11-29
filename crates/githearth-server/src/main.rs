@@ -2,9 +2,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use githearth_server::audit_retention::{self, DEFAULT_BATCH_SIZE};
 use githearth_server::{
-    AppState, MIGRATOR, bootstrap_admin,
+    AppState, bootstrap_admin,
     config::{Config, InstallationMode},
-    connect, connect_scion_preview, doctor, jobs, reconcile, reset_admin, router, setup, ssh,
+    connect, connect_scion_preview, doctor, installation, jobs, reconcile, reset_admin, router,
+    setup, ssh,
 };
 use std::{
     io::{self, BufRead, IsTerminal, Read},
@@ -342,6 +343,7 @@ async fn run(args: Args) -> Result<()> {
         if let Err(message) = doctor::schema_check(&pool).await {
             bail!("database schema does not match this binary: {message}");
         }
+        installation::verify(&pool, &config).await?;
         if let Command::RebuildScionIndex { repository } = args.command {
             let _lock = githearth_server::changesets::operations::command_lock(
                 &config.storage_root,
@@ -413,9 +415,10 @@ async fn run(args: Args) -> Result<()> {
     if let Command::Housekeeping { repository } = args.command
         && config.installation_mode == githearth_server::config::InstallationMode::ScionOnly
     {
+        let pool = connect_scion_preview(&config).await?;
+        installation::verify(&pool, &config).await?;
         let _lock =
             githearth_server::changesets::operations::command_lock(&config.storage_root, false)?;
-        let pool = connect_scion_preview(&config).await?;
         let store = githearth_server::changesets::ChangesetStore::open(
             pool,
             config.installation_mode,
@@ -452,11 +455,7 @@ async fn run(args: Args) -> Result<()> {
         | Command::Import { .. }
         | Command::Maintenance { .. } => unreachable!("handled above"),
         Command::Migrate => {
-            MIGRATOR.run(&pool).await.map_err(|_| {
-                anyhow::anyhow!(
-                    "migration failed; inspect database availability and migration history"
-                )
-            })?;
+            installation::migrate(&pool, &config, |_| Ok(())).await?;
             // 0059 repairs 0045's fixed 30-day backfill with the documented
             // default; this raises it further if the operator configured a
             // longer retention. A SQL migration cannot read the config file.
@@ -545,12 +544,14 @@ async fn run(args: Args) -> Result<()> {
             if let Err(message) = doctor::schema_check(&pool).await {
                 bail!("database schema does not match this binary: {message}");
             }
+            installation::verify(&pool, &config).await?;
             return serve_scion(config, pool).await;
         }
         Command::Serve => {
             if let Err(message) = doctor::schema_check(&pool).await {
                 bail!("database schema does not match this binary: {message}");
             }
+            installation::verify(&pool, &config).await?;
             // A wrong or missing installation key must stop start-up here,
             // before a listener accepts a request: starting with unreadable
             // secrets would be silent data loss. A fresh installation with no

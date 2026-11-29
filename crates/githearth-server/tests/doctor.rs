@@ -86,7 +86,7 @@ fn doctor_with_missing_storage_root_warns_but_fails_from_unreachable_db() {
     let output = run(command);
     let out = stdout(&output);
     assert!(
-        out.contains("does not exist; will be created by serve"),
+        out.contains("does not exist; run setup or migrate to create it"),
         "{out}"
     );
     // Database is unreachable -> fail database; schema/lifecycle skipped

@@ -113,9 +113,10 @@ pub async fn report(config: &Config) -> Vec<Check> {
 
     check_disk(config, &mut checks);
 
-    check_email(config, &mut checks);
-
-    check_email_dns(config, &crate::dns::SystemResolver, &mut checks);
+    if hybrid {
+        check_email(config, &mut checks);
+        check_email_dns(config, &crate::dns::SystemResolver, &mut checks);
+    }
 
     check_limits(config, &mut checks);
 
@@ -284,7 +285,7 @@ fn check_storage(config: &Config, checks: &mut Vec<Check>) {
     checks.push(match std::fs::symlink_metadata(root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Check::warn(
             "storage",
-            format_args!("{shown} does not exist; will be created by serve"),
+            format_args!("{shown} does not exist; run setup or migrate to create it"),
         ),
         Err(e) => Check::fail("storage", format_args!("{shown}: {e}")),
         Ok(m) if m.file_type().is_symlink() => {

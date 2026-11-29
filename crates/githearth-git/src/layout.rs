@@ -212,20 +212,27 @@ impl Storage {
         options: StorageOptions,
     ) -> Result<Self, StorageError> {
         fs::create_dir_all(root.as_ref())?;
-        if fs::symlink_metadata(root.as_ref())?
-            .file_type()
-            .is_symlink()
-        {
+        let storage = Self::open_root(root, options)?;
+        for sub in ["repositories", "tmp", "trash", "orphans", "locks"] {
+            mkdir0700(&storage.root.join(sub))?;
+        }
+        Ok(storage)
+    }
+
+    /// Construct a storage handle without initializing any Git directories.
+    pub fn open_root(
+        root: impl AsRef<Path>,
+        options: StorageOptions,
+    ) -> Result<Self, StorageError> {
+        let root = root.as_ref();
+        let metadata = fs::symlink_metadata(root)?;
+        if !metadata.is_dir() {
             return Err(StorageError::Invalid(
-                "storage root must not be a symlink".into(),
+                "storage root must be a directory and must not be a symlink".into(),
             ));
         }
-        let root = fs::canonicalize(root)?;
-        for sub in ["repositories", "tmp", "trash", "orphans", "locks"] {
-            mkdir0700(&root.join(sub))?;
-        }
         Ok(Self {
-            root,
+            root: fs::canonicalize(root)?,
             options,
             locks: Mutex::new(HashMap::new()),
         })

@@ -122,8 +122,13 @@ async fn verify_previous_schema_upgrade(scion: bool) {
             .append(true)
             .open(&config_path)
             .unwrap()
-            .write_all(b"installation_mode = \"scion_only\"\n")
+            .write_all(
+                b"installation_mode = \"scion_only\"\nsmtp_host = \"unused-relay.invalid\"\n\
+                  smtp_from = \"sender@example.test\"\nsmtp_username = \"preview\"\n\
+                  smtp_password_file = \"missing-credential\"\n",
+            )
             .unwrap();
+        fs::create_dir(storage_root.join("scion-v1")).unwrap();
         fs::write(
             storage_root.join(".githearth-installation-mode"),
             "scion_only\n",
@@ -189,6 +194,10 @@ async fn verify_previous_schema_upgrade(scion: bool) {
         doctor_out.contains("fail schema: 1 pending migrations"),
         "doctor stdout: {doctor_out}"
     );
+
+    if scion {
+        assert!(!doctor_out.contains(" email"), "{doctor_out}");
+    }
 
     // migrate
     let mut migrate_cmd = command();
@@ -516,7 +525,14 @@ async fn serve_starts_on_a_matching_schema() {
     write_config(&config_path, &database_url, root_str);
 
     let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
-    githearth_server::MIGRATOR.run(&pool).await.unwrap();
+    let config = githearth_server::config::Config {
+        database_url: database_url.clone(),
+        storage_root: storage_root.clone(),
+        ..Default::default()
+    };
+    githearth_server::installation::migrate(&pool, &config, |_| Ok(()))
+        .await
+        .unwrap();
     pool.close().await;
 
     let exe = env!("CARGO_BIN_EXE_githearth-server");

@@ -3,15 +3,24 @@
 Before upgrading: read the release notes for the supported upgrade window.  
 Upgrades are forward-only; an older binary refuses a newer schema.
 
-The M4.2 Git baseline upgrades to Hybrid. Existing Git-backed installations use Hybrid. The server reads a configuration
-without `installation_mode` as Hybrid. If you rerun setup, it checks the storage
-root and records the mode there while preserving your configuration and Git
-repositories. Backups created before installation modes restore as Hybrid.
-Scion only upgrades in place with its existing `scion_only` marker,
-configuration, database and installation key. A service that previously used
-`serve-scion-preview` can use `serve` with the same configuration. The preview
-command remains available. Whole-site conversion has its own qualification
-gate. [Phase 12.2](../plan/08-delivery-backlog.md#task-12-2)
+The M4.2 Git baseline upgrades to Hybrid, which remains the default when
+`installation_mode` is absent. Migration 0079 pairs the configured database
+with its original storage root. It records the profile and a shared storage
+UUID. Preserve both `.githearth-installation-mode` and `.githearth-storage-id`
+when moving the storage tree. Backups created before installation modes
+restore as Hybrid.
+
+Scion only upgrades in place with the original preview storage, database,
+configuration and installation key. Scion preflight skips SMTP checks.
+Before binding a legacy Scion database, migration checks the preview marker,
+native storage layout and repository history. If a preview repository has no
+native history, its database row alone cannot identify the backend. Use the
+original preview installation to publish its first Scion changeset before
+upgrading. A service that previously used `serve-scion-preview` can use
+`serve` with the same configuration after migration.
+
+Changing the profile requires the whole-site conversion path, which has its
+own qualification gate. [Phase 12.2](../plan/08-delivery-backlog.md#task-12-2)
 
 ## Steps
 

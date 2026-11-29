@@ -7,9 +7,9 @@
 //! environment or standard input, never from command arguments, and neither is
 //! ever written to output.
 use crate::{
-    MIGRATOR, bootstrap_admin,
+    bootstrap_admin,
     config::{Config, InstallationMode},
-    connect_validated, doctor, ssh,
+    connect_validated, doctor, installation, ssh,
 };
 use anyhow::{Context, Result, bail};
 use githearth_git::layout::Storage;
@@ -215,49 +215,65 @@ pub async fn run(options: &Options, password: &mut dyn PasswordSource) -> Result
     let mut report = Report {
         completed: Vec::new(),
     };
-    let (config, configuration, pool) = match read_existing(&options.config)? {
+    let (config, recorded) = match read_existing(&options.config)? {
         Some(existing) => {
             let outcome = report.step_result(
                 "configuration",
                 recorded_settings(&options.config, &existing.config, existing.mode, options),
             )?;
-            report.step_result("storage directory", check_storage(&existing.config))?;
-            (existing.config, Ok(outcome), None)
+            (existing.config, Some(outcome))
         }
-        None => {
-            let config = options.configuration()?;
-            report.step_result("storage directory", check_storage(&config))?;
-            // Do not publish installation files until PostgreSQL accepts the
-            // supplied URL. Use the same pool for the schema step.
-            let pool =
-                report.step_result("database connection", connect_validated(&config).await)?;
-            let outcome = write_config(&options.config, &config);
-            (config, outcome, Some(pool))
-        }
+        None => (options.configuration()?, None),
     };
-    report.step("configuration", configuration)?;
-    report.step(
+    report.step_result("storage directory", check_storage(&config))?;
+    report.step_result(
         "installation key",
-        installation_key(&config.installation_key_file),
+        check_installation_key(&config.installation_key_file),
     )?;
-    report.step("storage directory", prepare_directories(&config))?;
-    if config.ssh_enabled {
+    let pool = report.step_result("database connection", connect_validated(&config).await)?;
+    let before = schema_version(&pool).await;
+    let migrated = installation::migrate(&pool, &config, |storage_created| {
+        let configuration = match recorded {
+            Some(outcome) => Ok(outcome),
+            None => write_config(&options.config, &config),
+        };
+        report.step("configuration", configuration)?;
         report.step(
-            "SSH host key directory",
-            host_key_directory(&config.ssh_host_key_path),
+            "installation key",
+            installation_key(&config.installation_key_file),
         )?;
-        report.step("SSH host key", host_key(&config.ssh_host_key_path))?;
+        report.step(
+            "storage directory",
+            storage_outcome(&config, storage_created),
+        )?;
+        if config.ssh_enabled {
+            report.step(
+                "SSH host key directory",
+                host_key_directory(&config.ssh_host_key_path),
+            )?;
+            report.step("SSH host key", host_key(&config.ssh_host_key_path))?;
+        } else {
+            report.step(
+                "SSH host key",
+                Ok(Outcome::Skipped(
+                    "SSH is disabled; no host key is generated".into(),
+                )),
+            )?;
+        }
+        Ok(())
+    })
+    .await;
+    report.step_result("schema", migrated)?;
+    crate::pins::extend_backfilled_pins(&pool, config.housekeeping_pin_retention_days).await?;
+    let latest = schema_version(&pool).await.unwrap_or(0);
+    let schema = if before == Some(latest) {
+        Outcome::AlreadyPresent(format!("up to date (latest v{latest})"))
     } else {
-        report.step(
-            "SSH host key",
-            Ok(Outcome::Skipped(
-                "SSH is disabled; no host key is generated".into(),
-            )),
-        )?;
-    }
-
-    report.step("schema", migrate_with(&config, pool).await)?;
-    report.step("administrator", bootstrap_with(&config, password).await)?;
+        Outcome::Created(format!("migrated to v{latest}"))
+    };
+    report.step("schema", Ok(schema))?;
+    report.step("administrator", bootstrap(&pool, password).await)?;
+    pool.close().await;
 
     let doctor_code = doctor::run(&config).await;
     if doctor_code != 0 {
@@ -917,17 +933,21 @@ fn check_storage(config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn prepare_directories(config: &Config) -> Result<Outcome> {
+pub(crate) fn create_storage_root(path: &Path) -> Result<bool> {
+    Ok(create_private_dir(path)?.created.is_some())
+}
+
+fn storage_outcome(config: &Config, created: bool) -> Result<Outcome> {
     let path = &config.storage_root;
-    check_storage(config)?;
     let label = path.display();
-    let DirOutcome { created, mode } = create_private_dir(path)?;
-    config.installation_mode.record_in_storage(path)?;
-    match created {
-        Some(_) => Ok(Outcome::Created(format!("{label} (mode {mode:04o})"))),
-        None => Ok(Outcome::AlreadyPresent(format!(
+    let mode = private_directory_mode(path, current_uid())?
+        .with_context(|| format!("directory {label} disappeared during setup"))?;
+    if created {
+        Ok(Outcome::Created(format!("{label} (mode {mode:04o})")))
+    } else {
+        Ok(Outcome::AlreadyPresent(format!(
             "{label} (mode {mode:04o}, owned by the current user)"
-        ))),
+        )))
     }
 }
 
@@ -935,7 +955,7 @@ fn prepare_directories(config: &Config) -> Result<Outcome> {
 /// and checks the mode and ownership when it is present. The key protects every
 /// stored secret; a loose key file fails the step rather than being repaired
 /// silently.
-fn installation_key(path: &Path) -> Result<Outcome> {
+fn check_installation_key(path: &Path) -> Result<bool> {
     if path.as_os_str().is_empty() {
         bail!(
             "the configuration does not name installation_key_file; add \
@@ -944,19 +964,24 @@ fn installation_key(path: &Path) -> Result<Outcome> {
     }
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            crate::secrets::generate_raw_key_file(path)?;
-            return Ok(Outcome::Created(format!(
-                "{} (mode 0600, outside storage_root; keep it out of backups)",
-                path.display()
-            )));
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => bail!("cannot inspect {}: {e}", path.display()),
     };
     if metadata.file_type().is_symlink() {
         bail!("{} is a symbolic link; refusing to use it", path.display());
     }
     crate::secrets::check_private_file(path, "installation key file")?;
+    Ok(true)
+}
+
+fn installation_key(path: &Path) -> Result<Outcome> {
+    if !check_installation_key(path)? {
+        crate::secrets::generate_raw_key_file(path)?;
+        return Ok(Outcome::Created(format!(
+            "{} (mode 0600, outside storage_root; keep it out of backups)",
+            path.display()
+        )));
+    }
     Ok(Outcome::AlreadyPresent(format!(
         "{} (mode 0600, owned by the current user)",
         path.display()
@@ -1015,44 +1040,11 @@ fn host_key(path: &Path) -> Result<Outcome> {
     }
 }
 
-async fn migrate_with(config: &Config, pool: Option<sqlx::PgPool>) -> Result<Outcome> {
-    let pool = match pool {
-        Some(pool) => pool,
-        None => connect_validated(config).await?,
-    };
-    let outcome = migrate(&pool, config.housekeeping_pin_retention_days).await;
-    pool.close().await;
-    outcome
-}
-
-async fn bootstrap_with(config: &Config, source: &mut dyn PasswordSource) -> Result<Outcome> {
-    let pool = connect_validated(config).await?;
-    let outcome = bootstrap(&pool, source).await;
-    pool.close().await;
-    outcome
-}
-
-async fn migrate(pool: &sqlx::PgPool, pin_retention_days: u64) -> Result<Outcome> {
-    let before: Option<i64> =
-        sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
-            .fetch_one(pool)
-            .await
-            .unwrap_or(None);
-    // The migrator is idempotent: applied migrations are skipped by checksum.
-    MIGRATOR.run(pool).await.map_err(|_| {
-        anyhow::anyhow!("migration failed; inspect database availability and migration history")
-    })?;
-    crate::pins::extend_backfilled_pins(pool, pin_retention_days).await?;
-    let latest: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
+async fn schema_version(pool: &sqlx::PgPool) -> Option<i64> {
+    sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
         .fetch_one(pool)
         .await
-        .unwrap_or(0);
-    Ok(match before {
-        Some(version) if version == latest => {
-            Outcome::AlreadyPresent(format!("up to date (latest v{latest})"))
-        }
-        _ => Outcome::Created(format!("migrated to v{latest}")),
-    })
+        .unwrap_or(None)
 }
 
 /// Creates the first administrator only when none exists. The password comes
@@ -1412,7 +1404,7 @@ mod tests {
             storage_root: shared.clone(),
             ..Config::default()
         };
-        let Outcome::AlreadyPresent(detail) = prepare_directories(&config).unwrap() else {
+        let Outcome::AlreadyPresent(detail) = storage_outcome(&config, false).unwrap() else {
             panic!("an existing directory is unchanged");
         };
         assert!(detail.contains("mode 0755"), "{detail}");

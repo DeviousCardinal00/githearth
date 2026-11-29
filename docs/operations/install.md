@@ -8,7 +8,7 @@
 | Scion only | GitHearth server and access to PostgreSQL 17 | Scion source API v1 over HTTP(S), including sparse reads and edits | `setup --installation-mode scion_only` |
 | Git baseline | M4.2 GitHearth server, Git ≥ 2.40, access to PostgreSQL 17 | Git Smart HTTP(S) and optional Git SSH | Historical release at `c47fae32`, with its own `setup` and `doctor` |
 
-SMTP is optional. Backup and restore require PostgreSQL 17 client tools on
+SMTP is optional in Hybrid. Scion only skips SMTP delivery and mail checks. Backup and restore require PostgreSQL 17 client tools on
 the app host. Install `openssh-client` when using SSH-signed Git commit
 verification. The embedded Git SSH listener needs its host key when enabled.
 Hybrid and Scion only share the [upgrade runbook](upgrade.md). The
@@ -38,22 +38,22 @@ configuration and storage. The commands below use Bash.
 `githearth-server setup` takes a clean host with a reachable PostgreSQL to a
 `doctor`-clean installation. It performs the manual steps below in one run:
 
-1. checks the storage directory for compatibility with the installation
-   mode. On a fresh installation, connects to PostgreSQL with the supplied URL,
-   then writes the configuration file (mode `0600`) from its flags and safe
-   defaults. An existing file must be a regular file owned by the current user,
-   with access restricted to the owner;
-2. generates the installation key (mode `0600`, default
-   `<config dir>/installation.key`) when it is absent; every stored secret is
-   wrapped by it, and it is kept outside `storage_root` so a storage backup
-   never carries it;
-3. creates the storage root and the host key's directory (mode `0700`), refusing
-   a path that is group- or world-writable or owned by another user. Records the
-   mode in `.githearth-installation-mode` at the storage root;
-4. generates the SSH host key (Ed25519, mode `0600`) when it is absent;
-5. runs migrations;
-6. creates the first administrator, `admin`;
-7. runs the `doctor` checks and exits non-zero if any fails.
+1. Connects to PostgreSQL and checks the database and storage for
+   compatibility with the requested profile before creating installation
+   files.
+2. Creates the storage root with mode `0700` if needed. Setup requires that
+   the current user own the root and that group and others lack write access.
+3. Writes the configuration and installation key with mode `0600` when
+   absent. Existing configuration files must be regular files owned by the
+   current user with access restricted to that user. The installation key
+   defaults to `<config dir>/installation.key` and stays outside
+   `storage_root`.
+4. Creates the SSH host key directory with mode `0700` and generates an
+   Ed25519 host key with mode `0600` if SSH is enabled and no key exists.
+5. Records the profile in `.githearth-installation-mode`, runs migrations and
+   records the database profile and shared storage UUID.
+6. Creates the first administrator, `admin`.
+7. Runs `doctor` and exits non-zero if any check fails.
 
 ```bash
 # The database URL is never a command argument. Put it in the environment
@@ -116,12 +116,11 @@ configuration uses the recorded URL. Supply the password if the administrator
 still needs to be created. A run that fails names the step that stopped it and
 lists the steps already completed.
 
-The config and storage marker record the profile for the whole installation.
-An existing configuration without the field uses Hybrid. A setup rerun
-preserves the file and records the mode on compatible legacy storage.
-An explicitly requested profile must match the recorded configuration.
-Setup checks the storage path before publishing configuration, keys or
-database state. A root carrying `changesets` or `scion-v1` is incompatible
+The configuration, database and storage mode marker record the profile
+for the whole installation. The database and `.githearth-storage-id`
+also identify the paired storage tree. Keep these markers when moving storage.
+An existing configuration without the profile field uses Hybrid.
+An explicitly requested profile must match the recorded configuration. A root carrying `changesets` or `scion-v1` is incompatible
 with Hybrid setup. Use separate storage and databases for different
 installations. Whole-site conversion is tracked in [Phase 12.2](../plan/08-delivery-backlog.md#task-12-2).
 

@@ -851,7 +851,7 @@ fn scion_only_setup_and_serve_work_without_git_or_ssh() {
         "profile: Scion only (scion_only)",
         "required services and tools: PostgreSQL",
         "supported protocols: scion-source-api-v1",
-        "9 checks, 0 failed",
+        "7 checks, 0 failed",
     ] {
         assert!(
             report.lines().any(|actual| actual.contains(line)),
@@ -863,6 +863,17 @@ fn scion_only_setup_and_serve_work_without_git_or_ssh() {
     assert_eq!(admin_count(&database), 1);
     let marker = storage.join(".githearth-installation-mode");
     assert_eq!(fs::read_to_string(&marker).unwrap(), "scion_only\n");
+
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(installation.config())
+        .unwrap()
+        .write_all(
+            b"\nsmtp_host = \"unused-relay.invalid\"\nsmtp_from = \"sender@example.test\"\n\
+                     smtp_username = \"preview\"\nsmtp_password_file = \"missing-credential\"\n",
+        )
+        .unwrap();
 
     let mut serve = server();
     serve
@@ -876,6 +887,9 @@ fn scion_only_setup_and_serve_work_without_git_or_ssh() {
     let stopped = shutdown::terminate(&mut child).unwrap();
     assert!(ready, "Scion readiness never returned 200");
     assert!(stopped.success(), "serve shut down with {stopped}");
+    for git_directory in ["repositories", "tmp", "trash", "orphans", "hooks", "locks"] {
+        assert!(!storage.join(git_directory).exists(), "{git_directory}");
+    }
 
     let mut rerun = server();
     rerun
@@ -894,6 +908,124 @@ fn scion_only_setup_and_serve_work_without_git_or_ssh() {
     let output = run(mismatched);
     assert!(!output.status.success());
     assert!(stderr(&output).contains("records installation mode scion_only"));
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn setup_refuses_cross_profile_databases_and_mismatched_storage_before_writing() {
+    let _one = exclusive();
+    for (installed, other) in [("hybrid", "scion_only"), ("scion_only", "hybrid")] {
+        let database = Database::new();
+        let source = Installation::new();
+        let storage = source.path.canonicalize().unwrap().join("data");
+        let command = |installation: &Installation, profile: &str, root: &Path| {
+            let mut command = server();
+            command.env("GITHEARTH_DATABASE_URL", &database.url).args([
+                "setup",
+                "--installation-mode",
+                profile,
+                "--no-ssh",
+                "--config",
+                installation.config().to_str().unwrap(),
+                "--storage-root",
+                root.to_str().unwrap(),
+            ]);
+            command
+        };
+        let output = run_with_stdin(command(&source, installed, &storage), PASSWORD.as_bytes());
+        assert!(output.status.success(), "{}", both(&output));
+        let before = snapshot(&source.path);
+        let migrations = database.count("_sqlx_migrations", "true");
+        let storage_id = fs::read_to_string(storage.join(".githearth-storage-id")).unwrap();
+        let original_identity = format!(
+            "profile = '{installed}' AND storage_id = '{}' AND pending_root IS NULL",
+            storage_id.trim()
+        );
+        for (requested, error) in [
+            (other, "database records installation mode"),
+            (
+                installed,
+                "database and storage installation identities differ",
+            ),
+        ] {
+            let target = Installation::new();
+            let alternate_storage = target.path.canonicalize().unwrap().join("empty");
+            fs::create_dir(&alternate_storage).unwrap();
+            let target_before = snapshot(&target.path);
+            let refused = run(command(&target, requested, &alternate_storage));
+            assert!(!refused.status.success(), "{}", both(&refused));
+            assert!(stderr(&refused).contains(error), "{}", both(&refused));
+            assert_eq!(snapshot(&target.path), target_before);
+            fs::write(
+                alternate_storage.join(".githearth-installation-mode"),
+                format!("{requested}\n"),
+            )
+            .unwrap();
+            let config = target.join("attempt.toml");
+            fs::write(&config, format!(
+                "database_url = {:?}\nstorage_root = {:?}\ninstallation_mode = {:?}\nssh_enabled = false\n",
+                database.url, alternate_storage.to_str().unwrap(), requested
+            )).unwrap();
+            let target_before = snapshot(&target.path);
+            for action in ["migrate", "serve"] {
+                let refused = run({
+                    let mut command = server();
+                    command.arg("--config").arg(&config).arg(action);
+                    command
+                });
+                assert!(!refused.status.success(), "{}", both(&refused));
+                assert!(stderr(&refused).contains(error), "{}", both(&refused));
+                assert_eq!(snapshot(&target.path), target_before);
+            }
+            assert_eq!(database.count("_sqlx_migrations", "true"), migrations);
+            assert_eq!(
+                database.count("installation_identity", &original_identity),
+                1
+            );
+            assert_eq!(admin_count(&database), 1);
+            assert_eq!(audit_count(&database), 1);
+            assert_eq!(snapshot(&source.path), before);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn setup_resumes_after_the_database_reserves_the_storage_identity() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let _one = exclusive();
+    let installation = Installation::new();
+    let database = Database::new();
+    let storage = installation.storage();
+    let mode_marker = storage.join(".githearth-installation-mode");
+    let id_marker = storage.join(".githearth-storage-id");
+    fs::create_dir_all(&storage).unwrap();
+    fs::write(mode_marker, "hybrid\n").unwrap();
+    fs::set_permissions(&storage, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let interrupted = run(setup(&installation, &database.url));
+    fs::set_permissions(&storage, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!interrupted.status.success(), "{}", both(&interrupted));
+    assert_eq!(
+        database.count("installation_identity", "pending_root IS NOT NULL"),
+        1
+    );
+    assert!(!id_marker.exists());
+    assert_eq!(admin_count(&database), 0);
+
+    let resumed = run_with_stdin(setup(&installation, &database.url), PASSWORD.as_bytes());
+    assert!(resumed.status.success(), "{}", both(&resumed));
+    let id = fs::read_to_string(id_marker).unwrap();
+    assert_eq!(
+        database.count(
+            "installation_identity",
+            &format!("pending_root IS NULL AND storage_id = '{}'", id.trim())
+        ),
+        1
+    );
+    assert_eq!(admin_count(&database), 1);
 }
 
 #[test]
@@ -1528,9 +1660,9 @@ fn an_operators_edit_is_kept_and_the_rerun_uses_it() {
     let first = setup_with_password(&installation, &database.url);
     assert!(first.status.success(), "{}", both(&first));
 
-    // Use a legacy config with an edited storage path and cookie setting.
-    // A setup rerun uses those values and records the default mode in storage.
+    // Move the bound storage tree and use a config with an edited cookie setting.
     let moved = installation.join("moved-repositories");
+    fs::rename(installation.storage(), &moved).unwrap();
     let edited = fs::read_to_string(installation.config())
         .unwrap()
         .replace(
@@ -1556,7 +1688,7 @@ fn an_operators_edit_is_kept_and_the_rerun_uses_it() {
     assert!(out.contains("unchanged"), "{out}");
     assert!(out.contains("installation mode hybrid"), "{out}");
     assert_eq!(fs::read_to_string(installation.config()).unwrap(), edited);
-    assert!(moved.is_dir(), "the edited storage root is created");
+    assert!(moved.is_dir(), "the moved storage root is reused");
     assert_eq!(mode(&moved), 0o700);
     assert_eq!(
         fs::read_to_string(moved.join(".githearth-installation-mode")).unwrap(),

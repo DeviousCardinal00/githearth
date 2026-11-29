@@ -27,6 +27,7 @@ pub mod git_http;
 pub mod housekeeping;
 pub mod idempotency;
 pub mod identity;
+pub mod installation;
 pub mod invitations;
 mod invitations_ui;
 pub mod issues;
@@ -284,16 +285,17 @@ impl AppState {
                 .await??;
         let storage = tokio::task::spawn_blocking({
             let root = config.storage_root.clone();
-            let hooks_path = root.join("hooks");
-            let max_input_size = config.git_push_limit_bytes;
+            let options = githearth_git::layout::StorageOptions {
+                hooks_path: root.join("hooks"),
+                max_input_size: config.git_push_limit_bytes,
+            };
+            let native = scion.is_some();
             move || {
-                githearth_git::layout::Storage::open_with(
-                    &root,
-                    githearth_git::layout::StorageOptions {
-                        hooks_path,
-                        max_input_size,
-                    },
-                )
+                if native {
+                    githearth_git::layout::Storage::open_root(&root, options)
+                } else {
+                    githearth_git::layout::Storage::open_with(&root, options)
+                }
             }
         })
         .await??;

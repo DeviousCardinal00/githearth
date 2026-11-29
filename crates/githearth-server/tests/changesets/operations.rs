@@ -576,6 +576,7 @@ async fn scion_quota_lock_survives_a_slow_write_and_transaction_timeout() {
         organization_quota_bytes: QUOTA as u64,
         ..Config::default()
     };
+    f.bind_installation().await;
     let config_path = client.path().join("slow_writer.toml");
     fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
     let marker = client.path().join("slow_write.marker");
@@ -725,6 +726,7 @@ async fn scion_quotas_count_unique_objects_and_serialize_tenant_writes() {
             .unwrap(),
         Sweep::Removed(0)
     );
+    f.bind_installation().await;
     let mut cli = server_command(&config);
     let output = cli
         .arg("housekeeping")

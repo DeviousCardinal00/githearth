@@ -3,6 +3,7 @@
 import argparse
 import base64
 from contextlib import contextmanager
+import ctypes
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -28,6 +30,7 @@ REF = "refs/heads/main"
 FILE = "target.bin"
 SIZE = 4096
 BACKGROUND_FILES = 64
+SNAPSHOT_FILES = 8
 ADMIN_PASSWORD = b"local benchmark administrator"
 BACKUP_PASSWORD = b"local benchmark archive password"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -164,6 +167,42 @@ def app_stats(pid):
     for part in cpu.split(":"):
         millis = millis * 60 + float(part) * 1000
     return int(rss) * 1024, millis
+
+
+class DarwinChildCpu:
+    """Read the reaped-child fields of the macOS rusage_info_v1 ABI."""
+
+    class Usage(ctypes.Structure):
+        _fields_ = [("uuid", ctypes.c_uint8 * 16),
+                    ("process_fields", ctypes.c_uint64 * 10),
+                    ("child_user", ctypes.c_uint64),
+                    ("child_system", ctypes.c_uint64),
+                    ("remaining_child_fields", ctypes.c_uint64 * 4)]
+
+    class Timebase(ctypes.Structure):
+        _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+    def __init__(self):
+        self.get_usage = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pid_rusage
+        self.get_usage.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(self.Usage))
+        timebase = self.Timebase()
+        if ctypes.CDLL(None).mach_timebase_info(ctypes.byref(timebase)) != 0:
+            raise RuntimeError("could not determine the macOS process CPU timebase")
+        self.tick_ms = timebase.numer / timebase.denom / 1_000_000
+
+    def __call__(self, pid):
+        usage = self.Usage()
+        if self.get_usage(pid, 1, ctypes.byref(usage)) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return (usage.child_user + usage.child_system) * self.tick_ms
+
+
+def linux_child_cpu(pid):
+    # Field 3 follows the parenthesized command. Fields 16 and 17 are
+    # cumulative user and system ticks of waited-for children.
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    return (int(fields[13]) + int(fields[14])) * 1000 / os.sysconf("SC_CLK_TCK")
 
 
 def client_cpu():
@@ -318,7 +357,7 @@ class ScionClient:
         return result
 
 
-def provision(origin, scion):
+def provision(origin, profile):
     session = request(origin, "/api/v1/login", {"username": "admin",
                                                "password": ADMIN_PASSWORD.decode()})["token"]
     request(origin, "/api/v1/organizations", {"slug": "bench", "name": "Benchmark"}, session)
@@ -327,12 +366,54 @@ def provision(origin, scion):
     repo = request(origin, repositories, {"name": "workload"}, session, operation)
     if request(origin, repositories, {"name": "workload"}, session, operation) != repo:
         raise RuntimeError("repository creation replay did not return the same repository")
-    token = request(origin, "/api/v1/user/tokens", {
-        "name": "isolated benchmark", "scopes": ["repo:write"],
-        "resource_set": [{"type": "repository", "id": repo["id"]}],
-        "audience": ["api" if scion else "git"], "expires_in_seconds": 3600,
-    }, session)["token"]
-    return token
+    def scoped_token(name, scope, audience):
+        return request(origin, "/api/v1/user/tokens", {
+            "name": name, "scopes": [scope],
+            "resource_set": [{"type": "repository", "id": repo["id"]}],
+            "audience": [audience], "expires_in_seconds": 3600,
+        }, session)["token"]
+
+    write_audience = "api" if profile == "scion_only" else "git"
+    # The historical browse route only accepts a session.
+    snapshot_token = (session if profile == "git_baseline"
+                      else scoped_token("benchmark snapshots", "repo:read", "api"))
+    return scoped_token("benchmark writes and client reads", "repo:write", write_audience), snapshot_token
+
+
+def verify_snapshot(origin, token, profile, revision, expected):
+    if profile == "git_baseline":
+        # M4.2 predates batch-read, but supports immutable typed blob reads.
+        files = []
+        for path in expected:
+            query = urllib.parse.urlencode({"path": path})
+            blob = request(origin, f"{SOURCE}/blob/git:sha1:{revision}?{query}", token=token)
+            blob.update(path=path, status="ok",
+                        encoding="base64" if "base64" in blob else "utf-8",
+                        content=blob.get("base64", blob.get("text")))
+            files.append(blob)
+    else:
+        answer = request(origin, SOURCE + "/batch-read",
+                         {"commit": revision, "paths": list(expected), "max_bytes_per_file": SIZE},
+                         token)
+        typed_revision = revision if profile == "scion_only" else f"git:sha1:{revision}"
+        if (answer["commit"], answer["revision"], answer["total_bytes"]) != (
+                revision, typed_revision, sum(map(len, expected.values()))):
+            raise RuntimeError("batch read returned a different revision or byte count")
+        files = answer["files"]
+    if len(files) != len(expected):
+        raise RuntimeError("snapshot returned a different number of files")
+    for (path, data), file in zip(expected.items(), files):
+        if (file["path"], file["status"], file.get("size"), file.get("truncated")) != (
+                path, "ok", len(data), False):
+            raise RuntimeError(f"snapshot returned missing or truncated content for {path}")
+        if file["encoding"] == "base64":
+            content = base64.b64decode(file["content"], validate=True)
+        elif file["encoding"] == "utf-8":
+            content = file["content"].encode()
+        else:
+            raise RuntimeError("snapshot returned an unknown content encoding")
+        if content != data:
+            raise RuntimeError(f"snapshot returned different content for {path}")
 
 
 def measure(wire, operation):
@@ -361,6 +442,12 @@ def verify_read(client, revision, directory, expected):
 
 def benchmark(profile, binary, args, container, db_url, root):
     samples, warmups = args.samples, args.warmups
+    system = platform.system()
+    child_cpu = None
+    if system == "Darwin":
+        child_cpu = DarwinChildCpu()
+    elif system == "Linux":
+        child_cpu = linux_child_cpu
     root.mkdir(mode=0o700)
     baseline, scion = profile == "git_baseline", profile == "scion_only"
     database = profile
@@ -393,7 +480,7 @@ def benchmark(profile, binary, args, container, db_url, root):
             report["capabilities"] = request(origin, "/api/v1/capabilities")
             if report["capabilities"]["installation_mode"] != profile:
                 raise RuntimeError("capability profile does not match setup")
-        token = provision(origin, scion)
+        token, snapshot_token = provision(origin, profile)
         client = ScionClient(args.cli_bin, proxy, token, root) if scion else GitClient(proxy, token, root)
         client.seed(fixture)
         # Let the server settle after seeding. Take one idle snapshot before warmups.
@@ -404,24 +491,35 @@ def benchmark(profile, binary, args, container, db_url, root):
             "database_bytes": int(sql(container, database, "SELECT pg_database_size(current_database())")),
             "storage_regular_file_bytes": file_bytes(storage),
         }
-        read_rows, write_rows = [], []
+        client_read_rows, snapshot_rows, write_rows = [], [], []
+        snapshot = {name: fixture[name] for name in list(fixture)[:SNAPSHOT_FILES - 1]}
         for index in range(-warmups, samples):
             if index == 0:
                 app_before, db_before = app_stats(pid)[1], db_cpu(container)
+                children_before = child_cpu(pid) if child_cpu else None
                 workload_start = time.perf_counter()
             data = payload(f"sample {index}")
             write = client.prepare_write(index, data)
             revision, write_row = measure(wire, write)
             expected = {FILE: data}
-            # The directory is empty, and cache state on the server is uncontrolled.
+            snapshot[FILE] = data
+            _, snapshot_row = measure(
+                wire, lambda: verify_snapshot(proxy, snapshot_token, profile, revision, snapshot))
+            # The clone directory is empty. Server caches are uncontrolled.
             with tempfile.TemporaryDirectory(dir=root) as directory:
                 _, read_row = measure(wire, lambda: verify_read(client, revision, directory, expected))
             if index >= 0:
                 write_rows.append(write_row)
-                read_rows.append(read_row)
-        report.update(read=summary(read_rows), write=summary(write_rows),
+                client_read_rows.append(read_row)
+                snapshot_rows.append(snapshot_row)
+        report.update(client_read_kind="sparse_read" if scion else "clone",
+                      clone_vs_sparse_read=summary(client_read_rows),
+                      snapshot_read_kind="blob_requests" if baseline else "batch_read",
+                      matched_snapshot_read=summary(snapshot_rows), write=summary(write_rows),
                       workload_elapsed_ms=(time.perf_counter() - workload_start) * 1000,
                       workload_app_cpu_ms=app_stats(pid)[1] - app_before,
+                      workload_server_child_cpu_ms=(child_cpu(pid) - children_before
+                                                    if child_cpu else None),
                       workload_postgres_cpu_ms=db_cpu(container) - db_before)
         fixture[FILE] = expected[FILE]
         git_repositories = storage / "repositories"
@@ -500,7 +598,8 @@ def main():
                 )
                 results.append(benchmark(profile, binary, args, container, db, root / label))
     print(json.dumps({"environment": environment, "started_utc": started, "baseline_source": BASELINE,
-                      "fixture": {"background_files": BACKGROUND_FILES, "bytes_per_file": SIZE},
+                      "fixture": {"background_files": BACKGROUND_FILES, "bytes_per_file": SIZE,
+                                  "snapshot_files": SNAPSHOT_FILES},
                       "samples_per_profile": args.samples, "warmups_per_profile": args.warmups,
                       "profiles": results}, indent=2))
 

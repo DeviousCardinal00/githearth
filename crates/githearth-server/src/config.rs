@@ -107,7 +107,11 @@ impl InstallationMode {
         // Lock the directory itself so there is no extra persistent lock file.
         let directory = fs::File::open(root)?;
         directory.lock()?;
-        if self.check_storage(root)? {
+        self.record_in_locked_storage(root, &directory)
+    }
+
+    pub(crate) fn record_in_locked_storage(self, root: &Path, directory: &fs::File) -> Result<()> {
+        if self.check_storage_at(directory, root)? {
             return Ok(());
         }
         let temporary_name = format!(
@@ -129,9 +133,9 @@ impl InstallationMode {
             file.sync_all()?;
             #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
             let renamed = match rustix::fs::renameat_with(
-                &directory,
+                directory,
                 temporary_name.as_str(),
-                &directory,
+                directory,
                 Self::STORAGE_MARKER,
                 rustix::fs::RenameFlags::NOREPLACE,
             ) {
@@ -1304,8 +1308,9 @@ impl Config {
             || !(1..=1_000_000).contains(&self.email_security_per_address)
             || !(1..=1_000_000).contains(&self.signup_velocity_per_address)
             || !(1..=86_400).contains(&self.signup_velocity_window_seconds)
-            || self.smtp_dkim_selector.len() > 255
-            || self.smtp_dkim_selector.contains(char::is_whitespace)
+            || (self.installation_mode == InstallationMode::Hybrid
+                && (self.smtp_dkim_selector.len() > 255
+                    || self.smtp_dkim_selector.contains(char::is_whitespace)))
             || !(60..=2_592_000).contains(&self.object_upload_deadline_seconds)
             || !(1..=64).contains(&self.job_concurrency)
             || !(1..=3600).contains(&self.job_timeout_seconds)
@@ -1413,7 +1418,7 @@ impl Config {
         {
             bail!("public_url must be an http:// or https:// URL without spaces or control bytes");
         }
-        if !self.smtp_host.is_empty() {
+        if self.installation_mode == InstallationMode::Hybrid && !self.smtp_host.is_empty() {
             if self.smtp_port == 0 {
                 bail!("smtp_port must be between 1 and 65535");
             }
