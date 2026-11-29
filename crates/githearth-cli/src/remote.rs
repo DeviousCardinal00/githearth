@@ -286,7 +286,9 @@ impl Client {
     /// Split rejected batches on HTTP 413, whether the request body or the
     /// response content is too large. A single path cannot be split further.
     fn batch_read(&self, revision: &RevisionId, paths: &[String]) -> Result<Vec<BatchFile>> {
-        let RevisionId::Git(commit) = revision;
+        let RevisionId::Git(commit) = revision else {
+            return Err("batch-read requires a Git revision".into());
+        };
         let body = serde_json::json!({ "commit": commit.as_str(), "paths": paths });
         match self.request(
             "POST",

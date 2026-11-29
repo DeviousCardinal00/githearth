@@ -7,6 +7,29 @@ pub struct RepositoryId(String);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectId(String);
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ChangesetId(String);
+
+impl FromStr for ChangesetId {
+    type Err = InvalidId;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.len() == 64 && lowercase_hex(value) {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err(InvalidId(
+                "changeset ID must be a full lowercase SHA-256 digest",
+            ))
+        }
+    }
+}
+
+impl ChangesetId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GitObjectFormat {
     Sha1,
@@ -23,10 +46,11 @@ impl GitObjectFormat {
 }
 
 /// An immutable revision interpreted within a separately identified repository.
-/// The canonical Git form is `git:<algorithm>:<full lowercase object ID>`.
+/// Canonical forms are `git:<algorithm>:<object ID>` and `scion:sha256:<changeset ID>`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RevisionId {
     Git(ObjectId),
+    Scion(ChangesetId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,10 +113,15 @@ impl FromStr for RevisionId {
     type Err = InvalidId;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if let Some(digest) = value.strip_prefix("scion:sha256:") {
+            return digest.parse().map(Self::Scion);
+        }
         let (algorithm, oid) = value
             .strip_prefix("git:")
             .and_then(|rest| rest.split_once(':'))
-            .ok_or(InvalidId("expected a Git revision with an algorithm tag"))?;
+            .ok_or(InvalidId(
+                "expected a revision with format and algorithm tags",
+            ))?;
         let oid: ObjectId = oid.parse()?;
         if oid.format().as_str() != algorithm {
             return Err(InvalidId("Git revision algorithm does not match object ID"));
@@ -116,6 +145,7 @@ impl fmt::Display for RevisionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Git(oid) => write!(f, "git:{}:{oid}", oid.format().as_str()),
+            Self::Scion(id) => write!(f, "scion:sha256:{}", id.as_str()),
         }
     }
 }
@@ -223,6 +253,24 @@ mod tests {
             let revision: RevisionId = tagged.parse().unwrap();
             assert_eq!(revision, RevisionId::Git(oid));
             assert_eq!(revision.to_string(), tagged);
+        }
+    }
+
+    #[test]
+    fn scion_revision_uses_a_distinct_sha256_namespace() {
+        let digest = "a".repeat(64);
+        let tagged = format!("scion:sha256:{digest}");
+        let revision: RevisionId = tagged.parse().unwrap();
+        assert_eq!(revision.to_string(), tagged);
+        assert_eq!(revision, RevisionId::Scion(digest.parse().unwrap()));
+        assert_ne!(revision, format!("git:sha256:{digest}").parse().unwrap());
+        for value in [
+            format!("scion:sha1:{digest}"),
+            format!("scion:{digest}"),
+            format!("scion:sha256:{}", digest.to_ascii_uppercase()),
+            format!("scion:sha256:{}", &digest[..40]),
+        ] {
+            assert!(value.parse::<RevisionId>().is_err(), "{value}");
         }
     }
 

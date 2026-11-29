@@ -8,6 +8,7 @@ pub mod branch_protection_ui;
 pub mod browse;
 mod browse_ui;
 mod capabilities;
+pub mod changesets;
 pub mod client_ip;
 pub mod codeowners;
 pub mod config;

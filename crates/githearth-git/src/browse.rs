@@ -1050,7 +1050,9 @@ pub fn blob_at_revision(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Option<Blob>, StorageError> {
-    let RevisionId::Git(oid) = revision;
+    let RevisionId::Git(oid) = revision else {
+        return Ok(None);
+    };
     legacy_blob(repo, oid.as_str(), Some(oid), path, max_bytes, timeout)
 }
 
@@ -1267,7 +1269,9 @@ pub fn blobs_at_revision(
     }
     let repo = local.path();
     let max_bytes = max_bytes.clamp(1, MAX_BLOB_BYTES);
-    let RevisionId::Git(oid) = revision;
+    let RevisionId::Git(oid) = revision else {
+        return Ok(BatchRead::RevisionNotFound);
+    };
     if oid.as_str().len() != local.hash_len()? {
         return Ok(BatchRead::RevisionNotFound);
     }
@@ -2545,7 +2549,9 @@ mod tests {
             format!("{}\n", repo_b.join("objects").display()),
         )
         .unwrap();
-        let RevisionId::Git(other_oid) = &other;
+        let RevisionId::Git(other_oid) = &other else {
+            panic!("expected a Git revision");
+        };
         assert_eq!(
             resolve_revision(&repo_a, other_oid.as_str(), timeout).unwrap(),
             Some(other.clone()),
