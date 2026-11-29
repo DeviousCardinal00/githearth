@@ -843,6 +843,7 @@ const SOURCE: &str = "/api/v1/organizations/preview/repositories/first";
 struct Http {
     addr: std::net::SocketAddr,
     task: tokio::task::JoinHandle<()>,
+    git_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Drop for Http {
@@ -855,9 +856,14 @@ impl Http {
     async fn start(config_path: &std::path::Path, f: &Fixture) -> Self {
         let config =
             githearth_server::config::Config::load_scion_preview(Some(config_path)).unwrap();
+        Self::start_with_config(config, f).await
+    }
+
+    async fn start_with_config(config: githearth_server::config::Config, f: &Fixture) -> Self {
         let state = githearth_server::AppState::for_scion_preview(f.db.pool.clone(), config)
             .await
             .unwrap();
+        let git_slots = state.git_slots.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -865,7 +871,11 @@ impl Http {
                 .await
                 .unwrap();
         });
-        Self { addr, task }
+        Self {
+            addr,
+            task,
+            git_slots,
+        }
     }
 
     async fn request(
@@ -903,9 +913,13 @@ impl Http {
             let headers = std::str::from_utf8(&wire[..end]).unwrap();
             let status: u16 = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
             let bytes = &wire[end + 4..];
-            let value = serde_json::from_slice(bytes).unwrap_or_else(|_| {
-                panic!("HTTP {status} {headers} {}", String::from_utf8_lossy(bytes))
-            });
+            let value = if status == 408 && bytes.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(bytes).unwrap_or_else(|_| {
+                    panic!("HTTP {status} {headers} {}", String::from_utf8_lossy(bytes))
+                })
+            };
             (status, value, bytes.len(), wire.len())
         })
         .await
@@ -1348,12 +1362,6 @@ async fn interrupted_scion_rebuild_fences_publication_until_recovery() {
     let collision = change(Some(MAIN), Some(&base), parents, "dir", b"collision");
     let valid = change(Some(MAIN), Some(&base), parents, "another", b"valid");
 
-    // Independently exercise path validation with a missing projection row.
-    sqlx::query("DELETE FROM scion_changeset_files WHERE repository_id = $1")
-        .bind(f.repository)
-        .execute(&f.db.pool)
-        .await
-        .unwrap();
     assert_eq!(
         store
             .publish(&f.actor, f.repository, collision.clone())
@@ -1464,4 +1472,232 @@ async fn interrupted_scion_rebuild_fences_publication_until_recovery() {
             assert_eq!(f.counts().await, (2, 1, 3, 1, 2, 2, 2));
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn scion_long_history_bounds_publication_rebuild_and_history_metadata() {
+    use serde_json::json;
+
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let store = f.open();
+    let base = store
+        .publish(
+            &f.actor,
+            f.repository,
+            change(Some(MAIN), None, &[], "file", b"root"),
+        )
+        .await
+        .unwrap()
+        .revision;
+    let mut head = base.clone();
+    for version in 0..100u8 {
+        let mut publication = change(
+            Some(MAIN),
+            Some(&head),
+            std::slice::from_ref(&head),
+            "file",
+            &[version],
+        );
+        publication.message = "x".repeat(64 * 1024);
+        head = store
+            .publish(&f.actor, f.repository, publication)
+            .await
+            .unwrap()
+            .revision;
+    }
+    let client = tempfile::tempdir().unwrap();
+    let config = f.write_preview_config(client.path());
+    let http = Http::start(&config, &f).await;
+    let session = f.session().await;
+    for path in [
+        format!("{SOURCE}/commits/{head}?limit=100"),
+        format!("{SOURCE}/commits/{head}?limit=100&path=file"),
+        format!("{SOURCE}/commits/{head}?limit=15"),
+        format!("{SOURCE}/compare/{base}...{head}"),
+    ] {
+        let (status, body, payload, _) = http.request("GET", &path, &session, None, None).await;
+        assert_eq!(status, 413, "{path}: HTTP {status}");
+        assert!(payload < 1024, "{body}");
+    }
+    let page = format!("{SOURCE}/commits/{head}?limit=14");
+    let (status, body, payload, _) = http.request("GET", &page, &session, None, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["items"].as_array().unwrap().len(), 14);
+    assert_eq!(body["next"], "14");
+    assert!(payload < 1 << 20);
+
+    // Poison the oldest manifest so any publication-time traversal of the
+    // chain deterministically fails, even on a fast database.
+    let RevisionId::Scion(base_digest) = &base else {
+        panic!("expected a Scion revision");
+    };
+    let base_digest = base_digest.as_str();
+    let manifest: Vec<u8> = sqlx::query_scalar(
+        "SELECT manifest FROM scion_changesets WHERE repository_id = $1 AND revision = $2",
+    )
+    .bind(f.repository)
+    .bind(base_digest)
+    .fetch_one(&f.db.pool)
+    .await
+    .unwrap();
+    let replace_manifest =
+        "UPDATE scion_changesets SET manifest = $3 WHERE repository_id = $1 AND revision = $2";
+    sqlx::query(replace_manifest)
+        .bind(f.repository)
+        .bind(base_digest)
+        .bind(b"invalid".as_slice())
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+
+    let edit = json!({
+        "base": head.to_string(),
+        "expected_target": head.to_string(),
+        "target_ref": MAIN,
+        "message": "edit one file",
+        "edits": [{"op": "modify", "path": "file", "content": "bmV3"}],
+    });
+    let (status, receipt, _, _) = http
+        .request(
+            "POST",
+            &format!("{SOURCE}/edits"),
+            &session,
+            Some(edit),
+            Some(Uuid::new_v4()),
+        )
+        .await;
+    assert_eq!(status, 201, "{receipt}");
+    let edited = receipt["revision"].as_str().unwrap().parse().unwrap();
+    assert!(store.rebuild_index(f.repository).await.is_err());
+    assert_eq!(
+        store
+            .resolve(&f.actor, f.repository, &edited)
+            .await
+            .unwrap_err()
+            .status_code(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sqlx::query(replace_manifest)
+        .bind(f.repository)
+        .bind(base_digest)
+        .bind(manifest)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(store.rebuild_index(f.repository).await.unwrap(), 102);
+    assert_eq!(
+        store
+            .read_file(&f.actor, f.repository, &edited, "file")
+            .await
+            .unwrap(),
+        b"new"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn scion_edit_timeout_releases_scheduler_slot_while_rebuild_holds_fence() {
+    use serde_json::json;
+
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let operator = f.open();
+    let base = operator
+        .publish(
+            &f.actor,
+            f.repository,
+            change(Some(MAIN), None, &[], "file", b"root"),
+        )
+        .await
+        .unwrap()
+        .revision;
+    let repository = f.repository;
+    let http = Http::start_with_config(
+        githearth_server::config::Config {
+            database_url: f.db.url.clone(),
+            storage_root: f.root.path().to_owned(),
+            installation_mode: InstallationMode::ScionOnly,
+            request_timeout_seconds: 2,
+            git_concurrency: 1,
+            git_wait_millis: 10,
+            ..Default::default()
+        },
+        &f,
+    )
+    .await;
+    let session = f.session().await;
+    // Pause the rebuild after it owns the publication lock, but before it
+    // commits the marker, so the HTTP edit passes preflight and must wait.
+    let mut blocker = f.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM repositories WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(repository)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let rebuild = tokio::spawn(async move { operator.rebuild_index(repository).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                   AND query LIKE '%FROM repositories WHERE id = $1 FOR NO KEY UPDATE%')",
+            )
+            .fetch_one(&f.db.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let edit = json!({
+        "base": base.to_string(),
+        "expected_target": base.to_string(),
+        "target_ref": MAIN,
+        "message": "edit during rebuild",
+        "edits": [{"op": "modify", "path": "file", "content": "bmV3"}],
+    });
+    let path = format!("{SOURCE}/edits");
+    let expired = Uuid::new_v4();
+    let request = http.request("POST", &path, &session, Some(edit.clone()), Some(expired));
+    let mut request = std::pin::pin!(request);
+    tokio::select! {
+        response = &mut request => panic!("edit completed before acquiring its scheduler slot: {response:?}"),
+        () = async {
+            while http.git_slots.available_permits() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+    let other = http.request(
+        "POST",
+        &path,
+        &session,
+        Some(edit.clone()),
+        Some(Uuid::new_v4()),
+    );
+    let (response, (busy, _, _, _)) = tokio::join!(&mut request, other);
+    assert_eq!(busy, 503);
+    assert_eq!(response.0, 408);
+    let permit = tokio::time::timeout(Duration::from_millis(500), http.git_slots.acquire())
+        .await
+        .expect("expired edit must release its slot while rebuild still holds the lock")
+        .unwrap();
+    assert!(!rebuild.is_finished());
+    blocker.commit().await.unwrap();
+    assert_eq!(rebuild.await.unwrap().unwrap(), 1);
+    assert_eq!(f.counts().await, (1, 0, 1, 1, 1, 1, 1));
+    drop(permit);
+
+    let (status, receipt, _, _) = http
+        .request("POST", &path, &session, Some(edit), Some(Uuid::new_v4()))
+        .await;
+    assert_eq!(status, 201, "{receipt}");
+    assert_eq!(f.counts().await, (2, 1, 2, 1, 2, 2, 2));
 }

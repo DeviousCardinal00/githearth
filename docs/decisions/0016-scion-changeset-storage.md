@@ -96,6 +96,8 @@ corresponding objects. Tree listings group immediate children. Path history
 walks all reachable parents and selects revisions whose snapshot differs
 from their first parent at the requested path or below it. Comparison reads
 both snapshots and computes ancestry from the same database position.
+Both endpoints reject a history page above the 1 MiB metadata budget,
+including its pagination lookahead.
 
 Provision a dedicated staging database with the current migrations and
 active repository metadata. Set `installation_mode = "scion_only"` and
@@ -112,9 +114,11 @@ githearth-server --config preview.toml rebuild-scion-index --repository <reposit
 
 The command takes the repository's publication lock and commits the removal
 of projection rows together with a durable rebuild marker. A second transaction
-checks each manifest's digest, version and repository binding, restores the rows
-in parent-first order, and clears the marker on commit. Publication, receipt
-replay and object collection are fenced while the marker is present. Source reads
+checks each manifest's digest, version and repository binding in pages bounded
+by row count and bytes. It restores the rows in parent-first order and clears
+the marker on commit. Publication, receipt replay and object collection are
+fenced while the marker is present. HTTP edits use the shared publication
+scheduler and stop waiting for the lock at the request deadline. Source reads
 that start during this window receive 503. A source read with an existing
 repeatable-read snapshot can still use its original projection. After an
 interruption, rerun the same command to resume recovery. Use the command for the
@@ -122,4 +126,4 @@ staging drop so the projection removal and marker are committed together.
 
 To audit parity, capture branch tips and compare the same immutable IDs, history
 cursor, selected paths and scoped credentials before and after. Publication
-validates the resulting snapshot against the first-parent manifests.
+validates path collisions against the first parent's fenced projection.

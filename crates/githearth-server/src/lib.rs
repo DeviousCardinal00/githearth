@@ -660,8 +660,8 @@ async fn enforce_read_only_boundary(
     let method = request.method().clone();
     let is_api = request.uri().path().starts_with("/api/v1");
     let reads_only = browse::is_batch_read(&method, request.uri().path());
-    // Carry the HTTP budget into blocking browse workers, including time spent
-    // in authentication and body parsing.
+    // Carry the HTTP budget into source reads and edit admission, including
+    // time spent in authentication and body parsing.
     let deadline =
         std::time::Instant::now() + Duration::from_secs(state.config.request_timeout_seconds);
     request

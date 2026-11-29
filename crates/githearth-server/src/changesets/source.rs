@@ -277,7 +277,10 @@ impl Source<'_> {
         if path.is_some_and(|path| !valid_path(path)) {
             return Err(crate::invalid());
         }
-        let rows: Vec<SummaryRow> = sqlx::query_as(
+        // Budget the selected page using field lengths before sending any
+        // summaries. Like Git log, an oversized page (including lookahead)
+        // fails as a whole. The first row carries a NULL message on overflow.
+        let rows: Vec<SummaryRow<Option<String>>> = sqlx::query_as(
             "WITH RECURSIVE ancestry(revision) AS (
                 SELECT $2::text
                 UNION
@@ -288,13 +291,8 @@ impl Source<'_> {
                 UNION
                 SELECT p.parent FROM excluded a JOIN scion_changeset_parents p
                   ON p.repository_id = $1 AND p.revision = a.revision
-             )
-             SELECT c.revision, (convert_from(c.manifest, 'UTF8')::jsonb)->>'actor',
-                    (convert_from(c.manifest, 'UTF8')::jsonb)->>'actor_kind',
-                    split_part((convert_from(c.manifest, 'UTF8')::jsonb)->>'message', chr(10), 1),
-                    extract(epoch FROM c.created_at)::bigint,
-                    ARRAY(SELECT parent FROM scion_changeset_parents p
-                          WHERE p.repository_id = $1 AND p.revision = c.revision ORDER BY position)
+             ), page AS MATERIALIZED (
+             SELECT c.revision, c.created_at
              FROM ancestry a JOIN scion_changesets c
                ON c.repository_id = $1 AND c.revision = a.revision
              LEFT JOIN scion_changeset_parents first
@@ -315,7 +313,29 @@ impl Source<'_> {
                 WHERE (current_files.digest, current_files.executable)
                       IS DISTINCT FROM (previous_files.digest, previous_files.executable)
              ))
-             ORDER BY c.created_at DESC, c.revision COLLATE \"C\" DESC OFFSET $4 LIMIT $5",
+             ORDER BY c.created_at DESC, c.revision COLLATE \"C\" DESC OFFSET $4 LIMIT $5
+             ), metadata AS MATERIALIZED (
+                 SELECT c.revision,
+                        row_number() OVER (ORDER BY page.created_at DESC, c.revision COLLATE \"C\" DESC) AS position,
+                        decoded.manifest->>'actor' AS actor, decoded.manifest->>'actor_kind' AS kind,
+                        extract(epoch FROM page.created_at)::bigint AS time,
+                        octet_length('scion:sha256:' || c.revision) AS id_bytes,
+                        octet_length(split_part(decoded.manifest->>'message', chr(10), 1)) AS message_bytes,
+                        ARRAY(SELECT parent FROM scion_changeset_parents p
+                              WHERE p.repository_id = $1 AND p.revision = c.revision ORDER BY p.position) AS parents
+                 FROM page JOIN scion_changesets c ON c.repository_id = $1 AND c.revision = page.revision
+                 CROSS JOIN LATERAL (SELECT convert_from(c.manifest, 'UTF8')::jsonb AS manifest) decoded
+             ), budgeted AS (
+                 SELECT *, sum(id_bytes + (id_bytes + 1) * cardinality(parents) - (cardinality(parents) > 0)::int
+                               + 2 * (octet_length(actor) + octet_length(kind) + 1 + length(time::text))
+                               + message_bytes + 9) OVER () <= $7 AS fits
+                 FROM metadata
+             )
+             SELECT b.revision, b.actor, b.kind,
+                    CASE WHEN b.fits THEN split_part(convert_from(c.manifest, 'UTF8')::jsonb->>'message', chr(10), 1) END,
+                    b.time, b.parents
+             FROM budgeted b JOIN scion_changesets c ON c.repository_id = $1 AND c.revision = b.revision
+             WHERE b.fits OR b.position = 1 ORDER BY b.position",
         )
         .bind(self.repository)
         .bind(raw(revision)?)
@@ -323,10 +343,14 @@ impl Source<'_> {
         .bind(after as i64)
         .bind(limit as i64)
         .bind(exclude.map(raw).transpose()?)
+        .bind(browse::MAX_OUTPUT_BYTES as i64)
         .fetch_all(&mut *self.tx)
         .await?;
         rows.into_iter()
-            .map(|row| summary(row).map(|(summary, _)| summary))
+            .map(|(id, actor, kind, message, time, parents)| {
+                summary((id, actor, kind, message.ok_or(TOO_LARGE)?, time, parents))
+                    .map(|(commit, _)| commit)
+            })
             .collect()
     }
 
@@ -489,7 +513,7 @@ fn batch_blobs(
         .collect()
 }
 
-type SummaryRow = (String, String, String, String, i64, Vec<String>);
+type SummaryRow<Message = String> = (String, String, String, Message, i64, Vec<String>);
 type DiffRow = (
     String,
     Option<String>,

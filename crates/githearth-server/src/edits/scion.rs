@@ -47,6 +47,7 @@ pub(super) async fn publish(
     repo: String,
     headers: HeaderMap,
     body: Bytes,
+    deadline: Instant,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let (actor, auth_age, _) = authenticate(&state, &headers).await?;
     let operation_id = idempotency::extract_key(&headers)
@@ -101,7 +102,6 @@ pub(super) async fn publish(
         return Err(invalid());
     }
     let paths: Vec<String> = paths.into_iter().collect();
-    let deadline = Instant::now() + Duration::from_secs(state.config.request_timeout_seconds);
     let mut source = store.source(&state, &actor, repository, deadline).await?;
     let entries = match &base {
         Some(base) => {
@@ -162,11 +162,19 @@ pub(super) async fn publish(
         return Err(not_found());
     }
     let credential = bearer_credential(&headers)?;
+    let permit = tokio::time::timeout_at(
+        deadline.into(),
+        git_http::acquire_git_permit(&state, loaded.repo.organization_id),
+    )
+    .await
+    .map_err(|_| crate::changesets::PUBLICATION_TIMEOUT)?
+    .map_err(push_error)?;
     let maintenance = state.maintenance.track_write();
     let store = store.clone();
     let keys = state.installation_keys.clone();
     let receipt = tokio::spawn(crate::secrets::scope(keys, async move {
         let _maintenance = maintenance;
+        let _permit = permit;
         store
             .publish_authenticated(
                 &fresh,
@@ -182,6 +190,7 @@ pub(super) async fn publish(
                     changes,
                 },
                 &credential,
+                deadline,
             )
             .await
     }))

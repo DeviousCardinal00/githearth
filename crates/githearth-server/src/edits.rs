@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
-    extract::{OriginalUri, Path, State},
+    extract::{Extension, OriginalUri, Path, State},
     http::{HeaderMap, StatusCode},
     routing::post,
 };
@@ -166,11 +166,12 @@ async fn publish(
     State(state): State<AppState>,
     Path((org, repo)): Path<(String, String)>,
     OriginalUri(uri): OriginalUri,
+    Extension(crate::browse::ReadDeadline(deadline)): Extension<crate::browse::ReadDeadline>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     if state.scion.is_some() {
-        return scion::publish(state, org, repo, headers, body).await;
+        return scion::publish(state, org, repo, headers, body, deadline).await;
     }
     let (actor, auth_age, credential) = authenticate(&state, &headers).await?;
     let key = idempotency::extract_key(&headers)

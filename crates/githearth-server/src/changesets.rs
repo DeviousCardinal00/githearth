@@ -99,6 +99,10 @@ struct Manifest<'a> {
 const NOT_FOUND: ApiError = ApiError(StatusCode::NOT_FOUND, "not found");
 const DENIED: ApiError = ApiError(StatusCode::FORBIDDEN, "not permitted");
 const STALE: ApiError = ApiError(StatusCode::CONFLICT, "stale expected tip");
+pub(crate) const PUBLICATION_TIMEOUT: ApiError = ApiError(
+    StatusCode::REQUEST_TIMEOUT,
+    "Scion publication lock deadline exceeded",
+);
 // Leave room for the repository UUID, revision digest, and index tuple overhead.
 const MAX_PATH_BYTES: usize = 2048;
 const MAX_PATH_COMPONENTS: usize = 128;
@@ -172,7 +176,8 @@ impl ChangesetStore {
         repository: Uuid,
         request: Publication,
     ) -> ApiResult<Receipt> {
-        self.publish_inner(actor, repository, request, None).await
+        self.publish_inner(actor, repository, request, None, None)
+            .await
     }
 
     pub(crate) async fn publish_authenticated(
@@ -181,8 +186,9 @@ impl ChangesetStore {
         repository: Uuid,
         request: Publication,
         credential: &Credential,
+        deadline: Instant,
     ) -> ApiResult<Receipt> {
-        self.publish_inner(actor, repository, request, Some(credential))
+        self.publish_inner(actor, repository, request, Some(credential), Some(deadline))
             .await
     }
 
@@ -192,6 +198,7 @@ impl ChangesetStore {
         repository: Uuid,
         request: Publication,
         credential: Option<&Credential>,
+        deadline: Option<Instant>,
     ) -> ApiResult<Receipt> {
         let Publication {
             operation_id,
@@ -269,19 +276,32 @@ impl ChangesetStore {
             reference: reference.map(str::to_owned),
         };
 
-        let guard = Arc::new(self.wait_for_lock(repository, LockMode::Publish).await?);
-        // This row lock also fences COMMIT when its acknowledgement was lost
-        // and the filesystem guard is released before PostgreSQL finishes it.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
-        sqlx::query("SET LOCAL synchronous_commit = on")
-            .execute(&mut *tx)
-            .await?;
-        let repo = repositories::lock_row(&mut tx, repository, true)
-            .await?
-            .ok_or(NOT_FOUND)?;
+        let lock = async {
+            let guard = Arc::new(self.wait_for_lock(repository, LockMode::Publish).await?);
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .await?;
+            sqlx::query("SET LOCAL synchronous_commit = on")
+                .execute(&mut *tx)
+                .await?;
+            // This row lock also fences COMMIT if its acknowledgement was lost.
+            let repo = repositories::lock_row(&mut tx, repository, true)
+                .await?
+                .ok_or(NOT_FOUND)?;
+            Ok::<_, ApiError>((guard, tx, repo))
+        };
+        let (guard, mut tx, repo) = if let Some(deadline) = deadline {
+            let locked = tokio::time::timeout_at(deadline.into(), lock)
+                .await
+                .map_err(|_| PUBLICATION_TIMEOUT)??;
+            if Instant::now() >= deadline {
+                return Err(PUBLICATION_TIMEOUT);
+            }
+            locked
+        } else {
+            lock.await?
+        };
         let branch = Ref {
             repository,
             name: reference
@@ -347,7 +367,7 @@ impl ChangesetStore {
             ));
         }
         let mut files = if let Some(base) = parents.first() {
-            Self::manifest_files(&mut tx, repository, base).await?
+            Self::files(&mut tx, repository, base).await?
         } else {
             BTreeMap::new()
         };
@@ -370,7 +390,8 @@ impl ChangesetStore {
         .bind(manifest)
         .execute(&mut *tx)
         .await?;
-        Self::write_index(&mut tx, repository, &revision, &parents, files).await?;
+        Self::write_parents(&mut tx, repository, &revision, &parents).await?;
+        Self::write_files(&mut tx, repository, &revision, files).await?;
 
         if credential.is_some() {
             self.authorize_publication(&mut tx, actor, credential, &repo, &branch)
@@ -622,12 +643,11 @@ impl ChangesetStore {
         Ok(facts)
     }
 
-    async fn write_index(
+    async fn write_parents(
         conn: &mut PgConnection,
         repository: Uuid,
         revision: &str,
         parents: &[String],
-        files: BTreeMap<String, FileEntry>,
     ) -> ApiResult<()> {
         sqlx::query(
             "INSERT INTO scion_changeset_parents (repository_id, revision, position, parent)
@@ -639,7 +659,15 @@ impl ChangesetStore {
         .bind(parents)
         .execute(&mut *conn)
         .await?;
+        Ok(())
+    }
 
+    async fn write_files(
+        conn: &mut PgConnection,
+        repository: Uuid,
+        revision: &str,
+        files: BTreeMap<String, FileEntry>,
+    ) -> ApiResult<()> {
         let mut paths = Vec::with_capacity(files.len());
         let mut digests = Vec::with_capacity(files.len());
         let mut modes = Vec::with_capacity(files.len());
