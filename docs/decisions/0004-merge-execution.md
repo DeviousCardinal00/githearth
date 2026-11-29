@@ -2,7 +2,11 @@
 
 Date: 2026-10-29.
 
-Status: **accepted and implemented for M3.** The pull-request API records merge intents. The merge worker validates them, builds Git candidates and journals ref updates. The shipped queue still binds checks to the source head. M4.3 requires candidate binding for Hybrid edits. M6 qualifies the complete CI workflow. [Delivery tasks](../plan/08-delivery-backlog.md#task-10-2)
+Status: **implemented for M3 and extended for Phase 10.2.a.** Pull requests
+with required reviews or status checks use a prepared merge candidate. The
+worker validates the evidence and journals publication of that commit.
+Phase 13 qualifies the workflow with isolated CI runners.
+[Delivery tasks](../plan/08-delivery-backlog.md#task-10-2)
 
 ## Constraints
 
@@ -26,7 +30,7 @@ The narrow interface is three Rust function boundaries:
 
 1. `githearth_git::merge::build_candidate(repo_path, method, source_oid, target_oid, base_oid, author, committer) -> Result<Candidate, MergeError>` produces the merge result object and commit metadata without a work tree, or the conflicting paths.
 2. `githearth_git::merge::update_ref_expected(repo_path, reference, new_oid, expected_old_oid, operation, actor) -> Result<(), MergeError>` runs `git update-ref --stdin` with `update <ref> <new> <expected-old>` under `core.hooksPath`, so the `reference-transaction` hook journals the transaction with the intent's operation ID and actor.
-3. `githearth_server::merge::execute_intent(state, intent_id) -> Result<MergeOutcome, MergeError>` runs after the worker claims an intent. It re-reads the intent under the per-repository lock, revalidates, builds the candidate, executes the ref update, and returns `Merged { oid } | AlreadyMerged { oid } | Conflicted { paths } | Stale { reason } | Failed { reason }`.
+3. `githearth_server::merge::execute_intent(state, intent_id) -> Result<MergeOutcome, MergeError>` runs after the worker claims an intent. It re-reads the intent under the per-repository lock, revalidates, resolves the prepared candidate or builds an ungated merge, executes the ref update, and returns `Merged { oid } | AlreadyMerged { oid } | Conflicted { paths } | Stale { reason } | Failed { reason }`.
 
 The executor records the journaled result by calling `record_merge_result(conn, repository_id, journal_sequence, operation_id, actor, old_oid, new_oid, ref)`: in one transaction it sets the intent `merged` with the result OID and inserts the ref-update, audit and outbox rows, keyed by `(repository_id, journal_sequence)` so a second call changes nothing. `execute_intent` calls it right after the ref commits (as push stage 7 does), and the reconciler calls it on replay. A failure to update metadata leaves the committed ref available for reconciliation.
 
@@ -42,9 +46,10 @@ The merge-intent migration defines the following columns.
 | `source_ref`, `source_oid` | PR head ref and the OID it is bound to |
 | `target_ref`, `expected_target_oid` | Destination ref and the OID it is expected to be at |
 | `method` | `merge` \| `squash` \| `rebase` \| `ff_only` |
-| `candidate_oid` | Result commit returned by `build_candidate`; the executor persists it |
+| `candidate_oid` | Exact prepared commit for a gated merge, or the worker-built result for a merge without a candidate gate |
+| `candidate_id` | Identity of the preparation that binds the pull request, method, source tip, target tip and result commit |
 | `policy_generation` | Branch-protection generation the intent was validated against |
-| `checks_approvals_digest` | Hash of `source_oid` plus the IDs of each reviewer's latest non-comment review at `source_oid` (approvals and change requests, so a new change request also makes the intent stale) and the check results |
+| `checks_approvals_digest` | Hash of the evaluated commit, relevant latest review IDs and latest required check results |
 | `actor_id` | The merging account |
 | `state` | See state machine below |
 | lease columns | Worker claim fence (holder, attempt, expires) for the queue |
@@ -67,7 +72,7 @@ The server checks Git ≥ 2.40 at startup for these (2.47 ships in the image). `
 | Rebase (cherry-pick sequence) | For each commit `C` in `git rev-list --reverse target..source`, `git merge-tree --write-tree --merge-base=C^ <previous> C` (with `<previous>` starting at the target tip), then `git commit-tree <tree> -p <previous>`. A range containing a merge commit is refused (`Failed`, "cannot rebase merge commits"); a commit whose result tree equals its parent's is dropped, which also drops intentionally empty commits |
 | Fast-forward only | No new object; `source_oid` is the new target value, accepted only when `target_oid` is an ancestor of `source_oid` |
 
-Committer identity is the configured server identity. The merging actor authors merge commits; the pull request author is the squash author and a trailer identifies the merging actor; each rebased commit keeps its original author, author date and message. `build_candidate` receives every identity and timestamp from the caller, so it never reads configuration or the clock. A conflict makes `build_candidate` return the conflicting paths; the intent goes `conflicted`, no ref changes, and the paths are reported. Candidate objects are unreferenced until the ref moves. They are protected by the M4.1 housekeeping keep-set, which pins every object referenced by a merge intent in `validating` or `executing` (candidate and result OIDs), so a candidate survives the execute window and a crash recovery without relying on a fixed time-based grace period ([ADR 0013](0013-repository-housekeeping.md)).
+Committer identity is the configured server identity. The actor constructing the candidate authors merge commits. The pull request author is the squash author and a trailer identifies the actor who prepared the squash. The publication audit records the actor who requested the merge. In a rebase, each replayed commit keeps its original author, author date and message. `build_candidate` receives every identity and timestamp from the caller, so it never reads configuration or the clock. A conflict makes `build_candidate` return the conflicting paths; the intent goes `conflicted`, no ref changes, and the paths are reported. Candidate objects may be unreferenced until the ref moves. The housekeeping keep-set includes the prepared candidates of open pull requests and objects named by queued, validating or executing intents. These entries keep candidates available for review and execution ([ADR 0013](0013-repository-housekeeping.md)).
 
 ## Execution
 
@@ -78,28 +83,75 @@ Under the per-repository lock (`Storage::repository_lock`, acquired before any p
    - target still at `expected_target_oid`, source still at `source_oid`;
    - `policy_generation` unchanged;
    - actor still authorized (`pull_request.merge` through the Cedar engine with merge facts for the exact head/target OIDs);
-   - approvals/checks still bound to the same source OID (digest recomputed equals the stored digest).
-2. Reuses the stored `candidate_oid` when its first parent is the current target tip, otherwise builds a new one. Candidate OIDs include commit timestamps, so a rebuilt candidate is a different OID; nothing in M3 binds to candidate OIDs (see below).
+   - the prepared candidate still matches the recorded ID, method, tips and commit, and the approvals and checks still satisfy the rule and match the stored digest.
+2. Resolves the exact stored commit for a candidate-bound intent. An unavailable prepared commit makes the intent stale. For a merge without an evidence gate, the worker builds its candidate or reuses a previously persisted result for the same target.
 3. Runs `git update-ref --stdin` with `update <target_ref> <candidate_oid> <expected_target_oid>` (`<source_oid>` for ff-only), launched with `core.hooksPath` and the environment carrying `GITHEARTH_OPERATION`, `GITHEARTH_ACTOR` and `GITHEARTH_MERGE=1`. The `reference-transaction` hook's environment guard changes to require only operation and actor; the socket and token stay required for `pre-receive`, which `update-ref` never runs. The hook journals the transaction exactly as for a push, so a merge ref change is durable before `update-ref` returns success.
 
 No `pre-receive` runs for merges: policy was decided at revalidation. This is equivalent because the server computed the exact ref update itself and holds the per-repository lock that serializes every ref writer, including `receive-pack` pushes (`git_http::receive_pack` acquires `repository_lock` before journal replay and before spawning `receive-pack`, and holds it until the response finishes; B7 adds a test that a push and a merge on the same repository serialize); no other writer can move the target between the decision and the ref commit, so a second policy decision at commit time would evaluate the same facts and cannot change the outcome. The `reference-transaction` hook that does run is journaling, not policy.
 
 `Storage::repository_lock` is an in-process `tokio::sync::Mutex`, so this argument holds for one server process. M5 (several gateways) must replace it with a fenced, cross-process lock: expected-old still prevents a double merge across processes, but policy-at-revalidation would no longer be equivalent to a commit-time decision.
 
-## Stale authorization and checks
+## Preparing and evaluating a protected candidate
 
-In M3, checks and approvals bind to code by the source head OID only. A rule with a non-empty `required_status_checks` list requires every listed context to be `success` on the head; a context with no recorded status is not success, so the merge is refused rather than passing silently. A rule that carried the pre-M3 `require_checks` toggle is migrated to the reserved, un-satisfiable `githearth/legacy-require-checks` context, which the status API refuses to post, so such rules keep refusing every merge until an owner reconfigures. **Correction 2026-11-15:** this does not meet the master plan's tested-candidate promise. The merge queue must build the candidate it will merge and run required checks on it, with the intent binding the checks to that candidate OID. The November 27 roadmap brings candidate binding forward for Hybrid edits in M4.3. M6 still owns the full U39 CI scenario. [Hybrid candidate tests](../plan/08-delivery-backlog.md#task-10-2) · [CI integration](../plan/08-delivery-backlog.md#task-13-2) Until it ships, a check that passes on the source head and fails only on the merged tree can authorize the merge.
+A branch rule with required approvals, required code-owner review or required
+status checks activates the candidate gate for pull-request merges. Continue
+to set `require_pull_request` to close the direct-push path. Rules without a
+review or check requirement retain the existing merge behavior.
 
-- Target moved (`expected_target_oid` mismatch), source unchanged: approvals/checks still bind to the same source code, so no new approval is required; only a recomputed candidate against the new target tip is needed. The intent goes `stale` and the queue re-drives it with the new `expected_target_oid`, unless branch protection requires the source to be up to date with the target (a future `require_up_to_date` rule flag, tracked with merge intents after #30), in which case the author must update the branch.
-- Source moved (`source_oid` mismatch): existing approvals/checks do not bind to the new head; new approvals/checks are required, and the intent goes `stale`.
-- Revocation race (admission rule): authorization is evaluated at revalidation under the lock. A grant, approval or check revocation that commits after that point does not stop that one ref transaction; it applies to every later admission, exactly as in ADR 0003's push acknowledgement boundary.
+1. A caller with merge permission prepares the candidate in the pull request
+   UI or sends `POST /api/v1/organizations/{org}/repositories/{repo}/pulls/{number}/merge_candidate`
+   with `method`, `expected_head_oid` and `expected_target_oid`. The server
+   checks both branch tips under the repository locks and builds the exact
+   commit. The response includes `id`, `method`, `source_oid`, `target_oid`
+   and `candidate_oid`. `GET` on that route and the pull-request detail
+   expose preparations matching the current tips. Preparing the same
+   method and tips again returns the same candidate. A completed
+   idempotency receipt replays its original response even after a branch moves.
+2. A reviewer can open the candidate tree in the pull request UI or read
+   `/tree/{candidate_oid}` from the target repository API. A Git client with
+   read access over HTTP can fetch that OID with
+   `git -c protocol.version=2 fetch origin <candidate_oid>` and check out
+   `FETCH_HEAD` in a detached checkout. Submit the review
+   on the candidate form or post to `/pulls/{number}/reviews` with the
+   candidate's `id` as `candidate_id` and its `candidate_oid` as
+   `commit_id`. Review permissions and the self-approval restriction apply.
+   Code owners come from the target tip and review the paths changed by
+   the candidate. Head approvals remain in the review history.
+3. The check producer evaluates that commit and posts each result to
+   `/commits/{candidate_oid}/statuses` with `candidate_id`, `context`
+   and `state`. The latest status in each required context must be
+   `success` for that candidate. Ordinary commit statuses remain available
+   for head checks. The reserved `githearth/legacy-require-checks` context
+   stays unsatisfiable until the owner reconfigures the rule.
+4. Submit the merge with its existing `method` and `expected_head_oid`
+   fields or enable auto-merge for that method. Admission stores the
+   candidate ID and OID on the intent. Candidate reviews and statuses
+   can trigger a pending auto-merge. The worker revalidates under the
+   repository locks and publishes the stored OID with an expected-old ref
+   update through the journal hook.
+
+A moved target or source tip makes an earlier candidate ineligible. Prepare
+and evaluate the new candidate for those tips. The separate preparation ID
+requires fresh evidence even when a fast-forward would produce the same
+commit. Candidate approvals always require fresh evidence for new tips,
+including when stale head-review dismissal is off. A head change request follows the existing dismissal
+rule and may be resolved by a newer candidate verdict from that reviewer.
+A new failure, error or pending result in a required context blocks
+admission and invalidates an already queued intent if it arrives before
+the worker revalidates. A candidate-bound queue entry goes stale on a
+target move. Older queued intents with only head-based evidence also
+fail closed under a candidate gate.
+
+Authorization, evidence and policy use the existing worker admission
+boundary. A revocation after revalidation applies to later admissions.
+The journal remains authoritative after the ref transaction commits.
 
 ## Duplicate delivery and concurrent workers
 
 The lease admits one worker per intent. The following checks prevent a retry from moving the target twice.
 
 1. Under the per-repository lock and before executing, the executor looks up the intent's operation ID in the journal. A committed record means the merge already happened. The executor returns the recorded outcome.
-2. No record yet: any number of workers serialize on the per-repository lock. The first builds, revalidates and runs `update-ref` with `expected-old = expected_target_oid`; the ref moves.
+2. No record yet: any number of workers serialize on the per-repository lock. The first revalidates and runs `update-ref` with `expected-old = expected_target_oid`; the ref moves.
 3. The second worker, on taking the lock, either finds the committed journal record (step 1) or revalidates and sees the target no longer at `expected_target_oid`, and goes `stale`.
 4. Even a worker that skipped the journal lookup would fail at the ref: `git update-ref` refuses a `update` whose expected old value does not match the current ref value.
 5. Two different intents on one target serialize on the lock; the first wins and the loser's expected-old mismatches, so it goes `stale`.
@@ -125,14 +177,14 @@ The merge's prepared record gains an optional `origin` field, `"merge"`, copied 
 
 - A merge is a compare-and-swap ref update journaled through the same `reference-transaction` path as pushes, satisfying ADR 0003's requirement that every non-receive-pack ref change be journaled and authorized identically.
 - The intent row is metadata; the journal record is the durable merge result. One idempotent function turns a merge record into a merged intent, on the normal path and on replay, so lost metadata self-heals.
-- Candidate objects are unreferenced until the ref moves; `execute_intent` persists `candidate_oid` under the lock before moving the ref, and scheduled maintenance pins it while the intent is not finished ([ADR 0013](0013-repository-housekeeping.md)).
+- Preparation and intent execution persist candidate OIDs under the repository lock. Scheduled maintenance includes the open preparations and active intents in its keep-set ([ADR 0013](0013-repository-housekeeping.md)).
 
 ## Open items at the time of the M3 design
 
-Phases 4–5 subsequently delivered signed-commit policy, fork contributions, the merge queue and code-owner reviews. The candidate-test gap above remains tracked separately. [M3 sign-off](../verification/m3-signoff.md)
+Phases 4–5 subsequently delivered signed-commit policy, fork contributions, the merge queue and code-owner reviews. The historical candidate-test gap is recorded in the M3 sign-off. [M3 sign-off](../verification/m3-signoff.md)
 
 - Signed merge commits and a signed-commit policy (phase 4/5).
 - Fork contributions: cross-repository source refs; M3 merges same-repository refs only (phase 4/5).
 - Merge queue batching: rebasing/retesting each queued PR against the previous one (phase 4/5).
 - Code owners as an approval source (phase 4/5).
-- Binding checks to tested candidates for the merge queue (see Stale authorization and checks).
+- Running and qualifying the check workflow with isolated CI in Phase 13.

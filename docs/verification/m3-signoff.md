@@ -127,6 +127,13 @@ The merge-error investigation is not part of that item: the roadmap carries it
 in M4.1's 6.4 operations-acceptance row. Until the candidate test ships, no
 document may repeat "the queue tests the candidate it merges".
 
+**Phase 10.2.a follow-up.** The protected merge path now accepts approvals and
+status results scoped to the prepared commit and refuses an intent whose
+target moved. The PostgreSQL integration suite exercises the queue, a check
+that fails on the merged tree and publication of the exact OID. Phase 13
+owns the isolated CI run that produces the evidence in a real workflow.
+[Candidate review contract](../decisions/0004-merge-execution.md#preparing-and-evaluating-a-protected-candidate)
+
 ## Sign-off
 
 

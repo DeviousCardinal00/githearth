@@ -19,8 +19,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::{
-    AppState, auto_merge, browse_ui, facts, idempotency, merge_intents, pulls, repositories,
-    repository_api, ui,
+    AppState, auto_merge, browse_ui, facts, idempotency, merge_candidates, merge_intents, pulls,
+    repositories, repository_api, ui,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -68,6 +68,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/organizations/{slug}/repositories/{name}/pulls/{number}/merge",
             axum::routing::post(merge_submit),
+        )
+        .route(
+            "/organizations/{slug}/repositories/{name}/pulls/{number}/merge_candidate",
+            axum::routing::post(prepare_candidate_submit),
         )
         .route(
             "/organizations/{slug}/repositories/{name}/pulls/{number}/merge/cancel",
@@ -812,9 +816,10 @@ async fn render_pull(
     let non_terminal = intended
         .as_ref()
         .is_some_and(|i| matches!(i.state.as_str(), "queued" | "validating" | "executing"));
-    let can_merge = merge_intents::may_merge(state, s.account.id, s.auth_age, slug, name, number)
-        .await
-        .unwrap_or(false);
+    let merge_methods =
+        merge_intents::merge_methods(state, s.account.id, s.auth_age, slug, name, number)
+            .await
+            .unwrap_or_default();
     let merge_permission =
         pulls::may_merge_permission(state, s.account.id, s.auth_age, slug, name, number).await;
     let may_explain_block = merge_permission && !detail.pull.draft;
@@ -950,9 +955,15 @@ async fn render_pull(
         String::new()
     };
 
+    let candidate_required =
+        detail.merge_candidate_required && detail.pull.state == "open" && !detail.pull.draft;
+    let candidates = &detail.merge_candidates;
+
     let mut review_list = String::new();
     for r in &reviews.items {
-        let stale = if r.verdict == "approved"
+        let stale = if r.candidate_id.is_some() {
+            " · <span class=\"muted\">merge candidate</span>"
+        } else if r.verdict == "approved"
             && detail.head_id.as_deref().is_some_and(|h| h != r.commit_id)
         {
             " · <span class=\"muted\">approved an older commit</span>"
@@ -1173,8 +1184,60 @@ async fn render_pull(
         }
         format!("<h2>Code owner errors</h2><div class=\"card\"><ul>{rows}</ul></div>")
     };
-    let show_merge_form = detail.pull.state == "open" && !non_terminal && can_merge;
-    let blocked_reason = selected_block_reason(&detail.mergeability, merge.method);
+    let show_merge_form = detail.pull.state == "open" && !non_terminal && !merge_methods.is_empty();
+    let selected_method = if merge_methods.iter().any(|m| m == merge.method) {
+        merge.method
+    } else {
+        merge_methods.first().map_or(merge.method, String::as_str)
+    };
+    let blocked_reason = selected_block_reason(&detail.mergeability, selected_method);
+    let available_merge_options = if candidate_required {
+        MERGE_METHODS
+            .iter()
+            .filter(|(method, _)| merge_methods.iter().any(|m| m == method))
+            .map(|(method, label)| {
+                let selected = if *method == selected_method {
+                    " selected"
+                } else {
+                    ""
+                };
+                format!("<option value=\"{method}\"{selected}>{label}</option>")
+            })
+            .collect::<String>()
+    } else {
+        merge_options.clone()
+    };
+    let prepare_section = if candidate_required && merge_permission {
+        format!(
+            "<form class=\"card\" method=\"post\" action=\"{base}/pulls/{number}/merge_candidate\">{}\
+<label for=\"candidate_method\">Candidate merge method</label><select id=\"candidate_method\" name=\"method\">{merge_options}</select>\
+<input type=\"hidden\" name=\"expected_head_oid\" value=\"{}\">\
+<input type=\"hidden\" name=\"expected_target_oid\" value=\"{}\">\
+<p><button type=\"submit\">Prepare merge candidate</button></p></form>",
+            form_fields(s, &new_key()),
+            ui::esc(head_id),
+            ui::esc(base_id),
+        )
+    } else {
+        String::new()
+    };
+    let mut candidate_section = String::new();
+    for candidate in candidates {
+        let oid = ui::esc(&candidate.candidate_oid);
+        let id = candidate.id;
+        let method = ui::esc(&candidate.method);
+        candidate_section.push_str(&format!(
+            "<section class=\"card\"><h3>{method} candidate</h3><p>\
+<a href=\"{base}/tree/{oid}\"><code>{oid}</code></a></p>\
+<form method=\"post\" action=\"{base}/pulls/{number}/reviews\">{}\
+<input type=\"hidden\" name=\"candidate_id\" value=\"{id}\">\
+<input type=\"hidden\" name=\"commit_id\" value=\"{oid}\">\
+<label for=\"verdict-{id}\">Candidate verdict</label><select id=\"verdict-{id}\" name=\"verdict\">{review_options}</select>\
+<label for=\"review-{id}\">Review body</label><textarea id=\"review-{id}\" name=\"body\" rows=\"4\"></textarea>\
+<p><button type=\"submit\">Submit candidate review</button></p></form></section>",
+            form_fields(s, &new_key()),
+        ));
+    }
     let merge_form = if show_merge_form {
         if let Some(reason) = blocked_reason {
             format!(
@@ -1188,7 +1251,7 @@ async fn render_pull(
 <input type=\"hidden\" name=\"expected_head_oid\" value=\"{}\">\
 <p><button type=\"submit\">Merge pull request</button></p></form>",
                 form_fields(s, merge.key),
-                merge_options,
+                available_merge_options,
                 ui::esc(head_id),
             )
         }
@@ -1331,7 +1394,7 @@ async fn render_pull(
 <h2>Comments</h2>{comment_list}<p>{pager}</p>\
 <h2>Files changed</h2><div class=\"card\">{files_html}</div>{inline_form}\
 {error}{review_error}{merge_error}\
-{reviewers_section}{merge_form}{auto_merge_section}\
+{reviewers_section}{prepare_section}{candidate_section}{merge_form}{auto_merge_section}\
 <form class=\"card\" method=\"post\" action=\"{base}/pulls/{number}/comments\">{}\
 <label for=\"comment\">Add a comment</label><textarea id=\"comment\" name=\"body\" rows=\"5\" required style=\"width:100%;box-sizing:border-box\">{}</textarea>\
 <p><button type=\"submit\">Comment</button></p></form>\
@@ -1716,6 +1779,7 @@ struct ReviewForm {
     body: String,
     #[serde(default)]
     commit_id: String,
+    candidate_id: Option<Uuid>,
 }
 
 async fn review_submit(
@@ -1765,12 +1829,15 @@ async fn review_submit(
         )
         .await;
     }
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "verdict": &form.verdict,
         "commit_id": &form.commit_id,
         "body": &form.body,
-    })
-    .to_string();
+    });
+    if let Some(id) = form.candidate_id {
+        payload["candidate_id"] = serde_json::json!(id);
+    }
+    let payload = payload.to_string();
     if let Err(e) = pulls::create_pull_review(
         &state,
         s.account.id,
@@ -1919,6 +1986,44 @@ async fn reviewer_remove_submit(
             ),
         )),
     }
+}
+
+#[derive(Deserialize)]
+struct PrepareCandidateForm {
+    csrf_token: String,
+    idempotency_key: String,
+    method: String,
+    expected_head_oid: String,
+    expected_target_oid: String,
+}
+
+async fn prepare_candidate_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((slug, name, number)): Path<(String, String, i32)>,
+    Form(form): Form<PrepareCandidateForm>,
+) -> Result<Response, ui::UiError> {
+    let s = form_session(&state, &headers, &form.csrf_token).await?;
+    let key = checked_key(&s, &form.idempotency_key)?;
+    let body = serde_json::json!({
+        "method": form.method,
+        "expected_head_oid": form.expected_head_oid,
+        "expected_target_oid": form.expected_target_oid,
+    })
+    .to_string();
+    merge_candidates::prepare_candidate(
+        &state,
+        s.account.id,
+        s.auth_age,
+        &slug,
+        &name,
+        number,
+        body.as_bytes(),
+        Some(key),
+    )
+    .await
+    .map_err(|e| api_error(&s, e))?;
+    Ok(Redirect::to(&format!("{}/pulls/{number}", repo_href(&slug, &name))).into_response())
 }
 
 #[derive(Deserialize)]

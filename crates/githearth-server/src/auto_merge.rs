@@ -628,15 +628,15 @@ pub(crate) async fn maybe_auto_merge(
     Ok(())
 }
 
-/// A commit status landed for `oid`. Re-drives auto-merge for every open pull
-/// request whose recorded source head is that commit, because a required check
-/// may have just satisfied the last remaining requirement; this raises the
-/// intent now instead of waiting for the next review or push. Best-effort like
-/// the other triggers: the merge worker re-checks as a backstop.
+/// A commit status landed for `oid`. Re-drive auto-merge for the prepared
+/// candidate it names, or for matching source heads on an ordinary status.
+/// A candidate status can satisfy the last required check. The worker
+/// revalidates evidence before publication.
 pub(crate) async fn on_status(
     state: &AppState,
     repository_id: Uuid,
     oid: &str,
+    candidate_id: Option<Uuid>,
     actor: Uuid,
 ) -> Result<(), ApiError> {
     let mut conn = state.pool.acquire().await?;
@@ -644,10 +644,13 @@ pub(crate) async fn on_status(
         "SELECT am.pull_request_id FROM auto_merges am \
          JOIN pull_requests pr ON pr.id = am.pull_request_id \
          WHERE pr.repository_id = $1 AND pr.state = 'open' AND NOT pr.draft \
-           AND am.source_oid = $2",
+           AND (($3::uuid IS NULL AND am.source_oid = $2) OR EXISTS ( \
+             SELECT 1 FROM pull_request_merge_candidates c WHERE c.pull_request_id = pr.id \
+               AND c.method = am.method AND c.source_oid = am.source_oid AND c.id = $3))",
     )
     .bind(repository_id)
     .bind(oid)
+    .bind(candidate_id)
     .fetch_all(&mut *conn)
     .await?;
     drop(conn);

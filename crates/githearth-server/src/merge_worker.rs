@@ -140,6 +140,8 @@ async fn apply_outcome(
         return Ok(());
     }
 
+    let retry_candidate = matches!(&outcome, MergeOutcome::Stale { reason }
+        if matches!(reason.as_str(), "target moved" | "prepared candidate required or changed" | "approvals or checks changed"));
     let (new_state, failure_reason, kind) = match outcome {
         MergeOutcome::Merged { .. } | MergeOutcome::AlreadyMerged { .. } => {
             // No transition: `record_merge_result` owns `merged`. If replay
@@ -161,24 +163,28 @@ async fn apply_outcome(
     };
 
     let mut tx = state.pool.begin().await?;
-    let rows = sqlx::query(
+    let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "UPDATE merge_intents SET state = $1, failure_reason = $2, updated_at = now() \
          WHERE operation_id = $3 AND state = 'executing' \
-         AND lease_holder = $4 AND lease_attempt = $5",
+         AND lease_holder = $4 AND lease_attempt = $5 RETURNING pull_request_id, candidate_id",
     )
     .bind(new_state)
     .bind(failure_reason)
     .bind(claim.operation_id)
     .bind(holder())
     .bind(claim.attempt)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .fetch_optional(&mut *tx)
+    .await?;
 
-    if rows > 0 {
+    if row.is_some() {
         crate::event(&mut tx, Some(claim.organization_id), claim.actor_id, kind).await?;
     }
     tx.commit().await?;
+    // A new candidate may have satisfied auto-merge while the old intent
+    // still occupied the queue slot. Recheck after freeing it.
+    if retry_candidate && let Some((pull_id, Some(_))) = row {
+        let _ = crate::auto_merge::maybe_auto_merge(state, claim.actor_id, pull_id).await;
+    }
     Ok(())
 }
 

@@ -569,6 +569,50 @@ async fn create_view_comment_and_review_through_forms() {
     .await;
     assert_eq!(detail["approvals"], 1);
 
+    assert!(page.contains(">Prepare merge candidate</button>"));
+    assert!(
+        !page.contains(">Merge pull request</button>"),
+        "head review is informational"
+    );
+    let (status, location, _) = post_form(
+        &f.app,
+        &format!("{}/pulls/1/merge_candidate", f.base),
+        &f.cookie,
+        &[
+            ("csrf_token", &csrf(&page)),
+            ("idempotency_key", "prepare-browser-candidate"),
+            ("method", "merge"),
+            ("expected_head_oid", detail["head_id"].as_str().unwrap()),
+            ("expected_target_oid", detail["base_id"].as_str().unwrap()),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (_, page) = get(&f.app, &location.unwrap(), Some(&reviewer)).await;
+    assert!(page.contains(">Submit candidate review</button>"), "{page}");
+    let form = &page[page
+        .find("name=\"candidate_id\"")
+        .expect("candidate review form")..];
+    let candidate = hidden(&page, "candidate_id");
+    let commit = hidden(form, "commit_id");
+    assert_ne!(commit, f.feature_head);
+    let (status, location, _) = post_form(
+        &f.app,
+        &format!("{}/pulls/1/reviews", f.base),
+        &reviewer,
+        &[
+            ("csrf_token", &csrf(&page)),
+            ("idempotency_key", "review-browser-candidate"),
+            ("verdict", "approved"),
+            ("commit_id", &commit),
+            ("candidate_id", &candidate),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (_, page) = get(&f.app, &location.unwrap(), Some(&f.cookie)).await;
+    assert!(page.contains(">Merge pull request</button>"), "{page}");
+
     let events: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_events WHERE organization_id = $1 AND kind IN ('pull_request.created','pull_request.commented')",
     )

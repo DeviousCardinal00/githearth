@@ -501,6 +501,76 @@ fn expect_merged(outcome: MergeOutcome) -> String {
     }
 }
 
+async fn prepare_candidate(
+    f: &Fixture,
+    method: &str,
+    head: &str,
+    target: &str,
+    key: Option<&str>,
+) -> Value {
+    let (status, candidate) = request(
+        &f.app,
+        "POST",
+        &format!(
+            "{}/{}/merge_candidate",
+            repo_href(&f.org_slug, &f.repo_name),
+            f.number
+        ),
+        Some(&f.token),
+        key.map(|key| ("idempotency-key", key)),
+        json!({"method": method, "expected_head_oid": head, "expected_target_oid": target}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{candidate}");
+    candidate
+}
+
+async fn candidate_status(f: &Fixture, candidate: &Value, state: &str) {
+    let oid = candidate["candidate_oid"].as_str().unwrap();
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{}/commits/{oid}/statuses",
+            f.org_slug, f.repo_name
+        ),
+        Some(&f.token),
+        None,
+        json!({"context": "ci", "state": state, "candidate_id": candidate["id"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+async fn review_candidate(f: &Fixture, candidate: &Value, reviewer: &str) -> StatusCode {
+    request(
+        &f.app, "POST",
+        &format!("{}/{}/reviews", repo_href(&f.org_slug, &f.repo_name), f.number),
+        Some(reviewer), None,
+        json!({"verdict": "approved", "commit_id": candidate["candidate_oid"], "candidate_id": candidate["id"]}),
+    ).await.0
+}
+
+async fn combined_tree_check(f: &Fixture, oid: &str) -> &'static str {
+    let files = git_output(git_cmd(&[
+        "--git-dir",
+        f.repo_path_str(),
+        "ls-tree",
+        "--name-only",
+        oid,
+    ]))
+    .await;
+    if files.lines().any(|file| file == "feat.txt")
+        && files.lines().any(|file| file == "target-flag")
+    {
+        let flag = format!("{oid}:target-flag");
+        if git_output(git_cmd(&["--git-dir", f.repo_path_str(), "show", &flag])).await == "on" {
+            return "failure";
+        }
+    }
+    "success"
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn merge_method_merges_with_two_parents() {
@@ -1082,7 +1152,7 @@ async fn assert_merge_quota_refusal(repository_limit: u64, organization_limit: u
 async fn a_required_check_flipping_after_the_intent_is_stale() {
     let f = build_fixture(false).await;
 
-    // Require "ci" on main, and post a passing status at the head.
+    // Require a passing status on the prepared candidate.
     request(
         &f.app,
         "POST",
@@ -1095,20 +1165,9 @@ async fn a_required_check_flipping_after_the_intent_is_stale() {
         json!({"pattern": "main", "required_status_checks": ["ci"]}),
     )
     .await;
-    let statuses = format!(
-        "/api/v1/organizations/{}/repositories/{}/commits/{}/statuses",
-        f.org_slug, f.repo_name, f.feature_head
-    );
-    let (status, _) = request(
-        &f.app,
-        "POST",
-        &statuses,
-        Some(&f.token),
-        None,
-        json!({"context": "ci", "state": "success"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
+    let candidate =
+        prepare_candidate(&f, "merge", &f.feature_head, &main_tip(&f).await, None).await;
+    candidate_status(&f, &candidate, "success").await;
 
     let (status, intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -1116,16 +1175,7 @@ async fn a_required_check_flipping_after_the_intent_is_stale() {
     set_intent_executing(&f.pool, op).await;
 
     // The check flips to failure before the worker revalidates the intent.
-    let (status, _) = request(
-        &f.app,
-        "POST",
-        &statuses,
-        Some(&f.token),
-        None,
-        json!({"context": "ci", "state": "failure"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
+    candidate_status(&f, &candidate, "failure").await;
 
     let before = main_tip(&f).await;
     let outcome = execute_intent(&f.state, op).await.unwrap();
@@ -1137,5 +1187,226 @@ async fn a_required_check_flipping_after_the_intent_is_stale() {
     );
     assert_eq!(main_tip(&f).await, before);
 
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn u39_queue_requires_fresh_evidence_and_publishes_the_tested_commit() {
+    let f = build_fixture(false).await;
+    let (status, rule) = request(
+        &f.app, "POST",
+        &format!("/api/v1/organizations/{}/repositories/{}/protection", f.org_slug, f.repo_name),
+        Some(&f.token), None,
+        json!({"pattern": "main", "require_pull_request": true, "require_merge_queue": true,
+               "required_approvals": 1, "required_status_checks": ["ci"], "dismiss_stale_approvals": false}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+    let reviewer = add_member(&f.pool, f.org_id, "write").await;
+    let reviewer_token = fixture_session(&f.pool, reviewer).await;
+    let target = main_tip(&f).await;
+    let first = prepare_candidate(&f, "merge", &f.feature_head, &target, Some("initial-u39")).await;
+    assert_eq!(
+        review_candidate(&f, &first, &reviewer_token).await,
+        StatusCode::CREATED
+    );
+    candidate_status(&f, &first, "success").await;
+    let (status, earlier_intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
+    assert_eq!(status, StatusCode::CREATED, "{earlier_intent}");
+    assert_eq!(earlier_intent["candidate_oid"], first["candidate_oid"]);
+
+    let moved_target = advance_branch(&f, "main", "target-flag", "on\n").await;
+    let reissued =
+        prepare_candidate(&f, "merge", &f.feature_head, &target, Some("initial-u39")).await;
+    assert_eq!(
+        reissued, first,
+        "lost replies replay the original candidate"
+    );
+    assert_eq!(
+        review_candidate(&f, &first, &reviewer_token).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        githearth_server::merge_worker::run_once(&f.state, Some(f.repo_id))
+            .await
+            .unwrap(),
+        1
+    );
+    let earlier_state: (String, String) =
+        sqlx::query_as("SELECT state, failure_reason FROM merge_intents WHERE operation_id = $1")
+            .bind(
+                earlier_intent["operation_id"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap(),
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(earlier_state, ("stale".into(), "target moved".into()));
+    assert_eq!(main_tip(&f).await, moved_target);
+    assert_eq!(
+        create_merge_intent(&f, "merge", &f.feature_head).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    let current = prepare_candidate(&f, "merge", &f.feature_head, &moved_target, None).await;
+    assert_ne!(first["id"], current["id"]);
+    assert_ne!(first["candidate_oid"], current["candidate_oid"]);
+    let exact = current["candidate_oid"].as_str().unwrap();
+    assert_eq!(
+        commit_parents(&f, exact).await,
+        [exact, &moved_target, &f.feature_head]
+    );
+    let (status, _) = request(
+        &f.app,
+        "GET",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{}/tree/{exact}",
+            f.org_slug, f.repo_name
+        ),
+        Some(&f.token),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "authorized clients can inspect the prepared tree"
+    );
+
+    // This fixture check fails when the merged tree contains both the
+    // source's feature and the target's flag. Each tip alone passes.
+    for (commit, expected) in [
+        (&f.feature_head[..], "success"),
+        (&moved_target, "success"),
+        (exact, "failure"),
+    ] {
+        let state = combined_tree_check(&f, commit).await;
+        assert_eq!(state, expected, "{commit}");
+        if commit == exact {
+            candidate_status(&f, &current, state).await;
+        } else {
+            assert_eq!(
+                request(
+                    &f.app,
+                    "POST",
+                    &format!(
+                        "/api/v1/organizations/{}/repositories/{}/commits/{commit}/statuses",
+                        f.org_slug, f.repo_name
+                    ),
+                    Some(&f.token),
+                    None,
+                    json!({"context": "ci", "state": state}),
+                )
+                .await
+                .0,
+                StatusCode::CREATED
+            );
+        }
+    }
+    assert_eq!(
+        review_candidate(&f, &current, &reviewer_token).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        create_merge_intent(&f, "merge", &f.feature_head).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Fix the target-side incompatibility. The passing check now comes from
+    // the final merged tree, and the previous approval still cannot count.
+    let repaired_target = advance_branch(&f, "main", "target-flag", "off\n").await;
+    let final_candidate =
+        prepare_candidate(&f, "merge", &f.feature_head, &repaired_target, None).await;
+    let exact = final_candidate["candidate_oid"].as_str().unwrap();
+    let result = combined_tree_check(&f, exact).await;
+    assert_eq!(result, "success");
+    candidate_status(&f, &final_candidate, result).await;
+    assert_eq!(
+        create_merge_intent(&f, "merge", &f.feature_head).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        review_candidate(&f, &final_candidate, &reviewer_token).await,
+        StatusCode::CREATED
+    );
+    let (status, intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
+    assert_eq!(status, StatusCode::CREATED, "{intent}");
+    assert_eq!(intent["candidate_oid"], exact);
+    assert_eq!(
+        githearth_server::merge_worker::run_once(&f.state, Some(f.repo_id))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(main_tip(&f).await, exact);
+    let recorded: String =
+        sqlx::query_scalar("SELECT result_oid FROM merge_intents WHERE operation_id = $1")
+            .bind(
+                intent["operation_id"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap(),
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(recorded, exact);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn u39_fast_forward_requires_fresh_checks_even_when_the_commit_oid_is_the_same() {
+    let f = build_fixture(false).await;
+    let target = main_tip(&f).await;
+    let head = advance_branch(&f, "feature", "more", "more\n").await;
+    let (status, response) = request(
+        &f.app,
+        "POST",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{}/protection",
+            f.org_slug, f.repo_name
+        ),
+        Some(&f.token),
+        None,
+        json!({"pattern": "main", "required_status_checks": ["ci"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    let first = prepare_candidate(&f, "ff_only", &head, &target, None).await;
+    candidate_status(&f, &first, "success").await;
+    let update = format!("{}:refs/heads/main", f.feature_head);
+    git_ok(git_cmd(&[
+        "-C",
+        f.work.to_str().unwrap(),
+        "-c",
+        "core.hooksPath=/dev/null",
+        "push",
+        f.repo_path_str(),
+        &update,
+    ]))
+    .await;
+    let second = prepare_candidate(&f, "ff_only", &head, &f.feature_head, None).await;
+    assert_ne!(first["id"], second["id"]);
+    assert_eq!(first["candidate_oid"], second["candidate_oid"]);
+    assert_eq!(
+        create_merge_intent(&f, "ff_only", &head).await.0,
+        StatusCode::FORBIDDEN
+    );
+    candidate_status(&f, &second, "success").await;
+    let (status, intent) = create_merge_intent(&f, "ff_only", &head).await;
+    assert_eq!(status, StatusCode::CREATED, "{intent}");
+    assert_eq!(
+        githearth_server::merge_worker::run_once(&f.state, Some(f.repo_id))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(main_tip(&f).await, head);
     finish(f).await;
 }

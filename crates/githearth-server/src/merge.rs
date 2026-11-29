@@ -173,6 +173,7 @@ struct Intent {
     expected_target_oid: String,
     method: String,
     candidate_oid: Option<String>,
+    candidate_id: Option<Uuid>,
     policy_generation: i64,
     checks_approvals_digest: String,
     actor_id: Uuid,
@@ -182,7 +183,7 @@ struct Intent {
 }
 
 const INTENT_FIELDS: &str = "pull_request_id, source_ref, source_oid, \
- target_ref, expected_target_oid, method, candidate_oid, policy_generation, \
+ target_ref, expected_target_oid, method, candidate_oid, candidate_id, policy_generation, \
  checks_approvals_digest, actor_id, state, in_queue, result_oid";
 
 async fn load_intent(
@@ -205,6 +206,109 @@ async fn read_ref(repo: &Path, rev: &str, timeout: Duration) -> Result<Option<St
         githearth_git::browse::resolve(&repo, &rev, timeout).map_err(MergeError::Storage)
     })
     .await?
+}
+
+/// Build the durable commit used by both candidate preparation and legacy intents.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_candidate(
+    state: &AppState,
+    repository_id: Uuid,
+    pull: &pulls::PullJson,
+    method: Method,
+    target: &str,
+    source: &str,
+    actor_username: String,
+    pr_author_username: String,
+    keep_alive: impl Send + 'static,
+) -> Result<Candidate, MergeError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let committer = Identity {
+        name: "GitHearth".into(),
+        email: "noreply@githearth.invalid".into(),
+        time: now,
+        offset: "+0000".into(),
+    };
+    let (message, author) = match method {
+        Method::Squash => {
+            let mut message = pull.title.clone();
+            if !pull.body.trim().is_empty() {
+                message.push_str("\n\n");
+                message.push_str(pull.body.trim());
+            }
+            message.push_str("\n\nMerged-by: ");
+            message.push_str(&actor_username);
+            (
+                message,
+                Identity {
+                    email: format!("{pr_author_username}@users.noreply.githearth.invalid"),
+                    name: pr_author_username,
+                    time: now,
+                    offset: "+0000".into(),
+                },
+            )
+        }
+        _ => (
+            format!(
+                "Merge pull request #{} from {}",
+                pull.number, pull.source_branch
+            ),
+            Identity {
+                email: format!("{actor_username}@users.noreply.githearth.invalid"),
+                name: actor_username,
+                time: now,
+                offset: "+0000".into(),
+            },
+        ),
+    };
+
+    let repo = state.storage.repository_path(repository_id);
+    let timeout = Duration::from_secs(state.config.git_timeout_seconds);
+    let target = target.to_owned();
+    let source = source.to_owned();
+    Ok(tokio::task::spawn_blocking(move || {
+        let _keep_alive = keep_alive;
+        let request = Request {
+            method,
+            target: &target,
+            source: &source,
+            message: &message,
+            author: &author,
+            committer: &committer,
+        };
+        githearth_git::merge::build_candidate(&repo, None, &request, timeout)
+    })
+    .await??)
+}
+
+pub(crate) async fn storage_quota_exceeded(
+    state: &AppState,
+    organization_id: Uuid,
+    repository_id: Uuid,
+) -> Result<Option<String>, MergeError> {
+    let storage = crate::storage_quota::measure(state, organization_id, repository_id)
+        .await
+        .map_err(MergeError::Accounting)?;
+    if state.config.repository_quota_bytes > 0
+        && storage.repository > state.config.repository_quota_bytes
+    {
+        return Ok(Some(format!(
+            "repository storage quota exceeded: {} of {} bytes",
+            storage.repository, state.config.repository_quota_bytes
+        )));
+    }
+    if state.config.organization_quota_bytes > 0
+        && storage.organization_total() > state.config.organization_quota_bytes
+    {
+        return Ok(Some(format!(
+            "organization storage quota exceeded: {} of {} bytes",
+            storage.organization_total(),
+            state.config.organization_quota_bytes
+        )));
+    }
+    Ok(None)
 }
 
 /// Executes a merge intent whose state is `executing`, exactly per ADR 0004
@@ -279,7 +383,7 @@ pub async fn execute_intent(
     // 5. Revalidate every fact the intent recorded. The row is written here
     // only to persist the candidate (step 7); the outcome still comes from
     // `record_merge_result`.
-    let (pull, rules, approvals, checks_passed) = {
+    let (pull, rules, evidence) = {
         let mut conn = state.pool.acquire().await?;
         let Some(pull) = pulls::fetch_pull(&mut conn, intent.pull_request_id).await? else {
             return Ok(MergeOutcome::Stale {
@@ -320,64 +424,56 @@ pub async fn execute_intent(
         let dismiss = protection
             .as_ref()
             .is_none_or(|p| p.dismiss_stale_approvals);
-        let facts = crate::merge_intents::approval_facts(
-            &mut conn,
-            intent.pull_request_id,
-            &intent.source_oid,
-            dismiss,
-        )
-        .await?;
-        let outstanding = crate::merge_intents::outstanding_change_requests(
-            &mut conn,
-            intent.pull_request_id,
-            &intent.source_oid,
-            dismiss,
-        )
-        .await?;
-        // Required checks are re-read at the intent's exact source oid, so a
-        // status posted for any other commit cannot satisfy them, and a status
-        // changed since the intent was recorded makes the digest stale.
-        let required_checks = crate::protection::required_status_checks(
-            &rules,
-            &format!("refs/heads/{}", intent.target_ref),
-        );
-        let check_states = crate::statuses::latest_required_states(
+        let binding = intent.candidate_id.zip(intent.candidate_oid.as_deref());
+        if crate::merge_candidates::required(protection.as_ref()) || intent.candidate_id.is_some() {
+            let candidates = crate::merge_candidates::for_tips(
+                &mut conn,
+                pull.id,
+                &intent.source_oid,
+                &intent.expected_target_oid,
+            )
+            .await?;
+            if !candidates.iter().any(|c| {
+                c.method == intent.method && Some((c.id, c.candidate_oid.as_str())) == binding
+            }) {
+                return Ok(MergeOutcome::Stale {
+                    reason: "prepared candidate required or changed".into(),
+                });
+            }
+        }
+        let required_checks = crate::protection::required_status_checks(&rules, &target_ref);
+        let evidence = crate::merge_intents::evidence(
             &mut conn,
             repository_id,
+            intent.pull_request_id,
             &intent.source_oid,
+            dismiss,
             &required_checks,
+            binding,
         )
         .await?;
-        let digest = crate::merge_intents::checks_approvals_digest(
-            &intent.source_oid,
-            &facts.review_ids,
-            &check_states,
-        );
-        if digest != intent.checks_approvals_digest {
+        if evidence.digest != intent.checks_approvals_digest {
             return Ok(MergeOutcome::Stale {
                 reason: "approvals or checks changed".into(),
             });
         }
-        if outstanding > 0 {
+        if evidence.outstanding {
             return Ok(MergeOutcome::Stale {
                 reason: "an outstanding change request blocks the merge".into(),
             });
         }
 
-        let approvals = facts.approvals as u32;
-        let checks_passed = crate::statuses::all_success(&required_checks, &check_states);
-
-        (pull, rules, approvals, checks_passed)
+        (pull, rules, evidence)
     };
 
     let target_ref = format!("refs/heads/{}", intent.target_ref);
     let source_ref = format!("refs/heads/{}", intent.source_ref);
     let current_target = read_ref(&repo_path, &target_ref, timeout).await?;
     if current_target.as_deref() != Some(intent.expected_target_oid.as_str()) {
-        // A merge-queue entry whose target was moved by an earlier entry is
-        // re-targeted to the current tip and retried; a direct merge stays
-        // terminal (`stale`) so the enabler can re-create it deliberately.
+        // Queue entries with prepared evidence go stale. Queue entries without
+        // a candidate gate preserve the existing retarget-and-retry behavior.
         if intent.in_queue
+            && intent.candidate_id.is_none()
             && let Some(new_target) = current_target
         {
             return Ok(MergeOutcome::Retarget { new_target });
@@ -420,7 +516,7 @@ pub async fn execute_intent(
         });
     }
 
-    if cross_repo {
+    if cross_repo && intent.candidate_id.is_none() {
         let storage = state.storage.clone();
         let fetch_ref = source_ref.clone();
         tokio::task::spawn_blocking(move || {
@@ -432,7 +528,7 @@ pub async fn execute_intent(
 
     // Actor authorization, re-evaluated under the lock. A merge is a routine
     // action, so session age does not apply.
-    let (actor_username, pr_author_username, organization_id) = {
+    let (repo, facts, org_slug, actor_username, pr_author_username) = {
         let mut conn = state.pool.acquire().await?;
         let Some(repo) = crate::repositories::get(&mut conn, repository_id).await? else {
             return Ok(MergeOutcome::Stale {
@@ -453,38 +549,10 @@ pub async fn execute_intent(
                 reason: "actor no longer authorized".into(),
             });
         };
-        let protection = crate::protection::matching(&rules, &target_ref);
         let org_slug: String = sqlx::query_scalar("SELECT slug FROM organizations WHERE id = $1")
             .bind(repo.organization_id)
             .fetch_one(&mut *conn)
             .await?;
-        let code_owner_review_ok = crate::codeowners::review(
-            state,
-            repository_id,
-            repo.organization_id,
-            &org_slug,
-            pull.id,
-            &intent.source_oid,
-            &intent.expected_target_oid,
-        )
-        .await
-        .map(|r| r.satisfied)
-        .unwrap_or(false);
-        if !crate::merge_intents::merge_allowed(
-            state,
-            &facts,
-            &repo,
-            &pull,
-            protection,
-            approvals,
-            checks_passed,
-            code_owner_review_ok,
-            None,
-        ) {
-            return Ok(MergeOutcome::Stale {
-                reason: "actor no longer authorized".into(),
-            });
-        }
         let actor_username: String =
             sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1")
                 .bind(intent.actor_id)
@@ -495,95 +563,76 @@ pub async fn execute_intent(
                 .bind(pull.author_id)
                 .fetch_one(&mut *conn)
                 .await?;
-        (actor_username, pr_author_username, repo.organization_id)
+        (repo, facts, org_slug, actor_username, pr_author_username)
     };
+
+    let protection = crate::protection::matching(&rules, &target_ref);
+    let binding = intent.candidate_id.zip(intent.candidate_oid.as_deref());
+    let code_owner_review_ok = crate::merge_intents::code_owner_ok(
+        state,
+        &repo,
+        &org_slug,
+        pull.id,
+        &intent.expected_target_oid,
+        protection.as_ref(),
+        binding,
+        evidence.candidate_approvers,
+    )
+    .await
+    .unwrap_or(false);
+    if !crate::merge_intents::merge_allowed(
+        state,
+        &facts,
+        &repo,
+        &pull,
+        protection,
+        evidence.approvals,
+        evidence.checks_passed,
+        code_owner_review_ok,
+        None,
+    ) {
+        return Ok(MergeOutcome::Stale {
+            reason: "actor no longer authorized".into(),
+        });
+    }
 
     // 6. Build (or reuse) the candidate.
-    let method = match intent.method.as_str() {
-        "merge" => Method::Merge,
-        "squash" => Method::Squash,
-        "rebase" => Method::Rebase,
-        "ff_only" => Method::FastForward,
-        _ => {
-            return Ok(MergeOutcome::Failed {
-                reason: "unknown merge method".into(),
+    let Some(method) = crate::merge_candidates::method(&intent.method) else {
+        return Ok(MergeOutcome::Failed {
+            reason: "unknown merge method".into(),
+        });
+    };
+    let reused = if let Some((_, oid)) = binding {
+        if read_ref(&repo_path, oid, timeout).await?.as_deref() != Some(oid) {
+            return Ok(MergeOutcome::Stale {
+                reason: "prepared candidate is unavailable".into(),
             });
         }
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let committer = Identity {
-        name: "GitHearth".into(),
-        email: "noreply@githearth.invalid".into(),
-        time: now,
-        offset: "+0000".into(),
-    };
-    let (message, author) = match method {
-        Method::Squash => {
-            let mut message = pull.title.clone();
-            if !pull.body.trim().is_empty() {
-                message.push_str("\n\n");
-                message.push_str(pull.body.trim());
-            }
-            message.push_str("\n\nMerged-by: ");
-            message.push_str(&actor_username);
-            (
-                message,
-                Identity {
-                    name: pr_author_username.clone(),
-                    email: format!("{pr_author_username}@users.noreply.githearth.invalid"),
-                    time: now,
-                    offset: "+0000".into(),
-                },
-            )
-        }
-        _ => (
-            format!(
-                "Merge pull request #{} from {}",
-                pull.number, pull.source_branch
-            ),
-            Identity {
-                name: actor_username.clone(),
-                email: format!("{actor_username}@users.noreply.githearth.invalid"),
-                time: now,
-                offset: "+0000".into(),
-            },
-        ),
-    };
-
-    let reused = match intent.candidate_oid.as_deref() {
-        Some(candidate) => {
-            let first_parent = read_ref(&repo_path, &format!("{candidate}^1"), timeout).await?;
-            (first_parent.as_deref() == Some(intent.expected_target_oid.as_str()))
-                .then(|| candidate.to_owned())
-        }
-        None => None,
+        Some(oid.to_owned())
+    } else if let Some(candidate) = intent.candidate_oid.as_deref() {
+        let first_parent = read_ref(&repo_path, &format!("{candidate}^1"), timeout).await?;
+        (first_parent.as_deref() == Some(intent.expected_target_oid.as_str()))
+            .then(|| candidate.to_owned())
+    } else {
+        None
     };
 
     let new_oid = match reused {
         Some(oid) => oid,
         None => {
-            let target = intent.expected_target_oid.clone();
-            let source = intent.source_oid.clone();
-            let message_owned = message.clone();
-            let author_owned = author.clone();
-            let committer_owned = committer.clone();
-            let repo = repo_path.clone();
-            let candidate = tokio::task::spawn_blocking(move || {
-                let request = Request {
-                    method,
-                    target: &target,
-                    source: &source,
-                    message: &message_owned,
-                    author: &author_owned,
-                    committer: &committer_owned,
-                };
-                githearth_git::merge::build_candidate(&repo, None, &request, timeout)
-            })
-            .await?;
-            match candidate? {
+            match build_candidate(
+                state,
+                repository_id,
+                &pull,
+                method,
+                &intent.expected_target_oid,
+                &intent.source_oid,
+                actor_username,
+                pr_author_username,
+                (),
+            )
+            .await?
+            {
                 Candidate::Ready { oid } => oid,
                 Candidate::Conflicts(paths) => return Ok(MergeOutcome::Conflicted { paths }),
                 Candidate::UpToDate => {
@@ -623,29 +672,9 @@ pub async fn execute_intent(
     // with no refusal. Both figures are measured on disk after the candidate
     // exists and before the ref moves; the cost is one walk of the tenant's
     // `objects/` set per merge (see `storage_quota`).
-    let storage = crate::storage_quota::measure(state, organization_id, repository_id)
-        .await
-        .map_err(MergeError::Accounting)?;
-    if state.config.repository_quota_bytes > 0
-        && storage.repository > state.config.repository_quota_bytes
+    if let Some(reason) = storage_quota_exceeded(state, repo.organization_id, repository_id).await?
     {
-        return Ok(MergeOutcome::Failed {
-            reason: format!(
-                "repository storage quota exceeded: {} of {} bytes",
-                storage.repository, state.config.repository_quota_bytes
-            ),
-        });
-    }
-    if state.config.organization_quota_bytes > 0
-        && storage.organization_total() > state.config.organization_quota_bytes
-    {
-        return Ok(MergeOutcome::Failed {
-            reason: format!(
-                "organization storage quota exceeded: {} of {} bytes",
-                storage.organization_total(),
-                state.config.organization_quota_bytes
-            ),
-        });
+        return Ok(MergeOutcome::Failed { reason });
     }
 
     let persisted = sqlx::query(

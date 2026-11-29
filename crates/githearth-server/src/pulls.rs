@@ -203,7 +203,7 @@ const COMMENT_ROW_COLUMNS: &str = "c.id, c.author_id, c.body, c.seq, c.commit_id
  COALESCE(parent.resolved_by, c.resolved_by) AS resolved_by, \
  COALESCE(parent.resolved_at, c.resolved_at) IS NOT NULL AS resolved";
 
-const REVIEW_COLUMNS: &str = "id, seq, reviewer_id, verdict, commit_id, body, \
+const REVIEW_COLUMNS: &str = "id, seq, reviewer_id, verdict, commit_id, body, candidate_id, \
  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at";
 
 #[derive(Serialize, Deserialize, sqlx::FromRow)]
@@ -240,6 +240,10 @@ pub(crate) struct PullDetail {
     pub(crate) approvals: i64,
     pub(crate) changes_requested: i64,
     pub(crate) statuses: Vec<crate::statuses::StatusJson>,
+    #[serde(default)]
+    pub(crate) merge_candidate_required: bool,
+    #[serde(default)]
+    pub(crate) merge_candidates: Vec<crate::merge_candidates::Prepared>,
     pub(crate) mergeability: Vec<crate::mergeability::Check>,
     #[serde(default)]
     pub(crate) required_code_owners: Vec<crate::codeowners::RequiredOwner>,
@@ -350,6 +354,8 @@ pub(crate) struct ReviewJson {
     pub(crate) reviewer_id: Uuid,
     pub(crate) verdict: String,
     pub(crate) commit_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate_id: Option<Uuid>,
     pub(crate) body: String,
     pub(crate) created_at: String,
 }
@@ -897,14 +903,20 @@ async fn detail(
     tips: Tips,
 ) -> Result<PullDetail, ApiError> {
     let (head_id, base_id) = tips;
-    // The approval count honours `dismiss_stale_approvals` exactly like the
-    // merge gate: at the current head when stale approvals are dismissed, and
-    // across every commit when they are not (so the page never shows 0
-    // approvals while the merge gate accepts a stale one).
+    // Head review summaries remain available alongside candidate evidence.
     let rules = crate::protection::load_rules(conn, repository_id).await?;
-    let dismiss =
-        crate::protection::matching_rule(&rules, &format!("refs/heads/{}", pull.target_branch))
-            .is_none_or(|rule| rule.dismiss_stale_approvals);
+    let protection =
+        crate::protection::matching(&rules, &format!("refs/heads/{}", pull.target_branch));
+    let dismiss = protection
+        .as_ref()
+        .is_none_or(|p| p.dismiss_stale_approvals);
+    let merge_candidate_required = crate::merge_candidates::required(protection.as_ref());
+    let merge_candidates = match (&head_id, &base_id) {
+        (Some(head), Some(target)) if pull.state == "open" && !pull.draft => {
+            crate::merge_candidates::for_tips(conn, pull.id, head, target).await?
+        }
+        _ => Vec::new(),
+    };
     let approvals = if dismiss {
         match &head_id {
             Some(head) => crate::merge_intents::approvals_at(conn, pull.id, head).await?,
@@ -913,8 +925,7 @@ async fn detail(
     } else {
         crate::merge_intents::approvals_latest(conn, pull.id).await?
     };
-    // Change requests use the gate's own scope, so the detail never reports 0
-    // while an outstanding request blocks the merge.
+    // This summary describes head reviews. Candidate reviews appear in history.
     let changes_requested = match &head_id {
         Some(head) => {
             crate::merge_intents::outstanding_change_requests(conn, pull.id, head, dismiss).await?
@@ -933,6 +944,8 @@ async fn detail(
         approvals,
         changes_requested,
         statuses,
+        merge_candidate_required,
+        merge_candidates,
         mergeability: Vec::new(),
         required_code_owners: Vec::new(),
         code_owner_review_satisfied: false,
@@ -2247,6 +2260,7 @@ pub(crate) async fn comment_seqs(
 struct NewReview {
     verdict: String,
     commit_id: String,
+    candidate_id: Option<Uuid>,
     #[serde(default)]
     body: String,
 }
@@ -2327,20 +2341,38 @@ pub(crate) async fn create_pull_review(
             if pull.state != "open" {
                 return Err(not_open());
             }
-            // A push racing this check leaves a review bound to the commit the
-            // reviewer saw, which simply stops counting.
-            if branch_tip(
-                state,
-                loaded.org_id,
-                pull.source_repository_id,
-                &pull.source_branch,
-            )
-            .await?
-            .as_ref()
-                != Some(&input.commit_id)
-            {
-                return Err(head_moved());
-            }
+            let reviewed_repository = if let Some(candidate_id) = input.candidate_id {
+                let (head, target) =
+                    crate::merge_candidates::tips(state, loaded.org_id, loaded.repo.id, &pull)
+                        .await?;
+                let (Some(head), Some(target)) = (head, target) else {
+                    return Err(crate::merge_candidates::moved());
+                };
+                let mut conn = state.pool.acquire().await?;
+                let candidates =
+                    crate::merge_candidates::for_tips(&mut conn, pull.id, &head, &target).await?;
+                if !candidates.iter().any(|candidate| {
+                    candidate.id == candidate_id && candidate.candidate_oid == input.commit_id
+                }) {
+                    return Err(crate::merge_candidates::moved());
+                }
+                loaded.repo.id
+            } else {
+                // A racing push leaves the review bound to the commit that was seen.
+                if branch_tip(
+                    state,
+                    loaded.org_id,
+                    pull.source_repository_id,
+                    &pull.source_branch,
+                )
+                .await?
+                .as_ref()
+                    != Some(&input.commit_id)
+                {
+                    return Err(head_moved());
+                }
+                pull.source_repository_id
+            };
 
             let mut tx = state.pool.begin().await?;
             if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
@@ -2352,8 +2384,8 @@ pub(crate) async fn create_pull_review(
             let id = Uuid::new_v4();
             let review: ReviewJson = sqlx::query_as(&format!(
                 "INSERT INTO pull_request_reviews \
-                 (id, pull_request_id, reviewer_id, verdict, commit_id, body) \
-                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING {REVIEW_COLUMNS}"
+                 (id, pull_request_id, reviewer_id, verdict, commit_id, body, candidate_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {REVIEW_COLUMNS}"
             ))
             .bind(id)
             .bind(pull.id)
@@ -2361,14 +2393,11 @@ pub(crate) async fn create_pull_review(
             .bind(&input.verdict)
             .bind(&input.commit_id)
             .bind(&input.body)
+            .bind(input.candidate_id)
             .fetch_one(&mut *tx)
             .await?;
-            // The reviewed commit is the current head, checked above (outside
-            // the transaction). Pin it while the review exists, as the comment
-            // and status pins do (U11); the head pin alone would only cover it
-            // until the next force push.
-            crate::pins::pin_review_commit(&mut tx, pull.source_repository_id, &input.commit_id)
-                .await?;
+            // Keep the exact revision visible even after its candidate or head is replaced.
+            crate::pins::pin_review_commit(&mut tx, reviewed_repository, &input.commit_id).await?;
             // Any verdict satisfies a pending review request for this reviewer.
             sqlx::query(
                 "DELETE FROM pull_request_review_requests \

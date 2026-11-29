@@ -454,6 +454,24 @@ async fn conflict_by_moving_main(f: &Fixture) {
 // Tests
 // ---------------------------------------------------------------------------
 
+async fn prepare_test_candidate(f: &Fixture) -> Value {
+    let base = git_output(git_cmd(&[
+        "-C",
+        f.work.to_str().unwrap(),
+        "rev-parse",
+        "main",
+    ]))
+    .await;
+    let (status, body) = request(
+        &f.app, "POST",
+        &format!("{}/{}/merge_candidate", repo_href(&f.org_slug, &f.repo_name), f.number),
+        Some(&f.token), None,
+        json!({"method": "merge", "expected_head_oid": f.feature_head, "expected_target_oid": base}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn enable_records_auto_merge_and_reads_it_back() {
@@ -557,6 +575,14 @@ async fn approval_satisfying_requirements_raises_the_intent() {
     let reviewer_token = fixture_session(&f.pool, reviewer).await;
     let (status, _) = approve(&f, "approved", &f.feature_head, &reviewer_token).await;
     assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(intent_count(&f).await, 0, "head approval is informational");
+    let candidate = prepare_test_candidate(&f).await;
+    let (status, body) = request(
+        &f.app, "POST", &format!("{}/{}/reviews", repo_href(&f.org_slug, &f.repo_name), f.number),
+        Some(&reviewer_token), None,
+        json!({"verdict": "approved", "commit_id": candidate["candidate_oid"], "candidate_id": candidate["id"]}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(intent_count(&f).await, 1, "approval satisfies auto-merge");
     assert_eq!(auto_merge_count(&f).await, 1, "auto-merge stays enabled");
 
@@ -599,16 +625,19 @@ async fn a_status_satisfying_requirements_raises_the_intent() {
 
     // Posting the required success status must raise the intent without any
     // further review or push.
+    let candidate = prepare_test_candidate(&f).await;
     let (status, _) = request(
         &f.app,
         "POST",
         &format!(
             "/api/v1/organizations/{}/repositories/{}/commits/{}/statuses",
-            f.org_slug, f.repo_name, f.feature_head
+            f.org_slug,
+            f.repo_name,
+            candidate["candidate_oid"].as_str().unwrap()
         ),
         Some(&f.token),
         None,
-        json!({"context": "ci", "state": "success"}),
+        json!({"context": "ci", "state": "success", "candidate_id": candidate["id"]}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
