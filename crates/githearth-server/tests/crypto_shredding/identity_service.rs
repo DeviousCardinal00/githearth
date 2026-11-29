@@ -1190,6 +1190,171 @@ async fn account_erasure_removes_invitations_issued_before_verification() {
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn account_erasure_covers_address_bearing_tables() {
+    let installation = Installation::new("identity-address-schema").await;
+    let pool = installation.pool().await;
+    // Review this inventory against the erasure query whenever the migrated
+    // schema adds a column that can store an email address.
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name || '.' || column_name AS address_column
+         FROM information_schema.columns
+         WHERE table_schema = current_schema()
+           AND column_name ~* '(email|e_mail|mailbox|address|recipient)'
+           AND data_type IN ('text', 'character varying', 'character', 'USER-DEFINED',
+                             'ARRAY', 'json', 'jsonb', 'bytea')
+         ORDER BY address_column",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        columns,
+        [
+            "accounts.email",
+            // Empty table used to test the account email format constraint.
+            "accounts_email_format_check.email",
+            "email_changes.new_email",
+            "email_changes.previous_email",
+            "email_verifications.email",
+            "external_identities.email",
+            "invitations.email",
+            "password_reset_tokens.email",
+            "verified_email_history.email",
+        ],
+        "review the erasure address sources and cleanup for schema changes"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn account_erasure_scrubs_superseded_unverified_invitation_addresses() {
+    let installation = Installation::new("identity-superseded").await;
+    let pool = installation.pool().await;
+    let (state, admin, _) = admin(&installation, &pool).await;
+    let app = router(state.clone());
+    let org_id = org(&app, &admin, "superseded-erasure").await;
+    let invitations = format!("{ORGANIZATIONS}/superseded-erasure/invitations");
+    outbox::register(
+        &pool,
+        &outbox::Consumer::new("superseded-erasure-test", "test.invitation")
+            .with_kinds(&["organization.invitation_created"]),
+    )
+    .await
+    .unwrap();
+
+    let address = "superseded@example.com";
+    let holder = insert_account(&pool, "earlier-holder", address).await;
+    sqlx::query("UPDATE accounts SET email_verified_at = now() WHERE id = $1")
+        .bind(holder)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let invite = async || {
+        id(&api(
+            &app,
+            "POST",
+            &invitations,
+            Some(&admin),
+            json!({"email": address, "role": "member"}),
+            StatusCode::CREATED,
+        )
+        .await)
+    };
+    let bound = invite().await;
+    sqlx::query("UPDATE accounts SET email = 'moved@example.com' WHERE id = $1")
+        .bind(holder)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let account = insert_account(&pool, "superseded", "initial@example.com").await;
+    let account_path = format!("/api/v1/admin/accounts/{account}");
+    let request_address = async |email: &str| {
+        api(
+            &app,
+            "POST",
+            &format!("{account_path}/email-verification"),
+            Some(&admin),
+            json!({"email": email}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+    };
+    request_address(address).await;
+    let unbound = invite().await;
+    let orphan = invite().await;
+    request_address("current@example.com").await;
+
+    // Recreate legacy email payloads in both queues, including one whose
+    // invitation row is gone. That copy must be found by address alone.
+    assert_eq!(outbox::fan_out_batch(&state, 10).await.unwrap(), 3);
+    let events: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE outbox_events SET payload = payload || jsonb_build_object('email', $2::text)
+         WHERE organization_id = $1 AND kind = 'organization.invitation_created' RETURNING id",
+    )
+    .bind(org_id)
+    .bind(address)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE jobs SET payload = jsonb_set(payload, '{event,email}', to_jsonb($2::text))
+         WHERE (payload->>'event_id')::uuid = ANY($1)",
+    )
+    .bind(&events)
+    .bind(address)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM invitations WHERE id = $1")
+        .bind(orphan)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    api(
+        &app,
+        "DELETE",
+        &account_path,
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let listed = api(
+        &app,
+        "GET",
+        &invitations,
+        Some(&admin),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    let remaining = listed.as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(id(&remaining[0]), bound);
+    assert_eq!(remaining[0]["email"], address);
+
+    let copies: Vec<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT (e.payload->>'invitation_id')::uuid, e.payload->>'email', j.payload#>>'{event,email}'
+         FROM outbox_events e JOIN jobs j ON j.payload->>'event_id' = e.id::text
+         WHERE e.id = ANY($1)",
+    )
+    .bind(&events)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(copies.len(), 3);
+    for (invitation, event_email, job_email) in copies {
+        assert!([bound, unbound, orphan].contains(&invitation));
+        let expected = (invitation == bound).then_some(address);
+        assert_eq!(event_email.as_deref(), expected);
+        assert_eq!(job_email.as_deref(), expected);
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires Docker PostgreSQL, git, ssh and backup programs"]
 async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backup() {
     let installation = Installation::new("identity-account").await;

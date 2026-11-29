@@ -34,6 +34,8 @@ New drills are in [identity_service.rs](../../crates/githearth-server/tests/cryp
 
 Site administrator erasure uses a fresh session with `DELETE /api/v1/admin/accounts/{id}` or `DELETE /api/v1/organizations/{id}`. A 204 means cleanup completed. If physical cleanup returns 503, admission is already closed after the tombstone has committed. The same DELETE can be retried, and the reconciler retries pending cleanup. Account deletion reports the organizations whose ownership must be transferred first.
 
+A Git fetch that has already been admitted and is running can continue after access is revoked.
+
 Organization owners administer service identities at `/api/v1/organizations/{slug}/service-accounts`. Create with a name, then attach a repository `read` or `write` grant via `/{id}/grants`. The existing scoped token endpoint accepts the service subject. `POST /api/v1/user/tokens/{id}/rotate` returns a replacement once and preserves the original selectors, scopes, audiences and expiration. Use `/{id}/ssh-keys` for SSH public-key enrollment and `DELETE /{id}` relative to the service-account collection to revoke the principal.
 
 Revocation durability uses an archive taken after the committed deletion. A pre-deletion archive is a point-in-time copy and retains the earlier metadata and credential verifiers. Current owner-key custody still prevents decryption of encrypted owner data from such an archive. Pre-key data and plaintext backup fields are covered by retention. This evidence does not cover private-staging federation, expiry of offsite copies, or replica/leader transitions under U53.

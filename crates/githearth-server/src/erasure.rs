@@ -33,14 +33,14 @@ async fn delete_account(
     let mut tx = state.pool.begin().await?;
     account_admin::lock_enabled_admins(&mut tx).await?;
     require_current_administrator(&mut tx, &credential).await?;
-    let target: Option<(bool, bool, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT is_admin, deleted_at IS NOT NULL, username, lower(btrim(email))
+    let target: Option<(bool, bool, Option<String>)> = sqlx::query_as(
+        "SELECT is_admin, deleted_at IS NOT NULL, username
          FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let (is_admin, deleted, username, email) = target.ok_or_else(not_found)?;
+    let (is_admin, deleted, username) = target.ok_or_else(not_found)?;
     if !deleted {
         if is_admin && !account_admin::another_enabled_admin(&mut tx, id).await? {
             return Err(ApiError(
@@ -73,14 +73,24 @@ async fn delete_account(
             )
                 .into_response());
         }
+        // Collect addresses while their account is locked and before clearing
+        // any records. Superseded requests can be the sole record of an address.
         let addresses: Vec<String> = sqlx::query_scalar(
             "SELECT email, lock_verified_email(email) FROM (
-                 SELECT email FROM verified_email_history WHERE account_id = $1
-                 UNION SELECT $2::text WHERE $2 IS NOT NULL
+                 SELECT DISTINCT lower(btrim(email)) AS email FROM (
+                     SELECT email FROM accounts WHERE id = $1
+                     UNION ALL SELECT email FROM verified_email_history WHERE account_id = $1
+                     UNION ALL SELECT email FROM email_verifications WHERE account_id = $1
+                     UNION ALL SELECT previous_email FROM email_changes WHERE account_id = $1
+                     UNION ALL SELECT new_email FROM email_changes WHERE account_id = $1
+                     UNION ALL SELECT email FROM password_reset_tokens WHERE account_id = $1
+                     UNION ALL SELECT email FROM external_identities WHERE account_id = $1
+                     UNION ALL SELECT email FROM invitations
+                         WHERE recipient_account_id = $1 OR used_by = $1
+                 ) sources WHERE email IS NOT NULL
              ) addresses ORDER BY email",
         )
         .bind(id)
-        .bind(&email)
         .fetch_all(&mut *tx)
         .await?;
         sqlx::query(
@@ -126,22 +136,13 @@ async fn delete_account(
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        // Bound offers follow their recipient across address changes. Unbound
-        // offers can refer to the current address or verified address history.
+        // Bound and accepted offers follow their recipient across address changes.
         let invitations: Vec<Uuid> = sqlx::query_scalar(
             "DELETE FROM invitations WHERE used_by = $1 OR recipient_account_id = $1
-             OR (recipient_account_id IS NULL AND email = ANY($2)) RETURNING id",
+             OR (recipient_account_id IS NULL AND used_by IS NULL AND email = ANY($2)) RETURNING id",
         )
         .bind(id)
         .bind(&addresses)
-        .fetch_all(&mut *tx)
-        .await?;
-        let unclaimed_addresses: Vec<String> = sqlx::query_scalar(
-            "SELECT h.email FROM verified_email_history h WHERE h.account_id = $1
-             AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.email_verified_at IS NOT NULL
-                             AND lower(a.email) = h.email)",
-        )
-        .bind(id)
         .fetch_all(&mut *tx)
         .await?;
         let invitations: Vec<String> = invitations.into_iter().map(|id| id.to_string()).collect();
@@ -173,22 +174,29 @@ async fn delete_account(
         .bind(&username)
         .execute(&mut *tx)
         .await?;
+        // Legacy events can outlive the invitation row. A surviving invitation
+        // takes precedence over the address match if it belongs to someone else.
         sqlx::query(
             "WITH scrubbed AS (
-                 UPDATE outbox_events SET payload = payload - 'email'
-                 WHERE kind = 'organization.invitation_created' AND payload ? 'email'
-                   AND (payload->>'invitation_id' = ANY($1) OR lower(btrim(payload->>'email')) = ANY($2))
-                 RETURNING id
+                 UPDATE outbox_events e SET payload = payload - 'email'
+                 WHERE e.kind = 'organization.invitation_created' AND e.payload ? 'email'
+                   AND (e.payload->>'invitation_id' = ANY($1)
+                        OR (lower(btrim(e.payload->>'email')) = ANY($2)
+                            AND NOT EXISTS (SELECT 1 FROM invitations i
+                                            WHERE i.id::text = e.payload->>'invitation_id')))
+                 RETURNING e.id
              )
-             UPDATE jobs SET payload = payload #- '{event,email}'
-             WHERE (payload->'event') ? 'email'
-               AND (payload->>'event_id' IN (SELECT id::text FROM scrubbed)
-                    OR (payload->>'event_kind' = 'organization.invitation_created'
-                        AND (payload#>>'{event,invitation_id}' = ANY($1)
-                             OR lower(btrim(payload#>>'{event,email}')) = ANY($2))))",
+             UPDATE jobs j SET payload = payload #- '{event,email}'
+             WHERE (j.payload->'event') ? 'email'
+               AND (j.payload->>'event_id' IN (SELECT id::text FROM scrubbed)
+                    OR (j.payload->>'event_kind' = 'organization.invitation_created'
+                        AND (j.payload#>>'{event,invitation_id}' = ANY($1)
+                             OR (lower(btrim(j.payload#>>'{event,email}')) = ANY($2)
+                                 AND NOT EXISTS (SELECT 1 FROM invitations i
+                                                 WHERE i.id::text = j.payload#>>'{event,invitation_id}')))))",
         )
         .bind(&invitations)
-        .bind(&unclaimed_addresses)
+        .bind(&addresses)
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM verified_email_history WHERE account_id = $1")

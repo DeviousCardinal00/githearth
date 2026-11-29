@@ -190,10 +190,10 @@ pub async fn link_external_identity(
     }
     let mut tx = pool.begin().await?;
     // Only an account that has itself verified this exact address may be
-    // linked. An unverified account address is not evidence.
+    // linked. Lock the account so an erasure includes the link or prevents it.
     let account: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts \
-         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended",
+         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended FOR NO KEY UPDATE",
     )
     .bind(&email)
     .fetch_optional(&mut *tx)
@@ -657,9 +657,11 @@ async fn request_recovery(
         return Err(crate::rate_limited());
     }
     let mut tx = state.pool.begin().await?;
+    // Take the account lock before writing a recovery address so erasure can
+    // collect the record or prevent the request.
     let account: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts \
-         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended",
+         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended FOR NO KEY UPDATE",
     )
     .bind(&email)
     .fetch_optional(&mut *tx)
@@ -849,8 +851,8 @@ pub(crate) async fn confirm_recovery_inner(
     // Look the token up before hashing the password: this public endpoint must
     // not let a wrong token buy an Argon2 hash and starve the authentication
     // slot (the same rule as the administrator code path).
-    let live: Option<Uuid> = sqlx::query_scalar(
-        "SELECT t.id FROM password_reset_tokens t JOIN accounts a ON a.id = t.account_id \
+    let account_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT a.id FROM password_reset_tokens t JOIN accounts a ON a.id = t.account_id \
          WHERE t.token_hash = $1 AND t.used_at IS NULL \
            AND t.expires_at > clock_timestamp() \
            AND t.purpose = 'self_service' AND t.email = $2 \
@@ -860,15 +862,20 @@ pub(crate) async fn confirm_recovery_inner(
     .bind(&email)
     .fetch_optional(&state.pool)
     .await?;
-    if live.is_none() {
+    let Some(account_id) = account_id else {
         return Err(recovery_refused());
-    }
+    };
     // A live token is the only way to reach the policy refusal, so a weak
     // password cannot be told apart from a bad token without proving the
     // token.
     crate::account_admin::check_password(new_password.expose())?;
     let password_hash = crate::account_admin::hash_password_async(state, new_password).await?;
     let mut tx = state.pool.begin().await?;
+    // Match recovery issuance and erasure's account-before-token lock order.
+    sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
     // Re-check and claim under the row lock: two concurrent redemptions of the
     // same token produce exactly one success.
     let token_id: Option<Uuid> = sqlx::query_scalar(
@@ -876,23 +883,21 @@ pub(crate) async fn confirm_recovery_inner(
          WHERE t.token_hash = $1 AND t.used_at IS NULL \
            AND t.expires_at > clock_timestamp() \
            AND t.purpose = 'self_service' AND t.email = $2 \
-           AND a.email = $2 AND a.email_verified_at IS NOT NULL AND NOT a.suspended \
+           AND a.email = $2 AND a.email_verified_at IS NOT NULL AND NOT a.suspended AND a.id = $3 \
          FOR UPDATE OF t",
     )
     .bind(&hash)
     .bind(&email)
+    .bind(account_id)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(token_id) = token_id else {
         return Err(recovery_refused());
     };
-    let account_id: Uuid = sqlx::query_scalar(
-        "UPDATE password_reset_tokens SET used_at = clock_timestamp() \
-         WHERE id = $1 RETURNING account_id",
-    )
-    .bind(token_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE password_reset_tokens SET used_at = clock_timestamp() WHERE id = $1")
+        .bind(token_id)
+        .execute(&mut *tx)
+        .await?;
     let revoked =
         crate::account_admin::replace_password(&mut tx, account_id, &password_hash, None).await?;
     // One successful recovery retires the account's other self-service links.
