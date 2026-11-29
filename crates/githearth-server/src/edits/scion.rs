@@ -102,7 +102,7 @@ pub(super) async fn publish(
     }
     let paths: Vec<String> = paths.into_iter().collect();
     let deadline = Instant::now() + Duration::from_secs(state.config.request_timeout_seconds);
-    let mut source = store.source(&actor, repository, deadline).await?;
+    let mut source = store.source(&state, &actor, repository, deadline).await?;
     let entries = match &base {
         Some(base) => {
             source.require_revision(base).await?;
@@ -132,8 +132,10 @@ pub(super) async fn publish(
             }
             Change::Rename { from, to } if !entries.contains_key(&to) => {
                 let entry = entries.get(&from).ok_or(BAD_EDIT)?;
+                let permit =
+                    crate::browse::acquire_permit(&state, loaded.repo.organization_id).await?;
                 let bytes = store
-                    .read_for_edit(repository, entry.sha256.clone(), budget, deadline)
+                    .read_for_edit(repository, entry.sha256.clone(), budget, deadline, permit)
                     .await?;
                 budget -= bytes.len();
                 changes.insert(from, FileChange::Delete);
@@ -149,8 +151,6 @@ pub(super) async fn publish(
         }
     }
 
-    // Revalidate credentials before entering the transaction. Publication
-    // reloads the repository's policy and validates the expected tip under lock.
     let (fresh, auth_age, _) = authenticate(&state, &headers).await?;
     if fresh.audit_actor().id != actor.audit_actor().id
         || crate::repository_api::load_repo_actor(&state, &fresh, auth_age, &org, &repo)
@@ -161,13 +161,14 @@ pub(super) async fn publish(
     {
         return Err(not_found());
     }
+    let credential = bearer_credential(&headers)?;
     let maintenance = state.maintenance.track_write();
     let store = store.clone();
     let keys = state.installation_keys.clone();
     let receipt = tokio::spawn(crate::secrets::scope(keys, async move {
         let _maintenance = maintenance;
         store
-            .publish(
+            .publish_authenticated(
                 &fresh,
                 repository,
                 Publication {
@@ -180,6 +181,7 @@ pub(super) async fn publish(
                     message: request.message,
                     changes,
                 },
+                &credential,
             )
             .await
     }))

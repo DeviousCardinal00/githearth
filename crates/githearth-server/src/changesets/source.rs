@@ -3,6 +3,8 @@
 use githearth_git::browse::{self, Blob, CommitSummary, EntryKind, FileDiff, TreeEntry};
 use sqlx::{Postgres, Transaction};
 
+use crate::{AppState, fairness::GitPermit};
+
 use super::*;
 
 const TOO_LARGE: ApiError = ApiError(StatusCode::PAYLOAD_TOO_LARGE, "response too large");
@@ -11,18 +13,21 @@ const REVISION_NOT_FOUND: ApiError = ApiError(StatusCode::NOT_FOUND, "revision n
 
 pub(crate) struct Source<'a> {
     store: &'a ChangesetStore,
+    state: &'a AppState,
+    organization: Uuid,
     tx: Transaction<'static, Postgres>,
     repository: Uuid,
     deadline: Instant,
 }
 
 impl ChangesetStore {
-    pub(crate) async fn source(
-        &self,
+    pub(crate) async fn source<'a>(
+        &'a self,
+        state: &'a AppState,
         actor: &Actor,
         repository: Uuid,
         deadline: Instant,
-    ) -> ApiResult<Source<'_>> {
+    ) -> ApiResult<Source<'a>> {
         let mut tx = self
             .pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -36,9 +41,12 @@ impl ChangesetStore {
             .bind(format!("{millis}ms"))
             .execute(&mut *tx)
             .await?;
-        self.read_authorized(&mut tx, actor, repository).await?;
+        let organization = self.read_authorized(&mut tx, actor, repository).await?;
+        Self::require_index(&mut tx, repository).await?;
         Ok(Source {
             store: self,
+            state,
+            organization,
             tx,
             repository,
             deadline,
@@ -51,9 +59,9 @@ impl ChangesetStore {
         digest: String,
         limit: usize,
         deadline: Instant,
+        permit: GitPermit,
     ) -> ApiResult<Vec<u8>> {
-        let guard = self.open_objects(repository, deadline).await?;
-        tokio::task::spawn_blocking(move || {
+        self.verify_objects(repository, deadline, permit, move |guard| {
             let (size, content) = guard
                 .read_prefix(&digest, limit, deadline)
                 .map_err(storage_error)?;
@@ -63,14 +71,27 @@ impl ChangesetStore {
             Ok(content)
         })
         .await
-        .map_err(storage_error)?
     }
 
-    async fn open_objects(&self, repository: Uuid, deadline: Instant) -> ApiResult<RepositoryDir> {
-        tokio::time::timeout_at(
+    async fn verify_objects<T: Send + 'static>(
+        &self,
+        repository: Uuid,
+        deadline: Instant,
+        permit: GitPermit,
+        work: impl FnOnce(RepositoryDir) -> ApiResult<T> + Send + 'static,
+    ) -> ApiResult<T> {
+        let guard = tokio::time::timeout_at(
             deadline.into(),
             self.wait_for_lock(repository, LockMode::Read),
         )
+        .await
+        .map_err(storage_error)??;
+        tokio::task::spawn_blocking(move || {
+            // Keep the shared Git slot until verification finishes, even if
+            // the HTTP request is cancelled.
+            let _permit = permit;
+            work(guard)
+        })
         .await
         .map_err(storage_error)?
     }
@@ -169,35 +190,17 @@ impl Source<'_> {
         if entries.is_empty() {
             return Ok(vec![None; paths.len()]);
         }
-        let guard = self
-            .store
-            .open_objects(self.repository, self.deadline)
-            .await?;
-        tokio::task::spawn_blocking(move || {
-            let mut remaining = browse::MAX_BATCH_BYTES;
-            ids.into_iter()
-                .map(|id| {
-                    let Some(id) = id else {
-                        return Ok(None);
-                    };
-                    let (size, content) = guard
-                        .read_prefix(&id, limit.min(remaining + 1), self.deadline)
-                        .map_err(storage_error)?;
-                    remaining = remaining
-                        .checked_sub(content.len())
-                        .ok_or(BATCH_OVER_BUDGET)?;
-                    Ok(Some(Blob {
-                        id,
-                        size,
-                        binary: content.contains(&0),
-                        truncated: size > content.len() as u64,
-                        content,
-                    }))
+        let permit = crate::browse::acquire_permit(self.state, self.organization).await?;
+        let deadline = self.deadline;
+        self.store
+            .verify_objects(self.repository, deadline, permit, move |guard| {
+                batch_blobs(ids, limit, |id, prefix| {
+                    guard
+                        .read_prefix(id, prefix, deadline)
+                        .map_err(storage_error)
                 })
-                .collect()
-        })
-        .await
-        .map_err(storage_error)?
+            })
+            .await
     }
 
     pub(crate) async fn tree(
@@ -411,47 +414,79 @@ impl Source<'_> {
         if rows.is_empty() {
             return Ok((vec![], false));
         }
-        let guard = this
-            .store
-            .open_objects(this.repository, this.deadline)
-            .await?;
+        let permit = crate::browse::acquire_permit(this.state, this.organization).await?;
         let deadline = this.deadline;
-        tokio::task::spawn_blocking(move || {
-            let mut files = Vec::new();
-            let mut budget = browse::MAX_PATCH_BYTES;
-            for (path, old, old_mode, new, new_mode) in rows {
-                if files.len() == browse::MAX_LOG_LIMIT {
-                    return Ok((files, true));
-                }
-                let mut read = |id: Option<&str>| -> ApiResult<Option<Vec<u8>>> {
-                    let Some(id) = id else {
-                        return Ok(Some(Vec::new()));
-                    };
-                    let (size, content) = guard
-                        .read_prefix(id, budget, deadline)
-                        .map_err(storage_error)?;
-                    if size > budget as u64 {
-                        return Ok(None);
+        this.store
+            .verify_objects(this.repository, deadline, permit, move |guard| {
+                let mut files = Vec::new();
+                let mut budget = browse::MAX_PATCH_BYTES;
+                for (path, old, old_mode, new, new_mode) in rows {
+                    if files.len() == browse::MAX_LOG_LIMIT {
+                        return Ok((files, true));
                     }
-                    budget -= content.len();
-                    Ok(Some(content))
-                };
-                let (Some(left), Some(right)) = (read(old.as_deref())?, read(new.as_deref())?)
-                else {
-                    return Ok((files, true));
-                };
-                let file = file_diff(path, old_mode, new_mode, &left, &right);
-                let Some(remaining) = budget.checked_sub(file.patch.len()) else {
-                    return Ok((files, true));
-                };
-                budget = remaining;
-                files.push(file);
-            }
-            Ok((files, false))
-        })
-        .await
-        .map_err(storage_error)?
+                    let mut read = |id: Option<&str>| -> ApiResult<Option<Vec<u8>>> {
+                        let Some(id) = id else {
+                            return Ok(Some(Vec::new()));
+                        };
+                        let (size, content) = guard
+                            .read_prefix(id, budget, deadline)
+                            .map_err(storage_error)?;
+                        if size > budget as u64 {
+                            return Ok(None);
+                        }
+                        budget -= content.len();
+                        Ok(Some(content))
+                    };
+                    let (Some(left), Some(right)) = (read(old.as_deref())?, read(new.as_deref())?)
+                    else {
+                        return Ok((files, true));
+                    };
+                    let file = file_diff(path, old_mode, new_mode, &left, &right);
+                    let Some(remaining) = budget.checked_sub(file.patch.len()) else {
+                        return Ok((files, true));
+                    };
+                    budget = remaining;
+                    files.push(file);
+                }
+                Ok((files, false))
+            })
+            .await
     }
+}
+
+fn batch_blobs(
+    ids: Vec<Option<String>>,
+    limit: usize,
+    mut verify: impl FnMut(&str, usize) -> ApiResult<(u64, Vec<u8>)>,
+) -> ApiResult<Vec<Option<Blob>>> {
+    let mut remaining = browse::MAX_BATCH_BYTES;
+    let mut verified = HashMap::<String, Blob>::new();
+    ids.into_iter()
+        .map(|id| {
+            let Some(id) = id else {
+                return Ok(None);
+            };
+            let blob = match verified.entry(id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    // Later occurrences have no more budget than the first.
+                    let (size, content) = verify(entry.key(), limit.min(remaining + 1))?;
+                    let blob = Blob {
+                        id: entry.key().clone(),
+                        size,
+                        binary: content.contains(&0),
+                        truncated: size > content.len() as u64,
+                        content,
+                    };
+                    entry.insert(blob)
+                }
+            };
+            remaining = remaining
+                .checked_sub(blob.content.len())
+                .ok_or(BATCH_OVER_BUDGET)?;
+            Ok(Some(blob.clone()))
+        })
+        .collect()
 }
 
 type SummaryRow = (String, String, String, String, i64, Vec<String>);
@@ -563,5 +598,38 @@ fn file_diff(
         deletions,
         binary,
         patch,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_large_blob_is_verified_once_and_charged_per_response() {
+        let bytes = vec![0xab; 4 << 20];
+        let id = contents::digest(&bytes);
+        let ids = vec![Some(id.clone()); browse::MAX_BATCH_PATHS];
+        let mut verifications = 0;
+        let blobs = batch_blobs(ids.clone(), 1, |digest, limit| {
+            verifications += 1;
+            assert_eq!(contents::digest(&bytes), digest);
+            Ok((bytes.len() as u64, bytes[..limit].to_vec()))
+        })
+        .unwrap();
+        assert_eq!(verifications, 1);
+        assert_eq!(blobs.len(), browse::MAX_BATCH_PATHS);
+        for blob in blobs.into_iter().flatten() {
+            assert_eq!(blob.id, id);
+            assert_eq!(blob.size, bytes.len() as u64);
+            assert_eq!(blob.content, [0xab]);
+            assert!(blob.truncated);
+        }
+
+        let error = batch_blobs(ids, browse::MAX_BLOB_BYTES, |_, limit| {
+            Ok((bytes.len() as u64, bytes[..limit].to_vec()))
+        })
+        .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

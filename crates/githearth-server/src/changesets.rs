@@ -21,7 +21,8 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
-    Actor, ApiError, ApiResult, config::InstallationMode, facts, protection, repositories,
+    Actor, ApiError, ApiResult, Credential, config::InstallationMode, facts, protection,
+    repositories,
 };
 use contents::{Lock, LockMode, Observations, RepositoryDir};
 
@@ -171,6 +172,27 @@ impl ChangesetStore {
         repository: Uuid,
         request: Publication,
     ) -> ApiResult<Receipt> {
+        self.publish_inner(actor, repository, request, None).await
+    }
+
+    pub(crate) async fn publish_authenticated(
+        &self,
+        actor: &Actor,
+        repository: Uuid,
+        request: Publication,
+        credential: &Credential,
+    ) -> ApiResult<Receipt> {
+        self.publish_inner(actor, repository, request, Some(credential))
+            .await
+    }
+
+    async fn publish_inner(
+        &self,
+        actor: &Actor,
+        repository: Uuid,
+        request: Publication,
+        credential: Option<&Credential>,
+    ) -> ApiResult<Receipt> {
         let Publication {
             operation_id,
             parents,
@@ -260,7 +282,6 @@ impl ChangesetStore {
         let repo = repositories::lock_row(&mut tx, repository, true)
             .await?
             .ok_or(NOT_FOUND)?;
-        let auth = self.authorize(&mut tx, actor, &repo).await?;
         let branch = Ref {
             repository,
             name: reference
@@ -269,19 +290,18 @@ impl ChangesetStore {
             protection: None,
             exists: expected.is_some(),
         };
-        let authz_repo = repositories::authz_repository(&repo);
-        if !self
-            .authz
-            .authorize(&auth.request(Action::RefPush, Resource::Ref(&authz_repo, &branch), None))
-            .is_allowed()
-        {
-            return Err(DENIED);
-        }
+        self.authorize_publication(&mut tx, actor, credential, &repo, &branch)
+            .await?;
+        Self::require_index(&mut tx, repository).await?;
 
         let prior: Option<(String, Uuid, String, Option<String>)> = sqlx::query_as(
             "SELECT actor_kind, actor_id, revision, ref_name FROM scion_operations WHERE repository_id = $1 AND operation_id = $2",
         ).bind(repository).bind(operation_id).fetch_optional(&mut *tx).await?;
         if let Some((kind, id, prior_revision, reference)) = prior {
+            if credential.is_some() {
+                self.authorize_publication(&mut tx, actor, credential, &repo, &branch)
+                    .await?;
+            }
             return if kind == author.kind && id == author.id && prior_revision == revision {
                 Ok(Receipt {
                     reference,
@@ -327,7 +347,7 @@ impl ChangesetStore {
             ));
         }
         let mut files = if let Some(base) = parents.first() {
-            Self::files(&mut tx, repository, base).await?
+            Self::manifest_files(&mut tx, repository, base).await?
         } else {
             BTreeMap::new()
         };
@@ -351,6 +371,11 @@ impl ChangesetStore {
         .execute(&mut *tx)
         .await?;
         Self::write_index(&mut tx, repository, &revision, &parents, files).await?;
+
+        if credential.is_some() {
+            self.authorize_publication(&mut tx, actor, credential, &repo, &branch)
+                .await?;
+        }
 
         if let Some(name) = reference {
             sqlx::query(
@@ -387,6 +412,7 @@ impl ChangesetStore {
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
         self.read_authorized(&mut tx, actor, repository).await?;
+        Self::require_index(&mut tx, repository).await?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM scion_changesets WHERE repository_id = $1 AND revision = $2)",
         ).bind(repository).bind(revision).fetch_one(&mut *tx).await?;
@@ -420,6 +446,7 @@ impl ChangesetStore {
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
         self.read_authorized(&mut tx, actor, repository).await?;
+        Self::require_index(&mut tx, repository).await?;
         let digest: String = sqlx::query_scalar(
             "SELECT digest FROM scion_changeset_files WHERE repository_id = $1 AND revision = $2 AND path = $3",
         ).bind(repository).bind(revision).bind(path).fetch_optional(&mut *tx).await?.ok_or(NOT_FOUND)?;
@@ -472,6 +499,7 @@ impl ChangesetStore {
         repositories::lock_row(&mut tx, repository, true)
             .await?
             .ok_or(NOT_FOUND)?;
+        Self::require_index(&mut tx, repository).await?;
         let live: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT digest FROM scion_changeset_files WHERE repository_id = $1",
         )
@@ -528,11 +556,43 @@ impl ChangesetStore {
         conn: &mut PgConnection,
         actor: &Actor,
         repository: Uuid,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<Uuid> {
         let repo = repositories::get(conn, repository)
             .await?
             .ok_or(NOT_FOUND)?;
         self.authorize(conn, actor, &repo).await?;
+        Ok(repo.organization_id)
+    }
+
+    async fn authorize_publication(
+        &self,
+        conn: &mut PgConnection,
+        actor: &Actor,
+        credential: Option<&Credential>,
+        repo: &repositories::RepositoryRow,
+        branch: &Ref,
+    ) -> ApiResult<()> {
+        let fresh;
+        let actor = if let Some(credential) = credential {
+            fresh = crate::revalidate_api_credential(conn, credential).await?;
+            let original = actor.audit_actor();
+            let current = fresh.audit_actor();
+            if current.kind != original.kind || current.id != original.id {
+                return Err(crate::unauthorized());
+            }
+            &fresh
+        } else {
+            actor
+        };
+        let auth = self.authorize(conn, actor, repo).await?;
+        let resource = repositories::authz_repository(repo);
+        if !self
+            .authz
+            .authorize(&auth.request(Action::RefPush, Resource::Ref(&resource, branch), None))
+            .is_allowed()
+        {
+            return Err(DENIED);
+        }
         Ok(())
     }
 

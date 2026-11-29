@@ -1395,11 +1395,18 @@ pub(crate) async fn authenticate_token_hash(
     pool: &PgPool,
     token_hash: Vec<u8>,
 ) -> ApiResult<(Account, u64)> {
+    lookup_session(pool, &token_hash).await
+}
+
+async fn lookup_session<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    token_hash: &[u8],
+) -> ApiResult<(Account, u64)> {
     let row = sqlx::query_as::<_, (Uuid, String, bool, i64)>(
         "SELECT a.id, a.username, a.is_admin, EXTRACT(EPOCH FROM clock_timestamp() - s.authenticated_at)::bigint AS auth_age FROM accounts a JOIN sessions s ON s.account_id=a.id WHERE s.token_hash=$1 AND s.expires_at > clock_timestamp() AND NOT a.suspended AND NOT a.must_change_password",
     )
     .bind(token_hash)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?
     .ok_or_else(unauthorized)?;
     Ok((
@@ -1574,6 +1581,38 @@ pub async fn authenticate_access_token_actor(
     token_hash: Vec<u8>,
     transport: Transport,
 ) -> ApiResult<(Actor, Uuid)> {
+    let result = lookup_access_token_actor(pool, &token_hash, transport).await?;
+    touch_token(pool, &token_hash).await;
+    Ok(result)
+}
+
+// Use the publication transaction's connection and bypass request-local
+// authentication and token usage bookkeeping.
+pub(crate) async fn revalidate_api_credential(
+    conn: &mut sqlx::PgConnection,
+    credential: &Credential,
+) -> ApiResult<Actor> {
+    match credential {
+        Credential::Session { token_hash } => {
+            let (account, _) = lookup_session(conn, token_hash).await?;
+            Ok(Actor::Account {
+                account,
+                confinement: None,
+            })
+        }
+        Credential::AccessToken { token_hash } => {
+            lookup_access_token_actor(conn, token_hash, Transport::Api)
+                .await
+                .map(|(actor, _)| actor)
+        }
+    }
+}
+
+async fn lookup_access_token_actor<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    token_hash: &[u8],
+    transport: Transport,
+) -> ApiResult<(Actor, Uuid)> {
     let row = sqlx::query(
         "SELECT t.id, t.subject_kind, t.account_id, t.service_account_id, t.run_id, \
                 t.scopes, t.resource_set, t.audience, t.legacy, \
@@ -1592,8 +1631,8 @@ pub async fn authenticate_access_token_actor(
          LEFT JOIN accounts ar ON ar.id = r.triggered_by \
          WHERE t.token_hash = $1 AND t.revoked_at IS NULL",
     )
-    .bind(&token_hash)
-    .fetch_optional(pool)
+    .bind(token_hash)
+    .fetch_optional(executor)
     .await?
     .ok_or_else(unauthorized)?;
     if row.get::<Option<bool>, _>("expired").unwrap_or(false) {
@@ -1657,7 +1696,6 @@ pub async fn authenticate_access_token_actor(
         }
         _ => return Err(unauthorized()),
     };
-    touch_token(pool, &token_hash).await;
     Ok((actor, token_id))
 }
 

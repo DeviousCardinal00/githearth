@@ -17,7 +17,7 @@ pub(super) async fn source<'a>(
         .scion
         .as_ref()
         .expect("Scion preview")
-        .source(&actor, loaded.repo.id, deadline)
+        .source(state, &actor, loaded.repo.id, deadline)
         .await
 }
 

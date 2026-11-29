@@ -119,6 +119,32 @@ impl Fixture {
             .join(self.repository.simple().to_string())
     }
 
+    async fn session(&self) -> String {
+        let session = Uuid::new_v4().simple().to_string().repeat(2);
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, account_id, expires_at)
+             VALUES (sha256($1::bytea), $2, clock_timestamp() + interval '1 hour')",
+        )
+        .bind(&session)
+        .bind(self.actor.account_id().unwrap())
+        .execute(&self.db.pool)
+        .await
+        .unwrap();
+        session
+    }
+
+    fn write_preview_config(&self, directory: &std::path::Path) -> PathBuf {
+        let config = githearth_server::config::Config {
+            database_url: self.db.url.clone(),
+            storage_root: self.root.path().to_owned(),
+            installation_mode: InstallationMode::ScionOnly,
+            ..Default::default()
+        };
+        let path = directory.join("preview.toml");
+        fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        path
+    }
+
     async fn counts(&self) -> (i64, i64, i64, i64, i64, i64, i64) {
         sqlx::query_as(
             "SELECT (SELECT count(*) FROM scion_changesets),
@@ -986,26 +1012,10 @@ async fn scion_sparse_cli_and_rebuilt_index_at_same_position() {
         .unwrap()
         .revision;
 
-    let config = githearth_server::config::Config {
-        database_url: f.db.url.clone(),
-        storage_root: f.root.path().to_owned(),
-        installation_mode: InstallationMode::ScionOnly,
-        ..Default::default()
-    };
     let client = tempfile::tempdir().unwrap();
-    let config_path = client.path().join("preview.toml");
-    fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+    let config_path = f.write_preview_config(client.path());
     let http = Http::start(&config_path, &f).await;
-    let session = Uuid::new_v4().simple().to_string().repeat(2);
-    sqlx::query(
-        "INSERT INTO sessions (token_hash, account_id, expires_at)
-         VALUES (sha256($1::bytea), $2, clock_timestamp() + interval '1 hour')",
-    )
-    .bind(&session)
-    .bind(f.actor.account_id().unwrap())
-    .execute(&f.db.pool)
-    .await
-    .unwrap();
+    let session = f.session().await;
     let other = create_repo(
         &f.db.pool,
         f.organization,
@@ -1123,6 +1133,24 @@ async fn scion_sparse_cli_and_rebuilt_index_at_same_position() {
         "sparse HTTP response {wire} bytes ({payload} JSON), including omitted object {large_wire} bytes ({large_payload} JSON)"
     );
 
+    let repeated = json!({
+        "commit": base.to_string(),
+        "paths": vec!["omit.bin"; 100],
+        "max_bytes_per_file": 1,
+    });
+    let (status, repeated, _, _) = http
+        .request("POST", &batch, &allowed, Some(repeated), None)
+        .await;
+    assert_eq!(status, 200, "{repeated}");
+    assert_eq!(repeated["total_bytes"], 100);
+    let repeated = repeated["files"].as_array().unwrap();
+    assert_eq!(repeated.len(), 100);
+    for file in repeated {
+        assert_eq!(file["size"], 1024 * 1024);
+        assert_eq!(file["content"], "qw==");
+        assert_eq!(file["truncated"], true);
+    }
+
     let locations = [
         format!("{SOURCE}/compare/{base}...{head}"),
         format!("{SOURCE}/compare/{right}...{head}"),
@@ -1157,11 +1185,6 @@ async fn scion_sparse_cli_and_rebuilt_index_at_same_position() {
     assert_eq!(before[4].0["entries"][0]["mode"], "100755");
     assert_eq!(before[7].0["text"], "new\n");
 
-    // Remove both projections in staging before invoking the operator command.
-    sqlx::raw_sql("TRUNCATE scion_changeset_files, scion_changeset_parents")
-        .execute(&f.db.pool)
-        .await
-        .unwrap();
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"))
         .arg("--config")
         .arg(&config_path)
@@ -1212,4 +1235,233 @@ async fn scion_sparse_cli_and_rebuilt_index_at_same_position() {
             .0,
         422
     );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn scion_edit_revalidates_revoked_expired_and_narrowed_tokens_after_lock_wait() {
+    use serde_json::json;
+
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let client = tempfile::tempdir().unwrap();
+    let config_path = f.write_preview_config(client.path());
+    let http = Http::start(&config_path, &f).await;
+    let session = f.session().await;
+    let path = format!("{SOURCE}/edits");
+    let operation = Uuid::new_v4();
+    let edit = json!({
+        "base": null,
+        "expected_target": null,
+        "target_ref": MAIN,
+        "message": "first edit",
+        "edits": [{"op": "add", "path": "file", "content": "dGV4dA=="}],
+    });
+    let (status, receipt, _, _) = http
+        .request("POST", &path, &session, Some(edit.clone()), Some(operation))
+        .await;
+    assert_eq!(status, 201, "{receipt}");
+
+    let mut fresh_edit = edit.clone();
+    fresh_edit["target_ref"] = json!("refs/heads/revoked");
+    for (update, operation, edit, expected) in [
+        (
+            "revoked_at = clock_timestamp()",
+            Uuid::new_v4(),
+            fresh_edit,
+            401,
+        ),
+        (
+            "expires_at = clock_timestamp() + interval '200 milliseconds'",
+            operation,
+            edit.clone(),
+            401,
+        ),
+        ("scopes = ARRAY['repo:read']", operation, edit.clone(), 403),
+    ] {
+        let token = http
+            .token(&session, f.repository, &["repo:read", "repo:write"])
+            .await;
+        let hash = Sha256::digest(token.as_bytes()).to_vec();
+        let mut blocker = f.db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM repositories WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(f.repository)
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let request = http.request("POST", &path, &token, Some(edit), Some(operation));
+        let mut request = std::pin::pin!(request);
+        tokio::select! {
+            response = &mut request => panic!("edit did not wait for the publication lock: {response:?}"),
+            () = async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let waiting: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                             WHERE datname = current_database() AND wait_event_type = 'Lock'
+                               AND query LIKE '%FROM repositories WHERE id = $1 FOR NO KEY UPDATE%')",
+                        ).fetch_one(&f.db.pool).await.unwrap();
+                        if waiting {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+            } => {}
+        }
+        sqlx::query(&format!(
+            "UPDATE access_tokens SET {update} WHERE token_hash = $1"
+        ))
+        .bind(&hash)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+        if update.starts_with("expires_at") {
+            sqlx::query(
+                "SELECT pg_sleep_until(expires_at) FROM access_tokens WHERE token_hash = $1",
+            )
+            .bind(&hash)
+            .execute(&f.db.pool)
+            .await
+            .unwrap();
+        }
+        blocker.commit().await.unwrap();
+        let (status, body, _, _) = request.await;
+        assert_eq!(status, expected, "{update}: {body}");
+        assert_eq!(f.counts().await, (1, 0, 1, 1, 1, 1, 1));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn interrupted_scion_rebuild_fences_publication_until_recovery() {
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let store = f.open();
+    let root = change(Some(MAIN), None, &[], "dir/file", b"inherited");
+    let base = store
+        .publish(&f.actor, f.repository, root.clone())
+        .await
+        .unwrap()
+        .revision;
+    let parents = std::slice::from_ref(&base);
+    let collision = change(Some(MAIN), Some(&base), parents, "dir", b"collision");
+    let valid = change(Some(MAIN), Some(&base), parents, "another", b"valid");
+
+    // Independently exercise path validation with a missing projection row.
+    sqlx::query("DELETE FROM scion_changeset_files WHERE repository_id = $1")
+        .bind(f.repository)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .publish(&f.actor, f.repository, collision.clone())
+            .await
+            .unwrap_err()
+            .status_code(),
+        StatusCode::BAD_REQUEST
+    );
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION pause_scion_rebuild() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_advisory_xact_lock(879447); RETURN NEW; END $$;
+         CREATE TRIGGER pause_scion_rebuild BEFORE INSERT ON scion_changeset_files
+         FOR EACH ROW EXECUTE FUNCTION pause_scion_rebuild();",
+    )
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+
+    // Interrupt one rebuild after the durable drop, then let a new operator
+    // finish recovery while a separate store is trying to publish.
+    for interrupt in [true, false] {
+        let mut blocker = f.db.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(879447)")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let operator = f.open();
+        let repository = f.repository;
+        let rebuild = tokio::spawn(async move { operator.rebuild_index(repository).await });
+        let pid: i32 = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let pid = sqlx::query_scalar(
+                    "SELECT pid FROM pg_locks WHERE locktype = 'advisory'
+                     AND objid = 879447 AND NOT granted",
+                )
+                .fetch_optional(&f.db.pool)
+                .await
+                .unwrap();
+                if let Some(pid) = pid {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scion_index_rebuilds WHERE repository_id = $1)",
+        )
+        .bind(f.repository)
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+        assert!(pending);
+        assert_eq!(f.counts().await, (1, 0, 0, 1, 1, 1, 1));
+
+        let publisher = f.open();
+        let mut waiting = std::pin::pin!(publisher.publish(&f.actor, f.repository, valid.clone()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+                .await
+                .is_err()
+        );
+        if interrupt {
+            let killed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
+                .bind(pid)
+                .fetch_one(&f.db.pool)
+                .await
+                .unwrap();
+            assert!(killed);
+            assert!(rebuild.await.unwrap().is_err());
+            assert_eq!(
+                waiting.await.unwrap_err().status_code(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            let reopened = f.open();
+            for request in [root.clone(), collision.clone()] {
+                assert_eq!(
+                    reopened
+                        .publish(&f.actor, f.repository, request)
+                        .await
+                        .unwrap_err()
+                        .status_code(),
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+            }
+            assert_eq!(
+                reopened
+                    .sweep(f.repository, Duration::ZERO)
+                    .await
+                    .unwrap_err()
+                    .status_code(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(f.counts().await, (1, 0, 0, 1, 1, 1, 1));
+            blocker.rollback().await.unwrap();
+        } else {
+            blocker.commit().await.unwrap();
+            assert_eq!(rebuild.await.unwrap().unwrap(), 1);
+            let head = waiting.await.unwrap().revision;
+            let snapshot = store.resolve(&f.actor, f.repository, &head).await.unwrap();
+            assert_eq!(snapshot.parents, parents);
+            assert_eq!(
+                snapshot.files.keys().collect::<Vec<_>>(),
+                &["another", "dir/file"]
+            );
+            assert_eq!(f.counts().await, (2, 1, 3, 1, 2, 2, 2));
+        }
+    }
 }

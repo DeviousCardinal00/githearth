@@ -110,14 +110,16 @@ Run this command to drop and reconstruct one repository's projections.
 githearth-server --config preview.toml rebuild-scion-index --repository <repository-uuid>
 ```
 
-The command removes the repository's projection rows and reconstructs
-them in parent-first order in one transaction. It checks every manifest
-digest, version and repository binding. PostgreSQL updates the backing
-indexes as rows are inserted. The repository row lock serializes the rebuild
-with publication and object collection. Repeatable-read source requests see
-either complete generation. If reconstruction fails, PostgreSQL rolls back
-the replacement. Named refs, receipts, grants, tokens and object files stay
-authoritative. To audit parity, capture branch tips and compare the same immutable
-IDs, history cursor, selected paths and scoped credentials before and after.
-The staging test also empties the projections first to verify recovery from
-missing rows.
+The command takes the repository's publication lock and commits the removal
+of projection rows together with a durable rebuild marker. A second transaction
+checks each manifest's digest, version and repository binding, restores the rows
+in parent-first order, and clears the marker on commit. Publication, receipt
+replay and object collection are fenced while the marker is present. Source reads
+that start during this window receive 503. A source read with an existing
+repeatable-read snapshot can still use its original projection. After an
+interruption, rerun the same command to resume recovery. Use the command for the
+staging drop so the projection removal and marker are committed together.
+
+To audit parity, capture branch tips and compare the same immutable IDs, history
+cursor, selected paths and scoped credentials before and after. Publication
+validates the resulting snapshot against the first-parent manifests.
