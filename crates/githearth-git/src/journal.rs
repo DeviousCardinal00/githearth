@@ -83,6 +83,8 @@ pub struct Record {
     pub operation: Uuid,
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<Principal>,
@@ -114,6 +116,7 @@ pub enum JournalError {
     Corrupt { offset: u64 },
     TornTail { offset: u64 },
     OutOfOrder { sequence: u64, after: u64 },
+    InvalidMarker { sequence: u64, reason: &'static str },
     TooLarge { size: usize },
 }
 
@@ -125,6 +128,12 @@ impl fmt::Display for JournalError {
             Self::TornTail { offset } => write!(f, "journal torn tail at byte offset {offset}"),
             Self::OutOfOrder { sequence, after } => {
                 write!(f, "journal sequence {sequence} follows {after}")
+            }
+            Self::InvalidMarker { sequence, reason } => {
+                write!(
+                    f,
+                    "invalid journal outcome at sequence {sequence}: {reason}"
+                )
             }
             Self::TooLarge { size } => write!(
                 f,
@@ -290,6 +299,7 @@ impl Journal {
             sequence: 0,
             operation,
             kind: Kind::Prepared,
+            prepared_sequence: None,
             actor,
             principal,
             updates,
@@ -298,11 +308,31 @@ impl Journal {
     }
 
     pub fn append_marker(&mut self, operation: Uuid, kind: Kind) -> Result<u64, JournalError> {
+        self.append_outcome(operation, kind, None)
+    }
+
+    /// Records a recovered outcome for the particular prepared transaction.
+    pub fn append_recovered_marker(
+        &mut self,
+        operation: Uuid,
+        kind: Kind,
+        prepared_sequence: u64,
+    ) -> Result<u64, JournalError> {
+        self.append_outcome(operation, kind, Some(prepared_sequence))
+    }
+
+    fn append_outcome(
+        &mut self,
+        operation: Uuid,
+        kind: Kind,
+        prepared_sequence: Option<u64>,
+    ) -> Result<u64, JournalError> {
         debug_assert!(matches!(kind, Kind::Committed | Kind::Aborted));
         self.append(Record {
             sequence: 0,
             operation,
             kind,
+            prepared_sequence,
             actor: None,
             principal: None,
             updates: Vec::new(),

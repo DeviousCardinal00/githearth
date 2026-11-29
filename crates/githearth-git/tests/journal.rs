@@ -461,6 +461,7 @@ fn classify_covers_every_outcome() {
         sequence: 0,
         operation: Uuid::nil(),
         kind: Kind::Prepared,
+        prepared_sequence: None,
         actor: None,
         principal: None,
         origin: None,

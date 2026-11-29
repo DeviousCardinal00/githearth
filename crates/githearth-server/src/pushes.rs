@@ -275,58 +275,173 @@ pub async fn sweep_credentials(conn: &mut PgConnection) -> Result<u64, sqlx::Err
 // Journal replay (ADR 0003 "Recovery")
 // ---------------------------------------------------------------------------
 
-/// Resolve each preparation by record position and return its outcome and
-/// adjacent marker position, if any. An aborted attempt can be retried under
-/// the same operation ID, so each marker belongs to the preceding attempt.
+/// Resolve explicit and adjacent markers before considering legacy late markers.
+fn journal_markers(
+    records: &[Record],
+) -> Result<HashMap<usize, usize>, githearth_git::journal::JournalError> {
+    use githearth_git::journal::JournalError::InvalidMarker;
+
+    let mut markers = HashMap::new();
+    let mut legacy_late = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let invalid = |reason| InvalidMarker {
+            sequence: record.sequence,
+            reason,
+        };
+        if record.kind == Kind::Prepared {
+            if record.prepared_sequence.is_some() {
+                return Err(invalid("a preparation cannot name another preparation"));
+            }
+            continue;
+        }
+        let prepared = if let Some(sequence) = record.prepared_sequence {
+            if sequence == 0 || sequence >= record.sequence {
+                return Err(invalid("invalid prepared sequence"));
+            }
+            if sequence < records[0].sequence {
+                continue; // Rotation can remove the preparation before its marker.
+            }
+            let prepared = records[..index]
+                .binary_search_by_key(&sequence, |record| record.sequence)
+                .map_err(|_| invalid("prepared sequence is missing"))?;
+            if records[prepared].kind != Kind::Prepared
+                || records[prepared].operation != record.operation
+            {
+                return Err(invalid("prepared sequence does not match the marker"));
+            }
+            prepared
+        } else if index > 0
+            && records[index - 1].kind == Kind::Prepared
+            && records[index - 1].operation == record.operation
+        {
+            index - 1
+        } else {
+            legacy_late.push(index);
+            continue;
+        };
+        if markers.insert(prepared, index).is_some() {
+            return Err(invalid("multiple markers name the same preparation"));
+        }
+    }
+
+    // An ordinary hook marker belongs to the adjacent preparation. A legacy
+    // late marker may belong to any preceding attempt without such a marker
+    // or a sequence-bound marker. Keep earlier candidates in the count even
+    // after a legacy match, since old replay could append the same marker again.
+    let mut candidates = HashMap::new();
+    let mut scanned = 0;
+    for marker in legacy_late {
+        for (index, record) in records.iter().enumerate().take(marker).skip(scanned) {
+            if record.kind == Kind::Prepared && !markers.contains_key(&index) {
+                candidates
+                    .entry(record.operation)
+                    .and_modify(|candidate| *candidate = None)
+                    .or_insert(Some(index));
+            }
+        }
+        scanned = marker + 1;
+        let record = &records[marker];
+        let Some(candidate) = candidates.get(&record.operation) else {
+            // An orphan marker can follow a rotated preparation or a failed
+            // hook that aborted before writing a preparation.
+            continue;
+        };
+        let prepared = candidate.ok_or(InvalidMarker {
+            sequence: record.sequence,
+            reason: "ambiguous legacy outcome marker for multiple preparations with the same operation",
+        })?;
+        let first = *markers.entry(prepared).or_insert(marker);
+        if records[first].kind != record.kind {
+            return Err(InvalidMarker {
+                sequence: record.sequence,
+                reason: "conflicting legacy outcome markers for the same preparation",
+            });
+        }
+    }
+    Ok(markers)
+}
+
+type JournalOutcomes = HashMap<usize, (Outcome, Option<usize>)>;
+
+/// Resolve preparations and verify the retained history of any ref with a
+/// late outcome, starting at its first retained old value and ending at the
+/// live ref. Aborts leave the current value in place.
 pub(crate) fn journal_outcomes(
     records: &[Record],
     refs_now: &HashMap<String, ObjectId>,
-) -> HashMap<usize, (Outcome, Option<usize>)> {
-    let mut markers = HashMap::new();
-    let mut next_old = HashMap::new();
+    repository: Uuid,
+) -> Result<JournalOutcomes, ReplayError> {
+    let markers = journal_markers(records).map_err(ReplayError::Journal)?;
     let mut outcomes = HashMap::new();
-    for (index, record) in records.iter().enumerate().rev() {
+    let mut late_refs = HashMap::new();
+    for (index, record) in records.iter().enumerate() {
         if record.kind != Kind::Prepared {
-            markers.insert(record.operation, index);
             continue;
         }
-        let marker = markers.remove(&record.operation);
+        let marker = markers.get(&index).copied();
         let adjacent = marker.filter(|&position| position == index + 1);
-        let mut outcome = classify(
+        let outcome = classify(
             record,
             marker.map(|position| records[position].kind),
             refs_now,
         );
-        if marker.is_some() && adjacent.is_none() {
-            // A recovered marker records the outcome at the preparation's
-            // boundary. The next committed update to each ref supplies its old
-            // value. If no later transaction committed a change, use the live ref.
-            let matches_boundary = record.updates.iter().all(|update| {
-                let wanted = if outcome == Outcome::Committed {
-                    &update.new
-                } else {
-                    &update.old
-                };
-                match next_old.get(update.reference.as_str()) {
-                    Some(&old) => old == wanted,
-                    None => match refs_now.get(&update.reference) {
-                        Some(oid) => oid.to_string() == *wanted,
-                        None => wanted.bytes().all(|byte| byte == b'0'),
-                    },
-                }
-            });
-            if !matches_boundary {
-                outcome = Outcome::Diverged;
+        if adjacent.is_none()
+            && (marker.is_some()
+                || matches!(
+                    outcome,
+                    Outcome::CommittedMarkerLost | Outcome::AbortedMarkerLost
+                ))
+        {
+            for update in &record.updates {
+                late_refs
+                    .entry(update.reference.as_str())
+                    .or_insert((record.sequence, None));
             }
         }
         outcomes.insert(index, (outcome, adjacent));
-        if matches!(outcome, Outcome::Committed | Outcome::CommittedMarkerLost) {
-            for update in &record.updates {
-                next_old.insert(update.reference.as_str(), update.old.as_str());
+    }
+
+    if late_refs.is_empty() {
+        return Ok(outcomes);
+    }
+    for (index, record) in records.iter().enumerate() {
+        let Some(&(outcome, _)) = outcomes.get(&index) else {
+            continue;
+        };
+        for update in &record.updates {
+            let Some((sequence, tip)) = late_refs.get_mut(update.reference.as_str()) else {
+                continue;
+            };
+            if *tip.get_or_insert(update.old.as_str()) != update.old || outcome == Outcome::Diverged
+            {
+                return Err(ReplayError::Diverged {
+                    repository,
+                    sequence: *sequence,
+                });
+            }
+            if matches!(outcome, Outcome::Committed | Outcome::CommittedMarkerLost) {
+                *tip = Some(update.new.as_str());
             }
         }
     }
-    outcomes
+    let divergent = late_refs
+        .into_iter()
+        .filter_map(|(reference, (sequence, tip))| {
+            let tip = tip.expect("a late preparation names the ref");
+            let matches = match refs_now.get(reference) {
+                Some(oid) => oid.to_string() == tip,
+                None => tip.bytes().all(|byte| byte == b'0'),
+            };
+            (!matches).then_some(sequence)
+        })
+        .min();
+    if let Some(sequence) = divergent {
+        return Err(ReplayError::Diverged {
+            repository,
+            sequence,
+        });
+    }
+    Ok(outcomes)
 }
 
 #[derive(Debug, Default)]
@@ -428,7 +543,7 @@ async fn replay_metadata(
     let (records, refs_now) = tokio::task::spawn_blocking(move || {
         let journal =
             githearth_git::journal::Journal::open(&repo_path).map_err(ReplayError::Journal)?;
-        let records: Vec<Record> = journal.records_after(applied).cloned().collect();
+        let records: Vec<Record> = journal.records_after(0).cloned().collect();
         let refs_now =
             githearth_git::layout::read_refs(&repo_path).map_err(ReplayError::Storage)?;
         Ok::<_, ReplayError>((records, refs_now))
@@ -438,9 +553,12 @@ async fn replay_metadata(
 
     let mut summary = ReplaySummary::default();
     let mut retargeted = Vec::new();
+    let mut i = records.partition_point(|record| record.sequence <= applied);
+    if i == records.len() {
+        return Ok((summary, retargeted));
+    }
+    let outcomes = journal_outcomes(&records, &refs_now, repository)?;
     let mut conn = state.pool.acquire().await?;
-    let outcomes = journal_outcomes(&records, &refs_now);
-    let mut i = 0;
     while i < records.len() {
         let prepared = records[i].clone();
         if prepared.kind != Kind::Prepared {
@@ -450,11 +568,23 @@ async fn replay_metadata(
             continue;
         }
         let (outcome, adjacent) = outcomes[&i];
-        // Advance across a marker only when it is adjacent. A repaired
-        // marker at the tail can have unapplied records before it.
-        let through = adjacent.map_or(prepared.sequence, |position| records[position].sequence);
+        let recovered_kind = match outcome {
+            Outcome::CommittedMarkerLost => Some(Kind::Committed),
+            Outcome::AbortedMarkerLost => Some(Kind::Aborted),
+            _ => None,
+        };
+        if let Some(kind) = recovered_kind {
+            append_recovered_marker(
+                &state.storage,
+                repository,
+                prepared.operation,
+                prepared.sequence,
+                kind,
+            )
+            .await?;
+        }
         match outcome {
-            Outcome::Committed => {
+            Outcome::Committed | Outcome::CommittedMarkerLost => {
                 match prepared.origin {
                     Some(Origin::Merge) => {
                         crate::merge::apply_merge_record(
@@ -474,62 +604,9 @@ async fn replay_metadata(
                             .extend(apply_committed(&mut conn, repository, &prepared).await?.1);
                     }
                 }
-                advance(&mut conn, repository, through).await?;
                 summary.committed += 1;
-                i += if adjacent.is_some() { 2 } else { 1 };
             }
-            Outcome::CommittedMarkerLost => {
-                // Append the marker, but advance only to the prepared record:
-                // the marker lands at the end of the journal, past records this
-                // pass has not applied yet.  It is skipped as a lone marker
-                // on the next pass.
-                append_marker(
-                    &state.storage,
-                    repository,
-                    prepared.operation,
-                    Kind::Committed,
-                )
-                .await?;
-                match prepared.origin {
-                    Some(Origin::Merge) => {
-                        crate::merge::apply_merge_record(
-                            &mut conn,
-                            repository,
-                            &prepared,
-                            state.config.housekeeping_pin_retention_days,
-                        )
-                        .await?;
-                    }
-                    Some(Origin::Suggestion) => {
-                        crate::pulls::apply_suggestion_record(&mut conn, repository, &prepared)
-                            .await?;
-                    }
-                    None => {
-                        retargeted
-                            .extend(apply_committed(&mut conn, repository, &prepared).await?.1);
-                    }
-                }
-                advance(&mut conn, repository, prepared.sequence).await?;
-                summary.committed += 1;
-                i += 1;
-            }
-            Outcome::Aborted => {
-                advance(&mut conn, repository, through).await?;
-                summary.aborted += 1;
-                i += if adjacent.is_some() { 2 } else { 1 };
-            }
-            Outcome::AbortedMarkerLost => {
-                append_marker(
-                    &state.storage,
-                    repository,
-                    prepared.operation,
-                    Kind::Aborted,
-                )
-                .await?;
-                advance(&mut conn, repository, prepared.sequence).await?;
-                summary.aborted += 1;
-                i += 1;
-            }
+            Outcome::Aborted | Outcome::AbortedMarkerLost => summary.aborted += 1,
             Outcome::Diverged => {
                 tracing::error!(
                     repository_id = %repository,
@@ -542,6 +619,11 @@ async fn replay_metadata(
                 });
             }
         }
+        // A late marker can follow other unapplied transactions. Only an
+        // adjacent marker can be advanced over along with its preparation.
+        let through = adjacent.unwrap_or(i);
+        advance(&mut conn, repository, records[through].sequence).await?;
+        i = through + 1;
     }
     Ok((summary, retargeted))
 }
@@ -555,10 +637,11 @@ async fn redrive_auto_merges(state: &crate::AppState, retargeted: Vec<Uuid>) {
     }
 }
 
-async fn append_marker(
+async fn append_recovered_marker(
     storage: &std::sync::Arc<githearth_git::layout::Storage>,
     repository: Uuid,
     operation: Uuid,
+    prepared_sequence: u64,
     kind: Kind,
 ) -> Result<u64, ReplayError> {
     let storage = storage.clone();
@@ -567,7 +650,7 @@ async fn append_marker(
         let mut journal =
             githearth_git::journal::Journal::open(&repo_path).map_err(ReplayError::Journal)?;
         journal
-            .append_marker(operation, kind)
+            .append_recovered_marker(operation, kind, prepared_sequence)
             .map_err(ReplayError::Journal)
     })
     .await
@@ -578,6 +661,49 @@ async fn append_marker(
 mod tests {
     use super::*;
     use std::error::Error as _;
+
+    #[test]
+    fn legacy_late_marker_requires_an_unambiguous_preparation() {
+        use githearth_git::journal::{Journal, JournalError};
+
+        for sibling_has_marker in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::create_dir(directory.path().join("githearth")).unwrap();
+            let mut journal = Journal::open(directory.path()).unwrap();
+            let operation = Uuid::new_v4();
+            let other = Uuid::new_v4();
+            journal
+                .append_prepared(operation, None, vec![], None)
+                .unwrap();
+            journal
+                .append_prepared(operation, None, vec![], None)
+                .unwrap();
+            if sibling_has_marker {
+                journal.append_marker(operation, Kind::Committed).unwrap();
+            }
+            journal.append_prepared(other, None, vec![], None).unwrap();
+            journal.append_marker(other, Kind::Committed).unwrap();
+            let sequence = journal.append_marker(operation, Kind::Aborted).unwrap();
+            journal.append_marker(operation, Kind::Aborted).unwrap();
+            let records: Vec<_> = journal.records_after(0).cloned().collect();
+            if sibling_has_marker {
+                let markers = journal_markers(&records).unwrap();
+                assert_eq!(records[markers[&0]].sequence, sequence);
+                assert_eq!(markers[&1], 2);
+            } else {
+                let error = journal_markers(&records).unwrap_err();
+                assert!(matches!(
+                    error,
+                    JournalError::InvalidMarker { sequence: rejected, .. } if rejected == sequence
+                ));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("ambiguous legacy outcome marker")
+                );
+            }
+        }
+    }
 
     #[test]
     fn push_error_display_source_and_from() {

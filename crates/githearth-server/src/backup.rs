@@ -1213,7 +1213,15 @@ fn verify_journaled_refs(
         .collect();
     let mut expected: HashMap<String, githearth_core::ObjectId> = HashMap::new();
     let mut deleted: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let outcomes = crate::pushes::journal_outcomes(&records, refs_now);
+    let outcomes = crate::pushes::journal_outcomes(&records, refs_now, position.id).map_err(
+        |error| match error {
+            crate::pushes::ReplayError::Diverged { sequence, .. } => anyhow::anyhow!(
+                "repository {} journal diverged at sequence {sequence}; the snapshot cannot be verified",
+                position.id
+            ),
+            _ => anyhow::anyhow!("repository {} journal in the snapshot: {error}", position.id),
+        },
+    )?;
     for (index, prepared) in records.iter().enumerate() {
         let Some(&(outcome, _)) = outcomes.get(&index) else {
             continue;

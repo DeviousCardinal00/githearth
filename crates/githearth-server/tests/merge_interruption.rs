@@ -661,6 +661,89 @@ async fn published_candidate_is_reconciled_on_source_and_after_restore() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL and pg_dump/pg_restore"]
+async fn replay_and_backup_reject_a_late_abort_with_a_gap_before_or_after_it() {
+    const REF: &str = "refs/heads/history";
+    for gap_before_abort in [true, false] {
+        let f = Fixture::new(false).await;
+        let bare = f.bare();
+        let tree = git(&bare, &["rev-parse", "refs/heads/main^{tree}"]);
+        let final_tip = git(&bare, &["commit-tree", &tree, "-m", "later tip"]);
+        let mut journal = Journal::open(&bare).unwrap();
+        let prepare = |journal: &mut Journal, reference: &str, old: &str, new: &str| {
+            let operation = Uuid::new_v4();
+            let sequence = journal
+                .append_prepared(
+                    operation,
+                    Some(f.owner),
+                    vec![Update {
+                        reference: reference.into(),
+                        old: old.into(),
+                        new: new.into(),
+                    }],
+                    None,
+                )
+                .unwrap();
+            (operation, sequence)
+        };
+        let (operation, _) = prepare(&mut journal, REF, &"0".repeat(40), &f.target);
+        git(&bare, &["update-ref", REF, &f.target]);
+        let applied = journal.append_marker(operation, Kind::Committed).unwrap();
+        drop(journal);
+        f.reconcile().await;
+        assert_eq!(
+            f.count("SELECT journal_applied FROM repositories").await as u64,
+            applied
+        );
+
+        let mut journal = Journal::open(&bare).unwrap();
+        let abort_old = if gap_before_abort { &f.head } else { &f.target };
+        let (aborted, sequence) = prepare(&mut journal, REF, abort_old, &"1".repeat(40));
+        let (other, _) = prepare(&mut journal, "refs/heads/other", &"0".repeat(40), &f.head);
+        git(&bare, &["update-ref", "refs/heads/other", &f.head]);
+        journal.append_marker(other, Kind::Committed).unwrap();
+        journal.append_marker(aborted, Kind::Aborted).unwrap();
+        let follow_up_tip = if gap_before_abort {
+            &final_tip
+        } else {
+            &f.head
+        };
+        let (follow_up, _) = prepare(&mut journal, REF, abort_old, follow_up_tip);
+        journal.append_marker(follow_up, Kind::Committed).unwrap();
+        if !gap_before_abort {
+            // A later committed update skips the preceding value.
+            let (later, _) = prepare(&mut journal, REF, &f.target, &final_tip);
+            journal.append_marker(later, Kind::Committed).unwrap();
+        }
+        git(&bare, &["update-ref", REF, &final_tip]);
+        drop(journal);
+
+        let guard = f.state.storage.repository_lock(f.repo).lock_owned().await;
+        assert!(matches!(
+            githearth_server::pushes::replay(&f.state, f.repo).await,
+            Err(githearth_server::pushes::ReplayError::Diverged { sequence: rejected, .. })
+                if rejected == sequence
+        ));
+        drop(guard);
+        assert_eq!(
+            f.count("SELECT journal_applied FROM repositories").await as u64,
+            applied
+        );
+
+        let archive = f.temp.path().join("gap.backup");
+        let Err(error) = run_backup(&f.config, None, b"test passphrase", &archive).await else {
+            panic!("backup accepted a gap in the retained ref history");
+        };
+        assert!(
+            format!("{error:#}").contains(&format!("journal diverged at sequence {sequence}")),
+            "{error:#}"
+        );
+        assert!(!archive.exists());
+        f.finish().await;
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn interrupted_replay_reuses_a_recovered_marker_behind_another_record() {
     let mut f = Fixture::new(false).await;
@@ -763,6 +846,70 @@ async fn interrupted_replay_reuses_a_recovered_marker_behind_another_record() {
         "the late marker must never skip the intervening transaction"
     );
     f.assert_published(&candidate, op).await;
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn non_atomic_push_reuses_the_first_recovered_marker_across_cursor_failures() {
+    let f = Fixture::new(false).await;
+    let bare = f.bare();
+    let mut journal = Journal::open(&bare).unwrap();
+    let operation = Uuid::new_v4();
+    let prepare = |journal: &mut Journal, reference: &str| {
+        journal
+            .append_prepared(
+                operation,
+                Some(f.owner),
+                vec![Update {
+                    reference: reference.into(),
+                    old: "0".repeat(40),
+                    new: f.head.clone(),
+                }],
+                None,
+            )
+            .unwrap()
+    };
+    let first = prepare(&mut journal, "refs/heads/first");
+    let second = prepare(&mut journal, "refs/heads/second");
+    git(&bare, &["update-ref", "refs/heads/first", &f.head]);
+    git(&bare, &["update-ref", "refs/heads/second", &f.head]);
+    let tail = journal.append_marker(operation, Kind::Committed).unwrap();
+    drop(journal);
+
+    f.sql(
+        "CREATE FUNCTION interrupt_cursor() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'interrupted journal cursor'; END $$;
+           CREATE TRIGGER interrupt_cursor BEFORE UPDATE OF journal_applied ON repositories
+           FOR EACH ROW EXECUTE FUNCTION interrupt_cursor();",
+    )
+    .await;
+    for _ in 0..4 {
+        f.reconcile().await;
+        assert_eq!(journal::verify(&bare).unwrap(), tail + 1);
+        assert_eq!(f.count("SELECT journal_applied FROM repositories").await, 0);
+        assert_eq!(f.count("SELECT count(*) FROM ref_updates").await, 1);
+    }
+    let journal = Journal::open(&bare).unwrap();
+    let recovered = journal.records_after(tail).next().unwrap();
+    assert_eq!(recovered.prepared_sequence, Some(first));
+    assert_eq!(recovered.kind, Kind::Committed);
+    drop(journal);
+
+    f.sql("DROP TRIGGER interrupt_cursor ON repositories;")
+        .await;
+    f.reconcile().await;
+    f.reconcile().await;
+    assert_eq!(
+        f.count("SELECT journal_applied FROM repositories").await as u64,
+        tail + 1
+    );
+    let sequences: Vec<i64> =
+        sqlx::query_scalar("SELECT journal_sequence FROM ref_updates ORDER BY journal_sequence")
+            .fetch_all(&f.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(sequences, [first as i64, second as i64]);
     f.finish().await;
 }
 
