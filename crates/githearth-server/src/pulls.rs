@@ -514,39 +514,38 @@ pub(crate) fn require_pull(
     }
 }
 
-/// Find live pins for a repository revision read. Repository readers can use
-/// the source repository's own retained heads. Copies in a different target
-/// repository require read access to the pull request that brought them in.
-pub(crate) async fn readable_revision_pins(
+/// Find PR-tracked revisions for which the reader has no live pin. A revision
+/// can have several pins, and access through any one live pin is sufficient.
+pub(crate) async fn restricted_revision_pins(
     state: &AppState,
     loaded: &Loaded,
     candidates: &[String],
 ) -> Result<Vec<String>, ApiError> {
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-    let pins: Vec<(String, Uuid, Uuid, String, bool)> = sqlx::query_as(
+    let pins: Vec<(String, Uuid, Uuid, String, bool, bool)> = sqlx::query_as(
         "SELECT p.commit_oid, pr.id, pr.author_id, pr.target_branch, \
-           pr.repository_id <> $1 AS own_fork_head \
+           pr.repository_id <> $1 AS own_fork_head, \
+           (p.retain_until IS NULL OR p.retain_until > now()) AS live \
          FROM pinned_commits p \
          JOIN pull_requests pr ON pr.id = COALESCE(p.pull_request_id, p.base_of_pull_request_id) \
          WHERE p.repository_id = $1 \
            AND (pr.repository_id = $1 \
                 OR (p.pull_request_id IS NOT NULL AND pr.source_repository_id = $1)) \
-           AND p.commit_oid = ANY($2) \
-           AND (p.retain_until IS NULL OR p.retain_until > now())",
+           AND p.commit_oid = ANY($2)",
     )
     .bind(loaded.repo.id)
     .bind(candidates)
     .fetch_all(&state.pool)
     .await?;
-    Ok(pins
+    let mut access = std::collections::HashMap::new();
+    for (oid, id, author, target, own_fork_head, live) in pins {
+        let allowed = access.entry(oid).or_insert(false);
+        *allowed |= live
+            && (own_fork_head
+                || pull_allowed(state, loaded, id, author, &target, Action::PullRequestRead));
+    }
+    Ok(access
         .into_iter()
-        .filter_map(|(oid, id, author, target, own_fork_head)| {
-            (own_fork_head
-                || pull_allowed(state, loaded, id, author, &target, Action::PullRequestRead))
-            .then_some(oid)
-        })
+        .filter_map(|(oid, allowed)| (!allowed).then_some(oid))
         .collect())
 }
 

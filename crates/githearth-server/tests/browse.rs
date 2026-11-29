@@ -658,6 +658,183 @@ async fn legacy_tree_and_blob_honor_replacements_and_tagged_blob_uses_original_c
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn legacy_revision_suffix_follows_replacement_parent() {
+    let f = build_fixture().await;
+    let repo = f.repo_path.to_str().unwrap();
+    assert_eq!(
+        git_output(git_cmd(&["--git-dir", repo, "rev-parse", "main^"])).await,
+        f.rename_commit
+    );
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/original-parent",
+        &f.rename_commit,
+    ]))
+    .await;
+    let replacement = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        &f.root_commit,
+        "-m",
+        "replacement head",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "replace",
+        &f.head,
+        &replacement,
+    ]))
+    .await;
+
+    let (_, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    let url = format!("{}/tree/main%5E", f.base());
+    for token in [&f.token, &legacy, &scoped] {
+        let expected = if token == &scoped {
+            &f.rename_commit
+        } else {
+            &f.root_commit
+        };
+        let direct = request(
+            &f.app,
+            "GET",
+            &format!("{}/tree/{expected}", f.base()),
+            Some(token),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(direct.0, StatusCode::OK, "{}", direct.1);
+        assert_eq!(direct.1["id"], expected.as_str());
+        assert_eq!(
+            request(&f.app, "GET", &url, Some(token), Value::Null).await,
+            direct
+        );
+    }
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn legacy_commit_and_compare_diff_large_delta_packed_rename() {
+    let f = build_fixture().await;
+    let repo = f.repo_path.to_str().unwrap();
+    let work = f.storage_root.join("large-rename");
+    let tw = work.to_str().unwrap();
+    git_ok(git_cmd(&["clone", "-q", "-b", "main", repo, tw])).await;
+
+    // Matching, varied blocks make the two 33 MiB versions delta-packable.
+    let mut content = vec![b'x'; 33 << 20];
+    for (index, chunk) in content.chunks_mut(4096).enumerate() {
+        chunk[..8].copy_from_slice(&(index as u64).to_le_bytes());
+    }
+    let mut versions = Vec::new();
+    for (path, marker) in [("large.dat", b'1'), ("moved.dat", b'2')] {
+        if marker == b'2' {
+            git_ok(git_cmd(&["-C", tw, "rm", "large.dat"])).await;
+        }
+        content[1234] = marker;
+        std::fs::write(work.join(path), &content).unwrap();
+        git_ok(git_cmd(&["-C", tw, "add", path])).await;
+        git_ok(git_cmd(&[
+            "-C",
+            tw,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            path,
+        ]))
+        .await;
+        versions.push(git_output(git_cmd(&["-C", tw, "rev-parse", &format!("HEAD:{path}")])).await);
+    }
+    drop(content);
+    git_ok(git_cmd(&[
+        "-C",
+        tw,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "push",
+        repo,
+        "main:refs/heads/large-rename",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "pack.threads=1",
+        "repack",
+        "-adf",
+    ]))
+    .await;
+    let index = std::fs::read_dir(f.repo_path.join("objects/pack"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "idx"))
+        .unwrap();
+    let listing = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "verify-pack",
+        "-v",
+        index.to_str().unwrap(),
+    ]))
+    .await;
+    assert!(
+        listing.lines().any(|line| {
+            versions.iter().any(|id| line.starts_with(id)) && line.split_whitespace().count() == 7
+        }),
+        "the fixture must contain a delta-packed version"
+    );
+    let head = git_output(git_cmd(&["--git-dir", repo, "rev-parse", "large-rename"])).await;
+
+    let (_, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    for suffix in [
+        format!("commit/{head}"),
+        "compare/large-rename%5E...large-rename".into(),
+    ] {
+        let url = format!("{}/{suffix}", f.base());
+        for token in [&f.token, &legacy] {
+            let (status, body) = request(&f.app, "GET", &url, Some(token), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{suffix}: {body}");
+            let files = body["files"].as_array().unwrap();
+            assert_eq!(files.len(), 1, "{suffix}: {body}");
+            assert!(files[0]["status"].as_str().unwrap().starts_with('R'));
+            assert_eq!(files[0]["old_path"], "large.dat");
+            assert_eq!(files[0]["new_path"], "moved.dat");
+            assert!(
+                files[0]["patch"].as_str().unwrap().len() <= githearth_git::browse::MAX_PATCH_BYTES
+            );
+        }
+        let (status, body) = request(&f.app, "GET", &url, Some(&scoped), Value::Null).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{suffix}: {body}");
+        assert_eq!(body["error"], "git memory limit exceeded");
+    }
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn binary_blob_is_base64_and_large_blob_is_truncated() {
     let f = build_fixture().await;
     let (status, body) = request(
@@ -2548,6 +2725,70 @@ async fn revision_reads_resolve_live_pins_after_branch_deletion() {
         }
         let (status, body) = request(&f.app, "GET", &url, Some(&scoped), Value::Null).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{suffix}: {body}");
+    }
+    // Move just the new main tip into an alternate. Its parent and the pinned
+    // head stay local, so compare must use both stores in one Git view.
+    let base = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-m",
+        "alternate base",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/main",
+        &base,
+    ]))
+    .await;
+    let (fanout, name) = base.split_at(2);
+    let alternate = f.storage_root.join("alternate-objects");
+    std::fs::create_dir_all(alternate.join(fanout)).unwrap();
+    let object = f.repo_path.join("objects").join(fanout).join(name);
+    std::fs::rename(&object, alternate.join(fanout).join(name)).unwrap();
+    std::fs::write(
+        f.repo_path.join("objects/info/alternates"),
+        format!("{}\n", alternate.display()),
+    )
+    .unwrap();
+    assert!(!object.exists());
+    let url = format!("{}/compare/main...{}", f.base(), &pinned[..12]);
+    for token in [&f.token, &legacy] {
+        let (status, body) = request(&f.app, "GET", &url, Some(token), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["base_id"], base);
+        assert_eq!(body["head_id"], pinned);
+        assert_eq!(body["merge_base"], f.head);
+        assert_eq!(body["mergeable"]["status"], "clean");
+    }
+    let (status, body) = request(&f.app, "GET", &url, Some(&scoped), Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    sqlx::query(
+        "UPDATE pinned_commits SET retain_until = now() - interval '1 day' \
+         WHERE repository_id = $1 AND commit_oid = $2",
+    )
+    .bind(repo_id)
+    .bind(&pinned)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    // Expiration denies the unpublished pin even before pruning its objects.
+    for token in [&f.token, &legacy] {
+        let (status, body) = request(&f.app, "GET", &url, Some(token), Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
     finish(f).await;
 }

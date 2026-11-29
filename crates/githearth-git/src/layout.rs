@@ -376,14 +376,8 @@ impl Storage {
         repository: Uuid,
         scratch: &'a ScratchDir,
         deadline: std::time::Instant,
-        scoped: bool,
     ) -> Result<crate::browse::LocalRepository<'a>, StorageError> {
-        crate::browse::LocalRepository::open(
-            &self.read_path(repository)?,
-            scratch,
-            deadline,
-            scoped,
-        )
+        crate::browse::LocalRepository::open(&self.read_path(repository)?, scratch, deadline)
     }
 
     #[cfg(test)]
@@ -392,9 +386,8 @@ impl Storage {
         repo: &Path,
         scratch: &'a ScratchDir,
         deadline: std::time::Instant,
-        scoped: bool,
     ) -> Result<crate::browse::LocalRepository<'a>, StorageError> {
-        crate::browse::LocalRepository::open(repo, scratch, deadline, scoped)
+        crate::browse::LocalRepository::open(repo, scratch, deadline)
     }
 
     /// Whether the repository's Git directory currently exists on disk. A

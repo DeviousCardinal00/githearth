@@ -4,9 +4,9 @@
 use super::local_pack::PackIndex;
 use super::{
     Blob, BrowseCommands, CommitDetail, CommitSummary, Comparison, MAX_GIT_ALLOCATION,
-    MAX_LOG_LIMIT, MAX_OUTPUT_BYTES, TreeEntry, blob_impl, bounded_immutable_cmd,
-    bounded_object_cmd, commit_impl, compare_impl, log_impl, lookup_failed, nul_fields, remaining,
-    resolve_commit_until, run_bounded_impl, run_until, tree_impl, utf8, valid_path, valid_rev,
+    MAX_LOG_LIMIT, MAX_OUTPUT_BYTES, TreeEntry, blob_impl, bounded_immutable_cmd, commit_impl,
+    compare_impl, log_impl, lookup_failed, nul_fields, remaining, resolve_commit_until,
+    run_bounded_impl, run_until, tree_impl, utf8, valid_path, valid_rev,
 };
 use crate::{StorageError, layout::ScratchDir};
 use flate2::read::ZlibDecoder;
@@ -220,12 +220,9 @@ pub struct LocalRepository<'a> {
     path: PathBuf,
     _scratch: &'a ScratchDir,
     deadline: Instant,
-    repo: PathBuf,
     source: OwnedFd,
-    scoped: bool,
     hash_len: OnceCell<usize>,
     packs: RefCell<Option<PackIndexes>>,
-    replacements: OnceCell<HashMap<ObjectId, ObjectId>>,
     shallow: OnceCell<HashSet<ObjectId>>,
 }
 
@@ -234,7 +231,6 @@ impl<'a> LocalRepository<'a> {
         repo: &Path,
         scratch: &'a ScratchDir,
         deadline: Instant,
-        scoped: bool,
     ) -> Result<Self, StorageError> {
         remaining(deadline)?;
         let repo = repo.canonicalize()?;
@@ -261,12 +257,9 @@ impl<'a> LocalRepository<'a> {
             path,
             _scratch: scratch,
             deadline,
-            repo,
             source,
-            scoped,
             hash_len: OnceCell::new(),
             packs: RefCell::new(None),
-            replacements: OnceCell::new(),
             shallow: OnceCell::new(),
         })
     }
@@ -287,12 +280,9 @@ impl<'a> LocalRepository<'a> {
         BrowseCommands {
             repo: self.path(),
             deadline: self.deadline,
-            command: if self.scoped {
-                bounded_immutable_cmd
-            } else {
-                bounded_object_cmd
-            },
+            command: bounded_immutable_cmd,
             local: Some(self),
+            legacy_timeout: None,
         }
     }
 
@@ -474,68 +464,27 @@ impl<'a> LocalRepository<'a> {
         Ok(())
     }
 
-    fn replacements(&self) -> Result<&HashMap<ObjectId, ObjectId>, StorageError> {
-        if self.replacements.get().is_none() {
-            let output = self.run(&[
-                "for-each-ref",
-                "--format=%(refname:strip=2) %(objectname)",
-                "refs/replace",
-            ])?;
-            let mut replacements = HashMap::new();
-            for line in utf8(&output)?.lines() {
-                if let Some((from, to)) = line.split_once(' ')
-                    && let (Ok(from), Ok(to)) = (from.parse(), to.parse())
-                {
-                    replacements.insert(from, to);
-                }
-            }
-            let _ = self.replacements.set(replacements);
-        }
-        Ok(self.replacements.get().expect("replacement refs loaded"))
-    }
-
-    fn data_id(&self, id: &ObjectId, immutable: bool) -> Result<ObjectId, StorageError> {
-        self.expose(id)?;
-        let mut data = id;
-        if !immutable && !self.scoped {
-            let replacements = self.replacements()?;
-            for _ in 0..5 {
-                let Some(next) = replacements.get(data) else {
-                    return Ok(data.clone());
-                };
-                data = next;
-                self.expose(data)?;
-            }
-            return Err(StorageError::Invalid(
-                "replacement chain is too deep".into(),
-            ));
-        }
-        Ok(data.clone())
-    }
-
     // Only metadata enters this reader. Loose blobs are opened by Git for
     // size checks and prefix reads, including blobs above Git's memory cap.
     fn metadata(
         &self,
         id: &ObjectId,
-        immutable: bool,
         kinds: &[Kind],
     ) -> Result<Option<(Kind, Vec<u8>)>, StorageError> {
-        self.metadata_with_limit(id, immutable, kinds, MAX_GIT_ALLOCATION)
+        self.metadata_with_limit(id, kinds, MAX_GIT_ALLOCATION)
     }
 
     fn metadata_with_limit(
         &self,
         id: &ObjectId,
-        immutable: bool,
         kinds: &[Kind],
         max_bytes: usize,
     ) -> Result<Option<(Kind, Vec<u8>)>, StorageError> {
-        let id = self.data_id(id, immutable)?;
+        self.expose(id)?;
         if id.as_str().len() != self.hash_len()? {
             return Ok(None);
         }
-        if let Some(path) = self.expose_loose(&id)? {
+        if let Some(path) = self.expose_loose(id)? {
             let mut reader = ZlibDecoder::new(File::open(path)?);
             let mut header = Vec::new();
             for _ in 0..64 {
@@ -609,15 +558,15 @@ impl<'a> LocalRepository<'a> {
         Ok(Some((kind, content)))
     }
 
-    fn tree_id(&self, id: &ObjectId, immutable: bool) -> Result<Option<ObjectId>, StorageError> {
-        let Some((_, content)) = self.metadata(id, immutable, &[Kind::Commit])? else {
+    fn tree_id(&self, id: &ObjectId) -> Result<Option<ObjectId>, StorageError> {
+        let Some((_, content)) = self.metadata(id, &[Kind::Commit])? else {
             return Ok(None);
         };
         commit_tree(&content, id)
     }
 
-    fn ancestors(&self, id: &ObjectId, immutable: bool) -> Result<CommitLinks, StorageError> {
-        let Some((_, content)) = self.metadata(id, immutable, &[Kind::Commit])? else {
+    fn ancestors(&self, id: &ObjectId) -> Result<CommitLinks, StorageError> {
+        let Some((_, content)) = self.metadata(id, &[Kind::Commit])? else {
             return Ok(CommitLinks::default());
         };
         let Some(tree) = commit_tree(&content, id)? else {
@@ -639,7 +588,7 @@ impl<'a> LocalRepository<'a> {
     }
 
     fn nth_parent(&self, id: &ObjectId, index: usize) -> Result<Option<ObjectId>, StorageError> {
-        let Some((_, content)) = self.metadata(id, true, &[Kind::Commit])? else {
+        let Some((_, content)) = self.metadata(id, &[Kind::Commit])? else {
             return Ok(None);
         };
         if self.is_shallow(id)? {
@@ -684,7 +633,7 @@ impl<'a> LocalRepository<'a> {
     fn peel(&self, mut id: ObjectId) -> Result<Option<ObjectId>, StorageError> {
         let tip = id.clone();
         loop {
-            match self.metadata(&id, true, &[Kind::Commit, Kind::Tag])? {
+            match self.metadata(&id, &[Kind::Commit, Kind::Tag])? {
                 Some((Kind::Commit, _)) if id == tip => return Ok(Some(id)),
                 Some((Kind::Commit, _)) => {
                     // Check the tag's declared object types with Git now
@@ -779,7 +728,7 @@ impl<'a> LocalRepository<'a> {
                     // An explicit message search can require all history
                     // reachable from this commit, including any suffix after
                     // the search. Let Git parse the search and its suffix.
-                    self.walk(vec![commit], true, &mut budget, |_, _| Ok(false))?;
+                    self.walk(vec![commit], &mut budget, |_, _| Ok(false))?;
                     return Ok(true);
                 }
                 let Some(end) = tail.find('}') else {
@@ -826,47 +775,6 @@ impl<'a> LocalRepository<'a> {
             return Ok(None);
         };
         Ok(self.is_published(&id)?.then_some(id))
-    }
-
-    /// Enable the repository's configured alternates for legacy GETs once
-    /// every requested revision is reachable from a branch or tag.
-    pub fn resolve_published_with_alternates<const N: usize>(
-        &self,
-        revs: &[String; N],
-    ) -> Result<Option<[ObjectId; N]>, StorageError> {
-        let objects = self.repo.join("objects");
-        if self.scoped || !objects.join("info/alternates").try_exists()? {
-            return Ok(None);
-        }
-        let mut ids = Vec::with_capacity(N);
-        for rev in revs {
-            let Some(id) =
-                resolve_commit_until(bounded_immutable_cmd(&self.repo), rev, self.deadline)?
-            else {
-                return Ok(None);
-            };
-            let mut command = bounded_immutable_cmd(&self.repo);
-            command.args([
-                "for-each-ref",
-                "--count=1",
-                "--format=%(refname)",
-                "--contains",
-                id.as_str(),
-                "refs/heads",
-                "refs/tags",
-            ]);
-            if run_until(command, None, MAX_OUTPUT_BYTES, self.deadline)?.is_empty() {
-                return Ok(None);
-            }
-            ids.push(id);
-        }
-        // Let Git follow nested and relative alternates from the real object
-        // directory. The fixed relative path also handles arbitrary repo paths.
-        symlink(objects, self.path.join("source-objects"))?;
-        let info = self.path.join("objects/info");
-        fs::create_dir(&info)?;
-        fs::write(info.join("alternates"), "../source-objects\n")?;
-        Ok(Some(ids.try_into().expect("one ID per revision")))
     }
 
     pub fn is_published(&self, id: &ObjectId) -> Result<bool, StorageError> {
@@ -919,7 +827,7 @@ impl<'a> LocalRepository<'a> {
             }
         }
         let mut budget = MAX_HISTORY_OBJECTS;
-        self.walk(commits, true, &mut budget, |_, links| {
+        self.walk(commits, &mut budget, |_, links| {
             Ok(links.parents.contains(id))
         })
     }
@@ -929,7 +837,7 @@ impl<'a> LocalRepository<'a> {
     // additional loose parents or packs, found by walking the graph.
     fn history_available(&self, tips: &[&ObjectId]) -> Result<bool, StorageError> {
         for id in tips {
-            self.data_id(id, false)?;
+            self.expose(id)?;
         }
         let mut command = self.commands().command();
         command
@@ -942,7 +850,6 @@ impl<'a> LocalRepository<'a> {
     fn walk(
         &self,
         tips: Vec<ObjectId>,
-        immutable: bool,
         budget: &mut usize,
         mut visit: impl FnMut(&ObjectId, &CommitLinks) -> Result<bool, StorageError>,
     ) -> Result<bool, StorageError> {
@@ -961,7 +868,7 @@ impl<'a> LocalRepository<'a> {
         }
         while let Some(id) = pending.pop_front() {
             self.check_deadline()?;
-            let links = self.ancestors(&id, immutable)?;
+            let links = self.ancestors(&id)?;
             if visit(&id, &links)? {
                 return Ok(true);
             }
@@ -975,10 +882,9 @@ impl<'a> LocalRepository<'a> {
     fn selected_entries(
         &self,
         tree: &ObjectId,
-        immutable: bool,
         names: &[&str],
     ) -> Result<Option<HashMap<Vec<u8>, TreeItem>>, StorageError> {
-        let id = self.data_id(tree, immutable)?;
+        self.expose(tree)?;
         let mut entries = HashMap::new();
         // Keep argv within platform limits even for maximum-length paths.
         for names in names.chunks(16) {
@@ -989,7 +895,7 @@ impl<'a> LocalRepository<'a> {
                     "ls-tree",
                     "-z",
                     "--full-tree",
-                    id.as_str(),
+                    tree.as_str(),
                     "--",
                 ])
                 .args(names);
@@ -1026,19 +932,14 @@ impl<'a> LocalRepository<'a> {
         Ok(Some(entries))
     }
 
-    fn path_item(
-        &self,
-        mut tree: ObjectId,
-        path: &str,
-        immutable: bool,
-    ) -> Result<Option<TreeItem>, StorageError> {
+    fn path_item(&self, mut tree: ObjectId, path: &str) -> Result<Option<TreeItem>, StorageError> {
         if !valid_path(path) {
             return Err(StorageError::Invalid("invalid path".into()));
         }
         let mut segments = path.split('/').peekable();
         while let Some(segment) = segments.next() {
             let Some(item) = self
-                .selected_entries(&tree, immutable, &[segment])?
+                .selected_entries(&tree, &[segment])?
                 .and_then(|mut entries| entries.remove(segment.as_bytes()))
             else {
                 return Ok(None);
@@ -1060,7 +961,7 @@ impl<'a> LocalRepository<'a> {
         paths: &'path [String],
     ) -> Result<Option<HashMap<&'path str, String>>, StorageError> {
         let mut blobs = HashMap::new();
-        let Some(root) = self.tree_id(commit, true)? else {
+        let Some(root) = self.tree_id(commit)? else {
             return Ok(None);
         };
         let mut pending = vec![(
@@ -1079,7 +980,7 @@ impl<'a> LocalRepository<'a> {
                 requests.entry(name).or_default().push((path, tail));
             }
             let names = requests.keys().copied().collect::<Vec<_>>();
-            let Some(mut entries) = self.selected_entries(&tree, true, &names)? else {
+            let Some(mut entries) = self.selected_entries(&tree, &names)? else {
                 return Ok(None);
             };
             for (name, paths) in requests {
@@ -1110,17 +1011,16 @@ impl<'a> LocalRepository<'a> {
         id: &ObjectId,
         path: Option<&str>,
     ) -> Result<Option<Vec<TreeEntry>>, StorageError> {
-        let Some(mut tree) = self.tree_id(id, false)? else {
+        let Some(mut tree) = self.tree_id(id)? else {
             return Ok(None);
         };
         if let Some(path) = path {
-            let Some(item) = self.path_item(tree, path, false)?.filter(TreeItem::is_tree) else {
+            let Some(item) = self.path_item(tree, path)?.filter(TreeItem::is_tree) else {
                 return Ok(None);
             };
             tree = item.id;
         }
-        let Some((_, data)) =
-            self.metadata_with_limit(&tree, false, &[Kind::Tree], MAX_OUTPUT_BYTES)?
+        let Some((_, data)) = self.metadata_with_limit(&tree, &[Kind::Tree], MAX_OUTPUT_BYTES)?
         else {
             return Ok(None);
         };
@@ -1150,7 +1050,7 @@ impl<'a> LocalRepository<'a> {
         while let Some(entry) = records.next()? {
             self.check_deadline()?;
             if entry.is_blob() {
-                self.data_id(&entry.object_id()?, false)?;
+                self.expose(&entry.object_id()?)?;
             }
         }
         tree_impl(self.commands(), tree.as_str(), None, MAX_OUTPUT_BYTES)
@@ -1161,27 +1061,18 @@ impl<'a> LocalRepository<'a> {
         id: &ObjectId,
         path: &str,
         max_bytes: usize,
-        immutable: bool,
     ) -> Result<Option<Blob>, StorageError> {
-        let immutable = self.scoped || immutable;
-        let Some(tree) = self.tree_id(id, immutable)? else {
+        let Some(tree) = self.tree_id(id)? else {
             return Ok(None);
         };
-        let Some(item) = self.path_item(tree, path, immutable)? else {
+        let Some(item) = self.path_item(tree, path)? else {
             return Ok(None);
         };
         if !item.is_blob() {
             return Ok(None);
         }
-        self.data_id(&item.id, immutable)?;
-        blob_impl(
-            self.path(),
-            id.as_str(),
-            immutable,
-            path,
-            max_bytes,
-            self.deadline,
-        )
+        self.expose(&item.id)?;
+        blob_impl(self.path(), id.as_str(), path, max_bytes, self.deadline)
     }
 
     pub fn log(
@@ -1192,7 +1083,7 @@ impl<'a> LocalRepository<'a> {
         count: usize,
     ) -> Result<Vec<CommitSummary>, StorageError> {
         let read_log = || log_impl(self.commands(), id.as_str(), path, after, count);
-        self.data_id(id, false)?;
+        self.expose(id)?;
         if path.is_none() {
             match read_log() {
                 Err(StorageError::Git(_)) => (),
@@ -1207,9 +1098,9 @@ impl<'a> LocalRepository<'a> {
         let mut history_budget = MAX_HISTORY_OBJECTS;
         let mut tree_budget = TreeBudget::new();
         let mut seen_trees = HashSet::new();
-        self.walk(vec![id.clone()], false, &mut history_budget, |_, links| {
+        self.walk(vec![id.clone()], &mut history_budget, |_, links| {
             if let (Some(path), Some(tree)) = (path, &links.tree)
-                && let Some(item) = self.path_item(tree.clone(), path, false)?
+                && let Some(item) = self.path_item(tree.clone(), path)?
                 && item.is_tree()
             {
                 self.expose_trees(item.id, &mut seen_trees, &mut tree_budget)?;
@@ -1231,8 +1122,8 @@ impl<'a> LocalRepository<'a> {
     }
 
     pub fn commit(&self, id: &ObjectId) -> Result<Option<CommitDetail>, StorageError> {
-        for parent in self.ancestors(id, false)?.parents {
-            self.data_id(&parent, false)?;
+        for parent in self.ancestors(id)?.parents {
+            self.expose(&parent)?;
         }
         commit_impl(self.commands(), id.as_str(), MAX_OUTPUT_BYTES)
     }
@@ -1245,24 +1136,21 @@ impl<'a> LocalRepository<'a> {
     ) -> Result<Comparison, StorageError> {
         if !self.history_available(&[base, head])? {
             let mut budget = MAX_HISTORY_OBJECTS;
-            self.walk(
-                vec![base.clone(), head.clone()],
-                false,
-                &mut budget,
-                |_, _| Ok(false),
-            )?;
+            self.walk(vec![base.clone(), head.clone()], &mut budget, |_, _| {
+                Ok(false)
+            })?;
         }
         compare_impl(self.commands(), scratch, base.to_string(), head.to_string())
     }
 
     pub(super) fn prepare_diff(&self, left: Option<&str>, right: &str) -> Result<(), StorageError> {
         let left = left
-            .map(|id| self.tree_id(&parse_oid(id.as_bytes())?, false))
+            .map(|id| self.tree_id(&parse_oid(id.as_bytes())?))
             .transpose()?
             .flatten();
-        let right = self.tree_id(&parse_oid(right.as_bytes())?, false)?;
+        let right = self.tree_id(&parse_oid(right.as_bytes())?)?;
         for tree in left.iter().chain(right.iter()) {
-            self.data_id(tree, false)?;
+            self.expose(tree)?;
         }
         self.expose_changes(left, right, &mut TreeBudget::new())
     }
@@ -1339,7 +1227,7 @@ impl<'a> LocalRepository<'a> {
         // Include Vec growth, the old allocation during a resize, and
         // the extra byte used to detect truncation for packed trees.
         let limit = (budget.bytes / 3).saturating_sub(1).min(budget.scan_bytes);
-        let data = match self.metadata_with_limit(tree, false, &[Kind::Tree], limit) {
+        let data = match self.metadata_with_limit(tree, &[Kind::Tree], limit) {
             Err(StorageError::TooLarge { .. }) => return Err(StorageError::MemoryLimit),
             result => result?,
         };
@@ -1352,7 +1240,7 @@ impl<'a> LocalRepository<'a> {
 
     fn expose_attributes(&self, entry: &TreeRecord<'_>) -> Result<(), StorageError> {
         if entry.name == b".gitattributes" && entry.is_blob() {
-            self.data_id(&entry.object_id()?, false)?;
+            self.expose(&entry.object_id()?)?;
         }
         Ok(())
     }
@@ -1367,7 +1255,7 @@ impl<'a> LocalRepository<'a> {
         };
         budget.charge_entry(entry.name.len(), 2 * entry.id.len())?;
         if entry.is_blob() {
-            self.data_id(&entry.object_id()?, false)?;
+            self.expose(&entry.object_id()?)?;
         } else if entry.is_tree() {
             return entry.object_id().map(Some);
         }
@@ -1450,11 +1338,11 @@ impl<'a> LocalRepository<'a> {
                     .map(|line| parse_oid(line.as_bytes()))
                     .collect::<Result<Vec<_>, _>>()?
             };
-            let left = self.tree_id(&base, false)?;
-            let right = self.tree_id(&head, false)?;
+            let left = self.tree_id(&base)?;
+            let right = self.tree_id(&head)?;
             let mut ancestors = Vec::new();
             for id in &bases {
-                ancestors.push(self.tree_id(id, false)?);
+                ancestors.push(self.tree_id(id)?);
             }
             if ancestors.is_empty() {
                 ancestors.push(None);
@@ -1631,7 +1519,6 @@ mod tests {
                                 &repo,
                                 &scratch,
                                 Instant::now() + Duration::from_secs(15),
-                                true,
                             )
                             .unwrap();
                         start.wait();
@@ -1670,12 +1557,7 @@ mod tests {
         let storage = Storage::open(dir.join("storage")).unwrap();
         let scratch = storage.scratch_dir().unwrap();
         let local = storage
-            .local_repository_at(
-                &repo,
-                &scratch,
-                Instant::now() + Duration::from_secs(15),
-                true,
-            )
+            .local_repository_at(&repo, &scratch, Instant::now() + Duration::from_secs(15))
             .unwrap();
         let comparison = local.compare(scratch.path(), &base, &head).unwrap();
         assert_eq!(comparison.mergeable, super::super::Mergeability::Clean);
@@ -1739,12 +1621,7 @@ mod tests {
             assert!(loose_object_path(&repo, &expected).is_file());
             let scratch = storage.scratch_dir().unwrap();
             let local = storage
-                .local_repository_at(
-                    &repo,
-                    &scratch,
-                    Instant::now() + Duration::from_secs(15),
-                    true,
-                )
+                .local_repository_at(&repo, &scratch, Instant::now() + Duration::from_secs(15))
                 .unwrap();
             assert_eq!(
                 local.resolve_local(revision).unwrap().unwrap().as_str(),
@@ -1802,7 +1679,7 @@ mod tests {
             let scratch = storage.scratch_dir().unwrap();
             let deadline = || Instant::now() + Duration::from_secs(20);
             let local = storage
-                .local_repository_at(&repo, &scratch, deadline(), true)
+                .local_repository_at(&repo, &scratch, deadline())
                 .unwrap();
             for tree in [&left, &right] {
                 local
@@ -1816,7 +1693,7 @@ mod tests {
                         start.wait();
                         let scratch = storage.scratch_dir().unwrap();
                         let local = storage
-                            .local_repository_at(&repo, &scratch, deadline(), true)
+                            .local_repository_at(&repo, &scratch, deadline())
                             .unwrap();
                         assert!(matches!(
                             local.compare(scratch.path(), &base, &head),
@@ -1884,12 +1761,7 @@ mod tests {
         let storage = Storage::open(dir.join("storage")).unwrap();
         let scratch = storage.scratch_dir().unwrap();
         let local = storage
-            .local_repository_at(
-                &repo,
-                &scratch,
-                Instant::now() + Duration::from_secs(15),
-                true,
-            )
+            .local_repository_at(&repo, &scratch, Instant::now() + Duration::from_secs(15))
             .unwrap();
         let base = local.resolve("large-base").unwrap().unwrap();
         let head = local.resolve("large-head").unwrap().unwrap();
@@ -1957,7 +1829,6 @@ mod tests {
                             &repo,
                             &scratch,
                             Instant::now() + Duration::from_secs(15),
-                            true,
                         )
                         .unwrap();
                     assert_single_file(&local, &revision);
@@ -1993,12 +1864,7 @@ mod tests {
         let storage = Storage::open(dir.join("storage")).unwrap();
         let scratch = storage.scratch_dir().unwrap();
         let local = storage
-            .local_repository_at(
-                &repo,
-                &scratch,
-                Instant::now() + Duration::from_secs(10),
-                true,
-            )
+            .local_repository_at(&repo, &scratch, Instant::now() + Duration::from_secs(10))
             .unwrap();
         let pinned_index = local
             .path()
