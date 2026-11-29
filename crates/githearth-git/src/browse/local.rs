@@ -14,6 +14,7 @@ use githearth_core::ObjectId;
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fstat, linkat, openat, statat};
 use rustix::io::Errno;
 use std::cell::{OnceCell, RefCell};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -24,6 +25,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+const MAX_HISTORY_OBJECTS: usize = 1 << 17;
 const MAX_MERGE_PAIRS: usize = 1024;
 const MAX_DIFF_TREE_ENTRIES: usize = 1 << 16;
 const MAX_DIFF_TREE_BYTES: usize = 32 << 20;
@@ -43,9 +45,10 @@ impl TreeBudget {
     }
 
     fn charge_entry(&mut self, name_len: usize, oid_len: usize) -> Result<(), StorageError> {
-        // Allow for hash table growth (including a resize), queued subtrees,
-        // owned names and IDs, and the temporary hex ID used while parsing.
-        let bytes = 4 * size_of::<(Vec<u8>, TreeItem)>() + 64 + name_len + 2 * oid_len;
+        // Account for change preparation, including queued subtrees, owned
+        // IDs, and names that Git will process when it computes the diff.
+        let bytes =
+            4 * size_of::<(Option<ObjectId>, Option<ObjectId>)>() + 64 + name_len + 2 * oid_len;
         charge_work(&mut self.entries, 1)?;
         charge_work(&mut self.bytes, bytes)
     }
@@ -117,6 +120,83 @@ impl TreeItem {
 
     fn is_blob(&self) -> bool {
         !self.is_tree() && self.mode & 0o170000 != 0o160000
+    }
+}
+
+struct TreeRecord<'a> {
+    mode: u32,
+    name: &'a [u8],
+    id: &'a [u8],
+}
+
+impl TreeRecord<'_> {
+    fn is_tree(&self) -> bool {
+        self.mode & 0o170000 == 0o040000
+    }
+
+    fn is_blob(&self) -> bool {
+        !self.is_tree() && self.mode & 0o170000 != 0o160000
+    }
+
+    fn object_id(&self) -> Result<ObjectId, StorageError> {
+        parse_oid(hex::encode(self.id).as_bytes())
+    }
+
+    fn cmp_name(&self, other: &Self) -> Ordering {
+        // Git sorts a tree as though its name ends in '/' and other
+        // entries as though their names end in NUL.
+        let key = |tree| if tree { b'/' } else { 0 };
+        let common = self.name.len().min(other.name.len());
+        self.name[..common]
+            .cmp(&other.name[..common])
+            .then_with(|| {
+                let left = self
+                    .name
+                    .get(common)
+                    .copied()
+                    .unwrap_or(key(self.is_tree()));
+                let right = other
+                    .name
+                    .get(common)
+                    .copied()
+                    .unwrap_or(key(other.is_tree()));
+                left.cmp(&right)
+            })
+    }
+}
+
+struct TreeRecords<'a> {
+    rest: &'a [u8],
+    id_bytes: usize,
+}
+
+impl<'a> TreeRecords<'a> {
+    fn next(&mut self) -> Result<Option<TreeRecord<'a>>, StorageError> {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        let error = || StorageError::Invalid("invalid tree entry".into());
+        let end = self
+            .rest
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or_else(error)?;
+        let entry = &self.rest[..end];
+        let mid = entry
+            .iter()
+            .position(|&byte| byte == b' ')
+            .ok_or_else(error)?;
+        let mode = std::str::from_utf8(&entry[..mid]).map_err(|_| error())?;
+        let mode = u32::from_str_radix(mode, 8).map_err(|_| error())?;
+        let (id, tail) = self.rest[end + 1..]
+            .split_at_checked(self.id_bytes)
+            .ok_or_else(error)?;
+        self.rest = tail;
+        Ok(Some(TreeRecord {
+            mode,
+            name: &entry[mid + 1..],
+            id,
+        }))
     }
 }
 
@@ -467,7 +547,14 @@ impl<'a> LocalRepository<'a> {
                 .and_then(|size| size.parse::<usize>().ok())
                 .ok_or_else(|| StorageError::Invalid("invalid object header".into()))?;
             if size > max_bytes {
-                return Err(StorageError::MemoryLimit);
+                return Err(if max_bytes == MAX_GIT_ALLOCATION {
+                    StorageError::MemoryLimit
+                } else {
+                    StorageError::TooLarge {
+                        size: size as u64,
+                        limit: max_bytes,
+                    }
+                });
             }
             let mut content = Vec::new();
             let mut chunk = [0; 8192];
@@ -507,41 +594,65 @@ impl<'a> LocalRepository<'a> {
         Ok(Some((kind, content)))
     }
 
+    fn tree_id(&self, id: &ObjectId, immutable: bool) -> Result<Option<ObjectId>, StorageError> {
+        let Some((_, content)) = self.metadata(id, immutable, &[Kind::Commit])? else {
+            return Ok(None);
+        };
+        commit_tree(&content, id)
+    }
+
     fn ancestors(&self, id: &ObjectId, immutable: bool) -> Result<CommitLinks, StorageError> {
-        let Some((Kind::Commit, content)) = self.metadata(id, immutable, &[Kind::Commit])? else {
+        let Some((_, content)) = self.metadata(id, immutable, &[Kind::Commit])? else {
             return Ok(CommitLinks::default());
         };
-        let mut lines = content.split(|&byte| byte == b'\n');
-        let Some(tree) = lines.next().and_then(|line| line.strip_prefix(b"tree ")) else {
+        let Some(tree) = commit_tree(&content, id)? else {
             return Ok(CommitLinks::default());
         };
-        let tree = parse_oid(tree)?;
-        if tree.format() != id.format() {
-            return Err(StorageError::Invalid(
-                "tree ID uses the wrong object format".into(),
-            ));
-        }
-        let mut links = CommitLinks {
-            tree: Some(tree),
-            parents: Vec::new(),
-        };
-        for parent in lines.map_while(|line| line.strip_prefix(b"parent ")) {
-            let parent = parse_oid(parent)?;
-            if parent.format() != id.format() {
-                return Err(StorageError::Invalid(
-                    "parent ID uses the wrong object format".into(),
-                ));
+        let mut parents = Vec::new();
+        if !self.is_shallow(id)? {
+            let mut budget = MAX_HISTORY_OBJECTS;
+            for parent in raw_parents(&content) {
+                self.check_deadline()?;
+                charge_work(&mut budget, 1)?;
+                parents.push(commit_link(parent, id)?);
             }
-            links.parents.push(parent);
         }
+        Ok(CommitLinks {
+            tree: Some(tree),
+            parents,
+        })
+    }
+
+    fn nth_parent(&self, id: &ObjectId, index: usize) -> Result<Option<ObjectId>, StorageError> {
+        let Some((_, content)) = self.metadata(id, true, &[Kind::Commit])? else {
+            return Ok(None);
+        };
+        if self.is_shallow(id)? {
+            return Ok(None);
+        }
+        raw_parents(&content)
+            .nth(index - 1)
+            .map(|parent| commit_link(parent, id))
+            .transpose()
+    }
+
+    fn is_shallow(&self, id: &ObjectId) -> Result<bool, StorageError> {
         if self.shallow.get().is_none() {
             let mut shallow = HashSet::new();
             match File::open(self.path.join("shallow")) {
                 Ok(file) => {
-                    for line in BufReader::new(file).lines() {
+                    let mut reader = BufReader::new(file);
+                    let mut line = String::new();
+                    let mut budget = MAX_HISTORY_OBJECTS;
+                    loop {
                         self.check_deadline()?;
-                        let line = line?;
-                        shallow.insert(parse_oid(line.as_bytes())?);
+                        line.clear();
+                        // A SHA-256 ID and CRLF take at most 66 bytes.
+                        if reader.by_ref().take(67).read_line(&mut line)? == 0 {
+                            break;
+                        }
+                        charge_work(&mut budget, 1)?;
+                        shallow.insert(parse_oid(line.trim_end_matches(['\r', '\n']).as_bytes())?);
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -549,14 +660,10 @@ impl<'a> LocalRepository<'a> {
             }
             let _ = self.shallow.set(shallow);
         }
-        if self
+        Ok(self
             .shallow
             .get()
-            .is_some_and(|shallow| shallow.contains(id))
-        {
-            links.parents.clear();
-        }
-        Ok(links)
+            .is_some_and(|shallow| shallow.contains(id)))
     }
 
     fn peel(&self, mut id: ObjectId) -> Result<Option<ObjectId>, StorageError> {
@@ -627,16 +734,76 @@ impl<'a> LocalRepository<'a> {
                 self.deadline,
             );
         }
-        for parent in self.ancestors(&commit, true)?.parents {
-            self.expose(&parent)?;
-        }
         let resolve =
             || resolve_commit_until(bounded_immutable_cmd(self.path()), rev, self.deadline);
-        if let Some(id) = resolve()? {
+        // A linked pack may already contain the entire requested ancestry.
+        if self.path.join("objects/pack").is_dir()
+            && let Some(id) = resolve()?
+        {
             return Ok(Some(id));
         }
-        self.walk(vec![commit], true, |_, _| Ok(false))?;
+        if !self.expose_revision_ancestry(rev, suffix, commit)? {
+            return Ok(None);
+        }
         resolve()
+    }
+
+    fn expose_revision_ancestry(
+        &self,
+        rev: &str,
+        mut offset: usize,
+        mut commit: ObjectId,
+    ) -> Result<bool, StorageError> {
+        let mut budget = MAX_HISTORY_OBJECTS;
+        while let Some(operator) = rev.as_bytes().get(offset).copied() {
+            self.check_deadline()?;
+            offset += 1;
+            let tail = &rev[offset..];
+            if operator == b'^' && tail.starts_with('{') {
+                if tail.starts_with("{/") {
+                    // An explicit message search can require all history
+                    // reachable from this commit, including any suffix after
+                    // the search. Let Git parse the search and its suffix.
+                    self.walk(vec![commit], true, &mut budget, |_, _| Ok(false))?;
+                    return Ok(true);
+                }
+                let Some(end) = tail.find('}') else {
+                    return Ok(false);
+                };
+                if !matches!(&tail[1..end], "" | "commit" | "object" | "tag") {
+                    return Ok(false);
+                }
+                offset += end + 1;
+                // Git validates type peels and the complete expression.
+                continue;
+            }
+            if !matches!(operator, b'^' | b'~') {
+                return Ok(false);
+            }
+            let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+            let number = if digits == 0 {
+                1
+            } else if let Ok(number) = tail[..digits].parse::<i32>() {
+                number as usize
+            } else {
+                return Ok(false);
+            };
+            offset += digits;
+            let (steps, parent) = if operator == b'~' {
+                (number, 1)
+            } else {
+                (usize::from(number != 0), number)
+            };
+            for _ in 0..steps {
+                charge_work(&mut budget, 1)?;
+                let Some(next) = self.nth_parent(&commit, parent)? else {
+                    return Ok(false);
+                };
+                self.expose(&next)?;
+                commit = next;
+            }
+        }
+        Ok(true)
     }
 
     pub fn resolve(&self, rev: &str) -> Result<Option<ObjectId>, StorageError> {
@@ -695,7 +862,10 @@ impl<'a> LocalRepository<'a> {
                 _ => (),
             }
         }
-        self.walk(commits, true, |_, links| Ok(links.parents.contains(id)))
+        let mut budget = MAX_HISTORY_OBJECTS;
+        self.walk(commits, true, &mut budget, |_, links| {
+            Ok(links.parents.contains(id))
+        })
     }
 
     // Pack indexes can cover a whole history once its tips have been
@@ -717,71 +887,33 @@ impl<'a> LocalRepository<'a> {
         &self,
         tips: Vec<ObjectId>,
         immutable: bool,
+        budget: &mut usize,
         mut visit: impl FnMut(&ObjectId, &CommitLinks) -> Result<bool, StorageError>,
     ) -> Result<bool, StorageError> {
-        let mut pending = VecDeque::from(tips);
+        let mut pending = VecDeque::new();
         let mut seen = HashSet::new();
+        let mut enqueue = |id: ObjectId, pending: &mut VecDeque<_>| -> Result<(), StorageError> {
+            if !seen.contains(&id) {
+                charge_work(budget, 1)?;
+                seen.insert(id.clone());
+                pending.push_back(id);
+            }
+            Ok(())
+        };
+        for tip in tips {
+            enqueue(tip, &mut pending)?;
+        }
         while let Some(id) = pending.pop_front() {
             self.check_deadline()?;
-            if seen.insert(id.clone()) {
-                let links = self.ancestors(&id, immutable)?;
-                if visit(&id, &links)? {
-                    return Ok(true);
-                }
-                pending.extend(links.parents);
+            let links = self.ancestors(&id, immutable)?;
+            if visit(&id, &links)? {
+                return Ok(true);
+            }
+            for parent in links.parents {
+                enqueue(parent, &mut pending)?;
             }
         }
         Ok(false)
-    }
-
-    fn entries(
-        &self,
-        tree: &ObjectId,
-        immutable: bool,
-        mut budget: Option<&mut TreeBudget>,
-    ) -> Result<Option<HashMap<Vec<u8>, TreeItem>>, StorageError> {
-        // Leave room for the reader's Vec to grow, including the old
-        // allocation during a resize and one byte to detect truncation.
-        let limit = budget.as_ref().map_or(MAX_GIT_ALLOCATION, |budget| {
-            (budget.bytes / 3).saturating_sub(1)
-        });
-        let metadata = self.metadata_with_limit(tree, immutable, &[Kind::Tree], limit);
-        let Some((_, data)) = (match metadata {
-            Err(StorageError::TooLarge { .. }) if budget.is_some() => {
-                return Err(StorageError::MemoryLimit);
-            }
-            result => result?,
-        }) else {
-            return Ok(None);
-        };
-        if let Some(budget) = budget.as_deref_mut() {
-            charge_work(&mut budget.bytes, data.capacity())?;
-        }
-        let mut entries = HashMap::new();
-        let mut rest = data.as_slice();
-        let id_bytes = tree.as_str().len() / 2;
-        while !rest.is_empty() {
-            self.check_deadline()?;
-            let error = || StorageError::Invalid("invalid tree entry".into());
-            let end = rest.iter().position(|&byte| byte == 0).ok_or_else(error)?;
-            let entry = &rest[..end];
-            let mid = entry
-                .iter()
-                .position(|&byte| byte == b' ')
-                .ok_or_else(error)?;
-            let mode = std::str::from_utf8(&entry[..mid]).map_err(|_| error())?;
-            let mode = u32::from_str_radix(mode, 8).map_err(|_| error())?;
-            rest = &rest[end + 1..];
-            let (id, tail) = rest.split_at_checked(id_bytes).ok_or_else(error)?;
-            let name = &entry[mid + 1..];
-            if let Some(budget) = budget.as_deref_mut() {
-                budget.charge_entry(name.len(), 2 * id_bytes)?;
-            }
-            let id = parse_oid(hex::encode(id).as_bytes())?;
-            entries.insert(name.to_vec(), TreeItem { mode, id });
-            rest = tail;
-        }
-        Ok(Some(entries))
     }
 
     fn selected_entries(
@@ -872,7 +1004,7 @@ impl<'a> LocalRepository<'a> {
         paths: &'path [String],
     ) -> Result<Option<HashMap<&'path str, String>>, StorageError> {
         let mut blobs = HashMap::new();
-        let Some(root) = self.ancestors(commit, true)?.tree else {
+        let Some(root) = self.tree_id(commit, true)? else {
             return Ok(None);
         };
         let mut pending = vec![(
@@ -922,7 +1054,7 @@ impl<'a> LocalRepository<'a> {
         id: &ObjectId,
         path: Option<&str>,
     ) -> Result<Option<Vec<TreeEntry>>, StorageError> {
-        let Some(mut tree) = self.ancestors(id, false)?.tree else {
+        let Some(mut tree) = self.tree_id(id, false)? else {
             return Ok(None);
         };
         if let Some(path) = path {
@@ -931,11 +1063,39 @@ impl<'a> LocalRepository<'a> {
             };
             tree = item.id;
         }
-        let Some(entries) = self.entries(&tree, false, None)? else {
+        let Some((_, data)) =
+            self.metadata_with_limit(&tree, false, &[Kind::Tree], MAX_OUTPUT_BYTES)?
+        else {
             return Ok(None);
         };
-        for item in entries.values().filter(|item| item.is_blob()) {
-            self.data_id(&item.id, false)?;
+        let id_bytes = tree.as_str().len() / 2;
+        let mut records = TreeRecords {
+            rest: &data,
+            id_bytes,
+        };
+        let mut listing_bytes = 0;
+        while let Some(entry) = records.next()? {
+            self.check_deadline()?;
+            // A Git ls-tree -l record has a six-digit mode, a type of
+            // at least four bytes, a hex ID, a size field of at least
+            // seven bytes, three spaces, a tab and a NUL terminator.
+            listing_bytes += 22 + 2 * id_bytes + entry.name.len();
+            if listing_bytes > MAX_OUTPUT_BYTES {
+                return Err(StorageError::TooLarge {
+                    size: listing_bytes as u64,
+                    limit: MAX_OUTPUT_BYTES,
+                });
+            }
+        }
+        let mut records = TreeRecords {
+            rest: &data,
+            id_bytes,
+        };
+        while let Some(entry) = records.next()? {
+            self.check_deadline()?;
+            if entry.is_blob() {
+                self.data_id(&entry.object_id()?, false)?;
+            }
         }
         tree_impl(self.commands(), tree.as_str(), None, MAX_OUTPUT_BYTES)
     }
@@ -948,7 +1108,7 @@ impl<'a> LocalRepository<'a> {
         immutable: bool,
     ) -> Result<Option<Blob>, StorageError> {
         let immutable = self.scoped || immutable;
-        let Some(tree) = self.ancestors(id, immutable)?.tree else {
+        let Some(tree) = self.tree_id(id, immutable)? else {
             return Ok(None);
         };
         let Some(item) = self.path_item(tree, path, immutable)? else {
@@ -988,12 +1148,15 @@ impl<'a> LocalRepository<'a> {
         // Retry after small groups of newly resolved commits.
         let mut visited = 0;
         let mut page = None;
-        self.walk(vec![id.clone()], false, |_, links| {
+        let mut history_budget = MAX_HISTORY_OBJECTS;
+        let mut tree_budget = TreeBudget::new();
+        let mut seen_trees = HashSet::new();
+        self.walk(vec![id.clone()], false, &mut history_budget, |_, links| {
             if let (Some(path), Some(tree)) = (path, &links.tree)
                 && let Some(item) = self.path_item(tree.clone(), path, false)?
                 && item.is_tree()
             {
-                self.expose_trees(item.id, None)?;
+                self.expose_trees(item.id, &mut seen_trees, &mut tree_budget)?;
             }
             visited += 1;
             if visited % MAX_LOG_LIMIT != 0 {
@@ -1025,21 +1188,27 @@ impl<'a> LocalRepository<'a> {
         head: &ObjectId,
     ) -> Result<Comparison, StorageError> {
         if !self.history_available(&[base, head])? {
-            self.walk(vec![base.clone(), head.clone()], false, |_, _| Ok(false))?;
+            let mut budget = MAX_HISTORY_OBJECTS;
+            self.walk(
+                vec![base.clone(), head.clone()],
+                false,
+                &mut budget,
+                |_, _| Ok(false),
+            )?;
         }
         compare_impl(self.commands(), scratch, base.to_string(), head.to_string())
     }
 
     pub(super) fn prepare_diff(&self, left: Option<&str>, right: &str) -> Result<(), StorageError> {
         let left = left
-            .map(|id| self.ancestors(&parse_oid(id.as_bytes())?, false))
-            .transpose()?;
-        let right = self.ancestors(&parse_oid(right.as_bytes())?, false)?;
-        let left = left.and_then(|links| links.tree);
-        for tree in left.iter().chain(right.tree.iter()) {
+            .map(|id| self.tree_id(&parse_oid(id.as_bytes())?, false))
+            .transpose()?
+            .flatten();
+        let right = self.tree_id(&parse_oid(right.as_bytes())?, false)?;
+        for tree in left.iter().chain(right.iter()) {
             self.data_id(tree, false)?;
         }
-        self.expose_changes(left, right.tree, &mut TreeBudget::new())
+        self.expose_changes(left, right, &mut TreeBudget::new())
     }
 
     fn expose_changes(
@@ -1049,89 +1218,133 @@ impl<'a> LocalRepository<'a> {
         budget: &mut TreeBudget,
     ) -> Result<(), StorageError> {
         let mut pending = vec![(left, right)];
+        let id_bytes = self.hash_len()? / 2;
         while let Some((left, right)) = pending.pop() {
             if left == right {
                 continue;
             }
-            let mut left = self.diff_entries(left, budget)?;
-            let right = self.diff_entries(right, budget)?;
-            for (name, new) in right {
-                let old = left.remove(&name);
-                self.expose_change(old, Some(new), &mut pending)?;
-            }
-            for old in left.into_values() {
-                self.expose_change(Some(old), None, &mut pending)?;
+            let left = self.diff_tree_data(left.as_ref(), budget)?;
+            let right = self.diff_tree_data(right.as_ref(), budget)?;
+            let mut left = TreeRecords {
+                rest: &left,
+                id_bytes,
+            };
+            let mut right = TreeRecords {
+                rest: &right,
+                id_bytes,
+            };
+            let mut old = left.next()?;
+            let mut new = right.next()?;
+            while old.is_some() || new.is_some() {
+                self.check_deadline()?;
+                let order = match (&old, &new) {
+                    (Some(old), Some(new)) => old.cmp_name(new),
+                    (Some(_), None) => Ordering::Less,
+                    (None, _) => Ordering::Greater,
+                };
+                let old_entry = if order != Ordering::Greater {
+                    std::mem::replace(&mut old, left.next()?)
+                } else {
+                    None
+                };
+                let new_entry = if order != Ordering::Less {
+                    std::mem::replace(&mut new, right.next()?)
+                } else {
+                    None
+                };
+                if let (Some(old), Some(new)) = (&old_entry, &new_entry)
+                    && old.id == new.id
+                    && old.mode == new.mode
+                {
+                    self.expose_attributes(old)?;
+                } else {
+                    let old = self.expose_change(old_entry, budget)?;
+                    let new = self.expose_change(new_entry, budget)?;
+                    if old.is_some() || new.is_some() {
+                        pending.push((old, new));
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    fn diff_entries(
+    fn diff_tree_data(
         &self,
-        tree: Option<ObjectId>,
+        tree: Option<&ObjectId>,
         budget: &mut TreeBudget,
-    ) -> Result<HashMap<Vec<u8>, TreeItem>, StorageError> {
+    ) -> Result<Vec<u8>, StorageError> {
         let Some(tree) = tree else {
-            return Ok(HashMap::new());
+            return Ok(Vec::new());
         };
         charge_work(&mut budget.entries, 1)?;
-        let entries = self.entries(&tree, false, Some(budget))?.ok_or_else(|| {
-            StorageError::Invalid("diff tree missing from local object store".into())
-        })?;
-        if let Some(attrs) = entries
-            .get(b".gitattributes".as_slice())
-            .filter(|item| item.is_blob())
-        {
-            self.data_id(&attrs.id, false)?;
+        // Include Vec growth, the old allocation during a resize, and
+        // the extra byte used to detect truncation for packed trees.
+        let limit = (budget.bytes / 3).saturating_sub(1);
+        let data = match self.metadata_with_limit(tree, false, &[Kind::Tree], limit) {
+            Err(StorageError::TooLarge { .. }) => return Err(StorageError::MemoryLimit),
+            result => result?,
+        };
+        let (_, data) = data
+            .ok_or_else(|| StorageError::Invalid("tree missing from local object store".into()))?;
+        charge_work(&mut budget.bytes, data.capacity())?;
+        Ok(data)
+    }
+
+    fn expose_attributes(&self, entry: &TreeRecord<'_>) -> Result<(), StorageError> {
+        if entry.name == b".gitattributes" && entry.is_blob() {
+            self.data_id(&entry.object_id()?, false)?;
         }
-        Ok(entries)
+        Ok(())
     }
 
     fn expose_change(
         &self,
-        old: Option<TreeItem>,
-        new: Option<TreeItem>,
-        trees: &mut Vec<(Option<ObjectId>, Option<ObjectId>)>,
-    ) -> Result<(), StorageError> {
-        if let (Some(old), Some(new)) = (&old, &new)
-            && old.id == new.id
-            && old.mode == new.mode
-        {
-            return Ok(());
+        entry: Option<TreeRecord<'_>>,
+        budget: &mut TreeBudget,
+    ) -> Result<Option<ObjectId>, StorageError> {
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        budget.charge_entry(entry.name.len(), 2 * entry.id.len())?;
+        if entry.is_blob() {
+            self.data_id(&entry.object_id()?, false)?;
+        } else if entry.is_tree() {
+            return entry.object_id().map(Some);
         }
-        for item in old.iter().chain(new.iter()).filter(|item| item.is_blob()) {
-            self.data_id(&item.id, false)?;
-        }
-        let left = old.filter(TreeItem::is_tree).map(|item| item.id);
-        let right = new.filter(TreeItem::is_tree).map(|item| item.id);
-        if left.is_some() || right.is_some() {
-            trees.push((left, right));
-        }
-        Ok(())
+        Ok(None)
     }
 
     fn expose_trees(
         &self,
         tree: ObjectId,
-        mut merge_budget: Option<&mut TreeBudget>,
+        seen: &mut HashSet<ObjectId>,
+        budget: &mut TreeBudget,
     ) -> Result<(), StorageError> {
-        let mut pending = vec![tree];
-        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        let mut enqueue = |tree: ObjectId, budget: &mut TreeBudget, pending: &mut Vec<_>| {
+            if !seen.contains(&tree) {
+                budget.charge_entry(0, self.hash_len()?)?;
+                seen.insert(tree.clone());
+                pending.push(tree);
+            }
+            Ok::<_, StorageError>(())
+        };
+        enqueue(tree, budget, &mut pending)?;
+        let id_bytes = self.hash_len()? / 2;
         while let Some(tree) = pending.pop() {
-            if seen.insert(tree.clone()) {
-                let entries = if let Some(budget) = merge_budget.as_deref_mut() {
-                    self.diff_entries(Some(tree), budget)?
+            let data = self.diff_tree_data(Some(&tree), budget)?;
+            let mut records = TreeRecords {
+                rest: &data,
+                id_bytes,
+            };
+            while let Some(entry) = records.next()? {
+                self.check_deadline()?;
+                if entry.is_tree() {
+                    enqueue(entry.object_id()?, budget, &mut pending)?;
                 } else {
-                    self.entries(&tree, false, None)?.ok_or_else(|| {
-                        StorageError::Invalid("tree missing from local object store".into())
-                    })?
-                };
-                pending.extend(
-                    entries
-                        .into_values()
-                        .filter(TreeItem::is_tree)
-                        .map(|item| item.id),
-                );
+                    self.expose_attributes(&entry)?;
+                }
             }
         }
         Ok(())
@@ -1177,11 +1390,11 @@ impl<'a> LocalRepository<'a> {
                     .map(|line| parse_oid(line.as_bytes()))
                     .collect::<Result<Vec<_>, _>>()?
             };
-            let left = self.ancestors(&base, false)?.tree;
-            let right = self.ancestors(&head, false)?.tree;
+            let left = self.tree_id(&base, false)?;
+            let right = self.tree_id(&head, false)?;
             let mut ancestors = Vec::new();
             for id in &bases {
-                ancestors.push(self.ancestors(id, false)?.tree);
+                ancestors.push(self.tree_id(id, false)?);
             }
             if ancestors.is_empty() {
                 ancestors.push(None);
@@ -1197,9 +1410,7 @@ impl<'a> LocalRepository<'a> {
                 .chain(right)
                 .chain(ancestors.into_iter().flatten())
             {
-                if seen_trees.insert(tree.clone()) {
-                    self.expose_trees(tree, Some(&mut tree_budget))?;
-                }
+                self.expose_trees(tree, &mut seen_trees, &mut tree_budget)?;
             }
             // With multiple bases Git can recursively merge those bases
             // into a virtual base before merging the requested pair.
@@ -1209,6 +1420,32 @@ impl<'a> LocalRepository<'a> {
         }
         Ok(())
     }
+}
+
+fn commit_link(link: &[u8], id: &ObjectId) -> Result<ObjectId, StorageError> {
+    let link = parse_oid(link)?;
+    if link.format() != id.format() {
+        return Err(StorageError::Invalid(
+            "commit link uses the wrong object format".into(),
+        ));
+    }
+    Ok(link)
+}
+
+fn commit_tree(content: &[u8], id: &ObjectId) -> Result<Option<ObjectId>, StorageError> {
+    content
+        .split(|&byte| byte == b'\n')
+        .next()
+        .and_then(|line| line.strip_prefix(b"tree "))
+        .map(|tree| commit_link(tree, id))
+        .transpose()
+}
+
+fn raw_parents(content: &[u8]) -> impl Iterator<Item = &[u8]> {
+    content
+        .split(|&byte| byte == b'\n')
+        .skip(1)
+        .map_while(|line| line.strip_prefix(b"parent "))
 }
 
 fn charge_work(budget: &mut usize, work: usize) -> Result<(), StorageError> {
@@ -1245,6 +1482,7 @@ mod tests {
     use crate::browse::{BatchRead, MAX_BATCH_BYTES, blobs_at_revision, cmd};
     use crate::layout::Storage;
     use githearth_core::RevisionId;
+    use std::io::Write as _;
     use std::process::Command;
     use std::sync::Barrier;
     use std::thread;
@@ -1255,17 +1493,196 @@ mod tests {
             const { RefCell::new(None) };
     }
 
-    fn git_input(repo: &Path, args: &[&str], input: &str) -> String {
+    fn git_input(repo: &Path, args: &[&str], input: impl AsRef<[u8]>) -> String {
         let mut command = cmd(repo);
         command.args(args);
         let output = run_until(
             command,
-            Some(input.as_bytes()),
+            Some(input.as_ref()),
             MAX_OUTPUT_BYTES,
             Instant::now() + Duration::from_secs(30),
         )
         .unwrap();
         utf8(&output).unwrap().trim().to_owned()
+    }
+
+    fn make_commit(repo: &Path, tree: &str, parent: &str) -> ObjectId {
+        git_input(
+            repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "commit-tree",
+                tree,
+                "-p",
+                parent,
+            ],
+            tree,
+        )
+        .parse()
+        .unwrap()
+    }
+
+    fn loose_object_path(repo: &Path, id: &str) -> PathBuf {
+        repo.join("objects").join(&id[..2]).join(&id[2..])
+    }
+
+    #[test]
+    fn concurrent_wide_tree_listings_fail_before_exposing_blobs() {
+        let (dir, repo, root) = make_repo();
+        let blob = run_git(&["-C", dir.to_str().unwrap(), "rev-parse", "HEAD:a.txt"]);
+        let raw_id = hex::decode(&blob).unwrap();
+        let storage = Storage::open(dir.join("storage")).unwrap();
+        // The smaller raw tree fits the cap, but its ls-tree records do
+        // not. The larger raw tree must be rejected before decompression.
+        for count in [20_000, 900_000] {
+            let mut data = Vec::with_capacity(count * (15 + raw_id.len()));
+            for index in 0..count {
+                write!(data, "100644 {index:06}\0").unwrap();
+                data.extend_from_slice(&raw_id);
+            }
+            let tree = git_input(
+                &repo,
+                &["hash-object", "-t", "tree", "-w", "--stdin"],
+                &data,
+            );
+            drop(data);
+            let commit = make_commit(&repo, &tree, &root);
+            let start = Barrier::new(4);
+            thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let scratch = storage.scratch_dir().unwrap();
+                        let local = storage
+                            .local_repository_at(
+                                &repo,
+                                &scratch,
+                                Instant::now() + Duration::from_secs(15),
+                                true,
+                            )
+                            .unwrap();
+                        start.wait();
+                        assert!(matches!(
+                            local.tree(&commit, None),
+                            Err(StorageError::TooLarge {
+                                limit: MAX_OUTPUT_BYTES,
+                                ..
+                            })
+                        ));
+                        assert!(!loose_object_path(local.path(), &blob).exists());
+                    });
+                }
+            });
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_file_change_in_wide_tree_compares_cleanly() {
+        let (dir, repo, root) = make_repo();
+        let blob = run_git(&["-C", dir.to_str().unwrap(), "rev-parse", "HEAD:a.txt"]);
+        let edited = git_input(&repo, &["hash-object", "-w", "--stdin"], "edited\n");
+        let make_tree = |last: &str| {
+            let mut input = String::new();
+            for index in 0..39_999 {
+                writeln!(input, "100644 blob {blob}\t{index:06}").unwrap();
+            }
+            writeln!(input, "100644 blob {last}\ttarget.txt").unwrap();
+            git_input(&repo, &["mktree"], &input)
+        };
+        let base = make_commit(&repo, &make_tree(&blob), &root);
+        let head = make_commit(&repo, &make_tree(&edited), base.as_str());
+        let storage = Storage::open(dir.join("storage")).unwrap();
+        let scratch = storage.scratch_dir().unwrap();
+        let local = storage
+            .local_repository_at(
+                &repo,
+                &scratch,
+                Instant::now() + Duration::from_secs(15),
+                true,
+            )
+            .unwrap();
+        let comparison = local.compare(scratch.path(), &base, &head).unwrap();
+        assert_eq!(comparison.mergeable, super::super::Mergeability::Clean);
+        assert!(!comparison.truncated);
+        let [file] = comparison.files.as_slice() else {
+            panic!("expected one changed file");
+        };
+        assert_eq!(file.new_path, "target.txt");
+        assert!(file.patch.contains("+edited"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn revision_suffixes_expose_only_selected_loose_ancestry() {
+        let (dir, repo, root) = make_repo();
+        let work = dir.to_str().unwrap();
+        let tree = run_git(&["-C", work, "rev-parse", "HEAD^{tree}"]);
+        let side = make_commit(&repo, &tree, &root).to_string();
+        let count = 2_500;
+        let mut input = String::new();
+        for index in 0..count {
+            input.push_str(
+                "commit refs/heads/main\ncommitter T <t@t> 1234567890 +0000\ndata 4\nstep\n",
+            );
+            if index == 0 {
+                writeln!(input, "from {root}").unwrap();
+            }
+            if index == count - 1 {
+                writeln!(input, "merge {side}").unwrap();
+            }
+            input.push('\n');
+        }
+        git_input(&repo, &["fast-import", "--quiet", "--force"], input);
+        // Unpack the imported chain so linking one commit cannot make the
+        // rest of the history available in the request repository.
+        for entry in fs::read_dir(repo.join("objects/pack")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "pack") {
+                let pack = dir.join(path.file_name().unwrap());
+                fs::rename(&path, &pack).unwrap();
+                fs::remove_file(path.with_extension("idx")).unwrap();
+                assert!(
+                    cmd(&repo)
+                        .args(["unpack-objects", "-q"])
+                        .stdin(File::open(pack).unwrap())
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+        let first_parent = run_git(&["-C", work, "rev-parse", "main^1"]);
+        let storage = Storage::open(dir.join("storage")).unwrap();
+        for (revision, unvisited) in [
+            ("main~2", side.as_str()),
+            ("main^2", first_parent.as_str()),
+            ("main^{commit}~1^1", side.as_str()),
+            ("main^2^{/root}", first_parent.as_str()),
+        ] {
+            let expected = run_git(&["-C", work, "rev-parse", revision]);
+            assert!(loose_object_path(&repo, &expected).is_file());
+            let scratch = storage.scratch_dir().unwrap();
+            let local = storage
+                .local_repository_at(
+                    &repo,
+                    &scratch,
+                    Instant::now() + Duration::from_secs(15),
+                    true,
+                )
+                .unwrap();
+            assert_eq!(
+                local.resolve_local(revision).unwrap().unwrap().as_str(),
+                expected
+            );
+            assert!(!loose_object_path(local.path(), unvisited).exists());
+            if expected != root {
+                assert!(!loose_object_path(local.path(), &root).exists());
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn assert_single_file(local: &LocalRepository<'_>, revision: &RevisionId) {
@@ -1298,35 +1715,17 @@ mod tests {
                 }
                 git_input(&repo, &["mktree"], &input)
             };
-            let make_commit = |tree: &str, parent: &str| {
-                git_input(
-                    &repo,
-                    &[
-                        "-c",
-                        "user.name=T",
-                        "-c",
-                        "user.email=t@t",
-                        "commit-tree",
-                        tree,
-                        "-p",
-                        parent,
-                    ],
-                    tree,
-                )
-                .parse::<ObjectId>()
-                .unwrap()
-            };
             let left = make_tree("a");
             let right = make_tree("b");
-            let base = make_commit(&left, &root);
-            let head = make_commit(&right, base.as_str());
+            let base = make_commit(&repo, &left, &root);
+            let head = make_commit(&repo, &right, base.as_str());
             if !padding.is_empty() {
                 let work = dir.to_str().unwrap();
                 run_git(&["-C", work, "update-ref", "refs/heads/wide", head.as_str()]);
                 run_git(&["-C", work, "repack", "-ad"]);
             }
-            // Each root fits by itself. The diff must share its budget across
-            // both maps even when multiple requests prepare them in parallel.
+            // Each side fits by itself. The diff must share its budget across
+            // additions and deletions even when requests run in parallel.
             let scratch = storage.scratch_dir().unwrap();
             let deadline = || Instant::now() + Duration::from_secs(20);
             let local = storage
@@ -1334,7 +1733,7 @@ mod tests {
                 .unwrap();
             for tree in [&left, &right] {
                 local
-                    .diff_entries(Some(tree.parse().unwrap()), &mut TreeBudget::new())
+                    .expose_changes(None, Some(tree.parse().unwrap()), &mut TreeBudget::new())
                     .unwrap();
             }
             let start = Barrier::new(4);
@@ -1469,11 +1868,7 @@ mod tests {
         run_git(&["--git-dir", repo.to_str().unwrap(), "repack", "-ad"]);
         let pack = repo.join("objects/pack/pack");
         for number in 0..80 {
-            let id = git_input(
-                &repo,
-                &["hash-object", "-w", "--stdin"],
-                &number.to_string(),
-            );
+            let id = git_input(&repo, &["hash-object", "-w", "--stdin"], number.to_string());
             git_input(&repo, &["pack-objects", pack.to_str().unwrap()], &id);
         }
         let revision = RevisionId::Git(head.parse().unwrap());

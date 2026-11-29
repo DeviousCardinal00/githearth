@@ -18,6 +18,12 @@ live pull request pins by full commit ID. The source repository's readers
 can compare its retained heads. Comparing a pin in the target repository
 requires read access to that pull request.
 
+Tree listings return 413 when the Git listing exceeds 1 MiB. Revision suffixes
+such as `main~2` and `main^2` follow the requested parents during resolution.
+A compare request can return a small patch from a wide directory. Unchanged
+entries do not consume its change-entry budget. Git memory and deadline limits
+still apply.
+
 ## Request
 
 ```json
