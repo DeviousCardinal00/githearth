@@ -1657,6 +1657,87 @@ async fn scion_listings_enforce_metadata_byte_budgets() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn scion_edit_replays_receipt_through_renamed_url_but_rejects_fresh_edit() {
+    use serde_json::json;
+
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let http = Http::start_with_config(
+        githearth_server::config::Config {
+            database_url: f.db.url.clone(),
+            storage_root: f.root.path().to_owned(),
+            installation_mode: InstallationMode::ScionOnly,
+            ..Default::default()
+        },
+        &f,
+    )
+    .await;
+    let session = f.session().await;
+    let old_url = format!("{SOURCE}/edits");
+    let operation = Uuid::new_v4();
+    let edit = json!({
+        "base": null,
+        "expected_target": null,
+        "target_ref": MAIN,
+        "message": "initial edit",
+        "edits": [{"op": "add", "path": "file", "content": "eA=="}],
+    });
+    let (status, receipt, _, _) = http
+        .request(
+            "POST",
+            &old_url,
+            &session,
+            Some(edit.clone()),
+            Some(operation),
+        )
+        .await;
+    assert_eq!(status, 201, "{receipt}");
+
+    let mut conn = f.db.pool.acquire().await.unwrap();
+    assert!(
+        repositories::rename(&mut conn, f.repository, "renamed")
+            .await
+            .unwrap()
+    );
+    drop(conn);
+    let (status, replay, _, _) = http
+        .request("POST", &old_url, &session, Some(edit), Some(operation))
+        .await;
+    assert_eq!((status, replay), (201, receipt.clone()));
+
+    let fresh = json!({
+        "base": receipt["revision"],
+        "expected_target": receipt["revision"],
+        "target_ref": MAIN,
+        "message": "fresh edit",
+        "edits": [{"op": "modify", "path": "file", "content": "bmV3"}],
+    });
+    let operation = Uuid::new_v4();
+    let (status, refusal, _, _) = http
+        .request(
+            "POST",
+            &old_url,
+            &session,
+            Some(fresh.clone()),
+            Some(operation),
+        )
+        .await;
+    assert_eq!((status, refusal), (404, json!({"error": "not found"})));
+    let (status, second, _, _) = http
+        .request(
+            "POST",
+            "/api/v1/organizations/preview/repositories/RENAMED/edits",
+            &session,
+            Some(fresh),
+            Some(operation),
+        )
+        .await;
+    assert_eq!(status, 201, "{second}");
+    assert_eq!(f.counts().await, (2, 1, 2, 1, 2, 2, 2));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn scion_edit_replays_rename_after_lowering_upload_limits() {
     use serde_json::json;
 
@@ -1706,7 +1787,7 @@ async fn scion_edit_replays_rename_after_lowering_upload_limits() {
         assert_eq!((status, &replay), (201, &receipt));
 
         let mut changed = edit.clone();
-        changed["message"] = json!("different");
+        changed["message"] = json!("different ".repeat(200));
         assert_eq!(
             http.request("POST", &path, &session, Some(changed), Some(operation))
                 .await
@@ -1762,12 +1843,20 @@ async fn scion_edit_timeout_releases_scheduler_slot_while_rebuild_holds_fence() 
         .unwrap()
         .revision;
     let repository = f.repository;
+    create_repo(
+        &f.db.pool,
+        f.organization,
+        f.actor.account_id().unwrap(),
+        "second",
+    )
+    .await;
     let http = Http::start_with_config(
         githearth_server::config::Config {
             database_url: f.db.url.clone(),
             storage_root: f.root.path().to_owned(),
             installation_mode: InstallationMode::ScionOnly,
             request_timeout_seconds: 2,
+            body_limit_bytes: 1024,
             git_concurrency: 1,
             git_wait_millis: 10,
             ..Default::default()
@@ -1827,6 +1916,39 @@ async fn scion_edit_timeout_releases_scheduler_slot_while_rebuild_holds_fence() 
         }
     }
     assert_eq!(http.git_slots.available_permits(), 1);
+
+    let mut oversized = edit.clone();
+    oversized["message"] = json!("oversized edit ".repeat(100));
+    assert!(oversized.to_string().len() > 1024);
+    tokio::select! {
+        response = http.request("POST", &path, &session, Some(oversized), Some(Uuid::new_v4())) => {
+            assert_eq!(response.0, 413, "{response:?}");
+        }
+        () = async {
+            while http.git_slots.available_permits() == 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } => panic!("oversized fresh edit acquired the scheduler slot"),
+    }
+    assert_eq!(http.git_slots.available_permits(), 1);
+    let (status, receipt, _, _) = http
+        .request(
+            "POST",
+            "/api/v1/organizations/preview/repositories/second/edits",
+            &session,
+            Some(json!({
+                "base": null,
+                "expected_target": null,
+                "target_ref": MAIN,
+                "message": "edit another repository during rebuild",
+                "edits": [{"op": "add", "path": "file", "content": "eA=="}],
+            })),
+            Some(Uuid::new_v4()),
+        )
+        .await;
+    assert_eq!(status, 201, "{receipt}");
+    assert!(!rebuild.is_finished());
+
     let expired = Uuid::new_v4();
     let request = http.request("POST", &path, &session, Some(edit.clone()), Some(expired));
     let mut request = std::pin::pin!(request);
@@ -1855,12 +1977,12 @@ async fn scion_edit_timeout_releases_scheduler_slot_while_rebuild_holds_fence() 
     assert!(!rebuild.is_finished());
     blocker.commit().await.unwrap();
     assert_eq!(rebuild.await.unwrap().unwrap(), 1);
-    assert_eq!(f.counts().await, (1, 0, 1, 1, 1, 1, 1));
+    assert_eq!(f.counts().await, (2, 0, 2, 2, 2, 2, 2));
     drop(permit);
 
     let (status, receipt, _, _) = http
         .request("POST", &path, &session, Some(edit), Some(Uuid::new_v4()))
         .await;
     assert_eq!(status, 201, "{receipt}");
-    assert_eq!(f.counts().await, (2, 1, 2, 1, 2, 2, 2));
+    assert_eq!(f.counts().await, (3, 1, 3, 2, 3, 3, 3));
 }

@@ -71,16 +71,13 @@ pub struct FileEntry {
     pub executable: bool,
 }
 
-pub(crate) struct EditUploads {
+pub(crate) struct EditAdmission<'a> {
+    pub credential: &'a Credential,
+    pub deadline: Instant,
+    pub requested_name: &'a str,
     pub renamed: BTreeMap<String, FileEntry>,
     pub byte_limit: usize,
     pub body_over_limit: bool,
-}
-
-struct EditAdmission<'a> {
-    credential: &'a Credential,
-    deadline: Instant,
-    uploads: EditUploads,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -215,21 +212,29 @@ impl ChangesetStore {
         actor: &Actor,
         repository: Uuid,
         request: Publication,
-        credential: &Credential,
-        deadline: Instant,
-        uploads: EditUploads,
+        admission: EditAdmission<'_>,
     ) -> ApiResult<Receipt> {
-        self.publish_inner(
-            actor,
-            repository,
-            request,
-            Some(EditAdmission {
-                credential,
-                deadline,
-                uploads,
-            }),
+        self.publish_inner(actor, repository, request, Some(admission))
+            .await
+    }
+
+    pub(crate) async fn has_edit_receipt(
+        &self,
+        actor: &Actor,
+        repository: Uuid,
+        operation: Uuid,
+    ) -> ApiResult<bool> {
+        let author = actor.audit_actor();
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scion_operations
+             WHERE repository_id = $1 AND operation_id = $2 AND actor_kind = $3 AND actor_id = $4)",
         )
-        .await
+        .bind(repository)
+        .bind(operation)
+        .bind(author.kind)
+        .bind(author.id)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     async fn publish_inner(
@@ -248,9 +253,7 @@ impl ChangesetStore {
         } = request;
         let credential = admission.as_ref().map(|admission| admission.credential);
         let deadline = admission.as_ref().map(|admission| admission.deadline);
-        let renamed = admission
-            .as_ref()
-            .map(|admission| &admission.uploads.renamed);
+        let renamed = admission.as_ref().map(|admission| &admission.renamed);
         let paths = changes
             .keys()
             .chain(renamed.into_iter().flat_map(|files| files.keys()));
@@ -387,17 +390,18 @@ impl ChangesetStore {
             };
         }
         let rename_uploads = match admission {
-            Some(EditAdmission {
-                uploads, deadline, ..
-            }) => {
-                if uploads.body_over_limit {
+            Some(admission) => {
+                if admission.body_over_limit {
                     return Err(EDIT_TOO_LARGE);
                 }
-                let budget = uploads
+                if !repo.name.eq_ignore_ascii_case(admission.requested_name) {
+                    return Err(NOT_FOUND);
+                }
+                let budget = admission
                     .byte_limit
                     .checked_sub(inline_bytes)
                     .ok_or(EDIT_TOO_LARGE)?;
-                Some((uploads.renamed, budget, deadline))
+                Some((admission.renamed, budget, admission.deadline))
             }
             None => None,
         };

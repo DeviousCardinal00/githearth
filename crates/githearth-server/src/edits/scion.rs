@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::changesets::{EDIT_TOO_LARGE, EditUploads, FileChange, Publication, RefUpdate};
+use crate::changesets::{EDIT_TOO_LARGE, EditAdmission, FileChange, Publication, RefUpdate};
 
 use super::*;
 
@@ -47,14 +47,44 @@ pub(super) async fn publish(
     deadline: Instant,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let (actor, auth_age, _) = authenticate(&state, &headers).await?;
+    let body_over_limit = body.len() > state.config.body_limit_bytes;
     let operation_id = idempotency::extract_key(&headers)
-        .transpose()?
-        .and_then(|key| Uuid::parse_str(key).ok())
-        .filter(|id| !id.is_nil())
-        .ok_or(ApiError(
-            StatusCode::BAD_REQUEST,
-            "Idempotency-Key must be a non-nil UUID",
-        ))?;
+        .transpose()
+        .and_then(|key| {
+            key.and_then(|key| Uuid::parse_str(key).ok())
+                .filter(|id| !id.is_nil())
+                .ok_or(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "Idempotency-Key must be a non-nil UUID",
+                ))
+        })
+        .map_err(|error| {
+            if body_over_limit {
+                EDIT_TOO_LARGE
+            } else {
+                error
+            }
+        })?;
+    let store = state.scion.as_ref().expect("Scion preview");
+    let load_repo =
+        || crate::repository_api::load_repo_actor(&state, &actor, auth_age, &org, &repo);
+    let oversized_repo = if body_over_limit {
+        let loaded = match load_repo().await {
+            Err(error) if error.status_code().is_client_error() => return Err(EDIT_TOO_LARGE),
+            result => result?,
+        };
+        // An oversized body can only replay a receipt. Leave fingerprint and
+        // authorization checks to the locked publication transaction.
+        if !store
+            .has_edit_receipt(&actor, loaded.repo.id, operation_id)
+            .await?
+        {
+            return Err(EDIT_TOO_LARGE);
+        }
+        Some(loaded)
+    } else {
+        None
+    };
     let request: Request = serde_json::from_slice(&body).map_err(|_| invalid())?;
     let parse = |value: Option<&str>| -> ApiResult<Option<RevisionId>> {
         value
@@ -73,10 +103,11 @@ pub(super) async fn publish(
         return Err(EDIT_TOO_LARGE);
     }
 
-    let loaded =
-        crate::repository_api::load_repo_actor(&state, &actor, auth_age, &org, &repo).await?;
+    let loaded = match oversized_repo {
+        Some(loaded) => loaded,
+        None => load_repo().await?,
+    };
     let repository = loaded.repo.id;
-    let store = state.scion.as_ref().expect("Scion preview");
     let mut paths = BTreeSet::new();
     for change in &request.edits {
         let unique = match change {
@@ -162,11 +193,7 @@ pub(super) async fn publish(
     let maintenance = state.maintenance.track_write();
     let store = store.clone();
     let keys = state.installation_keys.clone();
-    let uploads = EditUploads {
-        renamed,
-        byte_limit: state.config.git_push_limit_bytes.min(MAX_PACK_BYTES),
-        body_over_limit: body.len() > state.config.body_limit_bytes,
-    };
+    let byte_limit = state.config.git_push_limit_bytes.min(MAX_PACK_BYTES);
     let receipt = tokio::spawn(crate::secrets::scope(keys, async move {
         let _maintenance = maintenance;
         let _permit = permit;
@@ -184,9 +211,14 @@ pub(super) async fn publish(
                     message: request.message,
                     changes,
                 },
-                &credential,
-                deadline,
-                uploads,
+                EditAdmission {
+                    credential: &credential,
+                    deadline,
+                    requested_name: &repo,
+                    renamed,
+                    byte_limit,
+                    body_over_limit,
+                },
             )
             .await
     }))
