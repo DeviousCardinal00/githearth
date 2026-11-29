@@ -1879,10 +1879,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_pinned_service_that_is_not_listening_reports_a_connect_failure() {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
         let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        socket.bind(SocketAddr::new(address, 0)).unwrap();
-        let port = socket.local_addr().unwrap().port();
+        // macOS can time out while a socket is bound but has never listened.
+        let listener = TcpListener::bind(SocketAddr::new(address, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
         let resolver = Arc::new(SequenceResolver::new(vec![vec![address]]));
         let client = OutboundClient::new(
             EgressPolicy::new(&[format!("relay.example.test:{port}")], true, false).unwrap(),
@@ -1890,6 +1890,7 @@ mod tests {
             Arc::new(TcpTransport),
             resolver.clone(),
         );
+        drop(listener);
         let outcome = client
             .send(OutboundRequest::get(format!(
                 "http://relay.example.test:{port}/"

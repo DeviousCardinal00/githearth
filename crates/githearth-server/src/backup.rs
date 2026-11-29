@@ -681,8 +681,28 @@ fn tar_command(action: &str) -> Command {
 fn create_tar(output: &Path, root: &Path, excludes: &[&str]) -> Result<()> {
     let mut command = tar_command("-cf");
     command.arg(output).arg("-C").arg(root);
-    for exclude in excludes {
-        command.arg("--exclude").arg(exclude);
+    if !excludes.is_empty() {
+        let version = tar_command("--version")
+            .output()
+            .context("cannot determine tar version")?;
+        if !version.status.success() {
+            bail!(
+                "cannot determine tar version: {}",
+                String::from_utf8_lossy(&version.stderr).trim()
+            );
+        }
+        // bsdtar strips the leading "./" in patterns and matches at any
+        // directory level unless the pattern starts with "^".
+        if version.stdout.starts_with(b"bsdtar ") {
+            for exclude in excludes {
+                command.arg("--exclude").arg(format!("^{exclude}"));
+            }
+        } else {
+            command.arg("--anchored");
+            for exclude in excludes {
+                command.arg("--exclude").arg(exclude);
+            }
+        }
     }
     command.arg(".");
     let result = command
@@ -699,6 +719,25 @@ fn create_tar(output: &Path, root: &Path, excludes: &[&str]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn create_fenced_storage_tar(output: &Path, root: &Path) -> Result<()> {
+    create_tar(
+        output,
+        root,
+        &[
+            "./run",
+            "./tmp",
+            "./hooks",
+            "./objects/tmp",
+            "./objects/locks",
+            // Derived or ephemeral: rebuilt after a restore, and an upload
+            // is not part of a published object set.
+            "./objects/usage",
+            "./objects/uploads",
+            "./.githearth-backup-snapshot-*",
+        ],
+    )
 }
 
 fn extract_tar(archive: &Path, destination: &Path) -> Result<()> {
@@ -1818,22 +1857,7 @@ async fn build_backup(
         // the storage tar: if maintenance was lifted during the dump, refuse
         // instead of tarring a tree a new writer could be moving.
         let _ = crate::maintenance::prove(config).await?;
-        create_tar(
-            &staging.join("storage.tar"),
-            &config.storage_root,
-            &[
-                "./run",
-                "./tmp",
-                "./hooks",
-                "./objects/tmp",
-                "./objects/locks",
-                // Derived or ephemeral: rebuilt after a restore, and an upload
-                // is not part of a published object set.
-                "./objects/usage",
-                "./objects/uploads",
-                "./.githearth-backup-snapshot-*",
-            ],
-        )?;
+        create_fenced_storage_tar(&staging.join("storage.tar"), &config.storage_root)?;
     }
     drop(snapshot_tree);
 
@@ -2725,6 +2749,70 @@ pub fn shown(address: SocketAddr) -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tar_exclude_dot_slash_run_does_not_drop_refs_heads_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("storage");
+        let storage = Storage::open(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let bare = storage
+            .create(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                githearth_git::layout::ObjectFormat::Sha1,
+            )
+            .unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .arg("-C")
+                .arg(&bare)
+                .arg("--work-tree")
+                .arg(directory.path())
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["commit", "--allow-empty", "-m", "fixture"]);
+        git(&["branch", "run"]);
+        let reference = bare.join("refs/heads/run");
+        let expected = fs::read(&reference).unwrap();
+
+        let scratch_paths = ["run", "objects/tmp", ".githearth-backup-snapshot-fixture"];
+        for path in scratch_paths {
+            let scratch = root.join(path);
+            fs::create_dir_all(&scratch).unwrap();
+            fs::write(scratch.join("sentinel"), b"scratch").unwrap();
+        }
+        let archive = directory.path().join("storage.tar");
+        let restored = directory.path().join("restored");
+        create_fenced_storage_tar(&archive, &root).unwrap();
+        extract_tar(&archive, &restored).unwrap();
+
+        for path in scratch_paths {
+            assert!(!restored.join(path).exists(), "{path} must be excluded");
+        }
+        assert_eq!(
+            fs::read(restored.join(reference.strip_prefix(&root).unwrap())).unwrap(),
+            expected,
+            "refs/heads/run must survive with the same commit ID"
+        );
+    }
 
     #[tokio::test]
     async fn an_existing_destination_database_is_not_claimed_or_replaced() {
