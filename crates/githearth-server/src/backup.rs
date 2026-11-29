@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{ConnectOptions, PgPool, postgres::PgPoolOptions};
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     fs,
     io::{Read, Write},
     net::SocketAddr,
@@ -37,6 +38,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     str::FromStr,
+    sync::OnceLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -670,8 +672,8 @@ impl Drop for Staging {
 
 const TAR_PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
 
-fn tar_command(action: &str) -> Command {
-    let mut command = Command::new("tar");
+fn tar_command(tar: impl AsRef<OsStr>, action: &str) -> Command {
+    let mut command = Command::new(tar);
     command
         .env_clear()
         .env("PATH", TAR_PATH)
@@ -680,8 +682,8 @@ fn tar_command(action: &str) -> Command {
     command
 }
 
-fn tar_probe(option: &str) -> Result<std::process::Output> {
-    tar_command(option)
+fn tar_probe(tar: &OsStr, option: &str) -> Result<std::process::Output> {
+    tar_command(tar, option)
         .stdin(Stdio::null())
         .output()
         .map_err(|error| {
@@ -694,40 +696,116 @@ fn tar_probe(option: &str) -> Result<std::process::Output> {
         })
 }
 
-fn create_tar(output: &Path, root: &Path, excludes: &[&str]) -> Result<()> {
-    let mut command = tar_command("-cf");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TarExclusion {
+    BusyBox,
+    Gnu,
+    Bsd,
+}
+
+fn tar_create_command(
+    tar: &OsStr,
+    output: &Path,
+    root: &Path,
+    excludes: &[&str],
+    exclusion: Option<TarExclusion>,
+) -> Command {
+    let mut command = tar_command(tar, "-cf");
     command.arg(output).arg("-C").arg(root);
-    if !excludes.is_empty() {
-        let version = tar_probe("--version")?;
-        let prefix = if version.status.success() && version.stdout.starts_with(b"bsdtar ") {
-            // bsdtar strips "./" before matching. "^" anchors the pattern.
-            "^"
-        } else if version.status.success() && version.stdout.starts_with(b"tar (GNU tar) ") {
+    if let Some(exclusion) = exclusion {
+        if exclusion == TarExclusion::Gnu {
             command.arg("--anchored");
-            ""
-        } else {
-            if !(version.status.success() && version.stdout.starts_with(b"tar (busybox) ")) {
-                // Older BusyBox applets identify themselves in usage only.
-                let help = tar_probe("--help")?;
-                if !help.stdout.starts_with(b"BusyBox ") && !help.stderr.starts_with(b"BusyBox ") {
-                    bail!(
-                        "unsupported tar in {TAR_PATH}: expected GNU tar, bsdtar, or BusyBox tar"
-                    );
-                }
-            }
-            // BusyBox matches "./" literally. Only the root operand "." below
-            // introduces that component, so the patterns match at the root.
-            ""
-        };
+        }
         for exclude in excludes {
-            command.arg("--exclude").arg(format!("{prefix}{exclude}"));
+            command.arg("--exclude");
+            if exclusion == TarExclusion::Bsd {
+                // bsdtar strips "./" before matching. "^" anchors the pattern.
+                command.arg(format!("^{exclude}"));
+            } else {
+                // BusyBox matches "./" literally. Only the root operand "."
+                // introduces that component.
+                command.arg(exclude);
+            }
         }
     }
-    command.arg(".");
-    let result = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    command.arg(".").stdin(Stdio::null());
+    command
+}
+
+fn detect_tar_exclusion(tar: &OsStr) -> Result<TarExclusion> {
+    let version = tar_probe(tar, "--version")?;
+    if version.status.success() {
+        if version.stdout.starts_with(b"bsdtar ") {
+            return Ok(TarExclusion::Bsd);
+        }
+        if version.stdout.starts_with(b"tar (GNU tar) ") {
+            return Ok(TarExclusion::Gnu);
+        }
+        if version.stdout.starts_with(b"tar (busybox) ") {
+            return Ok(TarExclusion::BusyBox);
+        }
+    }
+    // Older BusyBox applets may identify themselves only in usage.
+    let help = tar_probe(tar, "--help")?;
+    if help.stdout.starts_with(b"BusyBox ") || help.stderr.starts_with(b"BusyBox ") {
+        return Ok(TarExclusion::BusyBox);
+    }
+    probe_tar_exclusion(tar)
+}
+
+fn probe_tar_exclusion(tar: &OsStr) -> Result<TarExclusion> {
+    let staging = Staging::new(&std::env::temp_dir(), "githearth-tar-probe")
+        .context("cannot stage the tar exclusion probe")?;
+    let root = staging.path.join("root");
+    fs::create_dir_all(root.join("run"))?;
+    fs::create_dir_all(root.join("refs/heads"))?;
+    fs::write(root.join("run/sentinel"), b"scratch")?;
+    fs::write(root.join("refs/heads/run"), b"ref")?;
+    let archive = staging.path.join("probe.tar");
+    for exclusion in [TarExclusion::BusyBox, TarExclusion::Gnu, TarExclusion::Bsd] {
+        let created = tar_create_command(tar, &archive, &root, &["./run"], Some(exclusion))
+            .output()
+            .context("cannot run tar for the exclusion probe")?;
+        if !created.status.success() {
+            continue;
+        }
+        let listing = tar_command(tar, "-tf")
+            .arg(&archive)
+            .stdin(Stdio::null())
+            .output()
+            .context("cannot list the tar exclusion probe archive")?;
+        if !listing.status.success() {
+            continue;
+        }
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        let mut entries = listing
+            .lines()
+            .map(|entry| entry.strip_prefix("./").unwrap_or(entry));
+        if !entries
+            .clone()
+            .any(|entry| entry == "run" || entry.starts_with("run/"))
+            && entries.any(|entry| entry == "refs/heads/run")
+        {
+            return Ok(exclusion);
+        }
+    }
+    bail!("tar in {TAR_PATH} cannot exclude root scratch paths while preserving nested refs")
+}
+
+fn create_tar(output: &Path, root: &Path, excludes: &[&str]) -> Result<()> {
+    static EXCLUSION: OnceLock<Result<TarExclusion>> = OnceLock::new();
+    let tar = OsStr::new("tar");
+    let exclusion = if excludes.is_empty() {
+        None
+    } else {
+        Some(
+            *EXCLUSION
+                .get_or_init(|| detect_tar_exclusion(tar))
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?,
+        )
+    };
+    let result = tar_create_command(tar, output, root, excludes, exclusion)
         .output()
         .context("cannot run tar")?;
     if !result.status.success() {
@@ -760,7 +838,7 @@ fn create_fenced_storage_tar(output: &Path, root: &Path) -> Result<()> {
 }
 
 fn extract_tar(archive: &Path, destination: &Path) -> Result<()> {
-    let listing = tar_command("-tf")
+    let listing = tar_command("tar", "-tf")
         .arg(archive)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -789,7 +867,7 @@ fn extract_tar(archive: &Path, destination: &Path) -> Result<()> {
     // storage tree holds only regular files and directories, so anything else
     // (`l` symlink, `h` hard link, device, fifo) is refused rather than
     // extracted and published.
-    let types = tar_command("-tvf")
+    let types = tar_command("tar", "-tvf")
         .arg(archive)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -813,7 +891,7 @@ fn extract_tar(archive: &Path, destination: &Path) -> Result<()> {
         }
     }
     fs::create_dir_all(destination)?;
-    let result = tar_command("-xf")
+    let result = tar_command("tar", "-xf")
         .arg(archive)
         .arg("-C")
         .arg(destination)
@@ -2770,8 +2848,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unbannered_tar_probes_root_exclusion() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, expected) in [
+            ("busybox", Some(TarExclusion::BusyBox)),
+            ("gnu", Some(TarExclusion::Gnu)),
+            ("bsd", Some(TarExclusion::Bsd)),
+            ("unsupported", None),
+        ] {
+            let tar = directory.path().join(name);
+            fs::write(
+                &tar,
+                r#"#!/bin/sh
+case "$1" in
+    --version|--help) exit 1 ;;
+    -tf) exec cat "$2" ;;
+    -cf) ;;
+    *) exit 2 ;;
+esac
+[ "$3" = -C ] && [ -f "$4/run/sentinel" ] && [ -f "$4/refs/heads/run" ] || exit 2
+archive=$2
+shift 4
+case "${0##*/}:$*" in
+    'busybox:--exclude ./run .') printf './refs/heads/run\n' ;;
+    'gnu:--anchored --exclude ./run .') printf './refs/heads/run\n' ;;
+    'bsd:--exclude ^./run .') printf 'refs/heads/run\n' ;;
+    busybox:*) exit 1 ;;
+    *:--exclude\ ./run\ .) printf './refs/heads/run\n./run/sentinel\n' ;;
+    *) printf './refs/heads/\n' ;;
+esac > "$archive"
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&tar, fs::Permissions::from_mode(0o700)).unwrap();
+            let result = detect_tar_exclusion(tar.as_os_str());
+            match expected {
+                Some(exclusion) => assert_eq!(result.unwrap(), exclusion, "{name}"),
+                None => assert!(
+                    result.unwrap_err().to_string().contains("cannot exclude"),
+                    "{name}"
+                ),
+            }
+        }
+    }
+
+    #[test]
     fn tar_exclude_dot_slash_run_does_not_drop_refs_heads_run() {
-        if let Err(error) = tar_command("--help").output() {
+        if let Err(error) = tar_command("tar", "--help").output() {
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
             eprintln!("skipping backup regression: tar is unavailable");
             return;
@@ -2790,7 +2913,7 @@ mod tests {
         let git = |args: &[&str]| {
             let output = Command::new("git")
                 .env_clear()
-                .env("PATH", "/usr/bin:/bin")
+                .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .arg("-C")
