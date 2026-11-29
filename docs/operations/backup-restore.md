@@ -273,10 +273,17 @@ None of these publishes storage or configuration, and none leaves a database
 behind. `restore` never starts a server; `serve` repeats the same check at
 start-up and refuses to listen with unreadable secrets.
 
-After a restore, start `serve` with the published configuration and do a
-representative clone. The reconciler replays any journal records newer than the
-metadata position; repositories created after the backup appear under
-`orphans/`.
+After restoring a format 4 or earlier archive, keep all legacy writers and
+their Git and hook children stopped. Run `githearth-server --config <path> migrate`
+with the published configuration to apply the current migrations, including
+0070 and 0071. Then run
+`githearth-server --config <path> serve --legacy-writers-stopped` to anchor the
+restored journals before accepting traffic. [Journal checkpoint ADR](../decisions/0017-journal-checkpoints.md#upgrade)
+
+For format 5, start `serve` with the published configuration. After the server
+starts, do a representative clone. The reconciler replays any journal records
+newer than the metadata position. Repositories created after the backup appear
+under `orphans/`.
 
 ## Off-host copy
 

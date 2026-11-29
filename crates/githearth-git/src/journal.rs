@@ -346,14 +346,16 @@ impl Journal {
 
     fn writer(&mut self) -> Result<&mut fs::File, JournalError> {
         if self.file.is_none() {
-            self.file = Some(
-                fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&self.path)?,
-            );
+            let mut options = fs::OpenOptions::new();
+            options.read(true).write(true);
+            let file = match options.clone().create_new(true).open(&self.path) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    options.open(&self.path)?
+                }
+                result => result?,
+            };
             sync_dir(self.path.parent().expect("journal has a parent"))?;
+            self.file = Some(file);
         }
         Ok(self.file.as_mut().expect("journal writer"))
     }
@@ -380,10 +382,26 @@ impl Journal {
         self.frames.last().map_or(0, |frame| frame.record.sequence)
     }
 
+    /// Make the inspected live frames durable before advancing a checkpoint.
+    pub fn sync_live(&self) -> Result<(), JournalError> {
+        if let Some(file) = &self.file {
+            file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    /// Append under the repository lock, or sync an identical frame already present.
     pub fn append_frame(&mut self, frame: Frame) -> Result<u64, JournalError> {
         let previous = self.last_sequence();
         let sequence = frame.record.sequence;
-        if previous.checked_add(1) != Some(sequence) {
+        let index = self
+            .frames
+            .partition_point(|entry| entry.record.sequence < sequence);
+        let present = self
+            .frames
+            .get(index)
+            .is_some_and(|entry| entry.record.sequence == sequence);
+        if !present && previous.checked_add(1) != Some(sequence) {
             return Err(JournalError::OutOfOrder {
                 sequence,
                 after: previous,
@@ -392,11 +410,26 @@ impl Journal {
         if let Some(offset) = self.torn {
             return Err(JournalError::TornTail { offset });
         }
+        let offset = self.frames[..index]
+            .iter()
+            .map(|entry| entry.bytes.len() as u64)
+            .sum();
         let file = self.writer()?;
-        file.seek(SeekFrom::End(0))?;
-        file.write_all(frame.bytes())?;
+        let end = file.seek(SeekFrom::End(0))?;
+        if end == offset && !present {
+            file.write_all(frame.bytes())?;
+        } else {
+            // An earlier attempt may have completed the write after inspection.
+            // Check the actual bytes at this sequence's offset before accepting a retry.
+            file.seek(SeekFrom::Start(offset))?;
+            if read_chunk(file, frame.bytes.len())? != frame.bytes {
+                return Err(JournalError::Unauthenticated { sequence });
+            }
+        }
         file.sync_data()?;
-        self.frames.push(frame);
+        if !present {
+            self.frames.push(frame);
+        }
         Ok(sequence)
     }
 

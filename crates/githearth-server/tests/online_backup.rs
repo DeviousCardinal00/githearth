@@ -247,9 +247,14 @@ impl Installation {
     }
 
     fn start(&mut self) {
+        self.start_with(|_| {});
+    }
+
+    fn start_with(&mut self, configure: impl FnOnce(&mut Command)) {
         let log = fs::File::create(self.path.join("serve.log")).unwrap();
         let err = log.try_clone().unwrap();
         let mut command = server();
+        configure(&mut command);
         command
             .args(["--config", self.config().to_str().unwrap(), "serve"])
             .stdin(Stdio::null())
@@ -2126,4 +2131,72 @@ fn wait_for_metadata_push(database: &Database, repository: Uuid, after: u64) -> 
         pool.close().await;
         sequence
     })
+}
+
+#[test]
+fn stalled_checkpoint_callback_defers_replay_until_it_releases_the_repository() {
+    use githearth_git::journal::Journal;
+    use rustix::{fs::FlockOperation, io::Errno};
+
+    let mut installation = Installation::new("stalled-checkpoint");
+    installation.setup();
+    installation.append_config("git_timeout_seconds = 10\nreconcile_interval_seconds = 5");
+    let marker = installation.path.join("checkpoint.marker");
+    installation.start_with(|command| {
+        command.env("GITHEARTH_TEST_HOLD_JOURNAL_COMMITTED_CHECKPOINT", &marker);
+    });
+    let repo_id: Uuid = installation.create_org_and_repo()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bare = repo_path(&installation.storage(), repo_id);
+    let work = installation.path.join("work");
+    prepare_work(&work);
+    commit(&work, "stalled");
+    let url = installation.url();
+    let push_work = work.clone();
+    let push_thread = thread::spawn(move || push(&push_work, &url));
+    wait_marker(&marker);
+
+    let log = installation.path.join("serve.log");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !fs::read_to_string(&log)
+        .unwrap()
+        .contains("journal callback still running; reconciler will replay")
+    {
+        assert!(Instant::now() < deadline, "publication did not time out");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // The committed callback reached the seam after the database commit.
+    // The file still holds only the preparation, and replay cannot lock it.
+    let lock = fs::File::open(
+        installation
+            .storage()
+            .join("locks")
+            .join(repo_id.simple().to_string()),
+    )
+    .unwrap();
+    assert_eq!(
+        rustix::fs::flock(lock, FlockOperation::NonBlockingLockExclusive),
+        Err(Errno::WOULDBLOCK)
+    );
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 1);
+
+    release(&marker);
+    push_thread.join().unwrap();
+    assert_eq!(
+        wait_for_metadata_push(&installation.database, repo_id, 0),
+        1
+    );
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 2);
+
+    commit(&work, "after reconciliation");
+    let output = push(&work, &installation.url());
+    assert!(output.status.success(), "{}", both(&output));
+    assert_eq!(
+        wait_for_metadata_push(&installation.database, repo_id, 1),
+        3
+    );
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 4);
 }

@@ -540,10 +540,10 @@ impl russh::server::Handler for SshHandler {
                 )
                 .await;
 
-                if want == Want::Push {
-                    if let Some(journal) = journal_guard {
-                        let _ = journal.finish().await;
-                    }
+                if let Some(journal) = journal_guard
+                    && let crate::journal_auth::PublicationFinish::Drained(_) =
+                        journal.finish().await
+                {
                     // Only a replayed journal proves the push was accepted (and
                     // then a `repository_pushes` row exists). On a replay error
                     // the reconciler will apply it later, so keeping the

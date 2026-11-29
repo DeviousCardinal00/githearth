@@ -307,6 +307,10 @@ async fn open_locked(
             journal.discard_torn_tail()?;
             if let Some(frame) = missing {
                 journal.append_frame(frame)?;
+            } else if !include_marker_targets {
+                // A complete frame can survive a process crash in page cache.
+                // Make it durable before COMMIT replaces its recovery bytes.
+                journal.sync_live()?;
             }
             if !include_marker_targets {
                 journal.rotate(LIVE_JOURNAL_LIMIT, applied)?;
@@ -598,6 +602,17 @@ pub struct Publication {
     repository_guard: Arc<dyn Send + Sync>,
 }
 
+pub(crate) enum PublicationFinish {
+    Drained(Option<ReplayError>),
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayDisposition {
+    Inline,
+    Reconcile,
+}
+
 #[derive(Default)]
 struct TransactionState {
     pending: Option<Vec<githearth_git::journal::Update>>,
@@ -635,11 +650,20 @@ impl Publication {
         crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token)
     }
 
-    pub(crate) async fn close(&self) -> Option<ReplayError> {
+    pub(crate) async fn close(&self) -> PublicationFinish {
         self.closed.store(true, Ordering::Release);
         match timeout(DATABASE_DEADLINE, self.transaction.lock()).await {
-            Ok(mut transaction) => transaction.prepared_error.take(),
-            Err(_) => Some(database_timeout()),
+            Ok(mut transaction) => PublicationFinish::Drained(transaction.prepared_error.take()),
+            Err(_) => {
+                // The callback still owns a clone of the repository guard.
+                // Reconciliation must acquire its own guard before replay.
+                tracing::warn!(
+                    repository_id = %self.repository,
+                    operation_id = %self.operation,
+                    "journal callback still running; reconciler will replay"
+                );
+                PublicationFinish::TimedOut
+            }
         }
     }
 
@@ -715,6 +739,9 @@ impl Publication {
             record,
         )
         .await?;
+        if frame.record().kind == githearth_git::journal::Kind::Committed {
+            crate::testseam::hold("JOURNAL_COMMITTED_CHECKPOINT").await;
+        }
         // Reuse the verified journal under the repository guard after the
         // checkpoint commits. A crash here leaves a recoverable final frame.
         let guard = self.repository_guard.clone();
@@ -742,7 +769,7 @@ pub fn update_ref_expected(
     origin: githearth_git::journal::Origin,
     timeout: std::time::Duration,
     repository_guard: Arc<dyn Send + Sync>,
-) -> Result<(), ReplayError> {
+) -> Result<ReplayDisposition, ReplayError> {
     let journal = Publication::register(
         state,
         repository,
@@ -764,6 +791,12 @@ pub fn update_ref_expected(
         timeout,
         Some((&state.hook_socket_path, journal.token())),
     );
-    let prepared_error = tokio::runtime::Handle::current().block_on(journal.finish());
-    result.map_err(|error| prepared_error.unwrap_or(ReplayError::Storage(error)))
+    match tokio::runtime::Handle::current().block_on(journal.finish()) {
+        PublicationFinish::Drained(prepared_error) => result
+            .map(|()| ReplayDisposition::Inline)
+            .map_err(|error| prepared_error.unwrap_or(ReplayError::Storage(error))),
+        PublicationFinish::TimedOut => result
+            .map(|()| ReplayDisposition::Reconcile)
+            .map_err(|_| database_timeout()),
+    }
 }

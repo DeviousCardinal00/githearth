@@ -778,8 +778,8 @@ pub async fn execute_intent(
         )
     })
     .await?;
-    match update {
-        Ok(()) => {}
+    let replay = match update {
+        Ok(replay) => replay,
         Err(ReplayError::Storage(githearth_git::StorageError::RefMoved(_))) => {
             return Ok(MergeOutcome::Stale {
                 reason: "target moved".into(),
@@ -788,11 +788,14 @@ pub async fn execute_intent(
         Err(ReplayError::Storage(error)) => return Err(MergeError::Storage(error)),
         Err(ReplayError::Database(error)) => return Err(MergeError::Database(error)),
         Err(error) => return Err(MergeError::Replay(error)),
-    }
+    };
 
     // 8. Apply the journaled merge to metadata. A replay failure after the ref
     // moved never turns a merge into a failure; the reconciler converges it.
-    if let Err(error) = crate::pushes::replay_with_deferred_auto_merge(state, repository_id).await {
+    if replay == crate::journal_auth::ReplayDisposition::Inline
+        && let Err(error) =
+            crate::pushes::replay_with_deferred_auto_merge(state, repository_id).await
+    {
         tracing::warn!(
             repository_id = %repository_id,
             operation_id = %operation_id,

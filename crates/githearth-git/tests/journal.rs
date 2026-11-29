@@ -1,7 +1,7 @@
 use githearth_core::ObjectId;
 use githearth_git::journal::{
-    Journal, JournalError, Kind, MAX_RECORD_BYTES, Origin, Outcome, Record, Update, classify,
-    crc32c, verify,
+    Frame, Journal, JournalError, Kind, MAX_RECORD_BYTES, Origin, Outcome, Record, Update,
+    classify, crc32c, verify,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -76,6 +76,48 @@ fn error_display_and_io_conversion() {
     let e = JournalError::from(std::io::Error::other("boom"));
     assert!(matches!(e, JournalError::Io(_)));
     assert!(e.to_string().contains("boom"));
+}
+
+#[test]
+fn appending_the_same_frame_is_idempotent_after_inspection() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let mut stale = Journal::inspect(&repo, true).unwrap();
+    let mut writer = Journal::open(&repo).unwrap();
+    let operation = Uuid::new_v4();
+    writer
+        .append_prepared(
+            operation,
+            Some(Uuid::new_v4()),
+            vec![update(&"0".repeat(40), &"a".repeat(40), "refs/heads/main")],
+            None,
+        )
+        .unwrap();
+    let first = journal_bytes(&repo);
+    assert_eq!(
+        stale.append_frame(Frame::decode(&first).unwrap()).unwrap(),
+        1
+    );
+
+    writer.append_marker(operation, Kind::Committed).unwrap();
+    let complete = journal_bytes(&repo);
+    let second = &complete[first.len()..];
+    assert_eq!(
+        stale.append_frame(Frame::decode(second).unwrap()).unwrap(),
+        2
+    );
+    assert_eq!(
+        stale.append_frame(Frame::decode(&first).unwrap()).unwrap(),
+        1
+    );
+
+    let mut different = Frame::decode(second).unwrap().record().clone();
+    different.kind = Kind::Aborted;
+    assert!(matches!(
+        stale.append_frame(Frame::encode(different).unwrap()),
+        Err(JournalError::Unauthenticated { sequence: 2 })
+    ));
+    assert_eq!(journal_bytes(&repo), complete);
 }
 
 #[test]

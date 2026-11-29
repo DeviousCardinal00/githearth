@@ -713,7 +713,12 @@ pub(crate) async fn receive_admitted(
             let _guard = repo_guard;
             let _token_guard = token_guard;
             let _maintenance_permit = maintenance_permit;
-            let _ = journal_guard.finish().await;
+            if matches!(
+                journal_guard.finish().await,
+                crate::journal_auth::PublicationFinish::TimedOut
+            ) {
+                return;
+            }
             // Tests hold here to prove the permit outlives the client's
             // response and the journal replay; a no-op unless set.
             crate::testseam::hold("HTTP_PUSH_AFTER_EXIT").await;
@@ -844,11 +849,11 @@ impl HookTokenGuard {
 }
 
 impl HookTokenGuard {
-    pub(crate) async fn finish(self) -> Option<crate::pushes::ReplayError> {
+    pub(crate) async fn finish(self) -> crate::journal_auth::PublicationFinish {
         if let Some(HookCapability::Journal(publication)) = self.remove() {
             return publication.close().await;
         }
-        None
+        crate::journal_auth::PublicationFinish::Drained(None)
     }
 
     fn remove(&self) -> Option<HookCapability> {

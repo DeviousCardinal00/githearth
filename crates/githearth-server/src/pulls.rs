@@ -3279,8 +3279,8 @@ pub(crate) async fn apply_pull_suggestion(
             )
         })?
     };
-    match update {
-        Ok(()) => {}
+    let replay = match update {
+        Ok(replay) => replay,
         Err(crate::pushes::ReplayError::Storage(githearth_git::StorageError::RefMoved(_))) => {
             return Err(head_moved());
         }
@@ -3294,10 +3294,12 @@ pub(crate) async fn apply_pull_suggestion(
                 "cannot checkpoint suggestion",
             ));
         }
-    }
+    };
 
     // Record the push + audit event from the journal; the reconciler retries.
-    if let Err(error) = crate::pushes::replay(state, loaded.repo.id).await {
+    if replay == crate::journal_auth::ReplayDisposition::Inline
+        && let Err(error) = crate::pushes::replay(state, loaded.repo.id).await
+    {
         tracing::warn!(
             repository_id = %loaded.repo.id,
             error = %error,
