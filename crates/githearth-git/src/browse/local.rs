@@ -1335,7 +1335,9 @@ impl<'a> LocalRepository<'a> {
             }
             let mut command = self.commands().command();
             command.args(["merge-base", "--all", base.as_str(), head.as_str()]);
-            let result = self.commands().run(command, MAX_OUTPUT_BYTES)?;
+            let result = self
+                .commands()
+                .run(command, MAX_OUTPUT_BYTES, OutputMode::Drain)?;
             let bases = if result.code == Some(1) && result.stderr.is_empty() {
                 Vec::new()
             } else {
