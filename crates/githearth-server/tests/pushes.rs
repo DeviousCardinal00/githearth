@@ -66,6 +66,7 @@ async fn apply_once_true_and_rows_created() {
         operation: Uuid::new_v4(),
         kind: Kind::Prepared,
         actor: Some(actor),
+        principal: None,
         origin: None,
         updates: vec![Update {
             old: sha1('a'),
@@ -142,6 +143,7 @@ async fn apply_twice_no_duplicates() {
         operation: Uuid::new_v4(),
         kind: Kind::Prepared,
         actor: Some(actor),
+        principal: None,
         origin: None,
         updates: vec![Update {
             old: sha1('0'),
@@ -182,6 +184,7 @@ async fn out_of_order_keeps_highest_watermark() {
         operation: Uuid::new_v4(),
         kind: Kind::Prepared,
         actor: Some(actor),
+        principal: None,
         origin: None,
         updates: vec![Update {
             old: sha1('0'),
@@ -194,6 +197,7 @@ async fn out_of_order_keeps_highest_watermark() {
         operation: Uuid::new_v4(),
         kind: Kind::Prepared,
         actor: Some(actor),
+        principal: None,
         origin: None,
         updates: vec![Update {
             old: sha1('0'),
@@ -245,6 +249,7 @@ async fn all_invalid_cases_table_driven() {
                 operation: Uuid::new_v4(),
                 kind: Kind::Committed,
                 actor: Some(actor),
+                principal: None,
                 origin: None,
                 updates: vec![Update {
                     old: good_oid.clone(),
@@ -260,6 +265,7 @@ async fn all_invalid_cases_table_driven() {
                 operation: Uuid::new_v4(),
                 kind: Kind::Prepared,
                 actor: Some(actor),
+                principal: None,
                 origin: None,
                 updates: vec![],
             },
@@ -271,6 +277,7 @@ async fn all_invalid_cases_table_driven() {
                 operation: Uuid::new_v4(),
                 kind: Kind::Prepared,
                 actor: None,
+                principal: None,
                 origin: None,
                 updates: vec![Update {
                     old: good_oid.clone(),
@@ -286,6 +293,7 @@ async fn all_invalid_cases_table_driven() {
                 operation: Uuid::new_v4(),
                 kind: Kind::Prepared,
                 actor: Some(actor),
+                principal: None,
                 origin: None,
                 updates: vec![Update {
                     old: "short".into(),
@@ -301,6 +309,7 @@ async fn all_invalid_cases_table_driven() {
                 operation: Uuid::new_v4(),
                 kind: Kind::Prepared,
                 actor: Some(actor),
+                principal: None,
                 origin: None,
                 updates: vec![Update {
                     old: good_oid.clone(),
@@ -316,6 +325,7 @@ async fn all_invalid_cases_table_driven() {
                 operation: Uuid::new_v4(),
                 kind: Kind::Prepared,
                 actor: Some(actor),
+                principal: None,
                 origin: None,
                 updates: vec![Update {
                     old: good_oid.clone(),
@@ -331,6 +341,7 @@ async fn all_invalid_cases_table_driven() {
                 operation: Uuid::new_v4(),
                 kind: Kind::Prepared,
                 actor: Some(actor),
+                principal: None,
                 origin: None,
                 updates: vec![Update {
                     old: good_oid.clone(),
@@ -404,6 +415,7 @@ async fn sha256_oid_accepted() {
         operation: Uuid::new_v4(),
         kind: Kind::Prepared,
         actor: Some(actor),
+        principal: None,
         origin: None,
         updates: vec![Update {
             old: sha256('a'),

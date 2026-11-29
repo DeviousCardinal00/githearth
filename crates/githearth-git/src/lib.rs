@@ -1,6 +1,7 @@
 //! Durable repository storage (ADR 0003 layout), push journal, and local reads.
 //! No network or push service is exposed.
 pub mod browse;
+pub mod edits;
 pub mod journal;
 pub mod layout;
 pub mod maintenance;

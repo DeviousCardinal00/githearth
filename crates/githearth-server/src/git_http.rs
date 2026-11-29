@@ -403,7 +403,23 @@ async fn receive_pack(
         return Err(GitHttpError::RateLimited);
     }
 
-    let permit = acquire_git_permit(&state, admitted.organization).await?;
+    let session = prepare_push(&state, &admitted, maintenance_permit).await?;
+    receive_admitted(state, admitted, headers, body, session, Uuid::new_v4()).await
+}
+
+pub(crate) struct PushSession {
+    permit: crate::fairness::GitPermit,
+    repo_guard: githearth_git::layout::RepositoryGuard,
+    maintenance_permit: crate::maintenance::WritePermit,
+}
+
+/// Serialize every writer with journal preflight before accepting a pack.
+pub(crate) async fn prepare_push(
+    state: &AppState,
+    admitted: &git_admission::Admitted,
+    maintenance_permit: crate::maintenance::WritePermit,
+) -> Result<PushSession, GitHttpError> {
+    let permit = acquire_git_permit(state, admitted.organization).await?;
     // Per-repository lock BEFORE any pool connection (see reconcile.rs lock
     // ordering).  Held until the response stream finishes so the journal
     // records of one ref transaction stay adjacent.
@@ -421,7 +437,7 @@ async fn receive_pack(
     }
 
     // Stage 6 pre-flight: apply any journaled-but-unapplied pushes first.
-    if let Err(e) = pushes::replay(&state, repo_id).await {
+    if let Err(e) = pushes::replay(state, repo_id).await {
         return Err(match e {
             pushes::ReplayError::Diverged { .. } => GitHttpError::Diverged,
             other => {
@@ -431,6 +447,27 @@ async fn receive_pack(
         });
     }
 
+    Ok(PushSession {
+        permit,
+        repo_guard,
+        maintenance_permit,
+    })
+}
+
+pub(crate) async fn receive_admitted(
+    state: AppState,
+    admitted: git_admission::Admitted,
+    headers: HeaderMap,
+    body: axum::body::Body,
+    session: PushSession,
+    operation: Uuid,
+) -> Result<Response, GitHttpError> {
+    let PushSession {
+        permit,
+        repo_guard,
+        maintenance_permit,
+    } = session;
+    let repo_id = admitted.repository.id;
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(state.config.git_timeout_seconds);
     let limit = state.config.git_push_limit_bytes;
@@ -492,7 +529,6 @@ async fn receive_pack(
         })?;
 
     let hook_token = new_hook_token();
-    let operation = Uuid::new_v4();
     state
         .hook_tokens
         .lock()
@@ -502,12 +538,14 @@ async fn receive_pack(
     // one-use token.
     let token_guard = HookTokenGuard::new(state.hook_tokens.clone(), hook_token.clone());
 
+    let actor = admitted.actor.audit_actor();
     let mut hook_cmd = tokio::process::Command::from(cmd);
     hook_cmd
         .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
         .env("GITHEARTH_HOOK_TOKEN", &hook_token)
         .env("GITHEARTH_OPERATION", operation.to_string())
-        .env("GITHEARTH_ACTOR", admitted.account.to_string())
+        .env("GITHEARTH_ACTOR", actor.id.to_string())
+        .env("GITHEARTH_ACTOR_KIND", actor.kind)
         .env(
             "GITHEARTH_QUOTA_BYTES",
             state.config.repository_quota_bytes.to_string(),
@@ -517,6 +555,9 @@ async fn receive_pack(
             state.config.organization_quota_bytes.to_string(),
         )
         .env("GITHEARTH_ORGANIZATION_OTHER_BYTES", storage.to_string());
+    if let Some(account) = actor.account {
+        hook_cmd.env("GITHEARTH_ACTOR_ACCOUNT", account.to_string());
+    }
     // coverage: let the hook subprocess (the same instrumented binary) record
     // its own profile under the test harness.
     if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
@@ -527,11 +568,14 @@ async fn receive_pack(
     {
         let (kind, cred_id) = match &admitted.credential {
             git_admission::CredentialRef::Password => ("password", None),
+            git_admission::CredentialRef::Session => ("session", None),
             git_admission::CredentialRef::Token(id) => ("token", Some(*id)),
             git_admission::CredentialRef::SshKey(id) => ("ssh_key", Some(*id)),
         };
         sqlx::query(
-            "INSERT INTO push_credentials (operation_id, credential_kind, credential_id) VALUES ($1, $2, $3)",
+            "INSERT INTO push_credentials (operation_id, credential_kind, credential_id) VALUES ($1, $2, $3) \
+             ON CONFLICT (operation_id) DO UPDATE SET credential_kind = EXCLUDED.credential_kind, \
+             credential_id = EXCLUDED.credential_id",
         )
         .bind(operation)
         .bind(kind)
@@ -1511,7 +1555,7 @@ impl<S: Unpin> Unpin for DeadlineStream<S> {}
 // Error type
 // ---------------------------------------------------------------------------
 
-enum GitHttpError {
+pub(crate) enum GitHttpError {
     NotFound,
     BadRequest(&'static str),
     Auth(StatusCode, &'static str),

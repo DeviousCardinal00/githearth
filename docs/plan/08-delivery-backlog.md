@@ -396,7 +396,7 @@ On the private two-VM staging installation, a signed-in account read a file by f
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 10.1.a | Apply base-relative edits | Add, modify, delete and rename yield the expected tree and preserve file modes. |
+| 10.1.a | [Apply base-relative edits](../api/edits.md) | Add, modify, delete and rename yield the expected tree and preserve file modes. |
 | 10.1.b | Inject a lost acknowledgement and competing writer | A retry returns the same result and a stale target cannot overwrite history. |
 
 **Task is finished when** one API edit becomes one Git commit and the operation ID resolves a retry.

@@ -329,9 +329,10 @@ pub(crate) fn commit_tree(
 /// Direct a write command's new objects into `scratch` (when supplied) with the
 /// repository object store as an alternate, so the repository itself gains no
 /// unreferenced objects. Reads resolve against both, matching `browse::compare`.
-fn with_scratch(command: &mut Command, repo: &Path, scratch: Option<&Path>) {
+pub(crate) fn with_scratch(command: &mut Command, repo: &Path, scratch: Option<&Path>) {
     if let Some(scratch) = scratch {
         command
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_OBJECT_DIRECTORY", scratch)
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", repo.join("objects"));
     }

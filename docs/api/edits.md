@@ -1,0 +1,84 @@
+# Publish base-relative Git edits
+
+Use `POST /api/v1/organizations/{org}/repositories/{repo}/edits` to publish
+one commit to a branch. Send `Content-Type: application/json`,
+`Authorization: Bearer <credential>`, and `Idempotency-Key: <key>`. Use
+the repository's current name.
+
+The endpoint requires `repository.read` and `ref.push`. It accepts a session,
+a legacy token with `repo:write`, or a scoped account, service account,
+or run token with `repo:write`, the `api` audience, and a resource set that
+covers the repository or its organization. The authenticated subject supplies
+the commit identity.
+
+## Request
+
+```json
+{
+  "base": "0123456789abcdef0123456789abcdef01234567",
+  "target_ref": "refs/heads/review/readme",
+  "expected_target": "0000000000000000000000000000000000000000",
+  "message": "Update the setup instructions",
+  "edits": [
+    {"op": "add", "path": "notes.txt", "content": "Tm90ZXMK"},
+    {"op": "modify", "path": "README.md", "content": "IyBTZXR1cAo="},
+    {"op": "delete", "path": "old.txt"},
+    {"op": "rename", "from": "tools/setup", "to": "bin/setup"}
+  ]
+}
+```
+
+Use full 40-hex SHA-1 or 64-hex SHA-256 IDs in the repository's object
+format. Use a full `refs/heads/…` ref up to 1024 bytes. For an existing
+branch, `base` must equal `expected_target`. To create a branch, use an all-zero `expected_target` and a base commit
+reachable from a branch or tag. The base becomes the commit's single parent.
+
+Supply 1 to 100 edits. Paths are literal UTF-8 repository-relative names
+up to 4096 bytes. NUL bytes and empty, `.`, `..`, and `.git` segments
+are invalid. Each path may appear once. An edit path may also never be an
+ancestor of another edit path. The server evaluates every edit against the
+base tree.
+
+| Operation | Fields | Effect |
+| --- | --- | --- |
+| `add` | `path`, `content`, optional `executable` | Create a regular file at an absent path. The default mode is `100644`. Use `executable: true` for `100755`. |
+| `modify` | `path`, `content` | Replace the bytes of an existing regular file or symlink, preserving its mode. |
+| `delete` | `path` | Remove an existing file, symlink, or submodule entry. |
+| `rename` | `from`, `to` | Move an existing file, symlink, or submodule entry to an absent path, preserving its object ID and mode. |
+
+Send file bytes as standard padded Base64. Use an empty string for an empty
+file. The commit message can be up to 64 KiB. The server's API body and Git
+push limits apply, with an 8 MiB maximum for the generated Git RPC. The
+server returns 413 if the data needed to build the edited tree exceeds its
+Git output limits.
+
+## Response and retries
+
+HTTP 201 returns the full commit ID, the typed revision, the branch ref,
+and the operation ID.
+
+```json
+{
+  "commit": "fedcba9876543210fedcba9876543210fedcba98",
+  "revision": "git:sha1:fedcba9876543210fedcba9876543210fedcba98",
+  "ref": "refs/heads/review/readme",
+  "operation_id": "03b88ecb-3e8e-43de-8a64-92e46249237e"
+}
+```
+
+If the reply is lost, resend the same URL, byte-for-byte body, and key as
+the same subject. The key is 1 to 128 visible ASCII characters and expires
+after 24 hours. Current repository admission applies on every retry,
+including receipt replay. The receipt returns the original operation and
+commit even if another writer moved the branch. An in-flight attempt returns
+409. After an interrupted attempt's 60-second lease expires, the retry can
+resolve the operation from the journal. Reusing a completed key with a
+different request returns 422.
+
+A target that moved before a new operation can publish returns 409. Invalid
+edits return 422. Branch policy refusals return 403. The edit goes through
+native Git receive-pack, including quarantine, storage quotas, pre-receive
+policy, the ref transaction journal, and push audit and outbox events. Generated
+commits are unsigned, so a signed-commit rule can refuse them. To propose a
+change to a branch that requires review, publish to a source branch and open a
+pull request through the existing review API. [Push transaction and recovery](../decisions/0003-git-push-and-repository-lifecycle.md)

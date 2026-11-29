@@ -462,6 +462,7 @@ fn classify_covers_every_outcome() {
         operation: Uuid::nil(),
         kind: Kind::Prepared,
         actor: None,
+        principal: None,
         origin: None,
         updates,
     };

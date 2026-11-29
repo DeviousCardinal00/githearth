@@ -107,11 +107,27 @@ impl Idem {
         conn: &mut PgConnection,
         operation_id: Uuid,
     ) -> Result<bool, sqlx::Error> {
+        self.set_operation(conn, Some(operation_id)).await
+    }
+
+    /// Forget an operation once its writer has proven there was no mutation.
+    pub(crate) async fn clear_operation(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<bool, sqlx::Error> {
+        self.set_operation(conn, None).await
+    }
+
+    async fn set_operation(
+        &self,
+        conn: &mut PgConnection,
+        operation_id: Option<Uuid>,
+    ) -> Result<bool, sqlx::Error> {
         let Some(key) = &self.key else {
             return Ok(true);
         };
         let result = sqlx::query(
-            "UPDATE operations SET operation_id = $1 WHERE actor_id = $2 AND key = $3 AND claim_id = $4",
+            "UPDATE operations SET operation_id = $1 WHERE actor_id = $2 AND key = $3 AND claim_id = $4 AND status = 'running'",
         )
         .bind(operation_id)
         .bind(self.actor_id)
