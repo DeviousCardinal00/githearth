@@ -4,8 +4,8 @@
 //! atomic commit across PostgreSQL and Git. Creating it validates the pull
 //! request, authorizes the merge through Cedar (with branch protection as
 //! merge facts), and records the policy generation, the target tip it is
-//! expected to be at, and a digest binding approvals/checks to the exact source
-//! commit. The merge worker claims the intent, builds the candidate and
+//! expected to be at, and a digest binding required evidence to the prepared
+//! commit. The merge worker claims the intent, revalidates the evidence and
 //! moves the ref; `record_merge_result` turns the journaled merge back into a
 //! merged intent, idempotently.
 
@@ -25,7 +25,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::{
-    ApiError, AppState, authenticate, browse, idempotency, invalid, issues, pulls, repositories,
+    ApiError, AppState, authenticate, browse, idempotency, invalid, issues, merge_candidates,
+    pulls, repositories,
     repository_api::{self, Loaded},
     statuses,
 };
@@ -52,6 +53,43 @@ fn already_queued() -> ApiError {
         "an open merge intent already exists for this pull request",
     )
 }
+fn auto_merge_changed() -> ApiError {
+    ApiError(StatusCode::CONFLICT, "auto-merge changed")
+}
+
+pub(crate) fn retry_auto_merge(error: &ApiError) -> bool {
+    [
+        already_queued(),
+        head_moved(),
+        branch_missing(),
+        auto_merge_changed(),
+    ]
+    .iter()
+    .any(|reason| {
+        error.status_code() == reason.status_code() && error.message() == reason.message()
+    })
+}
+
+async fn check_auto_merge_generation(
+    conn: &mut PgConnection,
+    pull_id: Uuid,
+    generation: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if let Some(generation) = generation {
+        let current: Option<Uuid> = sqlx::query_scalar(
+            "SELECT generation FROM auto_merges WHERE pull_request_id = $1 AND generation = $2 FOR UPDATE",
+        )
+        .bind(pull_id)
+        .bind(generation)
+        .fetch_optional(conn)
+        .await?;
+        if current.is_none() {
+            return Err(auto_merge_changed());
+        }
+    }
+    Ok(())
+}
+
 fn changes_requested() -> ApiError {
     ApiError(
         StatusCode::CONFLICT,
@@ -69,7 +107,7 @@ fn not_fast_forward() -> ApiError {
 }
 
 const INTENT_COLUMNS: &str = "operation_id, repository_id, pull_request_id, source_ref, source_oid, \
- target_ref, expected_target_oid, method, candidate_oid, policy_generation, checks_approvals_digest, \
+ target_ref, expected_target_oid, method, candidate_oid, candidate_id, policy_generation, checks_approvals_digest, \
  actor_id, state, in_queue, lease_holder, lease_attempt, \
  to_char(lease_expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS lease_expires_at, \
  result_oid, journal_sequence, failure_reason, \
@@ -87,6 +125,8 @@ pub(crate) struct MergeIntentJson {
     pub(crate) expected_target_oid: String,
     pub(crate) method: String,
     pub(crate) candidate_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate_id: Option<Uuid>,
     pub(crate) policy_generation: i64,
     pub(crate) checks_approvals_digest: String,
     pub(crate) actor_id: Uuid,
@@ -126,30 +166,9 @@ pub(crate) fn new_merge(body: &[u8]) -> Result<NewMerge, ApiError> {
     Ok(input)
 }
 
-/// The reviewer ids whose latest non-comment review is at `source_oid`, sorted
-/// by id, so the digest is independent of insertion order.
-pub(crate) async fn latest_review_ids(
-    conn: &mut PgConnection,
-    pull_request_id: Uuid,
-    source_oid: &str,
-) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT id FROM (\
-           SELECT DISTINCT ON (reviewer_id) id FROM pull_request_reviews \
-           WHERE pull_request_id = $1 AND commit_id = $2 AND verdict <> 'commented' \
-           ORDER BY reviewer_id, seq DESC\
-         ) latest ORDER BY id",
-    )
-    .bind(pull_request_id)
-    .bind(source_oid)
-    .fetch_all(&mut *conn)
-    .await
-}
-
-/// SHA256 over the source oid, the ids of each reviewer's latest non-comment
-/// review at that oid (sorted), and the latest `(context, state)` of each
-/// required status check at that oid (sorted). A new approval or change
-/// request, a moved head, or a change to any required check result changes the
+/// SHA256 over the evaluated commit, relevant latest review IDs (sorted), and
+/// the latest `(context, state)` of each required status check (sorted). A
+/// new approval, change request, or different required check result changes the
 /// digest, making the intent stale.
 pub(crate) fn checks_approvals_digest(
     source_oid: &str,
@@ -178,7 +197,7 @@ pub(crate) async fn approvals_at(
     sqlx::query_scalar(
         "SELECT count(*) FROM (\
            SELECT DISTINCT ON (reviewer_id) verdict FROM pull_request_reviews \
-           WHERE pull_request_id = $1 AND commit_id = $2 AND verdict <> 'commented' \
+           WHERE pull_request_id = $1 AND commit_id = $2 AND candidate_id IS NULL AND verdict <> 'commented' \
            ORDER BY reviewer_id, seq DESC\
          ) latest WHERE verdict = 'approved'",
     )
@@ -197,7 +216,7 @@ pub(crate) async fn approvals_latest(
     sqlx::query_scalar(
         "SELECT count(*) FROM (\
            SELECT DISTINCT ON (reviewer_id) verdict FROM pull_request_reviews \
-           WHERE pull_request_id = $1 AND verdict <> 'commented' \
+           WHERE pull_request_id = $1 AND candidate_id IS NULL AND verdict <> 'commented' \
            ORDER BY reviewer_id, seq DESC\
          ) latest WHERE verdict = 'approved'",
     )
@@ -221,7 +240,7 @@ pub(crate) async fn outstanding_change_requests(
         sqlx::query_scalar(
             "SELECT count(*) FROM (\
                SELECT DISTINCT ON (reviewer_id) verdict FROM pull_request_reviews \
-               WHERE pull_request_id = $1 AND commit_id = $2 AND verdict <> 'commented' \
+               WHERE pull_request_id = $1 AND commit_id = $2 AND candidate_id IS NULL AND verdict <> 'commented' \
                ORDER BY reviewer_id, seq DESC\
              ) latest WHERE verdict = 'changes_requested'",
         )
@@ -233,7 +252,7 @@ pub(crate) async fn outstanding_change_requests(
         sqlx::query_scalar(
             "SELECT count(*) FROM (\
                SELECT DISTINCT ON (reviewer_id) verdict FROM pull_request_reviews \
-               WHERE pull_request_id = $1 AND verdict <> 'commented' \
+               WHERE pull_request_id = $1 AND candidate_id IS NULL AND verdict <> 'commented' \
                ORDER BY reviewer_id, seq DESC\
              ) latest WHERE verdict = 'changes_requested'",
         )
@@ -243,55 +262,77 @@ pub(crate) async fn outstanding_change_requests(
     }
 }
 
-/// The reviewer ids whose latest non-comment review is on any commit, sorted by
-/// id, so the digest is independent of insertion order.
-pub(crate) async fn latest_review_ids_any(
+pub(crate) struct Evidence {
+    pub(crate) approvals: u32,
+    pub(crate) outstanding: bool,
+    pub(crate) checks_passed: bool,
+    pub(crate) digest: String,
+    pub(crate) candidate_approvers: std::collections::HashSet<Uuid>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evidence(
     conn: &mut PgConnection,
-    pull_request_id: Uuid,
-) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT id FROM (\
-           SELECT DISTINCT ON (reviewer_id) id FROM pull_request_reviews \
-           WHERE pull_request_id = $1 AND verdict <> 'commented' \
-           ORDER BY reviewer_id, seq DESC\
+    repo_id: Uuid,
+    pull_id: Uuid,
+    head: &str,
+    dismiss: bool,
+    required_checks: &[String],
+    candidate: Option<(Uuid, &str)>,
+) -> Result<Evidence, sqlx::Error> {
+    let (candidate_id, checked_oid) = candidate.map_or((None, head), |(id, oid)| (Some(id), oid));
+    // Scope approvals to the prepared commit. Keep outstanding head change
+    // requests within the rule's dismissal window until that reviewer updates
+    // their verdict. Head-only merges retain their existing review digest.
+    let votes: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as(
+        "SELECT id, reviewer_id, verdict, scoped FROM (
+           SELECT DISTINCT ON (reviewer_id) id, reviewer_id, verdict,
+               candidate_id IS NOT NULL AS scoped
+           FROM pull_request_reviews WHERE pull_request_id = $1 AND verdict <> 'commented'
+             AND ((candidate_id = $2 AND commit_id = $3)
+                  OR (candidate_id IS NULL AND (commit_id = $4 OR NOT $5)))
+           ORDER BY reviewer_id, seq DESC
          ) latest ORDER BY id",
     )
-    .bind(pull_request_id)
+    .bind(pull_id)
+    .bind(candidate_id)
+    .bind(checked_oid)
+    .bind(head)
+    .bind(dismiss)
     .fetch_all(&mut *conn)
-    .await
-}
-
-/// The approvals that count for a merge and the reviewer ids they came from, at
-/// `source_oid` when stale approvals are dismissed and across every commit when
-/// they are not.
-pub(crate) struct ApprovalFacts {
-    pub approvals: i64,
-    pub review_ids: Vec<Uuid>,
-}
-
-pub(crate) async fn approval_facts(
-    conn: &mut PgConnection,
-    pull_request_id: Uuid,
-    source_oid: &str,
-    dismiss_stale_approvals: bool,
-) -> Result<ApprovalFacts, sqlx::Error> {
-    if dismiss_stale_approvals {
-        Ok(ApprovalFacts {
-            approvals: approvals_at(conn, pull_request_id, source_oid).await?,
-            review_ids: latest_review_ids(conn, pull_request_id, source_oid).await?,
-        })
-    } else {
-        Ok(ApprovalFacts {
-            approvals: approvals_latest(conn, pull_request_id).await?,
-            review_ids: latest_review_ids_any(conn, pull_request_id).await?,
-        })
+    .await?;
+    let mut candidate_approvers = std::collections::HashSet::new();
+    let mut outstanding = false;
+    let mut review_ids = Vec::new();
+    let mut approvals = 0;
+    for (review_id, reviewer, verdict, scoped) in votes {
+        if verdict == "changes_requested" {
+            outstanding = true;
+            review_ids.push(review_id);
+        } else if scoped || candidate_id.is_none() {
+            approvals += 1;
+            review_ids.push(review_id);
+            if scoped {
+                candidate_approvers.insert(reviewer);
+            }
+        }
     }
+    let checks =
+        statuses::latest_required_states(conn, repo_id, checked_oid, required_checks, candidate_id)
+            .await?;
+    let digest = checks_approvals_digest(checked_oid, &review_ids, &checks);
+    Ok(Evidence {
+        approvals,
+        outstanding,
+        checks_passed: statuses::all_success(required_checks, &checks),
+        digest,
+        candidate_approvers,
+    })
 }
 
 /// Builds and evaluates the `pull_request.merge` request shared by the API
 /// handler and [`crate::merge::execute_intent`]. The merge facts are the
-/// approvals at the head, whether every required status check is `success`
-/// at the head, and code-owner review, with the matching target-branch
+/// approval count, required check success, and code-owner review, with the matching target-branch
 /// protection.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn merge_allowed(
@@ -336,9 +377,8 @@ pub(crate) fn merge_allowed(
 }
 
 /// Authorize the merge with the matching target-branch protection as merge
-/// facts: approvals at the head, whether every required status check is
-/// `success` at the head, and code-owner review.
-fn require_merge(
+/// facts: approval count, required check success, and code-owner review.
+pub(crate) fn require_merge(
     state: &AppState,
     loaded: &Loaded,
     pull: &pulls::PullJson,
@@ -376,101 +416,130 @@ fn require_merge(
     }
 }
 
-/// Whether `actor_id` may merge this pull request right now, for the browser
-/// merge form: it reports false for a closed or merged pull request and for a
-/// viewer whose grant does not permit `pull_request.merge`. Branch protection
-/// merge facts are evaluated exactly as the create path does.
-pub(crate) async fn may_merge(
+/// Methods currently eligible for the browser merge form. Uses the same
+/// branch policy and evidence as intent creation.
+pub(crate) async fn merge_methods(
     state: &AppState,
     actor_id: Uuid,
     auth_age: u64,
     org_slug: &str,
     repo_name: &str,
     number: i32,
-) -> Result<bool, ApiError> {
+) -> Result<Vec<String>, ApiError> {
     let loaded = repository_api::load_repo(state, actor_id, auth_age, org_slug, repo_name).await?;
     issues::require_readable_repo(&loaded)?;
     let mut conn = state.pool.acquire().await?;
     let pull = pulls::find_pull(&mut conn, loaded.repo.id, number)
         .await?
         .ok_or_else(not_found)?;
-    if pull.state != "open" {
-        return Ok(false);
+    if pull.state != "open" || pull.draft {
+        return Ok(Vec::new());
     }
-    if pull.draft {
-        return Ok(false);
-    }
-    let (rules, _generation) =
+    pulls::require_pull(state, &loaded, &pull, Action::PullRequestRead)?;
+    let (rules, _) =
         crate::protection::load_rules_with_generation(&mut conn, loaded.repo.id).await?;
     drop(conn);
-
-    let protection =
-        crate::protection::matching(&rules, &format!("refs/heads/{}", pull.target_branch));
-    let dismiss = protection
-        .as_ref()
-        .is_none_or(|p| p.dismiss_stale_approvals);
-    let head = pulls::branch_tip(
-        state,
-        loaded.org_id,
-        pull.source_repository_id,
-        &pull.source_branch,
-    )
-    .await?;
     let target_ref = format!("refs/heads/{}", pull.target_branch);
-    let required_checks = crate::protection::required_status_checks(&rules, &target_ref);
-    // A deleted source branch has no head; create_intent would refuse this
-    // merge with 422 "branch not found", so the merge form must not offer it.
-    let Some(head) = head.as_deref() else {
-        return Ok(false);
-    };
-    let base = pulls::branch_tip(state, loaded.org_id, loaded.repo.id, &pull.target_branch).await?;
-    pulls::fetch_cross_repo_head(
-        state,
-        loaded.org_id,
-        loaded.repo.id,
-        pull.source_repository_id,
-        &pull.source_branch,
-    )
-    .await?;
-    let mut conn = state.pool.acquire().await?;
-    let facts = approval_facts(&mut conn, pull.id, head, dismiss).await?;
-    let outstanding = outstanding_change_requests(&mut conn, pull.id, head, dismiss).await?;
-    let checks_passed =
-        statuses::checks_passed(&mut conn, loaded.repo.id, head, &required_checks).await?;
-    drop(conn);
-    // The merge form must not offer a merge an outstanding change request
-    // blocks, so it agrees with `create_intent`.
-    if outstanding > 0 {
-        return Ok(false);
-    }
-    let code_owner_review_ok = match base.as_deref() {
-        Some(base) => {
-            crate::codeowners::review(
-                state,
-                loaded.repo.id,
-                loaded.org_id,
-                org_slug,
-                pull.id,
-                head,
-                base,
-            )
-            .await?
-            .satisfied
-        }
-        None => false,
-    };
     let protection = crate::protection::matching(&rules, &target_ref);
-    Ok(merge_allowed(
+    let required_checks = crate::protection::required_status_checks(&rules, &target_ref);
+    let (head, target) =
+        merge_candidates::tips(state, loaded.org_id, loaded.repo.id, &pull).await?;
+    let (Some(head), Some(target)) = (head, target) else {
+        return Ok(Vec::new());
+    };
+
+    let candidates = if merge_candidates::required(protection.as_ref()) {
+        let mut conn = state.pool.acquire().await?;
+        merge_candidates::for_tips(&mut conn, pull.id, &head, &target)
+            .await?
+            .into_iter()
+            .map(Some)
+            .collect::<Vec<_>>()
+    } else {
+        vec![None]
+    };
+    let mut methods = Vec::new();
+    for candidate in candidates {
+        let binding = candidate.as_ref().map(|c| (c.id, c.candidate_oid.as_str()));
+        let mut conn = state.pool.acquire().await?;
+        let evidence = evidence(
+            &mut conn,
+            loaded.repo.id,
+            pull.id,
+            &head,
+            protection
+                .as_ref()
+                .is_none_or(|p| p.dismiss_stale_approvals),
+            &required_checks,
+            binding,
+        )
+        .await?;
+        drop(conn);
+        if evidence.outstanding {
+            continue;
+        }
+        let code_owner_ok = code_owner_ok(
+            state,
+            &loaded.repo,
+            org_slug,
+            pull.id,
+            &target,
+            protection.as_ref(),
+            binding,
+            evidence.candidate_approvers,
+        )
+        .await?;
+        if merge_allowed(
+            state,
+            &loaded.facts,
+            &loaded.repo,
+            &pull,
+            protection.clone(),
+            evidence.approvals,
+            evidence.checks_passed,
+            code_owner_ok,
+            Some(Duration::from_secs(auth_age)),
+        ) {
+            if let Some(candidate) = candidate {
+                methods.push(candidate.method);
+            } else {
+                methods = ["merge", "squash", "rebase", "ff_only"]
+                    .map(str::to_owned)
+                    .to_vec();
+            }
+        }
+    }
+    Ok(methods)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn code_owner_ok(
+    state: &AppState,
+    repo: &repositories::RepositoryRow,
+    org_slug: &str,
+    pull_id: Uuid,
+    target: &str,
+    protection: Option<&githearth_authz::Protection>,
+    candidate: Option<(Uuid, &str)>,
+    approvers: std::collections::HashSet<Uuid>,
+) -> Result<bool, ApiError> {
+    if !protection.is_some_and(|p| p.require_code_owner_review) {
+        return Ok(true);
+    }
+    let Some((_, oid)) = candidate else {
+        return Ok(false);
+    };
+    crate::codeowners::candidate_review_satisfied(
         state,
-        &loaded.facts,
-        &loaded.repo,
-        &pull,
-        protection,
-        facts.approvals as u32,
-        checks_passed,
-        code_owner_review_ok,
-        Some(Duration::from_secs(auth_age)),
-    ))
+        repo.id,
+        repo.organization_id,
+        org_slug,
+        pull_id,
+        oid,
+        target,
+        approvers,
+    )
+    .await
 }
 
 async fn create(
@@ -483,7 +552,7 @@ async fn create(
     let key = idempotency::extract_key(&headers).transpose()?;
     let input = new_merge(&body)?;
     let (status, intent) = create_intent(
-        &state, actor.id, auth_age, &org_slug, &repo_name, number, &body, key, &input,
+        &state, actor.id, auth_age, &org_slug, &repo_name, number, &body, key, &input, None,
     )
     .await?;
     Ok((status, Json(intent)))
@@ -503,6 +572,7 @@ pub(crate) async fn create_intent(
     body: &[u8],
     key: Option<&str>,
     input: &NewMerge,
+    auto_merge: Option<AutoMergeClaim>,
 ) -> Result<(StatusCode, MergeIntentJson), ApiError> {
     let path_str =
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls/{number}/merge");
@@ -561,80 +631,82 @@ pub(crate) async fn create_intent(
             if head != input.expected_head_oid {
                 return Err(head_moved());
             }
-            // A cross-repository pull takes its head from a fork: bring the
-            // fork's objects into the target so the mergeability and code-owner
-            // checks below can resolve the head there (ADR 0008).
-            pulls::fetch_cross_repo_head(
-                state,
-                loaded.org_id,
-                loaded.repo.id,
-                pull.source_repository_id,
-                &pull.source_branch,
-            )
-            .await?;
-
             let target_ref = format!("refs/heads/{}", pull.target_branch);
             let protection = crate::protection::matching(&rules, &target_ref);
-            let dismiss = protection
-                .as_ref()
-                .is_none_or(|p| p.dismiss_stale_approvals);
-
-            // Approvals, required-check results and the digest are computed at
-            // the exact source oid (or across every commit when stale approvals
-            // are not dismissed), so a status for a different commit can never
-            // authorize this merge.
             let required_checks = crate::protection::required_status_checks(&rules, &target_ref);
             let mut conn = state.pool.acquire().await?;
-            let facts = approval_facts(&mut conn, pull.id, &head, dismiss).await?;
-            // An outstanding change request blocks the merge, like GitHub.
-            let outstanding =
-                outstanding_change_requests(&mut conn, pull.id, &head, dismiss).await?;
-            let check_states = statuses::latest_required_states(
+            let candidate = if merge_candidates::required(protection.as_ref()) {
+                require_merge(state, &loaded, &pull, None, u32::MAX, true, true)?;
+                Some(
+                    merge_candidates::for_tips(&mut conn, pull.id, &head, &base)
+                        .await?
+                        .into_iter()
+                        .find(|candidate| candidate.method == input.method)
+                        .ok_or_else(merge_candidates::missing)?,
+                )
+            } else {
+                None
+            };
+            let binding = candidate.as_ref().map(|c| (c.id, c.candidate_oid.as_str()));
+            let evidence = evidence(
                 &mut conn,
                 loaded.repo.id,
+                pull.id,
                 &head,
+                protection
+                    .as_ref()
+                    .is_none_or(|p| p.dismiss_stale_approvals),
                 &required_checks,
+                binding,
             )
             .await?;
             drop(conn);
-
-            let checks_passed = statuses::all_success(&required_checks, &check_states);
-            let code_owner_review_ok = crate::codeowners::review(
+            let code_owner_review_ok = code_owner_ok(
                 state,
-                loaded.repo.id,
-                loaded.org_id,
+                &loaded.repo,
                 org_slug,
                 pull.id,
-                &head,
                 &base,
+                protection.as_ref(),
+                binding,
+                evidence.candidate_approvers,
             )
-            .await?
-            .satisfied;
+            .await?;
             require_merge(
                 state,
                 &loaded,
                 &pull,
                 protection,
-                facts.approvals as u32,
-                checks_passed,
+                evidence.approvals,
+                evidence.checks_passed,
                 code_owner_review_ok,
             )?;
-            // Authorize before reporting the policy state: a caller who could
-            // not merge anyway still gets the normal 403/404, not this 409.
-            if outstanding > 0 {
+            // Authorize before reporting an outstanding change request.
+            if evidence.outstanding {
                 return Err(changes_requested());
             }
 
-            // A branch behind a merge queue enqueues its intent instead of
-            // merging directly; the worker re-targets it as earlier entries merge.
             let in_queue = crate::protection::requires_queue(&rules, &target_ref);
+            let digest = evidence.digest;
 
-            let digest = checks_approvals_digest(&head, &facts.review_ids, &check_states);
+            if candidate.is_none() {
+                // Legacy dry runs need the fork objects in the target. A prepared
+                // candidate already has every object required for its review.
+                pulls::fetch_cross_repo_head(
+                    state,
+                    loaded.org_id,
+                    loaded.repo.id,
+                    pull.source_repository_id,
+                    &pull.source_branch,
+                )
+                .await?;
+            }
 
             // `ff_only` has no mergeability row (the fast-forward build is
             // cheap), so validate it here: a non-fast-forwardable pull is
             // refused up front instead of being queued and then going stale.
-            if input.method == "ff_only"
+            if candidate.is_none()
+                && input.method == "ff_only"
                 && !crate::mergeability::is_fast_forwardable(
                     state,
                     loaded.org_id,
@@ -650,12 +722,14 @@ pub(crate) async fn create_intent(
             // M3 conflicts: a conflicting merge is refused up front — nothing is
             // queued and no ref moves — but the reason is recorded on a
             // conflicted intent so the pull request page can show it.
-            if let Some(method) = match input.method.as_str() {
-                "merge" => Some(Method::Merge),
-                "squash" => Some(Method::Squash),
-                "rebase" => Some(Method::Rebase),
-                _ => None,
-            } {
+            if candidate.is_none()
+                && let Some(method) = match input.method.as_str() {
+                    "merge" => Some(Method::Merge),
+                    "squash" => Some(Method::Squash),
+                    "rebase" => Some(Method::Rebase),
+                    _ => None,
+                }
+            {
                 let check = crate::mergeability::check_method(
                     state,
                     loaded.org_id,
@@ -673,6 +747,12 @@ pub(crate) async fn create_intent(
                         return Err(issues::not_active());
                     }
                     pulls::require_open(&mut tx, pull.id).await?;
+                    check_auto_merge_generation(
+                        &mut tx,
+                        pull.id,
+                        auto_merge.map(|claim| claim.generation),
+                    )
+                    .await?;
                     // A repeated trigger on a permanently conflicting pull
                     // request reuses the recorded conflict instead of piling up
                     // duplicate rows and audit events (issue #141).
@@ -758,7 +838,9 @@ pub(crate) async fn create_intent(
             }
             // Re-check under the pull request row lock that a concurrent close
             // could not slip in between the earlier read and this insert.
-            pulls::require_open(&mut tx, pull.id).await?;
+            pulls::require_ready(&mut tx, pull.id).await?;
+            check_auto_merge_generation(&mut tx, pull.id, auto_merge.map(|claim| claim.generation))
+                .await?;
             // A push by the enabler re-targets the auto-merge row and re-drives
             // the intent; a queued intent recorded for the previous head is
             // obsolete, so cancel it instead of refusing "already queued"
@@ -776,8 +858,8 @@ pub(crate) async fn create_intent(
                 "INSERT INTO merge_intents \
                  (operation_id, repository_id, pull_request_id, source_ref, source_oid, \
                   target_ref, expected_target_oid, method, policy_generation, \
-                  checks_approvals_digest, actor_id, state, in_queue) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'queued', $12)",
+                  checks_approvals_digest, actor_id, state, in_queue, candidate_id, candidate_oid) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'queued', $12, $13, $14)",
             )
             .bind(operation_id)
             .bind(loaded.repo.id)
@@ -791,6 +873,8 @@ pub(crate) async fn create_intent(
             .bind(&digest)
             .bind(actor_id)
             .bind(in_queue)
+            .bind(binding.map(|(id, _)| id))
+            .bind(binding.map(|(_, oid)| oid))
             .execute(&mut *tx)
             .await;
             if let Err(e) = inserted {
@@ -800,6 +884,22 @@ pub(crate) async fn create_intent(
                     return Err(already_queued());
                 }
                 return Err(e.into());
+            }
+
+            if let Some(claim) = auto_merge {
+                // Commit the trigger acknowledgment with the queued intent.
+                // If a newer evaluation owns the trigger, roll back this insert.
+                let consumed = sqlx::query(
+                    "DELETE FROM auto_merge_triggers WHERE pull_request_id = $1 AND version = $2",
+                )
+                .bind(pull.id)
+                .bind(claim.trigger_version)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if consumed == 0 {
+                    return Err(auto_merge_changed());
+                }
             }
 
             crate::event(
@@ -827,6 +927,12 @@ pub(crate) async fn create_intent(
     )
     .await?;
     Ok((status, serde_json::from_value(value).unwrap()))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AutoMergeClaim {
+    pub(crate) generation: Uuid,
+    pub(crate) trigger_version: Uuid,
 }
 
 pub(crate) async fn find_intent_json(
@@ -1029,17 +1135,6 @@ pub async fn record_merge_result(
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(
-            "UPDATE merge_intents SET state = 'merged', result_oid = $1, journal_sequence = $2, \
-             updated_at = now() WHERE operation_id = $3 AND repository_id = $4",
-        )
-        .bind(new_oid)
-        .bind(sequence)
-        .bind(operation_id)
-        .bind(repository_id)
-        .execute(&mut *tx)
-        .await?;
-
         // The ref has moved, so Git won: a close that committed after
         // execute_intent revalidated still ends with the pull request merged.
         // Capture the pull request id and whether it actually transitioned to
@@ -1054,6 +1149,17 @@ pub async fn record_merge_result(
         .bind(operation_id)
         .fetch_optional(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE merge_intents SET state = 'merged', result_oid = $1, journal_sequence = $2, \
+             updated_at = now() WHERE operation_id = $3 AND repository_id = $4",
+        )
+        .bind(new_oid)
+        .bind(sequence)
+        .bind(operation_id)
+        .bind(repository_id)
+        .execute(&mut *tx)
+        .await?;
+
         if let Some(pull_id) = merged_pr {
             // Merging is the point the retention window starts from: the
             // head may be about to become unreachable behind a deleted branch.
@@ -1090,6 +1196,16 @@ pub async fn record_merge_result(
             )
             .await?;
         }
+
+        crate::auto_merge::apply_source_update(
+            &mut tx,
+            repository_id,
+            ref_name,
+            old_oid,
+            new_oid,
+            crate::AuditActor::account(actor),
+        )
+        .await?;
 
         let audit_id = Uuid::new_v4();
         sqlx::query(

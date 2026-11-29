@@ -1037,6 +1037,37 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
         Some(json!({"body": "Read the diff; it does what it says."})),
     );
     assert_eq!(status, 201, "review comment: {body}");
+    let (status, candidate) = api(
+        &server,
+        "POST",
+        &format!("{pulls}/{number}/merge_candidate"),
+        Some(&alice),
+        Some(json!({
+            "method": "merge",
+            "expected_head_oid": head_id,
+            "expected_target_oid": pull["base_id"],
+        })),
+    );
+    assert_eq!(status, 201, "prepare the HTTP candidate: {candidate}");
+    let candidate_oid = candidate["candidate_oid"]
+        .as_str()
+        .expect("prepared candidate OID");
+    git_ok(git_in(
+        Some(&alice_http),
+        &["-c", "protocol.version=2", "fetch", "origin", candidate_oid],
+        Some(&alice_auth),
+        None,
+    ));
+    assert_eq!(
+        git_ok(git_in(
+            Some(&alice_http),
+            &["rev-parse", "FETCH_HEAD"],
+            None,
+            None
+        ))
+        .trim(),
+        candidate_oid
+    );
     let (status, body) = api(
         &server,
         "POST",
@@ -1044,7 +1075,8 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
         Some(&bob),
         Some(json!({
             "verdict": "approved",
-            "commit_id": head_id,
+            "commit_id": candidate["candidate_oid"],
+            "candidate_id": candidate["id"],
             "body": "Approved after reading the diff.",
         })),
     );
@@ -1057,7 +1089,7 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
         None,
     );
     assert_eq!(status, 200, "read the reviewed pull request: {detail}");
-    assert_eq!(detail["approvals"], 1);
+    assert_eq!(detail["merge_candidates"][0]["id"], candidate["id"]);
 
     let (status, body) = api(
         &server,
@@ -1076,6 +1108,17 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
         Some(&alice_auth),
         None,
     ));
+    assert_eq!(
+        git_ok(git_in(
+            Some(&alice_http),
+            &["rev-parse", "origin/main"],
+            None,
+            None
+        ))
+        .trim(),
+        candidate_oid,
+        "protected publication moves the target to the prepared commit"
+    );
     let shown = git_ok(git_in(
         Some(&alice_http),
         &["show", "origin/main:http-feature.txt"],
@@ -1145,6 +1188,18 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
         status, 403,
         "an SSH round merge without approval must be refused: {body}"
     );
+    let (status, candidate) = api(
+        &server,
+        "POST",
+        &format!("{pulls}/{number}/merge_candidate"),
+        Some(&alice),
+        Some(json!({
+            "method": "merge",
+            "expected_head_oid": head_id,
+            "expected_target_oid": pull["base_id"],
+        })),
+    );
+    assert_eq!(status, 201, "prepare the SSH candidate: {candidate}");
     let (status, body) = api(
         &server,
         "POST",
@@ -1152,7 +1207,8 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
         Some(&bob),
         Some(json!({
             "verdict": "approved",
-            "commit_id": head_id,
+            "commit_id": candidate["candidate_oid"],
+            "candidate_id": candidate["id"],
             "body": "Approved after reviewing the SSH round.",
         })),
     );

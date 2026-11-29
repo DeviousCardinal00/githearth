@@ -73,13 +73,13 @@ fn valid_commit_id(id: &str) -> bool {
 }
 
 const STATUS_JSON_COLUMNS: &str = "id, repository_id, commit_id, context, state, description, \
- target_url, creator_id, seq, \
+ target_url, creator_id, candidate_id, seq, \
  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at";
 
 /// Raw columns for the DISTINCT ON subquery; `created_at` stays a timestamp
 /// there so the outer `to_char` aliases it back to the JSON shape.
 const STATUS_RAW_COLUMNS: &str = "id, repository_id, commit_id, context, state, description, \
- target_url, creator_id, seq, created_at";
+ target_url, creator_id, candidate_id, seq, created_at";
 
 #[derive(Serialize, Deserialize, sqlx::FromRow)]
 pub(crate) struct StatusJson {
@@ -91,6 +91,8 @@ pub(crate) struct StatusJson {
     pub(crate) description: Option<String>,
     pub(crate) target_url: Option<String>,
     pub(crate) creator_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate_id: Option<Uuid>,
     pub(crate) seq: i64,
     pub(crate) created_at: String,
 }
@@ -98,6 +100,7 @@ pub(crate) struct StatusJson {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewStatus {
+    candidate_id: Option<Uuid>,
     context: String,
     state: String,
     #[serde(default)]
@@ -185,11 +188,38 @@ async fn create(
             if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
                 return Err(issues::not_active());
             }
+            let candidate_pull = if let Some(candidate_id) = input.candidate_id {
+                let candidate: Option<(Uuid, String)> = sqlx::query_as(
+                    "SELECT p.id, p.target_branch FROM current_pull_request_merge_candidates c
+                     JOIN pull_requests p ON p.id = c.pull_request_id
+                     WHERE c.id = $1 AND p.repository_id = $2 AND c.candidate_oid = $3
+                       AND p.state = 'open' AND NOT p.draft",
+                )
+                .bind(candidate_id)
+                .bind(loaded.repo.id)
+                .bind(&sha)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let (pull_id, target_branch) = candidate.ok_or_else(crate::merge_candidates::moved)?;
+
+                // Policy writes take an exclusive repository row lock, so a
+                // context cannot become required before this transaction commits.
+                let rules = crate::protection::load_rules(&mut tx, loaded.repo.id).await?;
+                let target_ref = format!("refs/heads/{target_branch}");
+                if crate::protection::required_status_checks(&rules, &target_ref)
+                    .contains(&input.context)
+                {
+                    crate::merge::lock_publication(&mut tx, loaded.repo.id).await?;
+                }
+                Some(pull_id)
+            } else {
+                None
+            };
             let id = Uuid::new_v4();
             let status: StatusJson = sqlx::query_as(&format!(
                 "INSERT INTO commit_statuses \
-                 (id, repository_id, commit_id, context, state, description, target_url, creator_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {STATUS_JSON_COLUMNS}"
+                 (id, repository_id, commit_id, context, state, description, target_url, creator_id, candidate_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING {STATUS_JSON_COLUMNS}"
             ))
             .bind(id)
             .bind(loaded.repo.id)
@@ -199,6 +229,7 @@ async fn create(
             .bind(&input.description)
             .bind(&input.target_url)
             .bind(actor.id)
+            .bind(input.candidate_id)
             .fetch_one(&mut *tx)
             .await?;
             // Pin the commit this status names while it is the latest result
@@ -213,6 +244,14 @@ async fn create(
                 &input.context,
                 id,
                 state.config.housekeeping_pin_retention_days,
+            )
+            .await?;
+            crate::auto_merge::enqueue_status_trigger(
+                &mut tx,
+                loaded.repo.id,
+                &sha,
+                candidate_pull,
+                actor.id,
             )
             .await?;
             event_with(
@@ -233,11 +272,9 @@ async fn create(
             if !idem.store(&mut tx, loaded.repo.id, created, &response).await? {
                 return Err(idempotency::claim_lost());
             }
-            tx.commit().await?;
-            // A status may have just satisfied the last required check on a
-            // pull request with a pending auto-merge: re-drive it now so the
-            // intent is raised without waiting for another review or push.
-            let _ = crate::auto_merge::on_status(state, loaded.repo.id, &sha, actor.id).await;
+            // The evidence, receipt and trigger share the same commit. Let
+            // it finish if the request is cancelled while COMMIT is in flight.
+            repositories::commit_with_repository_lock(tx, ()).await?;
             Ok((created, response))
         },
     )
@@ -280,7 +317,7 @@ pub(crate) async fn latest_by_context(
     sqlx::query_as(&format!(
         "SELECT {STATUS_JSON_COLUMNS} FROM (\
            SELECT DISTINCT ON (context) {STATUS_RAW_COLUMNS} FROM commit_statuses \
-           WHERE repository_id = $1 AND commit_id = $2 \
+           WHERE repository_id = $1 AND commit_id = $2 AND candidate_id IS NULL \
            ORDER BY context, seq DESC\
          ) latest ORDER BY seq DESC"
     ))
@@ -298,6 +335,7 @@ pub(crate) async fn latest_required_states(
     repository_id: Uuid,
     commit_id: &str,
     required: &[String],
+    candidate_id: Option<Uuid>,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
     if required.is_empty() {
         return Ok(Vec::new());
@@ -306,26 +344,16 @@ pub(crate) async fn latest_required_states(
         "SELECT context, state FROM (\
            SELECT DISTINCT ON (context) context, state FROM commit_statuses \
            WHERE repository_id = $1 AND commit_id = $2 AND context = ANY($3) \
+             AND candidate_id IS NOT DISTINCT FROM $4 \
            ORDER BY context, seq DESC\
          ) latest ORDER BY context",
     )
     .bind(repository_id)
     .bind(commit_id)
     .bind(required)
+    .bind(candidate_id)
     .fetch_all(&mut *conn)
     .await
-}
-
-/// Whether every `required` context has a latest status of `success` at
-/// `commit_id` (vacuously true when nothing is required).
-pub(crate) async fn checks_passed(
-    conn: &mut PgConnection,
-    repository_id: Uuid,
-    commit_id: &str,
-    required: &[String],
-) -> Result<bool, sqlx::Error> {
-    let states = latest_required_states(conn, repository_id, commit_id, required).await?;
-    Ok(all_success(required, &states))
 }
 
 /// Pure helper: every required context appears in `states` with `success`.

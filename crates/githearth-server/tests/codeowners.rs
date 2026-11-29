@@ -889,6 +889,32 @@ async fn require_code_owner_review_blocks_merge_until_an_owner_approves() {
         "@{writer_username} <span class=\"muted\">(approved)"
     )));
 
+    let (status, candidate) = request(
+        &f.app, "POST", &format!("{}/{}/merge_candidate", repo_href(&f.org_slug, &f.repo_name), f.number),
+        Some(&f.owner_token),
+        json!({"method": "merge", "expected_head_oid": feature_head, "expected_target_oid": main_head}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{candidate}");
+    let (status, _) = request(
+        &f.app,
+        "POST",
+        &merge,
+        Some(&f.owner_token),
+        json!({"method": "merge", "expected_head_oid": feature_head}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a head-only owner review cannot approve the candidate"
+    );
+    let (status, body) = request(
+        &f.app, "POST", &format!("{}/{}/reviews", repo_href(&f.org_slug, &f.repo_name), f.number),
+        Some(&writer_token),
+        json!({"verdict": "approved", "commit_id": candidate["candidate_oid"], "candidate_id": candidate["id"]}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
     // The merge is accepted now.
     let (status, body) = request(
         &f.app,
@@ -900,7 +926,6 @@ async fn require_code_owner_review_blocks_merge_until_an_owner_approves() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["state"], "queued");
-    let _ = main_head;
 
     finish(f).await;
 }
@@ -1014,6 +1039,14 @@ async fn the_author_as_sole_code_owner_satisfies_the_review_gate() {
     assert_eq!(owners.len(), 1);
     assert_eq!(owners[0]["name"], format!("@{author_username}"));
     assert_eq!(owners[0]["approved"], true, "{detail}");
+
+    let target = git_output(git_cmd(&["-C", tw, "rev-parse", "main"])).await;
+    let (status, candidate) = request(
+        &f.app, "POST", &format!("{}/{}/merge_candidate", repo_href(&f.org_slug, &f.repo_name), f.number),
+        Some(&f.owner_token),
+        json!({"method": "merge", "expected_head_oid": feature_head, "expected_target_oid": target}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{candidate}");
 
     // The merge is accepted: the sole-owner author does not need a self-review.
     let (status, body) = request(

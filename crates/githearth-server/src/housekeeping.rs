@@ -406,11 +406,11 @@ async fn keep_points(
 ) -> Result<KeepPoints, sqlx::Error> {
     // A finished intent needs no pin: its result is reachable from the ref it
     // moved, and pinning a `merged` result that a later force push makes
-    // unreachable would keep it forever. `candidate_oid` is written by
-    // `merge::execute_intent` under the same lock, before the ref update.
+    // unreachable would keep it forever. Active intents retain their stored
+    // candidate through execution and any crash before the ref update.
     let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT candidate_oid, result_oid FROM merge_intents \
-         WHERE repository_id = $1 AND state IN ('validating', 'executing')",
+         WHERE repository_id = $1 AND state IN ('queued', 'validating', 'executing')",
     )
     .bind(repository_id)
     .fetch_all(&mut *conn)
@@ -423,6 +423,15 @@ async fn keep_points(
             }
         }
     }
+    let prepared: Vec<String> = sqlx::query_scalar(
+        "SELECT c.candidate_oid FROM pull_request_merge_candidates c
+         JOIN pull_requests p ON p.id = c.pull_request_id
+         WHERE p.repository_id = $1 AND p.state = 'open'",
+    )
+    .bind(repository_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    commits.extend(prepared);
     // Pins are not Git refs and are never advertised; they exist only so the
     // live-set walk can start from a closed pull request's last head.
     commits.extend(crate::pins::keep_commits(&mut *conn, repository_id).await?);
