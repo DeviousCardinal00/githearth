@@ -7,11 +7,10 @@
 //! tenant total. `docs/operations/quota.md` says what is counted and what the
 //! walk costs.
 //!
-//! Both figures are bytes of regular files under `objects/`; symlinks are not
-//! followed and `refs/`, `packed-refs` and journal files are not counted, which
-//! is the same definition `repository_quota_bytes` uses. A repository whose
-//! directory does not exist yet (just created, still `creating`) contributes
-//! zero.
+//! The organization total also includes retained journals of expired
+//! repositories. The per-repository quota measures regular files under
+//! `objects/` without following symlinks. A repository still waiting for
+//! storage creation contributes zero.
 //!
 //! ## Cost
 //!
@@ -27,8 +26,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 
-/// Bytes of the repository being written and of every other non-deleted
-/// repository in the same organization, measured over each `objects/` tree.
+/// Git object bytes of the repository being written and the organization's
+/// remaining charge for other repositories and retained journals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OrganizationStorage {
     pub repository: u64,
@@ -73,8 +72,8 @@ async fn measure_inner(
     repository: Uuid,
     skip_repository: bool,
 ) -> anyhow::Result<OrganizationStorage> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM repositories WHERE organization_id = $1 AND status <> 'deleted'",
+    let ids: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, status <> 'deleted' FROM repositories WHERE organization_id = $1",
     )
     .bind(organization)
     .fetch_all(&state.pool)
@@ -85,7 +84,13 @@ async fn measure_inner(
     tokio::task::spawn_blocking(move || {
         let mut repository_bytes = 0;
         let mut other_repositories = 0;
-        for id in ids {
+        for (id, live) in ids {
+            if !live {
+                if let Some(path) = storage.retained_journal(id)? {
+                    other_repositories += githearth_git::layout::dir_size(&path, None)?;
+                }
+                continue;
+            }
             if skip_repository && id == repository {
                 continue;
             }

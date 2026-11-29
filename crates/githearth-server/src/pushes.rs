@@ -641,7 +641,7 @@ async fn replay_metadata(
         };
         if let Some(kind) = recovered_kind {
             crate::journal_auth::append_recovery_marker(
-                &state.pool,
+                &state.checkpoint_pool,
                 state.storage.repository_path(repository),
                 repository,
                 Record {

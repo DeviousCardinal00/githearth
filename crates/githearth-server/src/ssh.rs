@@ -404,12 +404,11 @@ impl russh::server::Handler for SshHandler {
                 None,
                 None,
                 Arc::new((guard.clone(), maintenance_permit.clone())),
-                None,
             )
         });
-        let token_guard = journal_guard.as_ref().map(|journal| {
-            crate::git_http::register_push_admission(&state, admitted.clone(), journal)
-        });
+        let token_guard = journal_guard
+            .as_ref()
+            .map(|_| crate::git_http::register_push_admission(&state, admitted.clone()));
         let mut hook_cmd = tokio::process::Command::from(cmd);
         if let (Some(token), Some(storage), Some(journal)) = (&token_guard, storage, &journal_guard)
         {

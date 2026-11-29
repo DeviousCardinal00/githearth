@@ -2,8 +2,7 @@
 
 `repository_quota_bytes` (env: `GITHEARTH_REPOSITORY_QUOTA_BYTES`) sets a
 per-repository on-disk size limit and `organization_quota_bytes` (env:
-`GITHEARTH_ORGANIZATION_QUOTA_BYTES`) sets the total for every active
-repository in one organization. Defaults: 5 GiB and 50 GiB. `0` disables a
+`GITHEARTH_ORGANIZATION_QUOTA_BYTES`) sets the total for one organization. Defaults: 5 GiB and 50 GiB. `0` disables a
 quota. Valid range: `0` or `1 MiB`–`1 TiB`, and a non-zero repository quota may
 not exceed the organization quota.
 
@@ -11,11 +10,11 @@ not exceed the organization quota.
 repository, plus any objects staged in the quarantine directory during a push.
 Symlinks are never followed. The organization figure is the sum of that tree
 over every non-deleted repository in the organization, plus the pushing
-repository's incoming quarantine.
+repository's incoming quarantine and the journal evidence retained after
+repository trash expires.
 
-**What is not counted:** `refs/`, `packed-refs` and journal files; the object
-store's large objects (that is a separate per-organization ledger, ADR 0014
-§1); and repositories already marked `deleted`.
+The object store's large objects use their own per-organization ledger
+(ADR 0014 §1).
 
 **When a server-initiated write is charged:** a merge charges its own objects
 (the merge commit, a squash's tree, a fetched fork head) before the ref moves.
@@ -44,8 +43,8 @@ starts, and the delay is bounded by nothing but the tree size. The alternative
 (a cached byte count) was rejected: it drifts after a crash, a restore or a
 hand-run `gc`, and this quota is a refusal, not an estimate.
 
-Only `objects/` is counted, so repacking can change the measured size; that
-matters only close to the limit.
+Repacking changes the measured size of `objects/` and can bring the
+organization back under its quota.
 
 **How to raise it:** increase `repository_quota_bytes` or
 `organization_quota_bytes` in configuration, or set either

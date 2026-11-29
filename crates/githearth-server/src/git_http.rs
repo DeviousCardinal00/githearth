@@ -566,9 +566,8 @@ pub(crate) async fn receive_admitted(
         principal,
         None,
         Arc::new((repo_guard.clone(), maintenance_permit.clone())),
-        None,
     );
-    let token_guard = register_push_admission(&state, admitted.clone(), &journal_guard);
+    let token_guard = register_push_admission(&state, admitted.clone());
     let mut hook_cmd = tokio::process::Command::from(cmd);
     hook_cmd
         .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
@@ -816,25 +815,21 @@ pub(crate) fn new_hook_token() -> String {
 
 #[doc(hidden)]
 pub enum HookCapability {
-    Admission(Box<git_admission::Admitted>, String),
+    Admission(Box<git_admission::Admitted>),
     Journal(Arc<crate::journal_auth::Publication>),
 }
 
-/// Link the one-use pre-receive admission to its ref transaction capability.
+/// Register a one-use pre-receive admission capability.
 pub(crate) fn register_push_admission(
     state: &AppState,
     admitted: git_admission::Admitted,
-    journal: &HookTokenGuard,
 ) -> HookTokenGuard {
     let token = new_hook_token();
     state
         .hook_tokens
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            token.clone(),
-            HookCapability::Admission(Box::new(admitted), journal.token().to_owned()),
-        );
+        .insert(token.clone(), HookCapability::Admission(Box::new(admitted)));
     HookTokenGuard::new(state.hook_tokens.clone(), token)
 }
 
@@ -944,20 +939,15 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
                 .map_err(|_| "journal callback panicked".to_owned())?;
         }
         // Admission capabilities are single use, even when admission fails.
-        let (admitted, publication) = {
+        let admitted = {
             let mut tokens = state
                 .hook_tokens
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(HookCapability::Admission(admitted, journal_token)) =
-                tokens.remove(token.trim_end())
-            else {
+            let Some(HookCapability::Admission(admitted)) = tokens.remove(token.trim_end()) else {
                 return Err("invalid or expired hook token".to_owned());
             };
-            let Some(HookCapability::Journal(publication)) = tokens.get(&journal_token) else {
-                return Err("invalid or expired journal token".to_owned());
-            };
-            (admitted, publication.clone())
+            admitted
         };
 
         // The second line carries the receive-pack quarantine object directory
@@ -978,8 +968,7 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
                 return Err(reason.to_owned());
             }
         }
-        verify_signed_commits(&state, &fresh, object_dir, &updates).await?;
-        publication.reserve(&state.pool).await
+        verify_signed_commits(&state, &fresh, object_dir, &updates).await
     })
     .await;
 

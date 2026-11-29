@@ -2316,3 +2316,120 @@ fn backup_repairs_a_checkpointed_tail_after_inline_replay_loses_postgres() {
     assert_eq!(position.journal_position, 2);
     assert_eq!(position.journal_applied, 0);
 }
+
+#[test]
+fn expired_push_trash_reclaims_objects_and_round_trips_journal_evidence() {
+    use githearth_git::{journal::Journal, layout::Storage};
+
+    let mut source = Installation::new("retained-journals");
+    source.setup();
+    source.append_config("reconcile_interval_seconds = 5\nbackup_snapshot_mode = \"fence\"");
+    source.start();
+    let first = source.create_org_and_repo();
+    let token = source.login();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    let mut expired = Vec::new();
+    let storage = Storage::open_existing(source.storage()).unwrap();
+
+    for cycle in 0..2 {
+        let repo = if cycle == 0 {
+            first.clone()
+        } else {
+            let (status, body) = http(
+                source.http_port,
+                "POST",
+                "/api/v1/organizations/acme/repositories",
+                Some(&token),
+                Some(r#"{"name":"widget","visibility":"private"}"#),
+            );
+            assert_eq!(status, 201, "{body}");
+            serde_json::from_str(&body).unwrap()
+        };
+        let id: Uuid = repo["id"].as_str().unwrap().parse().unwrap();
+        let oid = commit(&work, &format!("cycle {cycle}"));
+        let pushed = push(&work, &source.url());
+        assert!(pushed.status.success(), "{}", both(&pushed));
+
+        let (status, body) = http(
+            source.http_port,
+            "DELETE",
+            "/api/v1/organizations/acme/repositories/widget",
+            Some(&token),
+            None,
+        );
+        assert_eq!(status, 204, "{body}");
+        let trash = storage.find_trash(id).unwrap().unwrap().path;
+        assert!(cat_file(&trash, &oid));
+        // Rotate an applied prefix and expire the entry without waiting days.
+        // Hold the same lock as reconciliation while changing the fixture.
+        let rt = runtime();
+        let _guard = rt.block_on(storage.lock_repository(id)).unwrap();
+        Journal::open(&trash).unwrap().rotate(0, 1).unwrap();
+        let aged = trash.with_file_name(format!("{}.1.git", id.simple()));
+        fs::rename(trash, &aged).unwrap();
+        expired.push((id, aged));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while expired.iter().any(|(_, path)| path.exists()) {
+        assert!(Instant::now() < deadline, "trash was not purged");
+        thread::sleep(Duration::from_millis(50));
+    }
+    for (id, _) in &expired {
+        let evidence = storage.retained_journal(*id).unwrap().unwrap();
+        assert!(evidence.join("githearth/journal.1").is_file());
+        assert!(!evidence.join("objects").exists());
+        assert_eq!(githearth_git::journal::verify(&evidence).unwrap(), 2);
+    }
+    source.stop();
+
+    let secret = "test retained journal key";
+    let key = key_file(&source.path, "backup.key", secret);
+    let archive = source.path.join("retained.ghbackup");
+    let archived_prefix = storage
+        .retained_journal(expired[0].0)
+        .unwrap()
+        .unwrap()
+        .join("githearth/journal.1");
+    let archived_bytes = fs::read(&archived_prefix).unwrap();
+    fs::remove_file(&archived_prefix).unwrap();
+    let refused = source.backup(&archive, &key);
+    assert!(!refused.status.success(), "{}", both(&refused));
+    assert!(both(&refused).contains("journal"), "{}", both(&refused));
+    assert!(!archive.exists());
+    fs::write(&archived_prefix, archived_bytes).unwrap();
+
+    let backup = source.backup(&archive, &key);
+    assert!(backup.status.success(), "{}", both(&backup));
+    let manifest = open_archive(&archive, secret).manifest();
+    assert_eq!(manifest.format_version, 5);
+    assert_eq!(manifest.repositories.len(), expired.len());
+    let destination = restore_destination("retained-journals");
+    let restored = restore_into(&destination, &archive, secret, &source.installation_key());
+    assert!(restored.status.success(), "{}", both(&restored));
+    let restored = Storage::open_existing(destination.path.join("restored-storage")).unwrap();
+    let rt = runtime();
+    let pool = rt
+        .block_on(sqlx::PgPool::connect(&destination.database.url))
+        .unwrap();
+    for (id, _) in expired {
+        let position = manifest
+            .repositories
+            .iter()
+            .find(|pos| pos.id == id)
+            .unwrap();
+        assert_eq!(position.journal_checkpoint.unwrap().sequence, 2);
+        let evidence = restored.retained_journal(id).unwrap().unwrap();
+        assert_eq!(githearth_git::journal::verify(&evidence).unwrap(), 2);
+        assert!(restored.list_trash().unwrap().is_empty());
+        let prefixes: Vec<i64> = rt.block_on(
+            sqlx::query_scalar(
+                "SELECT sequence FROM repository_journal_prefixes WHERE repository_id = $1 ORDER BY sequence",
+            )
+            .bind(id)
+            .fetch_all(&pool),
+        ).unwrap();
+        assert_eq!(prefixes, [1, 2]);
+    }
+    rt.block_on(pool.close());
+}

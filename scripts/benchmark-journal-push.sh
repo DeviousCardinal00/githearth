@@ -21,15 +21,23 @@ RUST
 run_benchmark() (
     cd "$1"
     profile="$2"
+    shift 2
     # Integration tests embed the absolute hook executable path. Give each
     # revision its own output directory even when Cargo's cache is shared.
     GITHEARTH_RUN_PUSH_BENCHMARK=1 cargo test --locked --profile "$profile" \
         --config "profile.$profile.inherits='dev'" \
         -p githearth-server --test git_push \
-        publication_benchmark::http_push_publication_benchmark -- --exact --ignored --nocapture
+        "$@" publication_benchmark::http_push_publication_benchmark -- --exact --ignored --nocapture
 )
 
-printf 'Baseline %s\n' "$baseline"
-run_benchmark "$baseline_tree" journal-push-benchmark
-printf 'Candidate %s (current checkout)\n' "$(git -C "$root" rev-parse HEAD)"
-run_benchmark "$root" journal-push-candidate
+# Build both revisions before measuring either one.
+run_benchmark "$baseline_tree" journal-push-benchmark --no-run
+run_benchmark "$root" journal-push-candidate --no-run
+
+runs="${GITHEARTH_BENCHMARK_RUNS:-3}"
+for ((run=1; run<=runs; run++)); do
+    printf 'Baseline %s (run %s/%s)\n' "$baseline" "$run" "$runs"
+    run_benchmark "$baseline_tree" journal-push-benchmark
+    printf 'Candidate %s (current checkout, run %s/%s)\n' "$(git -C "$root" rev-parse HEAD)" "$run" "$runs"
+    run_benchmark "$root" journal-push-candidate
+done

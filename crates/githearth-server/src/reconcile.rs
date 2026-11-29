@@ -255,33 +255,57 @@ pub async fn reconcile_once(
         let status = repositories::get(&mut conn, entry.repository)
             .await?
             .map(|row| row.status);
-        if status == Some(RepositoryStatus::Restoring) {
-            // The restore owns this entry; leave it for the next pass.
-            continue;
-        }
-        let retain_journal: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM repository_journal_heads
-             WHERE repository_id = $1 AND (legacy OR sequence > 0))",
-        )
-        .bind(entry.repository)
-        .fetch_one(&mut *conn)
-        .await?;
-        drop(conn);
-        // Format 5 requires the entire chain for every checkpointed journal.
-        if retain_journal {
+        if status.is_some_and(|status| status != RepositoryStatus::Deleted) {
+            // Deleting and restoring rows can still need this directory.
             continue;
         }
         let repository_id = entry.repository;
+        let head = if status == Some(RepositoryStatus::Deleted) {
+            Some(crate::journal_auth::read_head(&mut conn, repository_id, false).await?)
+        } else {
+            None
+        };
+        drop(conn);
+        if head.as_ref().is_some_and(|head| head.legacy) {
+            continue;
+        }
         let storage = state.storage.clone();
+        let write = state.maintenance.track_write();
         match tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            storage.remove_trash_entry(&entry)
+            let (_guard, _write) = (guard, write);
+            if let Some(head) = head {
+                let checkpoint = head.checkpoint()?;
+                if checkpoint.sequence > 0 {
+                    let evidence = if let Some(path) = storage.retained_journal(repository_id)? {
+                        path
+                    } else {
+                        // Only the newest entry belongs to the deleted row.
+                        if storage.find_trash(repository_id)?.as_ref().map(|e| &e.path)
+                            != Some(&entry.path)
+                        {
+                            return Ok(false);
+                        }
+                        entry.path.clone()
+                    };
+                    crate::journal_auth::repair_snapshot(
+                        &evidence, repository_id, &head, checkpoint,
+                    )?;
+                    storage.retain_trash_journal(&entry)?;
+                }
+            }
+            storage.remove_trash_entry(&entry)?;
+            Ok::<_, anyhow::Error>(true)
         })
         .await
         .map_err(|e| anyhow::anyhow!("trash purge task panicked: {e}"))?
         {
-            Ok(()) => purged += 1,
-            Err(githearth_git::StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(true) => purged += 1,
+            Ok(false) => {}
+            Err(error)
+                if error.downcast_ref::<StorageError>().is_some_and(|error| {
+                    matches!(error, StorageError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+            {
                 // A restore moved it after the listing; nothing left to purge.
             }
             Err(e) => {
@@ -547,7 +571,7 @@ pub(crate) async fn trash_repository(
     guard: RepositoryGuard,
 ) -> anyhow::Result<()> {
     let storage = state.storage.clone();
-    let pool = state.pool.clone();
+    let pool = state.checkpoint_pool.clone();
     let write = state.maintenance.track_write();
     // Keep the repository lock and maintenance permit through repair and rename
     // even if the request is cancelled.

@@ -1319,7 +1319,6 @@ async fn lost_checkpoint_commit_reply_releases_guard_and_reconciles_before_retry
         .await
         .expect("stalled hook retained the repository guard")
         .unwrap();
-        // A one-slot pool can only recover if it discarded the stalled socket.
         let replay = githearth_server::pushes::replay(&retry_state, f.repo)
             .await
             .unwrap();
@@ -1403,10 +1402,24 @@ async fn required_status_cannot_starve_merge_checkpoint_with_one_pool_slot() {
         )
         .await
     });
-    sleep(Duration::from_millis(200)).await;
+    let status_waiting = timeout(Duration::from_secs(5), async {
+        loop {
+            if f.count(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                 AND pid IN (SELECT pid FROM pg_stat_activity WHERE datname = current_database())",
+            )
+            .await
+                > 0
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
     let idle = pool.num_idle();
-    let status_finished = status.is_finished();
     std::fs::write(release, "").unwrap();
+    status_waiting.expect("required status never waited on the publication fence");
 
     assert_eq!(
         timeout(Duration::from_secs(10), merge)
@@ -1420,11 +1433,10 @@ async fn required_status_cannot_starve_merge_checkpoint_with_one_pool_slot() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        !status_finished,
-        "required status crossed the publication fence"
+    assert_eq!(
+        idle, 0,
+        "the status writer must occupy the general pool slot"
     );
-    assert_eq!(idle, 0, "the hook did not reserve the only pool slot");
     assert!(
         matches!(code, StatusCode::CREATED | StatusCode::CONFLICT),
         "{code}: {body}"
@@ -1603,9 +1615,20 @@ async fn trash_expiry_retains_journal_archives_and_checkpoint_prefixes() {
         .path
         .with_file_name(format!("{}.{age}.git", f.repo.simple()));
     std::fs::rename(&trash.path, &expired).unwrap();
+    {
+        // Interrupt expiry after moving the journal but before reclaiming Git.
+        let _guard = f.state.storage.lock_repository(f.repo).await.unwrap();
+        let entry = f.state.storage.find_trash(f.repo).unwrap().unwrap();
+        f.state.storage.retain_trash_journal(&entry).unwrap();
+        assert!(f.state.storage.find_trash(f.repo).unwrap().is_none());
+        assert!(expired.join("objects").is_dir());
+    }
 
     f.reconcile().await;
-    assert!(expired.join("githearth/journal.1").is_file());
+    assert!(!expired.exists());
+    let evidence = f.state.storage.retained_journal(f.repo).unwrap().unwrap();
+    assert!(evidence.join("githearth/journal.1").is_file());
+    assert_eq!(journal::verify(&evidence).unwrap(), 2);
     assert_eq!(
         f.count("SELECT count(*) FROM repository_journal_prefixes")
             .await,

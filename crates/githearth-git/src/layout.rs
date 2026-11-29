@@ -784,11 +784,61 @@ impl Storage {
         Ok(entries)
     }
 
+    /// Return the journal-only directory for an expired repository, including
+    /// during an interrupted purge that has yet to remove its Git objects.
+    pub fn retained_journal(&self, repository: Uuid) -> Result<Option<PathBuf>, StorageError> {
+        let root = self.root.join("retained-journals");
+        let path = root.join(simple(repository));
+        for dir in [&root, &path, &path.join("githearth")] {
+            match fs::symlink_metadata(dir) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(StorageError::Invalid(
+                        "invalid retained journal directory".into(),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(Some(path))
+    }
+
+    /// Move an expired journal before deleting the containing repository.
+    /// Call under the repository guard after authenticating the full chain.
+    pub fn retain_trash_journal(&self, entry: &TrashEntry) -> Result<(), StorageError> {
+        let root = self.root.join("retained-journals");
+        let path = root.join(simple(entry.repository));
+        let source = entry.path.join("githearth");
+        if self.retained_journal(entry.repository)?.is_none() {
+            if entry.path.parent() != Some(self.root.join("trash").as_path())
+                || self.verified_dir(&source)? != source
+            {
+                return Err(StorageError::Invalid(
+                    "invalid journal retention path".into(),
+                ));
+            }
+            mkdir0700(&root)?;
+            mkdir0700(&path)?;
+            // Make the destination's ancestors durable before the rename.
+            self.sync_ancestors(&path.join("githearth"))?;
+            sync_dir(&self.root)?;
+            fs::rename(&source, path.join("githearth"))?;
+        }
+        // Retry these syncs when a previous purge stopped after the rename.
+        sync_dir(&path)?;
+        sync_dir(&entry.path)?;
+        Ok(())
+    }
+
     /// The newest trash entry for `repository`, or `None` when the purge has
     /// already removed it (the restore must then be refused). A delete after a
     /// restore starts a new cycle and adds a newer entry, so newest is the one
     /// the current `deleted` row owns.
     pub fn find_trash(&self, repository: Uuid) -> Result<Option<TrashEntry>, StorageError> {
+        if self.retained_journal(repository)?.is_some() {
+            return Ok(None);
+        }
         Ok(self
             .list_trash()?
             .into_iter()

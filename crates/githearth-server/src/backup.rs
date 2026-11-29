@@ -1125,6 +1125,16 @@ fn snapshot_repository_path(storage: &Storage, id: Uuid, status: &str) -> Result
     Ok(storage.find_trash(id)?.map(|entry| entry.path))
 }
 
+fn snapshot_evidence_path(storage: &Storage, id: Uuid, status: &str) -> Result<Option<PathBuf>> {
+    // A restore request can mark the row restoring while an expiry sweep
+    // holds the repository lock. After an interruption, replay of that
+    // request will observe the expired directory and revert the row.
+    if matches!(status, "deleted" | "restoring") {
+        return Ok(storage.retained_journal(id)?);
+    }
+    Ok(None)
+}
+
 /// Records the ref digest of every repository from a live storage root. It is
 /// called under the fence or the online gate, before anything is cloned, so it
 /// is the expected ref set of the snapshot that follows.
@@ -1163,7 +1173,13 @@ fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -
             let path = storage.repository_path(position.id);
             path.is_dir().then_some(path)
         };
-        let Some(path) = path else {
+        let evidence = if position.journal_checkpoint.is_some() && path.is_none() {
+            snapshot_evidence_path(&storage, position.id, &position.status)?
+        } else {
+            None
+        };
+        let journal_only = evidence.is_some();
+        let Some(path) = path.or(evidence) else {
             if position.status == "active"
                 || position.journal_position > 0
                 || position
@@ -1206,13 +1222,17 @@ fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -
                 position.journal_position
             );
         }
-        let refs_now = githearth_git::layout::read_refs(&path).map_err(|error| {
-            anyhow::anyhow!(
-                "repository {} refs in the snapshot cannot be read: {error}",
-                position.id
-            )
-        })?;
-        if position.journal_position > 0 {
+        let refs_now = if journal_only {
+            HashMap::new()
+        } else {
+            githearth_git::layout::read_refs(&path).map_err(|error| {
+                anyhow::anyhow!(
+                    "repository {} refs in the snapshot cannot be read: {error}",
+                    position.id
+                )
+            })?
+        };
+        if position.journal_position > 0 && !journal_only {
             let journal = match authenticated {
                 Some(journal) => journal,
                 None => journal::Journal::inspect(&path, false)?,
@@ -2277,7 +2297,8 @@ async fn repository_positions(
             bail!("repository {id} needs first-start journal re-anchoring before backup");
         }
         let checkpoint = head.checkpoint()?;
-        let path = snapshot_repository_path(&storage, id, &status)?;
+        let path = snapshot_repository_path(&storage, id, &status)?
+            .or(snapshot_evidence_path(&storage, id, &status)?);
         let journal_position = if let Some(path) = &path {
             let verified = journal::verify(path);
             let sequence = match verified {
@@ -2724,6 +2745,7 @@ async fn verify_restored(pool: &PgPool, storage: &Storage, manifest: &Manifest) 
         };
         let path = if manifest.format_version >= 5 {
             snapshot_repository_path(storage, *id, status)?
+                .or(snapshot_evidence_path(storage, *id, status)?)
         } else {
             let path = storage.repository_path(*id);
             path.is_dir().then_some(path)

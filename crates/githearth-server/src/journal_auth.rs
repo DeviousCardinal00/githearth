@@ -26,11 +26,20 @@ fn database_timeout() -> ReplayError {
     .into()
 }
 
-/// Keep one pool slot across Git's preparation and outcome callbacks.
-pub(crate) struct CheckpointConnection(Option<PoolConnection<Postgres>>);
+/// Checkpoint SQL must be able to run while merge status writers wait on
+/// the publication fence using the general pool.
+pub(crate) fn checkpoint_pool(pool: &PgPool) -> PgPool {
+    pool.options()
+        .clone()
+        .min_connections(0)
+        .max_connections(4)
+        .connect_lazy_with((*pool.connect_options()).clone())
+}
+
+struct CheckpointConnection(Option<PoolConnection<Postgres>>);
 
 impl CheckpointConnection {
-    pub(crate) async fn reserve(pool: &PgPool) -> Result<Self, sqlx::Error> {
+    async fn reserve(pool: &PgPool) -> Result<Self, sqlx::Error> {
         let connection = timeout(DATABASE_DEADLINE, pool.acquire())
             .await
             .map_err(|_| sqlx::Error::PoolTimedOut)??;
@@ -85,13 +94,14 @@ impl CheckpointTransaction {
             .expect("checkpoint transaction open")
     }
 
-    async fn commit(mut self) -> Result<CheckpointConnection, ReplayError> {
+    async fn commit(mut self) -> Result<(), ReplayError> {
         before_deadline(self.deadline, async {
             self.connection().execute("COMMIT").await?;
             Ok(())
         })
         .await?;
-        Ok(self.connection.take().expect("checkpoint transaction open"))
+        drop(self.connection.take());
+        Ok(())
     }
 }
 
@@ -307,7 +317,7 @@ async fn inspect(path: PathBuf) -> Result<Journal, ReplayError> {
 
 async fn open_locked(
     mut tx: CheckpointTransaction,
-    path: PathBuf,
+    journal: Journal,
     repository: Uuid,
     head: &Head,
     applied: u64,
@@ -319,7 +329,6 @@ async fn open_locked(
         ));
     }
     let checkpoint = head.checkpoint()?;
-    let journal = inspect(path).await?;
     if applied > checkpoint.sequence {
         return Err(unauthenticated(applied).into());
     }
@@ -368,9 +377,24 @@ async fn load_locked(
     repository: Uuid,
 ) -> Result<(Head, u64), ReplayError> {
     before_deadline(tx.deadline, async {
-        let conn = tx.connection();
-        let head = read_head(conn, repository, true).await?;
-        let applied = crate::pushes::applied_through(conn, repository).await?;
+        #[derive(sqlx::FromRow)]
+        struct LockedHead {
+            #[sqlx(flatten)]
+            head: Head,
+            journal_applied: i64,
+        }
+        let LockedHead {
+            head,
+            journal_applied,
+        } = sqlx::query_as(
+            "SELECT h.legacy, h.sequence, h.digest, h.last_frame, r.journal_applied \
+             FROM repository_journal_heads h JOIN repositories r ON r.id = h.repository_id \
+             WHERE h.repository_id = $1 FOR UPDATE OF h",
+        )
+        .bind(repository)
+        .fetch_one(tx.connection())
+        .await?;
+        let applied = journal_applied as u64;
         Ok((head, applied))
     })
     .await
@@ -381,7 +405,7 @@ pub(crate) async fn open_replay(
     repository: Uuid,
 ) -> Result<(u64, Journal), ReplayError> {
     repair_checkpoint(
-        &state.pool,
+        &state.checkpoint_pool,
         state.storage.repository_path(repository),
         repository,
     )
@@ -395,12 +419,13 @@ pub(crate) async fn repair_checkpoint(
     path: PathBuf,
     repository: Uuid,
 ) -> Result<(u64, Journal), ReplayError> {
+    let journal = inspect(path).await?;
     let deadline = Instant::now() + DATABASE_DEADLINE;
     let connection = CheckpointConnection::reserve(pool).await?;
     let mut tx = CheckpointTransaction::begin(connection, deadline).await?;
     let (head, applied) = load_locked(&mut tx, repository).await?;
     let (tx, mut journal, missing) =
-        open_locked(tx, path, repository, &head, applied, true).await?;
+        open_locked(tx, journal, repository, &head, applied, true).await?;
     // Replay can be cancelled. Apply the exceptional disk repair while the
     // caller still owns its maintenance permit and repository lock.
     repair_tail(&mut journal, missing)?;
@@ -409,25 +434,31 @@ pub(crate) async fn repair_checkpoint(
 }
 
 async fn checkpoint_frame(
-    connection: CheckpointConnection,
-    deadline: Instant,
+    pool: &PgPool,
     path: PathBuf,
     repository: Uuid,
     mut record: Record,
+    durable_sequence: Option<u64>,
     write_guards: Option<Arc<dyn Send + Sync>>,
-) -> Result<(CheckpointConnection, Journal, Frame), ReplayError> {
+) -> Result<(Journal, Frame), ReplayError> {
+    let journal = inspect(path).await?;
+    let deadline = Instant::now() + DATABASE_DEADLINE;
+    let connection = CheckpointConnection::reserve(pool).await?;
     let mut tx = CheckpointTransaction::begin(connection, deadline).await?;
     // The head row lock makes an earlier ambiguous COMMIT settle before we
     // pick a sequence. Recover its frame before checkpointing anything new.
     // A failed prepare stays denied, even if its COMMIT actually succeeded.
     let (head, applied) = load_locked(&mut tx, repository).await?;
     let (tx, mut journal, missing) =
-        open_locked(tx, path, repository, &head, applied, false).await?;
+        open_locked(tx, journal, repository, &head, applied, false).await?;
     let prepare = move || {
+        let repaired = missing.is_some() || journal.torn_tail().is_some();
         repair_tail(&mut journal, missing)?;
-        // A complete frame or a new journal directory entry can survive a
-        // process crash in cache. Sync both before replacing recovery bytes.
-        journal.sync_live()?;
+        // Acknowledged frames within this publication are already durable.
+        // Otherwise a prior writer could have died before syncing its tail.
+        if repaired || durable_sequence != Some(journal.last_sequence()) {
+            journal.sync_live()?;
+        }
         journal.rotate(LIVE_JOURNAL_LIMIT, applied)?;
         Ok::<_, JournalError>((tx, journal))
     };
@@ -449,20 +480,24 @@ async fn checkpoint_frame(
     let frame = Frame::encode(record)?;
     checkpoint.add(repository, &frame)?;
     before_deadline(tx.deadline, async {
-        let conn = tx.connection();
         sqlx::query(
-            "INSERT INTO repository_journal_prefixes (repository_id, sequence, digest) VALUES ($1, $2, $3)",
+            "WITH prefix AS ( \
+                 INSERT INTO repository_journal_prefixes (repository_id, sequence, digest) \
+                 VALUES ($1, $2, $3) \
+             ) UPDATE repository_journal_heads SET sequence = $2, digest = $3, last_frame = $4 \
+             WHERE repository_id = $1",
         )
         .bind(repository)
         .bind(sequence)
         .bind(checkpoint.digest.as_slice())
-        .execute(&mut *conn)
+        .bind(frame.bytes())
+        .execute(tx.connection())
         .await?;
-        write_head(conn, repository, checkpoint, Some(&frame)).await
+        Ok(())
     })
     .await?;
-    let connection = tx.commit().await?;
-    Ok((connection, journal, frame))
+    tx.commit().await?;
+    Ok((journal, frame))
 }
 
 pub(crate) async fn append_recovery_marker(
@@ -471,10 +506,7 @@ pub(crate) async fn append_recovery_marker(
     repository: Uuid,
     record: Record,
 ) -> Result<(), ReplayError> {
-    let deadline = Instant::now() + DATABASE_DEADLINE;
-    let connection = CheckpointConnection::reserve(pool).await?;
-    let (_, mut journal, frame) =
-        checkpoint_frame(connection, deadline, path, repository, record, None).await?;
+    let (mut journal, frame) = checkpoint_frame(pool, path, repository, record, None, None).await?;
     // Replay owns the repository guard. Finish this exceptional write inline
     // so cancellation cannot leave an unguarded filesystem task behind.
     journal.append_frame(frame)?;
@@ -685,7 +717,7 @@ pub enum ReplayDisposition {
 
 #[derive(Default)]
 struct TransactionState {
-    connection: Option<CheckpointConnection>,
+    durable_sequence: Option<u64>,
     pending: Option<Vec<githearth_git::journal::Update>>,
     prepared_error: Option<ReplayError>,
 }
@@ -700,7 +732,6 @@ impl Publication {
         principal: Option<githearth_git::journal::Principal>,
         origin: Option<githearth_git::journal::Origin>,
         write_guards: Arc<dyn Send + Sync>,
-        connection: Option<CheckpointConnection>,
     ) -> crate::git_http::HookTokenGuard {
         let token = crate::git_http::new_hook_token();
         state
@@ -716,37 +747,17 @@ impl Publication {
                     principal,
                     origin,
                     closed: AtomicBool::new(false),
-                    transaction: tokio::sync::Mutex::new(TransactionState {
-                        connection,
-                        ..TransactionState::default()
-                    }),
+                    transaction: tokio::sync::Mutex::new(TransactionState::default()),
                     write_guards,
                 })),
             );
         crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token)
     }
 
-    /// Receive-pack calls this at the end of pre-receive, after admission
-    /// queries and before Git takes any ref transaction locks.
-    pub(crate) async fn reserve(&self, pool: &PgPool) -> Result<(), String> {
-        let mut transaction = self.transaction.lock().await;
-        if self.closed.load(Ordering::Acquire) {
-            return Err("expired journal token".into());
-        }
-        transaction.connection = Some(CheckpointConnection::reserve(pool).await.map_err(|error| {
-            tracing::warn!(repository_id = %self.repository, %error, "cannot reserve push checkpoint connection");
-            "cannot reserve checkpoint connection".to_owned()
-        })?);
-        Ok(())
-    }
-
     pub(crate) async fn close(&self) -> PublicationFinish {
         self.closed.store(true, Ordering::Release);
         match timeout(DATABASE_DEADLINE, self.transaction.lock()).await {
-            Ok(mut transaction) => {
-                transaction.connection.take();
-                PublicationFinish::Drained(transaction.prepared_error.take())
-            }
+            Ok(mut transaction) => PublicationFinish::Drained(transaction.prepared_error.take()),
             Err(_) => {
                 // The callback still holds the repository lock and the
                 // maintenance permit through its last write.
@@ -801,7 +812,7 @@ impl Publication {
         let result = self
             .append(
                 state,
-                &mut transaction.connection,
+                transaction.durable_sequence,
                 Record {
                     sequence: 0,
                     operation: self.operation,
@@ -814,13 +825,16 @@ impl Publication {
                 },
             )
             .await;
-        if let Err(error) = result {
-            let message = error.to_string();
-            if kind == Kind::Prepared {
-                transaction.prepared_error = Some(error);
+        transaction.durable_sequence = match result {
+            Ok(sequence) => Some(sequence),
+            Err(error) => {
+                let message = error.to_string();
+                if kind == Kind::Prepared {
+                    transaction.prepared_error = Some(error);
+                }
+                return Err(message);
             }
-            return Err(message);
-        }
+        };
         transaction.pending = (kind == Kind::Prepared).then_some(updates);
         Ok(())
     }
@@ -828,22 +842,18 @@ impl Publication {
     async fn append(
         &self,
         state: &AppState,
-        connection: &mut Option<CheckpointConnection>,
+        durable_sequence: Option<u64>,
         record: Record,
-    ) -> Result<(), ReplayError> {
-        let reserved = connection
-            .take()
-            .ok_or(ReplayError::Invalid("checkpoint connection is unavailable"))?;
-        let (reserved, mut journal, frame) = checkpoint_frame(
-            reserved,
-            Instant::now() + DATABASE_DEADLINE,
+    ) -> Result<u64, ReplayError> {
+        let (mut journal, frame) = checkpoint_frame(
+            &state.checkpoint_pool,
             state.storage.repository_path(self.repository),
             self.repository,
             record,
+            durable_sequence,
             Some(self.write_guards.clone()),
         )
         .await?;
-        *connection = Some(reserved);
         if frame.record().kind == githearth_git::journal::Kind::Committed {
             crate::testseam::hold("JOURNAL_COMMITTED_CHECKPOINT").await;
         }
@@ -855,8 +865,8 @@ impl Publication {
             journal.append_frame(frame)
         })
         .await
-        .map_err(|_| ReplayError::Invalid("journal write task panicked"))??;
-        Ok(())
+        .map_err(|_| ReplayError::Invalid("journal write task panicked"))?
+        .map_err(Into::into)
     }
 }
 
@@ -875,37 +885,6 @@ pub fn update_ref_expected(
     timeout: std::time::Duration,
     write_guards: Arc<dyn Send + Sync>,
 ) -> Result<ReplayDisposition, ReplayError> {
-    let connection =
-        tokio::runtime::Handle::current().block_on(CheckpointConnection::reserve(&state.pool))?;
-    update_ref_expected_reserved(
-        state,
-        repository,
-        reference,
-        new_oid,
-        expected_old_oid,
-        operation,
-        actor,
-        origin,
-        timeout,
-        write_guards,
-        connection,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn update_ref_expected_reserved(
-    state: &AppState,
-    repository: Uuid,
-    reference: &str,
-    new_oid: &str,
-    expected_old_oid: &str,
-    operation: Uuid,
-    actor: Uuid,
-    origin: githearth_git::journal::Origin,
-    timeout: Duration,
-    write_guards: Arc<dyn Send + Sync>,
-    connection: CheckpointConnection,
-) -> Result<ReplayDisposition, ReplayError> {
     let journal = Publication::register(
         state,
         repository,
@@ -914,7 +893,6 @@ pub(crate) fn update_ref_expected_reserved(
         None,
         Some(origin),
         write_guards,
-        Some(connection),
     );
     let result = githearth_git::merge::update_ref_expected_with_journal(
         &state.storage.repository_path(repository),

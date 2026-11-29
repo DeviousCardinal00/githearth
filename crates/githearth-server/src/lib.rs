@@ -146,6 +146,7 @@ tokio::task_local! {
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
+    pub(crate) checkpoint_pool: PgPool,
     pub(crate) config: Config,
     /// Bound SSH listeners shared by the HTTP and SSH tasks.
     pub(crate) ssh_listeners: Arc<std::sync::atomic::AtomicUsize>,
@@ -347,6 +348,7 @@ impl AppState {
         );
         let request_limits = Arc::new(limits::Limits::from_config(&config));
         let state = Self {
+            checkpoint_pool: journal_auth::checkpoint_pool(&pool),
             pool,
             auth_slots: Arc::new(Semaphore::new(config.auth_concurrency)),
             git_slots,
