@@ -5,12 +5,98 @@ use crate::AppState;
 use crate::pushes::ReplayError;
 use githearth_git::journal::{Frame, Journal, JournalError, Record};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{Executor, PgConnection, PgPool, Postgres, pool::PoolConnection};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 const LIVE_JOURNAL_LIMIT: u64 = 4 * 1024 * 1024;
+const DATABASE_DEADLINE: Duration = Duration::from_secs(8);
+
+fn database_timeout() -> ReplayError {
+    sqlx::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "journal checkpoint PostgreSQL deadline exceeded",
+    ))
+    .into()
+}
+
+// Own the pool slot across filesystem recovery. Any early exit, including
+// cancellation or an unacknowledged COMMIT, closes the socket without waiting
+// for PostgreSQL to answer a rollback or a pool health check.
+struct CheckpointTransaction {
+    connection: Option<PoolConnection<Postgres>>,
+    deadline: Instant,
+}
+
+impl CheckpointTransaction {
+    async fn begin(pool: &PgPool) -> Result<Self, ReplayError> {
+        let deadline = Instant::now() + DATABASE_DEADLINE;
+        let connection = timeout_at(deadline, pool.acquire())
+            .await
+            .map_err(|_| database_timeout())??;
+        let mut tx = Self {
+            connection: Some(connection),
+            deadline,
+        };
+        before_deadline(deadline, async {
+            tx.connection()
+                .execute(
+                    "BEGIN; SET LOCAL synchronous_commit = on; \
+                     SET LOCAL statement_timeout = '5s'; SET LOCAL lock_timeout = '3s'; \
+                     SET LOCAL idle_in_transaction_session_timeout = '10s'",
+                )
+                .await?;
+            Ok(())
+        })
+        .await?;
+        Ok(tx)
+    }
+
+    fn connection(&mut self) -> &mut PgConnection {
+        self.connection
+            .as_mut()
+            .expect("checkpoint transaction open")
+    }
+
+    async fn commit(mut self) -> Result<(), ReplayError> {
+        before_deadline(self.deadline, async {
+            self.connection().execute("COMMIT").await?;
+            Ok(())
+        })
+        .await?;
+        let mut connection = self.connection.take().expect("checkpoint transaction open");
+        // SQLx pings on return. Bound that I/O without extending the hook.
+        let release = connection.return_to_pool();
+        tokio::spawn(timeout(DATABASE_DEADLINE, release));
+        Ok(())
+    }
+}
+
+async fn before_deadline<T>(
+    deadline: Instant,
+    operation: impl Future<Output = Result<T, ReplayError>>,
+) -> Result<T, ReplayError> {
+    if Instant::now() >= deadline {
+        return Err(database_timeout());
+    }
+    timeout_at(deadline, operation)
+        .await
+        .map_err(|_| database_timeout())?
+}
+
+impl Drop for CheckpointTransaction {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            drop(connection.detach());
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
@@ -153,13 +239,13 @@ async fn inspect(path: PathBuf) -> Result<Journal, ReplayError> {
 }
 
 async fn open_locked(
-    mut tx: Transaction<'static, Postgres>,
+    mut tx: CheckpointTransaction,
     path: PathBuf,
     repository: Uuid,
     head: &Head,
     applied: u64,
     include_marker_targets: bool,
-) -> Result<(Transaction<'static, Postgres>, Journal), ReplayError> {
+) -> Result<(CheckpointTransaction, Journal), ReplayError> {
     if head.legacy {
         return Err(ReplayError::Invalid(
             "legacy journal requires first-start re-anchoring",
@@ -200,7 +286,8 @@ async fn open_locked(
     } else {
         first
     };
-    let prior = prefix(&mut tx, repository, start - 1).await?;
+    let prior =
+        before_deadline(tx.deadline, prefix(tx.connection(), repository, start - 1)).await?;
     // Finish filesystem writes before releasing the row lock, even if the
     // request that initiated the hook is no longer waiting for the response.
     let (tx, journal, result) = tokio::task::spawn_blocking(move || {
@@ -234,28 +321,43 @@ async fn open_locked(
     Ok((tx, journal))
 }
 
+async fn load_locked(
+    tx: &mut CheckpointTransaction,
+    repository: Uuid,
+) -> Result<(Head, u64), ReplayError> {
+    before_deadline(tx.deadline, async {
+        let conn = tx.connection();
+        let head = read_head(conn, repository, true).await?;
+        let applied = crate::pushes::applied_through(conn, repository).await?;
+        Ok((head, applied))
+    })
+    .await
+}
+
 pub(crate) async fn open_replay(
     state: &AppState,
     repository: Uuid,
 ) -> Result<(u64, Journal), ReplayError> {
-    let path = state.storage.repository_path(repository);
-    let mut tx = state.pool.begin().await?;
-    let head = read_head(&mut tx, repository, true).await?;
-    let applied = crate::pushes::applied_through(&mut tx, repository).await?;
+    repair_checkpoint(
+        &state.pool,
+        state.storage.repository_path(repository),
+        repository,
+    )
+    .await
+}
+
+/// Restore the recoverable final frame before moving the directory. The caller
+/// holds the repository guard across repair and any subsequent rename.
+pub(crate) async fn repair_checkpoint(
+    pool: &PgPool,
+    path: PathBuf,
+    repository: Uuid,
+) -> Result<(u64, Journal), ReplayError> {
+    let mut tx = CheckpointTransaction::begin(pool).await?;
+    let (head, applied) = load_locked(&mut tx, repository).await?;
     let (tx, journal) = open_locked(tx, path, repository, &head, applied, true).await?;
     tx.commit().await?;
     Ok((applied, journal))
-}
-
-async fn checkpoint_transaction(
-    pool: &PgPool,
-) -> Result<Transaction<'static, Postgres>, ReplayError> {
-    let mut tx = pool.begin().await?;
-    // The prepared hook cannot authorize a ref move until local WAL is durable.
-    sqlx::query("SET LOCAL synchronous_commit = on")
-        .execute(&mut *tx)
-        .await?;
-    Ok(tx)
 }
 
 async fn checkpoint_frame(
@@ -264,9 +366,11 @@ async fn checkpoint_frame(
     repository: Uuid,
     mut record: Record,
 ) -> Result<(Journal, Frame), ReplayError> {
-    let mut tx = checkpoint_transaction(pool).await?;
-    let head = read_head(&mut tx, repository, true).await?;
-    let applied = crate::pushes::applied_through(&mut tx, repository).await?;
+    let mut tx = CheckpointTransaction::begin(pool).await?;
+    // The head row lock makes an earlier ambiguous COMMIT settle before we
+    // pick a sequence. Recover its frame before checkpointing anything new.
+    // A failed prepare stays denied, even if its COMMIT actually succeeded.
+    let (head, applied) = load_locked(&mut tx, repository).await?;
     let (mut tx, journal) = open_locked(tx, path, repository, &head, applied, false).await?;
     let mut checkpoint = head.checkpoint()?;
     record.sequence = checkpoint.sequence + 1;
@@ -274,15 +378,19 @@ async fn checkpoint_frame(
         .map_err(|_| ReplayError::Invalid("journal sequence exhausted"))?;
     let frame = Frame::encode(record)?;
     checkpoint.add(repository, &frame)?;
-    sqlx::query(
-        "INSERT INTO repository_journal_prefixes (repository_id, sequence, digest) VALUES ($1, $2, $3)",
-    )
-    .bind(repository)
-    .bind(sequence)
-    .bind(checkpoint.digest.as_slice())
-    .execute(&mut *tx)
+    before_deadline(tx.deadline, async {
+        let conn = tx.connection();
+        sqlx::query(
+            "INSERT INTO repository_journal_prefixes (repository_id, sequence, digest) VALUES ($1, $2, $3)",
+        )
+        .bind(repository)
+        .bind(sequence)
+        .bind(checkpoint.digest.as_slice())
+        .execute(&mut *conn)
+        .await?;
+        write_head(conn, repository, checkpoint, Some(&frame)).await
+    })
     .await?;
-    write_head(&mut tx, repository, checkpoint, Some(&frame)).await?;
     tx.commit().await?;
     Ok((journal, frame))
 }
@@ -397,7 +505,10 @@ pub async fn anchor_legacy_journals(
                 .find_trash(repository)?
                 .map(|entry| entry.path)
         };
-        let mut tx = checkpoint_transaction(&state.pool).await?;
+        let mut tx = state.pool.begin().await?;
+        sqlx::query("SET LOCAL synchronous_commit = on")
+            .execute(&mut *tx)
+            .await?;
         let head = read_head(&mut tx, repository, true).await?;
         if !head.legacy {
             continue;
@@ -480,6 +591,7 @@ pub struct Publication {
     actor: Uuid,
     principal: Option<githearth_git::journal::Principal>,
     origin: Option<githearth_git::journal::Origin>,
+    closed: AtomicBool,
     transaction: tokio::sync::Mutex<TransactionState>,
     // An in-flight hook can outlive its Git child on timeout. Keep its
     // repository lock until no pending callback can write a checkpoint.
@@ -488,7 +600,6 @@ pub struct Publication {
 
 #[derive(Default)]
 struct TransactionState {
-    closed: bool,
     pending: Option<Vec<githearth_git::journal::Update>>,
     prepared_error: Option<ReplayError>,
 }
@@ -516,6 +627,7 @@ impl Publication {
                     actor,
                     principal,
                     origin,
+                    closed: AtomicBool::new(false),
                     transaction: tokio::sync::Mutex::default(),
                     repository_guard,
                 })),
@@ -524,9 +636,11 @@ impl Publication {
     }
 
     pub(crate) async fn close(&self) -> Option<ReplayError> {
-        let mut transaction = self.transaction.lock().await;
-        transaction.closed = true;
-        transaction.prepared_error.take()
+        self.closed.store(true, Ordering::Release);
+        match timeout(DATABASE_DEADLINE, self.transaction.lock()).await {
+            Ok(mut transaction) => transaction.prepared_error.take(),
+            Err(_) => Some(database_timeout()),
+        }
     }
 
     pub(crate) async fn journal(
@@ -546,7 +660,7 @@ impl Publication {
             return Err("invalid journal ref updates".into());
         }
         let mut transaction = self.transaction.lock().await;
-        if transaction.closed {
+        if self.closed.load(Ordering::Acquire) {
             return Err("expired journal token".into());
         }
         let (actor, principal, origin, record_updates) = if kind == Kind::Prepared {

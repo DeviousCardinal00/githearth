@@ -290,7 +290,10 @@ pub(crate) async fn storage_quota_exceeded(
 ) -> Result<Option<String>, MergeError> {
     let storage = crate::storage_quota::measure(state, organization_id, repository_id)
         .await
-        .map_err(MergeError::Accounting)?;
+        .map_err(|error| match error.downcast::<sqlx::Error>() {
+            Ok(error) => MergeError::Database(error),
+            Err(error) => MergeError::Accounting(format!("{error:#}")),
+        })?;
     if state.config.repository_quota_bytes > 0
         && storage.repository > state.config.repository_quota_bytes
     {

@@ -12,9 +12,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// A claim that reaches attempt 6 or more is failed without calling
-/// `execute_intent`.
-const MAX_ATTEMPTS: i32 = 5;
+/// A claim after five recorded failures or retargets terminates the intent.
+const MAX_CHARGEABLE_FAILURES: i32 = 5;
 
 /// One lease holder per process, so a restart never fights its own lease.
 fn holder() -> Uuid {
@@ -30,6 +29,7 @@ struct Claim {
     pull_request_id: Uuid,
     source_oid: String,
     attempt: i32,
+    chargeable_failures: i32,
     actor_id: Uuid,
     organization_id: Uuid,
 }
@@ -62,7 +62,7 @@ async fn claim_intent(
             ORDER BY created_at, operation_id \
             FOR UPDATE SKIP LOCKED \
            LIMIT 1) \
-         RETURNING operation_id, repository_id, pull_request_id, source_oid, state, lease_attempt, actor_id",
+         RETURNING operation_id, repository_id, pull_request_id, source_oid, state, lease_attempt, chargeable_failures, actor_id",
     )
     .bind(holder)
     .bind(lease.as_secs_f64())
@@ -85,6 +85,7 @@ async fn claim_intent(
         pull_request_id: row.get("pull_request_id"),
         source_oid: row.get("source_oid"),
         attempt: row.get("lease_attempt"),
+        chargeable_failures: row.get("chargeable_failures"),
         actor_id: row.get("actor_id"),
         organization_id,
     }))
@@ -124,12 +125,12 @@ async fn apply_outcome(
     // A merge-queue entry whose target moved is re-targeted to the new tip and
     // returned to `queued`, so the next claim re-validates and merges it. The
     // fence is the same as any other outcome apply; only the claim's holder may
-    // move it. `lease_attempt` is preserved so the attempt cap still bounds a
-    // pathological re-target loop.
+    // move it. Charge the confirmed retarget to bound a pathological loop.
     if let MergeOutcome::Retarget { new_target } = outcome {
         let mut tx = state.pool.begin().await?;
         sqlx::query(
             "UPDATE merge_intents SET expected_target_oid = $1, state = 'queued', \
+             chargeable_failures = chargeable_failures + 1, \
              lease_holder = NULL, lease_expires_at = NULL, updated_at = now() \
              WHERE operation_id = $2 AND state = 'executing' \
              AND lease_holder = $3 AND lease_attempt = $4 AND source_oid = $5",
@@ -216,7 +217,7 @@ async fn apply_outcome(
 }
 
 /// Database failures keep the full lease for backoff.
-fn keeps_lease(error: &MergeError) -> bool {
+fn is_database_failure(error: &MergeError) -> bool {
     matches!(error, MergeError::Database(_))
         || matches!(
             error,
@@ -236,9 +237,7 @@ async fn run_intent(state: &AppState, claim: &Claim) -> Result<(), MergeError> {
     }
     drop(conn);
 
-    // 4. Attempt cap: a claim at attempt MAX_ATTEMPTS + 1 is failed without
-    // executing. The fence is the same as an outcome apply (`state='executing'`).
-    if claim.attempt > MAX_ATTEMPTS {
+    if claim.chargeable_failures >= MAX_CHARGEABLE_FAILURES {
         let outcome = MergeOutcome::Failed {
             reason: "too many attempts".into(),
         };
@@ -250,25 +249,22 @@ async fn run_intent(state: &AppState, claim: &Claim) -> Result<(), MergeError> {
     // 2. Execute. `execute_intent` revalidates everything.
     let outcome = match execute_intent(state, claim.operation_id).await {
         Ok(outcome) => outcome,
-        // Database failures keep the full lease and refund the attempt when
-        // the database permits. Other errors retry after 10 seconds and
-        // count toward the attempt cap.
         Err(error) => {
-            let update = if keeps_lease(&error) {
-                "UPDATE merge_intents SET lease_attempt = lease_attempt - 1, \
-                 lease_holder = NULL, updated_at = now() \
-                 WHERE operation_id = $1 AND lease_holder = $2 AND lease_attempt = $3"
-            } else {
-                "UPDATE merge_intents SET lease_expires_at = now() + interval '10 seconds', \
-                 updated_at = now() \
-                 WHERE operation_id = $1 AND lease_holder = $2 AND lease_attempt = $3"
-            };
-            let _ = sqlx::query(update)
+            // A database outage needs no compensating write. The lease
+            // expires naturally, and the claim never spent the failure budget.
+            if !is_database_failure(&error) {
+                sqlx::query(
+                    "UPDATE merge_intents SET chargeable_failures = chargeable_failures + 1, \
+                     lease_expires_at = now() + interval '10 seconds', updated_at = now() \
+                     WHERE operation_id = $1 AND state = 'executing' \
+                     AND lease_holder = $2 AND lease_attempt = $3",
+                )
                 .bind(claim.operation_id)
                 .bind(holder())
                 .bind(claim.attempt)
                 .execute(&state.pool)
-                .await;
+                .await?;
+            }
             tracing::warn!(
                 operation_id = %claim.operation_id,
                 error = %error,

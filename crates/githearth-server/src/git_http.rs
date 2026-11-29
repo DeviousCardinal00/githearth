@@ -524,7 +524,7 @@ pub(crate) async fn receive_admitted(
             tracing::error!(
                 category = "git",
                 repository_id = %repo_id,
-                "storage accounting failed: {e}"
+                "storage accounting failed: {e:#}"
             );
             GitHttpError::ServerError
         })?;
@@ -923,8 +923,8 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
             };
             let updates = serde_json::from_str(payload).map_err(|_| "malformed journal updates")?;
             // The socket deadline can expire independently of the database
-            // operation. Finish the callback under its guard so the caller
-            // can retrieve the typed error and replay the durable outcome.
+            // operation. The callback bounds PostgreSQL I/O and keeps its
+            // guard through disk writes so a later replay can recover safely.
             let state = state.clone();
             return tokio::spawn(async move { publication.journal(&state, kind, updates).await })
                 .await

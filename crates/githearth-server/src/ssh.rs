@@ -382,7 +382,7 @@ impl russh::server::Handler for SshHandler {
                     return refuse(
                         session,
                         channel,
-                        format!("githearth: cannot measure storage quota: {e}\n").as_bytes(),
+                        format!("githearth: cannot measure storage quota: {e:#}\n").as_bytes(),
                     );
                 }
             }

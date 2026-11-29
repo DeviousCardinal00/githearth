@@ -22,6 +22,7 @@
 //! deliberate: a cached counter can drift from the disk after a crash, a
 //! restore or a hand-run `gc`, and the quota is a refusal, not an estimate.
 
+use anyhow::Context;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -49,7 +50,7 @@ pub(crate) async fn measure(
     state: &AppState,
     organization: Uuid,
     repository: Uuid,
-) -> Result<OrganizationStorage, String> {
+) -> anyhow::Result<OrganizationStorage> {
     measure_inner(state, organization, repository, false).await
 }
 
@@ -60,7 +61,7 @@ pub(crate) async fn other_repositories(
     state: &AppState,
     organization: Uuid,
     repository: Uuid,
-) -> Result<u64, String> {
+) -> anyhow::Result<u64> {
     measure_inner(state, organization, repository, true)
         .await
         .map(|storage| storage.other_repositories)
@@ -71,14 +72,14 @@ async fn measure_inner(
     organization: Uuid,
     repository: Uuid,
     skip_repository: bool,
-) -> Result<OrganizationStorage, String> {
+) -> anyhow::Result<OrganizationStorage> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM repositories WHERE organization_id = $1 AND status <> 'deleted'",
     )
     .bind(organization)
     .fetch_all(&state.pool)
     .await
-    .map_err(|e| format!("cannot list repositories for storage accounting: {e}"))?;
+    .context("cannot list repositories for storage accounting")?;
 
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || {
@@ -88,7 +89,7 @@ async fn measure_inner(
             if skip_repository && id == repository {
                 continue;
             }
-            let bytes = objects_bytes(&storage.repository_path(id))?;
+            let bytes = objects_bytes(&storage.repository_path(id)).map_err(anyhow::Error::msg)?;
             if id == repository {
                 repository_bytes = bytes;
             } else {
@@ -101,7 +102,7 @@ async fn measure_inner(
         })
     })
     .await
-    .map_err(|_| "storage accounting task panicked".to_owned())?
+    .context("storage accounting task panicked")?
 }
 
 /// Size of one repository's `objects/` tree. A repository that does not exist

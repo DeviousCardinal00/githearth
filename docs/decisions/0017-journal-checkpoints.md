@@ -14,15 +14,19 @@ This is a keyless construction. PostgreSQL supplies the trusted checkpoint, with
 
 ### Publication and recovery
 
-HTTP, SSH, merges and suggestions pass a short-lived capability to their Git child. The reference-transaction hook sends the transaction to the server over its existing local socket. The capability binds the repository, operation, actor and origin. The server checks that a reported outcome matches the preparation for that capability. In-flight callbacks hold the repository lock through cancellation. The writer closes the capability and waits for any callback before starting replay.
+HTTP, SSH, merges and suggestions pass a short-lived capability to their Git child. The reference-transaction hook sends the transaction to the server over its existing local socket. The capability binds the repository, operation, actor and origin. The server checks that a reported outcome matches the preparation for that capability. In-flight callbacks hold the repository lock through cancellation and disk writes. Closing the capability rejects queued callbacks and bounds the wait for the in-flight callback.
 
-Each checkpoint transaction sets `SET LOCAL synchronous_commit = on` and updates the head, the prefix index and the exact bytes of the new final frame together. The server authenticates the live segment once per frame, commits the checkpoint, then appends and syncs the frame using the same open journal under the repository guard. The prepared hook must receive success before Git publishes the refs. The committed or aborted callback runs after Git decides the outcome. PostgreSQL and Git use separate transactions. An authenticated preparation is the durable intent across that boundary, and replay can infer its outcome from the refs and checkpoint a recovery marker. The merge worker keeps its database retry backoff when checkpointing fails, refunds the attempt when PostgreSQL is reachable, and removes stale Git ref locks under the repository guard before replay.
+Each online checkpoint transaction sets `SET LOCAL synchronous_commit = on` and updates the head, the prefix index and the exact bytes of the new final frame together. The server authenticates the live segment once per frame, commits the checkpoint, then appends and syncs the frame using the same open journal under the repository guard. The prepared hook must receive success before Git publishes the refs. The committed or aborted callback runs after Git decides the outcome. PostgreSQL and Git use separate transactions. An authenticated preparation is the durable intent across that boundary, and replay can infer its outcome from the refs and checkpoint a recovery marker. The transaction uses a five-second PostgreSQL statement timeout, a three-second lock timeout, a ten-second idle transaction timeout and an eight-second client deadline. The client discards the connection if checkpointing fails. After an ambiguous commit, the next attempt locks the PostgreSQL head and repairs the final frame before assigning a new sequence. Replay resolves a preparation whose hook could not acknowledge it using the observed refs.
+
+The merge worker keeps the full lease backoff on database errors. Migration 0071 separates the monotonic lease claim counter from the budget for recorded execution failures and retargets. Existing intents start with a fresh failure budget because historical lease claims do not identify which failures were chargeable. The worker removes stale Git ref locks under the repository guard before replay.
 
 If PostgreSQL commits before the disk write finishes, replay verifies the preceding chain and reconstructs the final frame from PostgreSQL. Replay can discard a torn suffix after authenticating the surviving prefix. An unexpected complete frame, a modified frame, a gap in required history or the loss of more than the final frame fails closed. Restore storage and metadata from a matching backup if the required bytes cannot be recovered.
 
 ### Rotation and backup
 
 The writer can rotate the applied prefix when the live journal exceeds 4 MiB. Rotation preserves the exact bytes and syncs the archive before replacing the live journal. A prefix digest indexed by sequence lets replay authenticate the live segment and any archived suffix it uses. One digest row per frame keeps this work bounded by the retained live journal in ordinary pushes.
+
+Repository deletion and delete reconciliation repair any checkpointed tail under the repository guard before moving storage to trash. A resumed delete can also repair a directory that already moved.
 
 Backup format 5 records the PostgreSQL head from the exported dump snapshot in the encrypted manifest. Backup hashes the complete archive and live chain, including journals in repository trash, after `pg_dump` finishes and the exporting transaction closes. The 10-second pool idle timeout is disabled locally on the exporter during snapshot capture and dump import. Restore compares the manifest heads against the restored PostgreSQL heads before publishing storage. The database dump includes the prefix index and recovery frame. Keep it with the matching storage snapshot. Formats 1–4 retain their historical verification rules and need the upgrade procedure after restore.
 
@@ -37,3 +41,34 @@ Backup format 5 records the PostgreSQL head from the exported dump snapshot in t
 ## Consequences
 
 Publication adds PostgreSQL checkpoint writes to Git's prepared and outcome callbacks. Pushes read the bounded live segment, plus any archive suffix needed by a pending recovery marker. Backup and the one-time upgrade read the full history. Retain all journal frames and their PostgreSQL prefix rows together, including journals in repository trash. Trash with a nonempty checkpoint or pending re-anchoring is exempt from expiry. Pruning requires backup support for a trusted retained-history boundary that preserves the preparations targeted by pending markers.
+
+### HTTP push benchmark
+
+Run `TMPDIR=/tmp/ghja scripts/benchmark-journal-push.sh f1c7308` with
+`GITHEARTH_TEST_DATABASE_URL` pointing to a disposable PostgreSQL instance
+and `/tmp/ghja` created. The script extracts the main revision into a temporary
+directory and compiles the same harness against both revisions. The two build
+profiles keep the embedded hook executable paths separate in a shared
+`CARGO_TARGET_DIR`.
+
+The harness runs real Git smart HTTP pushes with an access token. Each writer
+fast-forwards its own repository by one empty commit per push, in a separate
+organization. Writers share two prewarmed PostgreSQL connections. The harness
+performs eight warmup pushes and measures 100 pushes per writer. Push latency
+runs from starting `git push` to its successful exit. Throughput uses elapsed
+wall time across all writers. Pool wait is SQLx acquisition latency, including
+its connection health check, sampled across requests and replay during the
+measurement window.
+
+One run on an Apple M5 with macOS 26.6, Git 2.50.1, debug Rust builds and
+PostgreSQL 17.12 in Docker produced the following measurements. These are
+small pushes against growing journals on a shared host. The main four-writer
+p99 was 212.97 ms in a separate run, so the table captures run-to-run host
+variability as well as code differences.
+
+| Revision | Writers | Push p50 / p99 (ms) | Pushes/s | Pool wait p50 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Main `f1c7308` | 1 | 179.55 / 351.46 | 5.24 | 0.404 / 2.003 |
+| Checkpoint branch | 1 | 125.22 / 151.27 | 7.92 | 0.271 / 0.874 |
+| Main `f1c7308` | 4 | 225.79 / 642.91 | 15.28 | 0.729 / 15.389 |
+| Checkpoint branch | 4 | 227.08 / 273.71 | 18.23 | 0.815 / 9.540 |

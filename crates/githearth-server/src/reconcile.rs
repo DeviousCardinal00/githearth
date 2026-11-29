@@ -23,8 +23,11 @@ use crate::AppState;
 use crate::pushes;
 use crate::repositories;
 use githearth_core::RepositoryStatus;
-use githearth_git::layout::TmpEntry;
-use sqlx::{Connection, Row};
+use githearth_git::{
+    StorageError,
+    layout::{RepositoryGuard, TmpEntry},
+};
+use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
@@ -145,7 +148,7 @@ pub async fn reconcile_once(
             RepositoryStatus::Creating => {
                 reconcile_creating(state, row.id, row.operation_id, attempts).await
             }
-            RepositoryStatus::Deleting => reconcile_deleting(state, row.id, &scanned).await,
+            RepositoryStatus::Deleting => reconcile_deleting(state, row.id).await,
             RepositoryStatus::Restoring => reconcile_restoring(state, row.id).await,
             _ => continue,
         };
@@ -535,39 +538,54 @@ async fn reconcile_creating(
     }
 }
 
-async fn reconcile_deleting(
+/// Repair a checkpointed tail before moving the repository to trash, where
+/// active-repository replay can no longer find it. A resumed delete may have
+/// already moved the directory.
+pub(crate) async fn trash_repository(
     state: &AppState,
     repo_id: Uuid,
-    scanned: &HashSet<Uuid>,
-) -> anyhow::Result<Option<Change>> {
+    guard: RepositoryGuard,
+) -> anyhow::Result<()> {
     let storage = state.storage.clone();
+    let pool = state.pool.clone();
+    let write = state.maintenance.track_write();
+    // Keep the repository lock and maintenance permit through repair and rename
+    // even if the request is cancelled.
+    tokio::spawn(async move {
+        match storage.read_path(repo_id) {
+            Ok(path) => {
+                crate::journal_auth::repair_checkpoint(&pool, path, repo_id).await?;
+                tokio::task::spawn_blocking(move || {
+                    let (_guard, _write) = (guard, write);
+                    storage.trash(repo_id)
+                })
+                .await??;
+            }
+            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(entry) = storage.find_trash(repo_id)? {
+                    crate::journal_auth::repair_checkpoint(&pool, entry.path, repo_id).await?;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    })
+    .await?
+}
 
-    // Acquire the per-repository filesystem lock *before* any DB connection
-    // (see module-level lock-ordering docs).
-    let guard = storage.lock_repository(repo_id).await?;
-
+async fn reconcile_deleting(state: &AppState, repo_id: Uuid) -> anyhow::Result<Option<Change>> {
+    // Acquire the per-repository filesystem lock before any DB connection.
+    let guard = state.storage.lock_repository(repo_id).await?;
     let mut conn = state.pool.acquire().await?;
-
-    // Re-read the row under the lock: a concurrent request may have already
-    // changed the status, and the reconciler must not trash a directory that
-    // is no longer deleting.
+    // A concurrent request may have completed the delete while we waited.
     let row = repositories::get(&mut conn, repo_id).await?;
     let Some(row) = row.filter(|r| r.status == RepositoryStatus::Deleting) else {
         return Ok(None);
     };
+    drop(conn);
+    trash_repository(state, repo_id, guard).await?;
 
-    if scanned.contains(&repo_id) {
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            storage.trash(repo_id)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("trash task panicked: {e}"))??;
-    } else {
-        drop(guard);
-    }
-
-    let mut tx = conn.begin().await?;
+    let mut tx = state.pool.begin().await?;
     // shortcut: the deleting actor is not stored, so revoked_by names the creator; store the actor on the row if audits need it.
     let ok = repositories::finish_delete(&mut tx, repo_id, row.created_by).await?;
     tx.commit().await?;

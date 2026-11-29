@@ -1140,17 +1140,23 @@ async fn checkpoint_failure_backs_off_and_retry_forces_synchronous_commit() {
         .unwrap();
     assert_eq!(default_commit, "off");
 
+    // Fail the checkpoint and refuse the previous worker's compensating
+    // UPDATE, as PostgreSQL would during an outage that outlasts the hook.
     f.sql(
         "CREATE FUNCTION test_checkpoint_commit() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN RAISE EXCEPTION 'checkpoint temporarily unavailable' USING ERRCODE = '58000'; END $$;
          CREATE CONSTRAINT TRIGGER test_checkpoint_commit AFTER UPDATE ON repository_journal_heads
-         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_checkpoint_commit();",
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_checkpoint_commit();
+         CREATE FUNCTION reject_refund() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'database still unavailable for refund' USING ERRCODE = '58000'; END $$;
+         CREATE TRIGGER reject_refund BEFORE UPDATE OF lease_attempt ON merge_intents
+         FOR EACH ROW WHEN (NEW.lease_attempt < OLD.lease_attempt) EXECUTE FUNCTION reject_refund();",
     )
     .await;
-    for _ in 0..6 {
+    for claim in 1..=6 {
         assert_eq!(f.drain().await, 1);
-        let (state, attempt, backed_off): (String, i32, bool) = sqlx::query_as(
-            "SELECT state, lease_attempt, lease_expires_at > now() + interval '10 seconds'
+        let (state, attempt, failures, backed_off): (String, i32, i32, bool) = sqlx::query_as(
+            "SELECT state, lease_attempt, chargeable_failures, lease_expires_at > now() + interval '10 seconds'
              FROM merge_intents WHERE operation_id = $1",
         )
         .bind(op)
@@ -1158,8 +1164,8 @@ async fn checkpoint_failure_backs_off_and_retry_forces_synchronous_commit() {
         .await
         .unwrap();
         assert_eq!(
-            (state.as_str(), attempt, backed_off),
-            ("executing", 0, true)
+            (state.as_str(), attempt, failures, backed_off),
+            ("executing", claim, 0, true)
         );
         assert_eq!(f.tip(), f.target);
         f.sql("UPDATE merge_intents SET lease_expires_at = now() - interval '1 second'")
@@ -1183,6 +1189,159 @@ async fn checkpoint_failure_backs_off_and_retry_forces_synchronous_commit() {
         .await
         .unwrap();
     assert_eq!(default_commit, "off");
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn lost_checkpoint_commit_reply_releases_guard_and_reconciles_before_retry() {
+    use sqlx::postgres::PgSslMode;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+
+    let f = Fixture::new(false).await;
+    let (candidate, op) = f.ready().await;
+    let direct = PgConnectOptions::from_str(&f.db.url).unwrap();
+    let upstream = (direct.get_host().to_owned(), direct.get_port());
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxied = direct
+        .host("127.0.0.1")
+        .port(proxy.local_addr().unwrap().port())
+        .ssl_mode(PgSslMode::Disable)
+        .to_url_lossy()
+        .to_string();
+    let stall_commit = Arc::new(AtomicBool::new(false));
+    let proxy_task = tokio::spawn({
+        let stall_commit = stall_commit.clone();
+        async move {
+            while let Ok((client, _)) = proxy.accept().await {
+                let Ok(server) = TcpStream::connect(&upstream).await else {
+                    continue;
+                };
+                client.set_nodelay(true).unwrap();
+                server.set_nodelay(true).unwrap();
+                let stall_commit = stall_commit.clone();
+                tokio::spawn(async move {
+                    let (mut from_client, mut to_client) = client.into_split();
+                    let (mut from_server, mut to_server) = server.into_split();
+                    let replies = async {
+                        loop {
+                            // PostgreSQL backend messages have a one-byte tag and
+                            // a big-endian length including the length field.
+                            let tag = from_server.read_u8().await?;
+                            let len = from_server.read_u32().await?;
+                            let mut body = vec![0; (len - 4) as usize];
+                            from_server.read_exact(&mut body).await?;
+                            if tag == b'C'
+                                && body == b"COMMIT\0"
+                                && stall_commit.swap(false, Ordering::SeqCst)
+                            {
+                                // The commit succeeded on the server. Leave the
+                                // stream open and send nothing until the client closes.
+                                return std::future::pending::<std::io::Result<()>>().await;
+                            }
+                            to_client.write_u8(tag).await?;
+                            to_client.write_u32(len).await?;
+                            to_client.write_all(&body).await?;
+                        }
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut from_client, &mut to_server) => {}
+                        _ = replies => {}
+                    }
+                });
+            }
+        }
+    });
+
+    let config = Config {
+        database_url: proxied,
+        database_max_connections: 1,
+        ..f.config.clone()
+    };
+    let pool = connect(&config).await.unwrap();
+    let state = AppState::new(pool.clone(), config).await.unwrap();
+    let guard = state.storage.lock_repository(f.repo).await.unwrap();
+    stall_commit.store(true, Ordering::SeqCst);
+    let retry_state = state.clone();
+    let repository = f.repo;
+    let actor = f.owner;
+    let old = f.target.clone();
+    let new = oid(&candidate).to_owned();
+    let update = tokio::task::spawn_blocking(move || {
+        githearth_server::journal_auth::update_ref_expected(
+            &state,
+            repository,
+            "refs/heads/main",
+            &new,
+            &old,
+            op,
+            actor,
+            Origin::Merge,
+            // Git exits before the callback's database deadline, so finish()
+            // must resolve an in-flight callback rather than an already-set error.
+            Duration::from_secs(4),
+            Arc::new(guard),
+        )
+    });
+    let error = timeout(Duration::from_secs(15), update)
+        .await
+        .expect("hook stalled past the database deadline")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(&error, githearth_server::pushes::ReplayError::Database(sqlx::Error::Io(io))
+            if io.kind() == std::io::ErrorKind::TimedOut),
+        "{error}"
+    );
+    assert!(!stall_commit.load(Ordering::SeqCst));
+    assert_eq!(f.tip(), f.target);
+    assert_eq!(journal::verify(&f.bare()).unwrap(), 0);
+    assert_eq!(
+        f.count("SELECT sequence FROM repository_journal_heads")
+            .await,
+        1
+    );
+
+    {
+        let _guard = timeout(
+            Duration::from_secs(2),
+            retry_state.storage.lock_repository(f.repo),
+        )
+        .await
+        .expect("stalled hook retained the repository guard")
+        .unwrap();
+        // A one-slot pool can only recover if it discarded the stalled socket.
+        let replay = githearth_server::pushes::replay(&retry_state, f.repo)
+            .await
+            .unwrap();
+        assert_eq!(replay.aborted, 1);
+    }
+    assert_eq!(f.drain().await, 1);
+    assert_eq!(f.tip(), oid(&candidate));
+    assert_eq!(f.intent(op).await.0, "merged");
+    let journal = Journal::inspect(&f.bare(), false).unwrap();
+    let kinds: Vec<_> = journal.records_after(0).map(|record| record.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::Prepared,
+            Kind::Aborted,
+            Kind::Prepared,
+            Kind::Committed
+        ]
+    );
+    drop(retry_state);
+    pool.close().await;
+    proxy_task.abort();
     f.finish().await;
 }
 
@@ -1233,129 +1392,59 @@ async fn retry_cleans_ref_lock_left_by_killed_prepared_transaction() {
     f.finish().await;
 }
 
-/// Measures the prepare/commit hook path shared by pushes and merges. Run
-/// alone with --ignored --nocapture to avoid interference from other tests.
 #[tokio::test]
-#[ignore = "publication microbenchmark; requires disposable PostgreSQL"]
-async fn checkpoint_publication_tail_latency() {
-    let mut f = Fixture::new(false).await;
-    f.config.database_max_connections = 2;
-    f.restart().await;
-    let mut repos = vec![f.repo];
-    for i in 1..4 {
-        let (code, repo) = request(
-            &f.state,
-            &f.token,
-            "POST",
-            "/api/v1/organizations/recovery/repositories",
-            None,
-            json!({"name": format!("latency-{i}")}),
-        )
-        .await;
-        assert_eq!(code, StatusCode::CREATED, "{repo}");
-        let repo = uuid(&repo["id"]);
-        git(
-            &f.state.storage.repository_path(repo),
-            &[
-                "fetch",
-                f.bare().to_str().unwrap(),
-                "refs/heads/main:refs/heads/main",
-                "refs/heads/feature:refs/heads/feature",
-            ],
-        );
-        repos.push(repo);
-    }
-    for &repo in &repos {
-        let bare = f.state.storage.repository_path(repo);
-        let mut journal = Journal::open(&bare).unwrap();
-        for _ in 0..12 {
-            let op = Uuid::new_v4();
-            journal
-                .append_prepared(
-                    op,
-                    Some(f.owner),
-                    (0..1_400)
-                        .map(|n| Update {
-                            old: f.target.clone(),
-                            new: f.head.clone(),
-                            reference: format!("refs/heads/bench-{n}"),
-                        })
-                        .collect(),
-                    None,
-                )
-                .unwrap();
-            journal.append_marker(op, Kind::Aborted).unwrap();
-        }
-        drop(journal);
-        let bytes = std::fs::metadata(bare.join("githearth/journal"))
-            .unwrap()
+#[ignore = "requires disposable PostgreSQL and pg_dump"]
+async fn deletes_repair_checkpointed_tail_before_format_five_backup() {
+    for (reconcile_delete, already_trashed) in [(false, false), (true, false), (true, true)] {
+        let f = Fixture::new(false).await;
+        let (_candidate, _op) = f.ready().await;
+        assert_eq!(f.drain().await, 1);
+        assert_eq!(journal::verify(&f.bare()).unwrap(), 2);
+        let journal_path = f.bare().join("githearth/journal");
+        let prepared_len = Journal::inspect(&f.bare(), false).unwrap().live_frames()[0]
+            .bytes()
             .len();
-        assert!((2_000_000..4_000_000).contains(&bytes));
-        checkpoint_fixture(&f.state.pool, repo, &bare).await;
-        sqlx::query("UPDATE repositories SET journal_applied = 24 WHERE id = $1")
-            .bind(repo)
-            .execute(&f.state.pool)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&journal_path)
+            .unwrap()
+            .set_len(prepared_len as u64)
+            .unwrap();
+        assert_eq!(journal::verify(&f.bare()).unwrap(), 1);
+
+        if reconcile_delete {
+            f.sql("UPDATE repositories SET status = 'deleting', updated_at = now() - interval '1 day'").await;
+            if already_trashed {
+                f.state.storage.trash(f.repo).unwrap();
+            }
+            f.reconcile().await;
+        } else {
+            let (status, _) = request(
+                &f.state,
+                &f.token,
+                "DELETE",
+                Fixture::REPO,
+                None,
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        assert_eq!(
+            f.count("SELECT count(*) FROM repositories WHERE status = 'deleted'")
+                .await,
+            1
+        );
+        let trash = f.state.storage.find_trash(f.repo).unwrap().unwrap();
+        assert_eq!(journal::verify(&trash.path).unwrap(), 2);
+        let archive = f.temp.path().join("deleted.backup");
+        let report = run_backup(&f.config, None, b"test passphrase", &archive)
             .await
             .unwrap();
+        assert_eq!(report.repositories, 1);
+        assert!(archive.is_file());
+        f.finish().await;
     }
-
-    for writers in [1_usize, 4] {
-        let mut tasks = tokio::task::JoinSet::new();
-        let warmed = std::sync::Arc::new(tokio::sync::Barrier::new(writers));
-        for &repo in &repos[..writers] {
-            let state = f.state.clone();
-            let warmed = warmed.clone();
-            let (target, feature, actor) = (f.target.clone(), f.head.clone(), f.owner);
-            tasks.spawn(async move {
-                let mut samples = Vec::new();
-                let (mut old, mut new) = (&target, &feature);
-                for iteration in 0..28 {
-                    if iteration == 2 {
-                        warmed.wait().await;
-                    }
-                    let guard = state.storage.lock_repository(repo).await.unwrap();
-                    let (state, old_oid, new_oid) = (state.clone(), old.clone(), new.clone());
-                    let start = std::time::Instant::now();
-                    tokio::task::spawn_blocking(move || {
-                        githearth_server::journal_auth::update_ref_expected(
-                            &state,
-                            repo,
-                            "refs/heads/main",
-                            &new_oid,
-                            &old_oid,
-                            Uuid::new_v4(),
-                            actor,
-                            Origin::Merge,
-                            std::time::Duration::from_secs(30),
-                            std::sync::Arc::new(guard),
-                        )
-                    })
-                    .await
-                    .unwrap()
-                    .unwrap();
-                    if iteration >= 2 {
-                        samples.push(start.elapsed().as_secs_f64() * 1_000.0);
-                    }
-                    std::mem::swap(&mut old, &mut new);
-                }
-                samples
-            });
-        }
-        let mut samples = Vec::new();
-        while let Some(task) = tasks.join_next().await {
-            samples.extend(task.unwrap());
-        }
-        samples.sort_by(f64::total_cmp);
-        let percentile = |percent| samples[(samples.len() * percent as usize).div_ceil(100) - 1];
-        eprintln!(
-            "{writers} writer(s), 2 pool slots, {} samples: p50 {:.1} ms, p95 {:.1} ms, p99 {:.1} ms",
-            samples.len(),
-            percentile(50),
-            percentile(95),
-            percentile(99),
-        );
-    }
-    f.finish().await;
 }
 
 #[tokio::test]

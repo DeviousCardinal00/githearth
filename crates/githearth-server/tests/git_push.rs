@@ -4054,3 +4054,6 @@ async fn ordinary_status_completes_while_an_unrelated_push_streams_its_pack() {
     assert_eq!(status, StatusCode::CREATED, "{response}");
     cleanup(&fx.storage_root);
 }
+
+#[path = "git_push/publication_benchmark.rs"]
+mod publication_benchmark;
