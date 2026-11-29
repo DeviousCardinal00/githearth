@@ -358,42 +358,52 @@ pub async fn cancel(pool: &PgPool, organization: Uuid, run: Uuid) -> Result<bool
     Ok(true)
 }
 
-/// Called within the push transaction after the durable ref update has been
-/// recorded. Lock even pulls with no current approval to serialize dispatch.
-/// Match the UUID lock order used when a target repository is transferred.
+/// Lock every pull the ref update can affect, including the pull being merged,
+/// in the same UUID order as transfer and deletion. Fork pulls need locks even
+/// without approvals so dispatch serializes with invalidation. Return the
+/// locked IDs so auto-merge can reuse them across the journal record.
 pub(crate) async fn source_pushed(
     conn: &mut PgConnection,
     repository: Uuid,
     branches: &[&str],
-) -> Result<(), sqlx::Error> {
-    let pulls: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM pull_requests WHERE source_repository_id = $1
-           AND source_branch = ANY($2) AND repository_id <> source_repository_id
+    merged_pull: Option<Uuid>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let locked: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, source_repository_id = $1 AND source_branch = ANY($2)
+                    AND repository_id <> $1
+         FROM pull_requests
+         WHERE (source_repository_id = $1 AND source_branch = ANY($2)
+                AND (repository_id <> $1 OR (state = 'open' AND NOT draft)))
+            OR id = $3
          ORDER BY id FOR NO KEY UPDATE",
     )
     .bind(repository)
     .bind(branches)
+    .bind(merged_pull)
     .fetch_all(&mut *conn)
     .await?;
-    if pulls.is_empty() {
-        return Ok(());
-    }
-    sqlx::query("DELETE FROM ci_fork_approvals WHERE pull_request_id = ANY($1)")
-        .bind(&pulls)
-        .execute(&mut *conn)
+    let fork_pulls: Vec<Uuid> = locked
+        .iter()
+        .filter_map(|&(id, fork_source)| fork_source.then_some(id))
+        .collect();
+    if !fork_pulls.is_empty() {
+        sqlx::query("DELETE FROM ci_fork_approvals WHERE pull_request_id = ANY($1)")
+            .bind(&fork_pulls)
+            .execute(&mut *conn)
+            .await?;
+        let runs: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT r.id FROM ci_runs r JOIN ci_workflow_runs w ON w.run_id = r.id
+             WHERE w.untrusted AND w.pull_request_id = ANY($1) AND r.status = 'running'
+             ORDER BY r.id FOR NO KEY UPDATE OF r",
+        )
+        .bind(&fork_pulls)
+        .fetch_all(&mut *conn)
         .await?;
-    let runs: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT r.id FROM ci_runs r JOIN ci_workflow_runs w ON w.run_id = r.id
-         WHERE w.untrusted AND w.pull_request_id = ANY($1) AND r.status = 'running'
-         ORDER BY r.id FOR NO KEY UPDATE OF r",
-    )
-    .bind(&pulls)
-    .fetch_all(&mut *conn)
-    .await?;
-    for run in runs {
-        cancel_locked(conn, run).await?;
+        for run in runs {
+            cancel_locked(conn, run).await?;
+        }
     }
-    Ok(())
+    Ok(locked.into_iter().map(|(id, _)| id).collect())
 }
 
 /// Only the selected failed job is reset. Keep attempt numbers monotonic, and

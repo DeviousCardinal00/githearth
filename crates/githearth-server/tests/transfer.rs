@@ -23,7 +23,7 @@ use axum::{
 };
 use base64::Engine;
 use githearth_git::{
-    journal::{Kind, Record, Update},
+    journal::{Journal, Kind, Origin, Record, Update},
     layout::ObjectFormat,
 };
 use githearth_server::{
@@ -1148,6 +1148,27 @@ async fn a_reopened_fork_pull_requires_destination_approval_after_transfer() {
     f.finish().await;
 }
 
+async fn backend_blocked_by(pool: &PgPool, blockers: &[i32]) -> (i32, Vec<i32>) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let blocked = sqlx::query_as(
+                "SELECT pid, pg_blocking_pids(pid) FROM pg_stat_activity
+                 WHERE pid <> ALL($1) AND $1 && pg_blocking_pids(pid)",
+            )
+            .bind(blockers)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some(blocked) = blocked {
+                return blocked;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected a backend to wait on the given blockers")
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_multibranch_fork_push_and_target_transfer_lock_pulls_in_uuid_order() {
@@ -1189,24 +1210,7 @@ async fn a_multibranch_fork_push_and_target_transfer_lock_pulls_in_uuid_order() 
         let body = json!({"organization": f.other_slug, "fork_pull_requests": "close"});
         async move { api(&app, "POST", &path, Some(&token), None, Some(&body)).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
-            )
-            .bind(push_pid)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-            if waiting {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("transfer did not wait on the first pull");
+    backend_blocked_by(&f.pool, &[push_pid]).await;
 
     let record = Record {
         sequence: 1,
@@ -1234,6 +1238,108 @@ async fn a_multibranch_fork_push_and_target_transfer_lock_pulls_in_uuid_order() 
     assert!(applied.unwrap().0);
     assert_eq!(moved.0, StatusCode::OK, "{}", moved.1);
     assert_eq!(moved.1["closed_fork_pull_requests"], 2);
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_suggestion_replay_and_target_transfer_lock_shared_source_pulls_in_uuid_order() {
+    let f = fixture("sgmove").await;
+    let fork = add_repo(&f.pool, f.org_id, &tag("fork"), f.owner.id, Some(f.repo_id)).await;
+    let path = seed_repo(&f.state, fork, "fork").await;
+    let old = rev_parse(&path, "refs/heads/main").await;
+    let mut pulls = [Uuid::new_v4(), Uuid::new_v4()];
+    pulls.sort_unstable();
+    sqlx::query(
+        "INSERT INTO pull_requests
+         (id, repository_id, source_repository_id, number, title, author_id, source_branch, target_branch)
+         VALUES ($1, $3, $4, 1, 'First pull', $5, 'main', 'main'),
+                ($2, $3, $4, 2, 'Second pull', $5, 'main', 'release')",
+    )
+    .bind(pulls[0])
+    .bind(pulls[1])
+    .bind(f.repo_id)
+    .bind(fork)
+    .bind(f.member.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO auto_merges (pull_request_id, method, source_oid, enabled_by)
+         VALUES ($1, 'merge', $2, $3)",
+    )
+    .bind(pulls[1])
+    .bind(&old)
+    .bind(f.owner.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    add_commit(&f.state, fork).await;
+    let new = rev_parse(&path, "refs/heads/main").await;
+    let operation = Uuid::new_v4();
+    let mut journal = Journal::open(&path).unwrap();
+    journal
+        .append_prepared(
+            operation,
+            Some(f.owner.id),
+            vec![Update {
+                old,
+                new: new.clone(),
+                reference: "refs/heads/main".into(),
+            }],
+            Some(Origin::Suggestion),
+        )
+        .unwrap();
+    journal.append_marker(operation, Kind::Committed).unwrap();
+
+    // Pause replay at the higher UUID. It should already hold the lower UUID,
+    // so the transfer must wait on replay before reaching the higher row.
+    let mut blocker = f.pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM pull_requests WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(pulls[1])
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let replaying = tokio::spawn({
+        let state = f.state.clone();
+        async move {
+            let _guard = state.storage.lock_repository(fork).await.unwrap();
+            pushes::replay(&state, fork).await
+        }
+    });
+    let (replay_pid, _) = backend_blocked_by(&f.pool, &[blocker_pid]).await;
+
+    let moving = tokio::spawn({
+        let app = f.app.clone();
+        let path = f.transfer_path(&f.org_slug, &f.repo_name);
+        let token = f.owner.token.clone();
+        let body = json!({"organization": f.other_slug, "fork_pull_requests": "close"});
+        async move { api(&app, "POST", &path, Some(&token), None, Some(&body)).await }
+    });
+    let (_, transfer_blockers) = backend_blocked_by(&f.pool, &[blocker_pid, replay_pid]).await;
+    assert!(transfer_blockers.contains(&replay_pid));
+    blocker.commit().await.unwrap();
+
+    let (replayed, (status, body)) = tokio::time::timeout(Duration::from_secs(10), async {
+        (replaying.await.unwrap().unwrap(), moving.await.unwrap())
+    })
+    .await
+    .expect("suggestion replay and transfer did not finish");
+    assert_eq!(replayed.committed, 1);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["closed_fork_pull_requests"], 2);
+    let retargeted: String =
+        sqlx::query_scalar("SELECT source_oid FROM auto_merges WHERE pull_request_id = $1")
+            .bind(pulls[1])
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(retargeted, new);
     f.finish().await;
 }
 

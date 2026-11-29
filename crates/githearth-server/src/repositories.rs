@@ -258,18 +258,19 @@ pub async fn close_fork_pull_requests(
     actor: Uuid,
     reason: &str,
 ) -> Result<u64, sqlx::Error> {
-    // The target repository and organization of each affected pull, so every
-    // close is audited under the repository the pull request belongs to.
+    // Lock the affected pulls in the same order as transfer and ref replay.
+    // Read their target organizations for the close audit events.
     let targets: Vec<(Uuid, Uuid)> = sqlx::query_as::<_, (Uuid, Uuid)>(
         "SELECT pr.id, r.organization_id FROM pull_requests pr \
          JOIN repositories r ON r.id = pr.repository_id \
-         WHERE pr.source_repository_id = $1 AND pr.state = 'open'",
+         WHERE pr.source_repository_id = $1 AND pr.state = 'open' \
+         ORDER BY pr.id FOR NO KEY UPDATE OF pr",
     )
     .bind(source_repository_id)
     .fetch_all(&mut **tx)
     .await?;
 
-    for (pull_id, organization_id) in targets {
+    for &(pull_id, organization_id) in &targets {
         crate::event(
             &mut *tx,
             Some(organization_id),
@@ -286,13 +287,14 @@ pub async fn close_fork_pull_requests(
         .await?;
     }
 
+    let pull_ids: Vec<Uuid> = targets.into_iter().map(|(id, _)| id).collect();
     let result = sqlx::query(
         "UPDATE pull_requests SET state = 'closed', closed_at = now(), \
          closed_reason = $1, updated_at = now() \
-         WHERE source_repository_id = $2 AND state = 'open'",
+         WHERE id = ANY($2)",
     )
     .bind(reason)
-    .bind(source_repository_id)
+    .bind(&pull_ids)
     .execute(&mut **tx)
     .await?;
     Ok(result.rows_affected())
@@ -874,18 +876,23 @@ pub struct OpenPull {
     pub organization_id: Uuid,
 }
 
-/// Lock the incoming fork pulls before closing any of them. Match the UUID
-/// order used by workflow approval invalidation on a multi-branch push.
+/// Lock incoming open or approved fork pulls in UUID order. Transfer closes
+/// open pulls and removes approvals even for pulls that have since closed.
 pub(crate) async fn lock_open_fork_pulls(
     conn: &mut PgConnection,
     repository_id: Uuid,
 ) -> Result<Vec<OpenPull>, sqlx::Error> {
     sqlx::query_as::<_, OpenPull>(
-        "SELECT pr.id, pr.number, r.organization_id \
-         FROM pull_requests pr JOIN repositories r ON r.id = pr.repository_id \
-         WHERE pr.repository_id = $1 AND pr.state = 'open'
-           AND pr.source_repository_id <> pr.repository_id
-         ORDER BY pr.id FOR NO KEY UPDATE OF pr",
+        "WITH locked AS MATERIALIZED (
+             SELECT pr.id, pr.number, r.organization_id, pr.state
+             FROM pull_requests pr JOIN repositories r ON r.id = pr.repository_id
+             WHERE pr.repository_id = $1 AND pr.source_repository_id <> pr.repository_id
+               AND (pr.state = 'open' OR EXISTS (
+                   SELECT 1 FROM ci_fork_approvals WHERE pull_request_id = pr.id
+               ))
+             ORDER BY pr.id FOR NO KEY UPDATE OF pr
+         )
+         SELECT id, number, organization_id FROM locked WHERE state = 'open' ORDER BY id",
     )
     .bind(repository_id)
     .fetch_all(conn)

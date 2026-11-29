@@ -120,16 +120,17 @@ pub async fn apply_committed(
             .execute(&mut *tx)
             .await?;
         }
-        // Lock all affected fork pulls in UUID order before auto-merge can
-        // acquire individual pull locks in the journal's branch order.
+        // Lock affected pulls across all branches before changing auto-merges.
         let branches: Vec<&str> = prepared
             .updates
             .iter()
             .filter_map(|u| u.reference.strip_prefix("refs/heads/"))
             .collect();
-        if !branches.is_empty() {
-            crate::workflows::source_pushed(&mut tx, repository_id, &branches).await?;
-        }
+        let locked_pulls = if branches.is_empty() {
+            Vec::new()
+        } else {
+            crate::workflows::source_pushed(&mut tx, repository_id, &branches, None).await?
+        };
 
         // A push to a pull request's source branch re-targets or cancels any
         // auto-merge on it (see `auto_merge::apply_source_update`). The re-targeted ids are
@@ -138,6 +139,7 @@ pub async fn apply_committed(
             retargeted.extend(
                 crate::auto_merge::apply_source_update(
                     &mut tx,
+                    &locked_pulls,
                     repository_id,
                     &u.reference,
                     &u.old,
