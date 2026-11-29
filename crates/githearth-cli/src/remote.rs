@@ -1,0 +1,631 @@
+//! The remote client (roadmap 9.1.b): reads selected files and a diff at full
+//! commit IDs through the server's API, without cloning or fetching the
+//! repository. Files come from `POST .../batch-read`; diffs come from the
+//! existing `GET .../compare/{base}...{head}`.
+//!
+//! The credential is read from `GITHEARTH_TOKEN` so it never appears in the
+//! process list or shell history. One request is one HTTP/1.1 connection.
+
+use base64::Engine as _;
+use githearth_core::{ObjectId, RevisionId};
+use http_body_util::{
+    BodyExt, Full, LengthLimitError, Limited, StreamBody, combinators::UnsyncBoxBody,
+};
+use hyper::{
+    Request, Uri,
+    body::{Body, Bytes, Frame},
+    client::conn::http1,
+    header,
+};
+// outbound-exempt: HTTP adapter for the CLI's explicitly selected server
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use serde::Deserialize;
+use std::{
+    convert::Infallible,
+    error::Error,
+    io::{self, Write},
+    net::{IpAddr, Ipv6Addr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    runtime::{Builder, Runtime},
+    sync::Notify,
+    time::timeout,
+};
+use tokio_rustls::TlsConnector;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// Paths per batch request; the server refuses more with 413.
+const MAX_PATHS_PER_REQUEST: usize = 100;
+/// Largest response body accepted: the 8 MiB batch budget base64-encoded plus
+/// JSON overhead fits well within this, and so does a bounded compare.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(60);
+const EXPECT_CONTINUE_THRESHOLD: usize = 64 * 1024;
+const EXPECT_CONTINUE_TIMEOUT: Duration = Duration::from_secs(1);
+const TOKEN_VAR: &str = "GITHEARTH_TOKEN";
+const LOOPBACK_HTTP_VAR: &str = "GITHEARTH_ALLOW_LOOPBACK_HTTP";
+const INVALID_URL: &str = "invalid server URL; expected http(s)://host[:port]";
+type RequestBody = UnsyncBoxBody<Bytes, Infallible>;
+
+pub fn usage() -> &'static str {
+    "       githearth remote read <server-url> <org>/<repo> <commit> <path>...\n       \
+     githearth remote diff <server-url> <org>/<repo> <base-commit> <head-commit> [path...]\n       \
+     (remote commands read the credential from GITHEARTH_TOKEN)\n       \
+     (HTTPS required; set GITHEARTH_ALLOW_LOOPBACK_HTTP=1 for loopback IP addresses)"
+}
+
+pub fn run(args: &[String]) -> Result<()> {
+    let (command, rest) = args.split_first().ok_or_else(remote_usage)?;
+    if command != "read" && command != "diff" {
+        return Err("unknown remote command; expected read, diff".into());
+    }
+    // read: server, repository, commit, at least one path; diff: server,
+    // repository, base, head.
+    if rest.len() < 4 {
+        return Err(remote_usage());
+    }
+    let server = Server::parse(
+        &rest[0],
+        std::env::var(LOOPBACK_HTTP_VAR).as_deref() == Ok("1"),
+    )?;
+    let repository = repository_path(&rest[1])?;
+    let token = std::env::var(TOKEN_VAR)
+        .ok()
+        .filter(|t| !t.is_empty())
+        .ok_or("GITHEARTH_TOKEN is not set")?;
+    let client = Client {
+        server,
+        repository,
+        token,
+        runtime: Builder::new_current_thread().enable_all().build()?,
+    };
+    let mut out = io::stdout().lock();
+    match command.as_str() {
+        "read" => {
+            let commit = full_commit(&rest[2])?;
+            read(&client, &RevisionId::Git(commit), &rest[3..], &mut out)
+        }
+        _ => {
+            let base = full_commit(&rest[2])?;
+            let head = full_commit(&rest[3])?;
+            diff(&client, &base, &head, &rest[4..], &mut out)
+        }
+    }
+}
+
+fn remote_usage() -> Box<dyn Error> {
+    format!("usage:\n{}", usage()).into()
+}
+
+/// `org/repo` -> `organizations/org/repositories/repo`. Both parts use the
+/// server's name alphabet, so neither needs escaping in a URL path.
+fn repository_path(value: &str) -> Result<String> {
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    };
+    match value.split_once('/') {
+        Some((org, repo)) if valid(org) && valid(repo) => {
+            Ok(format!("organizations/{org}/repositories/{repo}"))
+        }
+        _ => Err(format!("invalid repository {value:?}; expected <org>/<repo>").into()),
+    }
+}
+
+/// Only a full commit ID names an immutable revision; branch names would let
+/// the two reads and the diff see different commits.
+fn full_commit(value: &str) -> Result<ObjectId> {
+    value.to_ascii_lowercase().parse().map_err(|_| {
+        format!("invalid commit {value:?}; expected a full 40 or 64 hex commit ID").into()
+    })
+}
+
+#[derive(Deserialize)]
+struct BatchResponse {
+    commit: String,
+    revision: String,
+    files: Vec<BatchFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum BatchFile {
+    Ok {
+        path: String,
+        id: String,
+        size: u64,
+        binary: bool,
+        truncated: bool,
+        encoding: String,
+        content: String,
+    },
+    Missing {
+        path: String,
+    },
+}
+
+impl BatchFile {
+    fn path(&self) -> &str {
+        match self {
+            Self::Ok { path, .. } | Self::Missing { path } => path,
+        }
+    }
+}
+
+/// Print each file as one header line followed by exactly `returned` bytes and
+/// a newline, so binary and newline-less content stays unambiguous:
+///
+/// `### "<escaped path>" ok id=<blob> size=<n> returned=<n> binary=<bool> truncated=<bool> revision=<revision>`
+/// `### "<escaped path>" missing revision=<revision>`
+fn read(
+    client: &Client,
+    revision: &RevisionId,
+    paths: &[String],
+    out: &mut impl Write,
+) -> Result<()> {
+    let mut missing = 0;
+    for chunk in paths.chunks(MAX_PATHS_PER_REQUEST) {
+        for file in client.batch_read(revision, chunk)? {
+            match file {
+                BatchFile::Ok {
+                    path,
+                    id,
+                    size,
+                    binary,
+                    truncated,
+                    encoding,
+                    content,
+                } => {
+                    let bytes = match encoding.as_str() {
+                        "utf-8" => content.into_bytes(),
+                        "base64" => base64::engine::general_purpose::STANDARD
+                            .decode(content.as_bytes())
+                            .map_err(|_| "invalid base64 in batch-read response")?,
+                        _ => return Err("unknown encoding in batch-read response".into()),
+                    };
+                    writeln!(
+                        out,
+                        "### {path:?} ok id={id} size={size} returned={} binary={binary} truncated={truncated} revision={revision}",
+                        bytes.len()
+                    )?;
+                    out.write_all(&bytes)?;
+                    out.write_all(b"\n")?;
+                }
+                BatchFile::Missing { path } => {
+                    missing += 1;
+                    writeln!(out, "### {path:?} missing revision={revision}")?;
+                }
+            }
+        }
+    }
+    out.flush()?;
+    if missing > 0 {
+        return Err(format!("{missing} of {} paths missing", paths.len()).into());
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct CompareResponse {
+    base_id: String,
+    head_id: String,
+    truncated: bool,
+    files: Vec<CompareFile>,
+}
+
+#[derive(Deserialize)]
+struct CompareFile {
+    old_path: String,
+    new_path: String,
+    patch: String,
+}
+
+/// Print the unified patch of every changed file, or only of the files whose
+/// old or new path is in `paths`.
+fn diff(
+    client: &Client,
+    base: &ObjectId,
+    head: &ObjectId,
+    paths: &[String],
+    out: &mut impl Write,
+) -> Result<()> {
+    let body = client.request(
+        "GET",
+        &format!("{}/compare/{base}...{head}", client.repository),
+        None,
+    )?;
+    let compare: CompareResponse =
+        serde_json::from_slice(&body).map_err(|_| "unexpected compare response")?;
+    if compare.base_id != base.as_str() || compare.head_id != head.as_str() {
+        return Err("compare IDs do not match the requested commits".into());
+    }
+    for file in compare
+        .files
+        .iter()
+        .filter(|f| paths.is_empty() || paths.iter().any(|p| *p == f.old_path || *p == f.new_path))
+    {
+        out.write_all(file.patch.as_bytes())?;
+    }
+    out.flush()?;
+    if compare.truncated {
+        return Err("the server truncated this diff; any emitted patch may be partial".into());
+    }
+    Ok(())
+}
+
+struct Client {
+    server: Server,
+    repository: String,
+    token: String,
+    runtime: Runtime,
+}
+
+impl Client {
+    /// Split rejected batches on HTTP 413, whether the request body or the
+    /// response content is too large. A single path cannot be split further.
+    fn batch_read(&self, revision: &RevisionId, paths: &[String]) -> Result<Vec<BatchFile>> {
+        let RevisionId::Git(commit) = revision;
+        let body = serde_json::json!({ "commit": commit.as_str(), "paths": paths });
+        match self.request(
+            "POST",
+            &format!("{}/batch-read", self.repository),
+            Some(body.to_string()),
+        ) {
+            Ok(body) => {
+                let response: BatchResponse =
+                    serde_json::from_slice(&body).map_err(|_| "unexpected batch-read response")?;
+                if response.commit != commit.as_str() || response.revision != revision.to_string() {
+                    return Err("batch-read revision does not match the requested commit".into());
+                }
+                if response.files.len() != paths.len() {
+                    return Err("batch-read answered a different number of paths".into());
+                }
+                if response
+                    .files
+                    .iter()
+                    .zip(paths)
+                    .any(|(file, path)| file.path() != path)
+                {
+                    return Err("batch-read paths do not match the requested paths in order".into());
+                }
+                Ok(response.files)
+            }
+            Err(RequestError::Status(413)) if paths.len() > 1 => {
+                let (left, right) = paths.split_at(paths.len() / 2);
+                let mut files = self.batch_read(revision, left)?;
+                files.extend(self.batch_read(revision, right)?);
+                Ok(files)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<String>,
+    ) -> std::result::Result<Bytes, RequestError> {
+        let target = format!("{}/api/v1/{path}", self.server.prefix);
+        let host = self.server.host_header();
+        let body = body.map(Bytes::from);
+        let build_request = |allow_expect| {
+            make_request(
+                method,
+                &target,
+                &host,
+                &self.token,
+                body.clone(),
+                allow_expect,
+            )
+        };
+        let request = build_request(true)?;
+        let sent_expect = request.headers().contains_key(header::EXPECT);
+        self.runtime.block_on(async {
+            timeout(TIMEOUT, async {
+                // outbound-exempt: CLI request to the server explicitly selected on the command line
+                match self.server.round_trip(request).await {
+                    Err(RequestError::Status(417)) if sent_expect => {
+                        // outbound-exempt: retry to the same user-selected server without Expect
+                        self.server.round_trip(build_request(false)?).await
+                    }
+                    result => result,
+                }
+            })
+            .await
+            .map_err(|_| RequestError::Transport("request timed out"))?
+        })
+    }
+}
+
+#[derive(Debug)]
+enum RequestError {
+    Status(u16),
+    Transport(&'static str),
+}
+
+impl From<RequestError> for Box<dyn Error> {
+    fn from(error: RequestError) -> Self {
+        match error {
+            RequestError::Status(status) => format!("server answered HTTP {status}").into(),
+            RequestError::Transport(message) => message.into(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Server {
+    tls: bool,
+    host: String,
+    port: u16,
+    /// Any path the server is mounted under, without a trailing slash.
+    prefix: String,
+}
+
+impl Server {
+    fn parse(url: &str, allow_loopback_http: bool) -> Result<Self> {
+        if url.contains(['?', '#']) {
+            return Err(INVALID_URL.into());
+        }
+        let uri = url.parse::<Uri>().map_err(|_| INVALID_URL)?;
+        let tls = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") => false,
+            _ => return Err(INVALID_URL.into()),
+        };
+        let authority = uri.authority().ok_or(INVALID_URL)?.as_str();
+        if authority.contains('@') {
+            return Err(INVALID_URL.into());
+        }
+        let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+            let (host, after) = bracketed.split_once(']').ok_or(INVALID_URL)?;
+            host.parse::<Ipv6Addr>().map_err(|_| INVALID_URL)?;
+            let port = if after.is_empty() {
+                None
+            } else {
+                Some(after.strip_prefix(':').ok_or(INVALID_URL)?)
+            };
+            (host, port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            }
+        };
+        ServerName::try_from(host).map_err(|_| INVALID_URL)?;
+        let port = match port {
+            Some(port) => port.parse().map_err(|_| INVALID_URL)?,
+            None if tls => 443,
+            None => 80,
+        };
+        if !tls {
+            if !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+                return Err("HTTPS is required for remote servers".into());
+            }
+            if !allow_loopback_http {
+                return Err(format!("loopback HTTP requires {LOOPBACK_HTTP_VAR}=1").into());
+            }
+        }
+        Ok(Self {
+            tls,
+            host: host.to_owned(),
+            port,
+            prefix: uri.path().trim_end_matches('/').to_owned(),
+        })
+    }
+
+    fn host_header(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        match (self.tls, self.port) {
+            (true, 443) | (false, 80) => host,
+            _ => format!("{host}:{}", self.port),
+        }
+    }
+
+    async fn round_trip(
+        &self,
+        request: Request<RequestBody>,
+    ) -> std::result::Result<Bytes, RequestError> {
+        // outbound-exempt: CLI connects to the user-selected server using TLS or explicitly enabled loopback HTTP
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))
+            .await
+            .map_err(|_| RequestError::Transport("cannot connect to the server"))?;
+        if self.tls {
+            let name = ServerName::try_from(self.host.clone())
+                .map_err(|_| RequestError::Transport(INVALID_URL))?;
+            let stream = TlsConnector::from(tls_config())
+                .connect(name, tcp)
+                .await
+                .map_err(|_| RequestError::Transport("TLS connection failed"))?;
+            send_request(stream, request).await
+        } else {
+            send_request(tcp, request).await
+        }
+    }
+}
+
+fn make_request(
+    method: &str,
+    target: &str,
+    host: &str,
+    token: &str,
+    body: Option<Bytes>,
+    allow_expect: bool,
+) -> std::result::Result<Request<RequestBody>, RequestError> {
+    let mut authorization = header::HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| RequestError::Transport("invalid GITHEARTH_TOKEN"))?;
+    authorization.set_sensitive(true);
+    let mut request = Request::builder()
+        .method(method)
+        .uri(target)
+        .header(header::HOST, host)
+        .header(
+            header::USER_AGENT,
+            concat!("githearth-cli/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(header::ACCEPT, "application/json")
+        .header(header::ACCEPT_ENCODING, "identity")
+        .header(header::CONNECTION, "close")
+        .header(header::AUTHORIZATION, authorization);
+    if let Some(body) = &body {
+        request = request
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, body.len());
+    }
+    let body = body.unwrap_or_default();
+    let invalid = |_| RequestError::Transport("cannot build HTTP request");
+    if !allow_expect || body.len() < EXPECT_CONTINUE_THRESHOLD {
+        return request
+            .body(Full::new(body).boxed_unsync())
+            .map_err(invalid);
+    }
+
+    // Give a gateway a chance to reject a large upload from its headers.
+    // Start sending after a bounded wait if the gateway ignores Expect.
+    let allow_upload = Arc::new(Notify::new());
+    let continue_signal = Arc::clone(&allow_upload);
+    let frames = futures_util::stream::once(async move {
+        let _ = timeout(EXPECT_CONTINUE_TIMEOUT, continue_signal.notified()).await;
+        Ok(Frame::data(body))
+    });
+    let mut request = request
+        .header(header::EXPECT, "100-continue")
+        .body(StreamBody::new(frames).boxed_unsync())
+        .map_err(invalid)?;
+    hyper::ext::on_informational(&mut request, move |response| {
+        if response.status() == 100 {
+            allow_upload.notify_one();
+        }
+    });
+    Ok(request)
+}
+
+async fn send_request(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    request: Request<RequestBody>,
+) -> std::result::Result<Bytes, RequestError> {
+    let failed = |_| RequestError::Transport("HTTP request failed");
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(failed)?;
+    let connection = tokio::spawn(connection);
+    let result = async {
+        let response = sender.send_request(request).await.map_err(failed)?;
+        if !response.status().is_success() {
+            return Err(RequestError::Status(response.status().as_u16()));
+        }
+
+        let body = response.into_body();
+        if body.size_hint().lower() > MAX_RESPONSE_BYTES as u64 {
+            return Err(RequestError::Transport("response too large"));
+        }
+        let body = Limited::new(body, MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|error| {
+                if error.is::<LengthLimitError>() {
+                    RequestError::Transport("response too large")
+                } else {
+                    RequestError::Transport("invalid or incomplete HTTP response body")
+                }
+            })?;
+        Ok(body.to_bytes())
+    }
+    .await;
+    connection.abort();
+    result
+}
+
+fn tls_config() -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_urls_parse() {
+        for (url, tls, host, port, prefix) in [
+            ("http://127.0.0.1:8080", false, "127.0.0.1", 8080, ""),
+            ("https://git.example.com", true, "git.example.com", 443, ""),
+            ("https://git.example.com/", true, "git.example.com", 443, ""),
+            ("https://h/base/", true, "h", 443, "/base"),
+            ("http://[::1]:9000", false, "::1", 9000, ""),
+        ] {
+            assert_eq!(
+                Server::parse(url, !tls).unwrap(),
+                Server {
+                    tls,
+                    host: host.into(),
+                    port,
+                    prefix: prefix.into()
+                },
+                "{url}"
+            );
+        }
+        for url in [
+            "",
+            "ftp://h",
+            "http://",
+            "http://h:x",
+            "http://u@h",
+            "http://h/a?b",
+            "h:80",
+        ] {
+            assert!(Server::parse(url, true).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn plaintext_requires_a_loopback_ip_and_explicit_opt_in() {
+        for url in ["http://127.0.0.1", "http://[::1]"] {
+            assert!(Server::parse(url, false).is_err(), "{url}");
+            assert!(Server::parse(url, true).is_ok(), "{url}");
+        }
+        for url in [
+            "http://git.example.com",
+            "http://127.0.0.1.example.com",
+            "http://192.0.2.1",
+            "http://[2001:db8::1]",
+        ] {
+            assert!(Server::parse(url, true).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn repository_and_commit_arguments_are_validated() {
+        assert_eq!(
+            repository_path("acme/widgets.rs").unwrap(),
+            "organizations/acme/repositories/widgets.rs"
+        );
+        for bad in ["acme", "acme/", "/w", "a/b/c", "a/..", "a/w?x", "a/w%2f"] {
+            assert!(repository_path(bad).is_err(), "{bad}");
+        }
+        let sha1 = "A".repeat(40);
+        assert_eq!(full_commit(&sha1).unwrap().as_str(), "a".repeat(40));
+        assert!(full_commit(&"b".repeat(64)).is_ok());
+        for bad in ["main", "abc123", &"g".repeat(40), &"a".repeat(41)] {
+            assert!(full_commit(bad).is_err(), "{bad}");
+        }
+    }
+}
