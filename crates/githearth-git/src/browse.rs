@@ -32,7 +32,7 @@ pub const MAX_DIFF_FILES: usize = 300;
 pub const MAX_LOG_LIMIT: usize = 100;
 /// Most commits reported by a comparison's commit list.
 pub const MAX_COMPARE_COMMITS: usize = 250;
-const OVERFLOW_CLEANUP_GRACE: Duration = Duration::from_millis(100);
+const POST_KILL_CLEANUP_GRACE: Duration = Duration::from_millis(100);
 const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub fn valid_rev(rev: &str) -> bool {
@@ -571,11 +571,12 @@ fn run_legacy_bounded(
     let capped = matches!(mode, LegacyOutput::Capped)
         && stdout.as_ref().is_ok_and(|bytes| bytes.len() > max_output);
     let prefix = matches!(mode, LegacyOutput::Prefix);
+    let output_complete_early = capped || (prefix && stdout.is_ok());
     let sent_kill_to_running_leader = (capped || prefix) && terminate_group()?;
     drop(stdout_pipe);
 
-    let cleanup_deadline = if capped {
-        Instant::now() + OVERFLOW_CLEANUP_GRACE
+    let cleanup_deadline = if output_complete_early {
+        Instant::now() + POST_KILL_CLEANUP_GRACE
     } else {
         deadline
     };
@@ -587,7 +588,7 @@ fn run_legacy_bounded(
             break Some(status);
         }
         let Ok(left) = remaining(cleanup_deadline) else {
-            if capped {
+            if output_complete_early {
                 break child.try_wait()?;
             }
             return timeout(&mut child);
@@ -612,7 +613,7 @@ fn run_legacy_bounded(
             stderr_error(&stderr)
         }
     })?;
-    if !capped {
+    if !output_complete_early {
         remaining(deadline)?;
     }
     Ok(RunResult {
@@ -3949,6 +3950,53 @@ mod tests {
         ]);
         let deadline = Instant::now() + Duration::from_secs(5);
         assert_eq!(read_prefix(command, 1, deadline).unwrap(), b"x");
+    }
+
+    #[test]
+    fn legacy_blob_prefix_joins_stderr_reader_with_live_helper() {
+        let dir = std::env::temp_dir().join(format!("gh-prefix-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .current_dir(&dir)
+                .args(["ready", "probe", "status"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut command = Command::new("/bin/bash");
+        command.current_dir(&dir).args([
+            "-c",
+            r#"
+                set -m
+                (
+                    trap '' PIPE
+                    printf 'ready\n' > ready
+                    read -r probe < probe
+                    if dd if=/dev/zero bs=1 count=1 >&2 2>/dev/null; then
+                        echo open
+                    else
+                        echo closed
+                    fi > status
+                ) >/dev/null &
+                read -r ready < ready || exit 1
+                printf x
+                wait
+            "#,
+        ]);
+        let result = read_legacy_blob(command, "unused", 2, 1, Duration::from_secs(10));
+
+        // The separate group's helper still owns stderr. A broken pipe
+        // confirms the worker has released its read end before return.
+        let mut probe = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("probe"))
+            .unwrap();
+        writeln!(probe, "probe").unwrap();
+        let status = fs::read_to_string(dir.join("status")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(status.trim(), "closed");
+        assert_eq!(result.unwrap().stdout, b"x");
     }
 
     #[test]
