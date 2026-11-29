@@ -328,7 +328,7 @@ async fn tampering_is_detected_with_first_bad_seq() {
 async fn backfilled_rows_verify() {
     // Recreate the pre-migration state: apply migrations 0001..0006, insert
     // chain-agnostic rows, then apply 0007 which backfills them.
-    let url = fresh_database("githearth_audit_backfill").await;
+    let url = fresh_database("githearth_audit_backfill", "").await;
     let config = Config {
         database_url: url,
         database_timeout_seconds: 5,
@@ -378,6 +378,41 @@ async fn backfilled_rows_verify() {
         (1, true, None),
         "backfilled site row verifies"
     );
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn unicode_check_name_metadata_verifies_on_non_utf8_database() {
+    // WIN1252 stores é in one byte and can represent the migration comments.
+    let database_url = fresh_database(
+        "githearth_audit_win1252",
+        "TEMPLATE template0 ENCODING 'WIN1252' LOCALE_PROVIDER libc LOCALE 'C'",
+    )
+    .await;
+    let pool = PgPool::connect(&database_url).await.unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    let owner = fixture_account(&pool, &tag("owner"), false).await;
+    let (org_id, _) = fixture_org(&pool, owner).await;
+
+    let metadata = json!({
+        "required_check_producers": {
+            "build/café": {"added": [{"kind": "account", "id": owner}]},
+        },
+    });
+    sqlx::query(
+        "INSERT INTO audit_events (id, organization_id, actor_id, kind, metadata) \
+         VALUES ($1, $2, $3, 'branch_protection.updated', $4::text::jsonb)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(owner)
+    .bind(metadata.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(verify_chain(&pool, Some(org_id)).await, (1, true, None));
     pool.close().await;
 }
 
@@ -623,7 +658,7 @@ fn violation(error: &sqlx::Error) -> bool {
         .is_some_and(|e| e.code().as_deref() == Some("23514"))
 }
 /// A database this test always starts empty, dropped and recreated per run.
-async fn fresh_database(name: &str) -> String {
+async fn fresh_database(name: &str, options: &str) -> String {
     let url = std::env::var("GITHEARTH_TEST_DATABASE_URL")
         .expect("set GITHEARTH_TEST_DATABASE_URL to a disposable database");
     let (origin, _) = url
@@ -636,7 +671,7 @@ async fn fresh_database(name: &str) -> String {
         .execute(&maint)
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
+    sqlx::query(&format!("CREATE DATABASE {name} {options}"))
         .execute(&maint)
         .await
         .unwrap();

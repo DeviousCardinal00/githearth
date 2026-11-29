@@ -6,9 +6,8 @@ ALTER TABLE audit_events
 -- text from PostgreSQL.
 CREATE FUNCTION audit_metadata_bytes(metadata jsonb) RETURNS bytea
 LANGUAGE sql IMMUTABLE AS $$
- SELECT CASE WHEN metadata IS NULL THEN ''::bytea
-        ELSE int8send(octet_length(metadata::text)) || convert_to(metadata::text, 'UTF8')
-        END
+ SELECT COALESCE(int8send(octet_length(bytes)) || bytes, ''::bytea)
+ FROM (SELECT convert_to(metadata::text, 'UTF8') AS bytes) AS encoded
 $$;
 
 CREATE OR REPLACE FUNCTION audit_assign() RETURNS trigger AS $$
@@ -59,11 +58,11 @@ BEGIN
        AND OLD.client_ip_digest IS NOT NULL
        AND (OLD.id, OLD.organization_id, OLD.actor_id, OLD.actor_kind, OLD.actor_account_id,
             OLD.kind, OLD.created_at, OLD.seq, OLD.prev_hash, OLD.hash,
-            OLD.client_ip_key_id, OLD.client_ip_digest, OLD.metadata)
+            OLD.client_ip_key_id, OLD.client_ip_digest, audit_metadata_bytes(OLD.metadata))
          IS NOT DISTINCT FROM
          (NEW.id, NEW.organization_id, NEW.actor_id, NEW.actor_kind, NEW.actor_account_id,
           NEW.kind, NEW.created_at, NEW.seq, NEW.prev_hash, NEW.hash,
-          NEW.client_ip_key_id, NEW.client_ip_digest, NEW.metadata)
+          NEW.client_ip_key_id, NEW.client_ip_digest, audit_metadata_bytes(NEW.metadata))
     THEN
         RETURN NEW;
     END IF;
