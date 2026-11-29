@@ -15,11 +15,12 @@ use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Largest blob we will ever read into memory.
 pub const MAX_BLOB_BYTES: usize = 1 << 20;
-/// Largest diff patch we will emit.
+/// Diff patch byte cap before the overflow probe.
 pub const MAX_PATCH_BYTES: usize = 1 << 20;
 /// Largest output of a metadata/listing command.
 pub const MAX_OUTPUT_BYTES: usize = 1 << 20;
@@ -29,6 +30,7 @@ pub const MAX_DIFF_FILES: usize = 300;
 pub const MAX_LOG_LIMIT: usize = 100;
 /// Most commits reported by a comparison's commit list.
 pub const MAX_COMPARE_COMMITS: usize = 250;
+const OVERFLOW_CLEANUP_GRACE: Duration = Duration::from_millis(100);
 
 pub fn valid_rev(rev: &str) -> bool {
     !rev.is_empty()
@@ -177,19 +179,25 @@ fn remaining(deadline: Instant) -> Result<Duration, StorageError> {
 
 /// Read a child pipe fully, storing at most `cap + 1` bytes so the caller can
 /// detect truncation while the child never blocks on a full pipe.
-fn read_capped(mut reader: impl Read, cap: usize) -> Vec<u8> {
-    let mut buf = [0u8; 8192];
+fn read_capped(reader: impl Read, cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
+    drain_capped(reader, cap, |bytes| out.extend_from_slice(bytes));
+    out
+}
+
+fn drain_capped(mut reader: impl Read, cap: usize, mut retain: impl FnMut(&[u8])) {
+    let mut buf = [0u8; 8192];
+    let mut remaining = cap.saturating_add(1);
     while let Ok(n) = reader.read(&mut buf) {
         if n == 0 {
             break;
         }
-        let remaining = (cap + 1).saturating_sub(out.len());
-        if remaining > 0 {
-            out.extend_from_slice(&buf[..n.min(remaining)]);
+        let retained = n.min(remaining);
+        if retained > 0 {
+            retain(&buf[..retained]);
+            remaining -= retained;
         }
     }
-    out
 }
 
 pub(crate) struct RunResult {
@@ -295,7 +303,16 @@ fn run_bounded_impl(
         // SIGPIPE just because the reader reached its limit.
         (stdout, bytes)
     });
-    let stderr_thread = std::thread::spawn(move || read_capped(stderr, 64 * 1024));
+    // Keep diagnostics already read even if a helper holds stderr open.
+    let stderr_bytes = Arc::new(Mutex::new(Vec::new()));
+    let stderr_thread = std::thread::spawn({
+        let stderr_bytes = Arc::clone(&stderr_bytes);
+        move || {
+            drain_capped(stderr, 64 * 1024, |bytes| {
+                stderr_bytes.lock().unwrap().extend_from_slice(bytes);
+            });
+        }
+    });
 
     // Write stdin from a thread so a child that stops reading cannot block us
     // past the deadline; killing the child breaks the pipe and ends the write.
@@ -353,7 +370,12 @@ fn run_bounded_impl(
     let sent_kill_to_running_leader = (capped || prefix) && terminate_group()?;
     drop(stdout_pipe);
 
-    let status = loop {
+    let cleanup_deadline = if capped {
+        Instant::now() + OVERFLOW_CLEANUP_GRACE
+    } else {
+        deadline
+    };
+    let (status, pipes_finished) = loop {
         // Reap only when every pipe is done and no group signal can follow.
         if stderr_thread.is_finished()
             && stdin_thread
@@ -361,23 +383,39 @@ fn run_bounded_impl(
                 .is_none_or(std::thread::JoinHandle::is_finished)
             && let Some(status) = child.try_wait()?
         {
-            break status;
+            break (Some(status), true);
         }
-        let Ok(left) = remaining(deadline) else {
+        let Ok(left) = remaining(cleanup_deadline) else {
+            if capped {
+                break (child.try_wait()?, false);
+            }
             return timeout(&mut child);
         };
         std::thread::sleep(left.min(Duration::from_millis(5)));
     };
-    if let Some(writer) = stdin_thread {
-        writer
+    if pipes_finished {
+        if let Some(writer) = stdin_thread {
+            writer
+                .join()
+                .map_err(|_| StorageError::Invalid("git writer panicked".into()))?;
+        }
+        stderr_thread
             .join()
-            .map_err(|_| StorageError::Invalid("git writer panicked".into()))?;
+            .map_err(|_| StorageError::Invalid("git reader panicked".into()))?;
     }
-    let stderr = stderr_thread
-        .join()
-        .map_err(|_| StorageError::Invalid("git reader panicked".into()))?;
+    if status.is_none() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    let stderr = std::mem::take(
+        &mut *stderr_bytes
+            .lock()
+            .map_err(|_| StorageError::Invalid("git reader panicked".into()))?,
+    );
+    let success = status.is_some_and(|status| status.success());
     let stdout = stdout.map_err(|err| {
-        if status.success() || stderr.is_empty() {
+        if success || stderr.is_empty() {
             err.into()
         } else {
             stderr_error(&stderr)
@@ -387,10 +425,10 @@ fn run_bounded_impl(
         remaining(deadline)?;
     }
     Ok(RunResult {
-        success: status.success(),
+        success,
         terminated_by_runner: sent_kill_to_running_leader
-            && status.signal() == Some(Signal::KILL.as_raw()),
-        code: status.code(),
+            && status.is_none_or(|status| status.signal() == Some(Signal::KILL.as_raw())),
+        code: status.and_then(|status| status.code()),
         truncated: stdout.len() > max_output,
         stdout,
         stderr,
@@ -1343,26 +1381,14 @@ fn run_diff(
             command.arg(left).arg(right);
         }
     }
-    let mut result = commands.run(command, cap, OutputMode::Capped)?;
+    let result = commands.run(command, cap, OutputMode::Capped)?;
     if commands.local.is_some() && !result.success {
         return Err(stderr_error(&result.stderr));
     }
-    if commands.legacy_timeout.is_some() && result.truncated {
-        if result.failed() {
-            return Err(legacy_stderr_error(&result.stderr));
-        }
-        // Discard the overflow probe before parsing. NUL-delimited listings
-        // can also end in the middle of a field.
-        result.stdout.truncate(cap);
-        if flags.contains(&"-z") {
-            let complete = result
-                .stdout
-                .iter()
-                .rposition(|&byte| byte == 0)
-                .map_or(0, |end| end + 1);
-            result.stdout.truncate(complete);
-        }
+    if commands.legacy_timeout.is_some() && result.truncated && result.failed() {
+        return Err(legacy_stderr_error(&result.stderr));
     }
+    // Match the draining reader's retained prefix, including the overflow byte.
     Ok(result)
 }
 
@@ -2822,6 +2848,38 @@ mod tests {
     }
 
     #[test]
+    fn capped_tree_listing_survives_delayed_stderr_cleanup() {
+        let mut commands = BrowseCommands::legacy(Path::new("."), Duration::from_millis(400));
+        commands.command = |_| {
+            let mut command = Command::new("/bin/bash");
+            // Job control gives the stderr holder a separate process group.
+            command.args([
+                "-c",
+                "set -m; sleep 0.8 >/dev/null & printf xy; exec sleep 30",
+            ]);
+            command
+        };
+
+        assert!(matches!(
+            tree_impl(commands, "HEAD", None, 1),
+            Err(StorageError::TooLarge { size: 2, limit: 1 })
+        ));
+
+        commands.command = |_| {
+            let mut command = Command::new("/bin/bash");
+            command.args([
+                "-c",
+                "set -m; sleep 0.8 >/dev/null & echo 'fatal: test failure' >&2; printf xy; exec sleep 30",
+            ]);
+            command
+        };
+        assert!(matches!(
+            tree_impl(commands, "HEAD", None, 1),
+            Err(StorageError::Git(message)) if message == "fatal: test failure"
+        ));
+    }
+
+    #[test]
     fn capped_listing_preserves_git_failure() {
         let mut commands = BrowseCommands::legacy(Path::new("."), Duration::from_secs(5));
         commands.command = |_| {
@@ -2951,9 +3009,8 @@ mod tests {
                 .arg(commit);
             let drained_patch = run_bounded(patch, MAX_PATCH_BYTES, timeout).unwrap();
             assert!(drained_patch.success);
-            let expected_patches = split_patch(&String::from_utf8_lossy(
-                &drained_patch.stdout[..drained_patch.stdout.len().min(MAX_PATCH_BYTES)],
-            ));
+            assert_eq!(result.stdout, drained_patch.stdout);
+            let expected_patches = split_patch(&String::from_utf8_lossy(&drained_patch.stdout));
             let detail = super::commit(&repo, commit, timeout).unwrap().unwrap();
             assert_eq!(detail.truncated, oversized);
             assert_eq!(
@@ -3345,15 +3402,36 @@ mod tests {
             "feature",
         ]);
         let repo = dir.join(".git");
+        let base = run_git(&["-C", d, "rev-parse", "main"]);
+        let head = run_git(&["-C", d, "rev-parse", "feature"]);
+        let timeout = Duration::from_secs(10);
+        let commands = BrowseCommands::legacy(&repo, timeout);
+        for (flag, cap, retained) in [
+            ("--name-status", 15, b"A\0d.txt\0A\0e.txt\0".as_slice()),
+            ("--numstat", 9, b"1\t0\td.txt\0".as_slice()),
+        ] {
+            let flags = [flag, "-z"];
+            let mut diff = cmd(&repo);
+            diff.args(["-c", "core.quotePath=false", "diff-tree", "-r", "-M"])
+                .args(flags)
+                .args(["--no-commit-id", &base, &head]);
+            let drained = run_bounded(diff, cap, timeout).unwrap();
+            assert!(drained.success && drained.truncated);
+            assert_eq!(drained.stdout, retained);
+
+            let bounded = run_diff(commands, Some(&base), &head, &flags, cap).unwrap();
+            assert!(bounded.truncated);
+            assert_eq!(bounded.stdout, drained.stdout);
+        }
+
         // A listing cap too small for three records keeps only the complete
         // ones and flags the result as truncated instead of failing.
-        let (files, truncated) =
-            changed_files_impl(&repo, "main", "feature", Duration::from_secs(10), 15)
-                .unwrap()
-                .unwrap();
+        let (files, truncated) = changed_files_impl(&repo, "main", "feature", timeout, 15)
+            .unwrap()
+            .unwrap();
         assert!(truncated);
-        assert!(!files.is_empty());
-        assert!(files.len() < 3);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].new_path, "e.txt");
         assert!(files.iter().all(|f| f.status == "A"));
         let _ = std::fs::remove_dir_all(&dir);
     }
