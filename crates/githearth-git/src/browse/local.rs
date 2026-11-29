@@ -11,7 +11,7 @@ use super::{
 use crate::{StorageError, layout::ScratchDir};
 use flate2::read::ZlibDecoder;
 use githearth_core::ObjectId;
-use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, linkat, openat, statat};
+use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fstat, linkat, openat, statat};
 use rustix::io::Errno;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -23,6 +23,10 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+// Bound both recursive merge-base searches and the tree work they generate.
+const MAX_MERGE_PAIRS: usize = 1024;
+const MAX_MERGE_TREE_ENTRIES: usize = 1 << 20;
 
 fn open_directory(
     parent: impl AsFd,
@@ -58,19 +62,17 @@ fn link_regular(dir: impl AsFd, name: &OsStr, target: &Path) -> Result<bool, Sto
 }
 
 struct PackIndexes {
-    source: File,
-    stamp: (i64, i64, i64, i64),
-    indexes: Vec<PackIndex>,
+    stamp: Stat,
+    names: Vec<String>,
 }
 
-fn directory_stamp(file: &File) -> io::Result<(i64, i64, i64, i64)> {
-    let metadata = file.metadata()?;
-    Ok((
-        metadata.mtime(),
-        metadata.mtime_nsec(),
-        metadata.ctime(),
-        metadata.ctime_nsec(),
-    ))
+fn same_pack_directory(before: &Stat, after: &Stat) -> bool {
+    before.st_dev == after.st_dev
+        && before.st_ino == after.st_ino
+        && before.st_mtime == after.st_mtime
+        && before.st_mtime_nsec == after.st_mtime_nsec
+        && before.st_ctime == after.st_ctime
+        && before.st_ctime_nsec == after.st_ctime_nsec
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,14 +203,13 @@ impl<'a> LocalRepository<'a> {
         Ok(len)
     }
 
-    fn read_pack_indexes(&self) -> Result<Option<PackIndexes>, StorageError> {
-        let Some(source) = open_directory(&self.source, "pack")?.map(File::from) else {
-            return Ok(None);
-        };
-        let stamp = directory_stamp(&source)?;
-        let hash_len = self.hash_len()?;
-        let mut indexes = Vec::new();
-        for entry in Dir::read_from(&source).map_err(io::Error::from)? {
+    fn read_pack_index_names(
+        &self,
+        source: &OwnedFd,
+        hash_len: usize,
+    ) -> Result<Vec<String>, StorageError> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(source).map_err(io::Error::from)? {
             self.check_deadline()?;
             let entry = entry.map_err(io::Error::from)?;
             let name = entry.file_name();
@@ -224,62 +225,89 @@ impl<'a> LocalRepository<'a> {
             if id.len() != hash_len || id.parse::<ObjectId>().is_err() {
                 continue;
             }
-            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            let file = match openat(&source, name, flags, Mode::empty()) {
-                Ok(fd) => File::from(fd),
-                Err(Errno::NOENT | Errno::LOOP) => continue,
-                Err(error) => return Err(io::Error::from(error).into()),
-            };
-            if file.metadata()?.is_file()
-                && let Ok(index) = PackIndex::open(path.to_owned(), file, hash_len / 2)
-            {
-                indexes.push(index);
-            }
+            names.push(path.to_owned());
         }
-        Ok(Some(PackIndexes {
-            source,
-            stamp,
-            indexes,
-        }))
+        Ok(names)
     }
 
     // Git can decompress any requested member of the selected pack, including
     // internal delta bases. Keep its index and pack as a verified regular pair.
     fn expose_matching_packs(&self, prefix: &str) -> Result<(), StorageError> {
+        let hash_len = self.hash_len()?;
+        let dest = self.path.join("objects/pack");
         let mut packs = self.packs.borrow_mut();
-        // Receive-pack and repack can publish new index files during a read.
-        // Already selected files stay pinned in the scratch directory.
-        if match packs.as_ref() {
-            None => true,
-            Some(packs) => directory_stamp(&packs.source)? != packs.stamp,
-        } {
-            *packs = self.read_pack_indexes()?;
+        loop {
+            self.check_deadline()?;
+            let Some(source) = open_directory(&self.source, "pack")? else {
+                *packs = None;
+                return Ok(());
+            };
+            let stamp = fstat(&source).map_err(io::Error::from)?;
+            if packs
+                .as_ref()
+                .is_none_or(|packs| !same_pack_directory(&packs.stamp, &stamp))
+            {
+                let names = self.read_pack_index_names(&source, hash_len)?;
+                *packs = Some(PackIndexes { stamp, names });
+            }
+            let indexes = packs.as_ref().expect("pack index names loaded");
+            for name in &indexes.names {
+                self.check_deadline()?;
+                let target = dest.join(name);
+                if !target.is_file() {
+                    self.expose_pack(&source, name, hash_len / 2, prefix, &target)?;
+                }
+            }
+            // A repack can retire a matching pair before both links are in
+            // place. Search the new directory state before treating it as a
+            // miss. Complete pairs already linked remain usable.
+            match statat(&self.source, "pack", AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(current) if same_pack_directory(&indexes.stamp, &current) => return Ok(()),
+                Ok(_) | Err(Errno::NOENT) => *packs = None,
+                Err(error) => return Err(io::Error::from(error).into()),
+            }
         }
-        let Some(PackIndexes {
-            source, indexes, ..
-        }) = packs.as_ref()
-        else {
+    }
+
+    fn expose_pack(
+        &self,
+        source: &OwnedFd,
+        name: &str,
+        hash_bytes: usize,
+        prefix: &str,
+        target: &Path,
+    ) -> Result<(), StorageError> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = match openat(source, name, flags, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT | Errno::LOOP) => return Ok(()),
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        let checked = file.metadata()?;
+        if !checked.is_file() {
+            return Ok(());
+        }
+        let Ok(index) = PackIndex::open(file, hash_bytes) else {
             return Ok(());
         };
-        let dest = self.path.join("objects/pack");
-        for index in indexes {
-            self.check_deadline()?;
-            let target = dest.join(&index.name);
-            if target.is_file() || !index.contains_prefix(prefix).unwrap_or(false) {
-                continue;
-            }
-            fs::create_dir_all(&dest)?;
-            if !link_regular(source, OsStr::new(&index.name), &target)? {
-                continue;
-            }
-            let linked = fs::metadata(&target)?;
-            let checked = index.file.metadata()?;
-            let pack = index.name.replace(".idx", ".pack");
-            if (linked.dev(), linked.ino()) != (checked.dev(), checked.ino())
-                || !link_regular(source, OsStr::new(&pack), &dest.join(&pack))?
-            {
-                fs::remove_file(target)?;
-            }
+        if !index.contains_prefix(prefix).unwrap_or(false) {
+            return Ok(());
+        }
+        let dest = target.parent().expect("pack index has a parent directory");
+        fs::create_dir_all(dest)?;
+        if !link_regular(source, OsStr::new(name), target)? {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(hook) = tests::BEFORE_PACK_LINK.take() {
+            hook();
+        }
+        let linked = fs::metadata(target)?;
+        let pack = target.with_extension("pack");
+        if (linked.dev(), linked.ino()) != (checked.dev(), checked.ino())
+            || !link_regular(source, pack.file_name().expect("pack filename"), &pack)?
+        {
+            fs::remove_file(target)?;
         }
         Ok(())
     }
@@ -903,7 +931,7 @@ impl<'a> LocalRepository<'a> {
                 && let Some(item) = self.path_item(tree.clone(), path, false)?
                 && item.is_tree()
             {
-                self.expose_trees(item.id, false)?;
+                self.expose_trees(item.id, None)?;
             }
             visited += 1;
             if visited % MAX_LOG_LIMIT != 0 {
@@ -949,13 +977,14 @@ impl<'a> LocalRepository<'a> {
         for tree in left.iter().chain(right.tree.iter()) {
             self.data_id(tree, false)?;
         }
-        self.expose_changes(left, right.tree)
+        self.expose_changes(left, right.tree, None)
     }
 
     fn expose_changes(
         &self,
         left: Option<ObjectId>,
         right: Option<ObjectId>,
+        mut merge_budget: Option<&mut usize>,
     ) -> Result<(), StorageError> {
         let mut pending = vec![(left, right)];
         while let Some((left, right)) = pending.pop() {
@@ -964,6 +993,9 @@ impl<'a> LocalRepository<'a> {
             }
             let mut left = self.diff_entries(left)?;
             let right = self.diff_entries(right)?;
+            if let Some(budget) = merge_budget.as_deref_mut() {
+                charge_merge_work(budget, 1 + left.len() + right.len())?;
+            }
             for (name, new) in right {
                 let old = left.remove(&name);
                 self.expose_change(old, Some(new), &mut pending)?;
@@ -1017,13 +1049,19 @@ impl<'a> LocalRepository<'a> {
         Ok(())
     }
 
-    fn expose_trees(&self, tree: ObjectId, attrs: bool) -> Result<(), StorageError> {
+    fn expose_trees(
+        &self,
+        tree: ObjectId,
+        mut merge_budget: Option<&mut usize>,
+    ) -> Result<(), StorageError> {
         let mut pending = vec![tree];
         let mut seen = HashSet::new();
         while let Some(tree) = pending.pop() {
             if seen.insert(tree.clone()) {
-                let entries = if attrs {
-                    self.diff_entries(Some(tree))?
+                let entries = if let Some(budget) = merge_budget.as_deref_mut() {
+                    let entries = self.diff_entries(Some(tree))?;
+                    charge_merge_work(budget, 1 + entries.len())?;
+                    entries
                 } else {
                     self.entries(&tree, false)?.ok_or_else(|| {
                         StorageError::Invalid("tree missing from local object store".into())
@@ -1043,10 +1081,17 @@ impl<'a> LocalRepository<'a> {
     pub(super) fn prepare_merge(&self, base: &str, head: &str) -> Result<(), StorageError> {
         let base = parse_oid(base.as_bytes())?;
         let head = parse_oid(head.as_bytes())?;
-        let mut pending = vec![(base, head)];
+        let mut pending = vec![merge_base_pairs(vec![base, head])];
+        let mut pair_budget = MAX_MERGE_PAIRS - 1;
+        let mut tree_budget = MAX_MERGE_TREE_ENTRIES;
         let mut seen_pairs = HashSet::new();
         let mut seen_trees = HashSet::new();
-        while let Some((base, head)) = pending.pop() {
+        while let Some(pairs) = pending.last_mut() {
+            self.check_deadline()?;
+            let Some((base, head)) = pairs.next() else {
+                pending.pop();
+                continue;
+            };
             if !seen_pairs.insert((base.clone(), head.clone())) {
                 continue;
             }
@@ -1059,8 +1104,17 @@ impl<'a> LocalRepository<'a> {
                 if !result.success {
                     return Err(super::stderr_error(&result.stderr));
                 }
-                utf8(&result.stdout)?
-                    .lines()
+                if result.truncated {
+                    return Err(StorageError::MemoryLimit);
+                }
+                let output = utf8(&result.stdout)?;
+                let lines = output.lines();
+                let count = lines.clone().count();
+                // Reserve all candidates, including duplicates, before
+                // loading their trees or scheduling any recursive work.
+                let pairs = count.saturating_mul(count.saturating_sub(1)) / 2;
+                charge_merge_work(&mut pair_budget, pairs)?;
+                lines
                     .map(|line| parse_oid(line.as_bytes()))
                     .collect::<Result<Vec<_>, _>>()?
             };
@@ -1076,8 +1130,8 @@ impl<'a> LocalRepository<'a> {
             // Merge-ort compares both sides to the base. It needs trees for
             // the result and contents for changed blobs, including renames.
             for ancestor in &ancestors {
-                self.expose_changes(ancestor.clone(), left.clone())?;
-                self.expose_changes(ancestor.clone(), right.clone())?;
+                self.expose_changes(ancestor.clone(), left.clone(), Some(&mut tree_budget))?;
+                self.expose_changes(ancestor.clone(), right.clone(), Some(&mut tree_budget))?;
             }
             for tree in left
                 .into_iter()
@@ -1085,20 +1139,29 @@ impl<'a> LocalRepository<'a> {
                 .chain(ancestors.into_iter().flatten())
             {
                 if seen_trees.insert(tree.clone()) {
-                    self.expose_trees(tree, true)?;
+                    self.expose_trees(tree, Some(&mut tree_budget))?;
                 }
             }
             // With multiple bases Git can recursively merge those bases
             // into a virtual base before merging the requested pair.
-            for (index, first) in bases.iter().enumerate() {
-                for second in &bases[index + 1..] {
-                    self.check_deadline()?;
-                    pending.push((first.clone(), second.clone()));
-                }
+            if bases.len() > 1 {
+                pending.push(merge_base_pairs(bases));
             }
         }
         Ok(())
     }
+}
+
+fn charge_merge_work(budget: &mut usize, work: usize) -> Result<(), StorageError> {
+    *budget = budget.checked_sub(work).ok_or(StorageError::MemoryLimit)?;
+    Ok(())
+}
+
+fn merge_base_pairs(bases: Vec<ObjectId>) -> impl Iterator<Item = (ObjectId, ObjectId)> {
+    let count = bases.len();
+    (0..count)
+        .flat_map(move |first| (first + 1..count).map(move |second| (first, second)))
+        .map(move |(first, second)| (bases[first].clone(), bases[second].clone()))
 }
 
 fn metadata_kind(name: &[u8]) -> Option<Kind> {
@@ -1114,4 +1177,240 @@ fn parse_oid(bytes: &[u8]) -> Result<ObjectId, StorageError> {
     utf8(bytes)?
         .parse()
         .map_err(|_| StorageError::Invalid("invalid object ID".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{make_repo, run_git};
+    use super::*;
+    use crate::browse::{BatchRead, MAX_BATCH_BYTES, blobs_at_revision, cmd};
+    use crate::layout::Storage;
+    use githearth_core::RevisionId;
+    use std::process::Command;
+    use std::sync::Barrier;
+    use std::thread;
+    use std::time::Duration;
+
+    thread_local! {
+        pub(super) static BEFORE_PACK_LINK: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+    }
+
+    fn git_input(repo: &Path, args: &[&str], input: &str) -> String {
+        let mut command = cmd(repo);
+        command.args(args);
+        let output = run_until(
+            command,
+            Some(input.as_bytes()),
+            MAX_OUTPUT_BYTES,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap();
+        utf8(&output).unwrap().trim().to_owned()
+    }
+
+    fn assert_single_file(local: &LocalRepository<'_>, revision: &RevisionId) {
+        let BatchRead::Files(files) =
+            blobs_at_revision(local, revision, &["a.txt".into()], 5, MAX_BATCH_BYTES).unwrap()
+        else {
+            panic!("expected a batch of files");
+        };
+        let [Some(blob)] = files.as_slice() else {
+            panic!("expected one blob");
+        };
+        assert_eq!(blob.content, b"hello");
+        assert_eq!(blob.size, 6);
+        assert!(blob.truncated);
+    }
+
+    #[test]
+    fn local_compare_bounds_preparation_with_many_merge_bases() {
+        let (dir, repo, root) = make_repo();
+        let work = dir.to_str().unwrap();
+        let import_commit = |input: &mut String, branch: &str, mark, parent: &str| {
+            write!(
+                input,
+                "commit refs/heads/{branch}\nmark :{mark}\ncommitter T <t@t> 1234567890 +0000\n\
+                 data 0\nfrom {parent}\n"
+            )
+            .unwrap();
+        };
+        let mut input = String::new();
+        let count = 1500;
+        for mark in 1..=count {
+            // Give sibling commits distinct messages and a shared tree.
+            write!(
+                input,
+                "commit refs/heads/leaves\nmark :{mark}\ncommitter T <t@t> 1234567890 +0000\n\
+                 data {}\n{mark}\nfrom {root}\n\n",
+                mark.to_string().len(),
+            )
+            .unwrap();
+        }
+        for (index, branch, parents) in [
+            (1, "large-base", count),
+            (2, "large-head", count),
+            (3, "small-base", 3),
+            (4, "small-head", 3),
+        ] {
+            let first = if index % 2 == 1 { 1 } else { parents };
+            import_commit(&mut input, branch, count + index, &format!(":{first}"));
+            for parent in (1..=parents).filter(|&parent| parent != first) {
+                writeln!(input, "merge :{parent}").unwrap();
+            }
+            input.push('\n');
+        }
+        git_input(&repo, &["fast-import", "--quiet", "--force"], &input);
+        run_git(&["-C", work, "repack", "-ad"]);
+        assert_eq!(
+            run_git(&[
+                "-C",
+                work,
+                "merge-base",
+                "--all",
+                "large-base",
+                "large-head",
+            ])
+            .lines()
+            .count(),
+            count
+        );
+        let storage = Storage::open(dir.join("storage")).unwrap();
+        let scratch = storage.scratch_dir().unwrap();
+        let local = storage
+            .local_repository_at(
+                &repo,
+                &scratch,
+                Instant::now() + Duration::from_secs(15),
+                true,
+            )
+            .unwrap();
+        let base = local.resolve("large-base").unwrap().unwrap();
+        let head = local.resolve("large-head").unwrap().unwrap();
+        assert!(matches!(
+            local.compare(scratch.path(), &base, &head),
+            Err(StorageError::MemoryLimit)
+        ));
+        let base = local.resolve("small-base").unwrap().unwrap();
+        let head = local.resolve("small-head").unwrap().unwrap();
+        let comparison = local.compare(scratch.path(), &base, &head).unwrap();
+        assert_eq!(comparison.mergeable, super::super::Mergeability::Clean);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_one_file_reads_bound_pack_index_descriptors() {
+        const CHILD: &str = "GITHEARTH_PACK_FD_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Limit only the isolated test process so parallel tests can
+            // keep their own descriptor limits.
+            let output = Command::new("/bin/sh")
+                .args(["-c", "ulimit -n 64 && exec \"$@\"", "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::concurrent_one_file_reads_bound_pack_index_descriptors"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let (dir, repo, head) = make_repo();
+        run_git(&["--git-dir", repo.to_str().unwrap(), "repack", "-ad"]);
+        let pack = repo.join("objects/pack/pack");
+        for number in 0..80 {
+            let id = git_input(
+                &repo,
+                &["hash-object", "-w", "--stdin"],
+                &number.to_string(),
+            );
+            git_input(&repo, &["pack-objects", pack.to_str().unwrap()], &id);
+        }
+        let revision = RevisionId::Git(head.parse().unwrap());
+        let storage = Storage::open(dir.join("storage")).unwrap();
+        let start = Barrier::new(4);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    let scratch = storage.scratch_dir().unwrap();
+                    let local = storage
+                        .local_repository_at(
+                            &repo,
+                            &scratch,
+                            Instant::now() + Duration::from_secs(15),
+                            true,
+                        )
+                        .unwrap();
+                    assert_single_file(&local, &revision);
+                });
+            }
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batch_read_retries_when_repack_removes_a_selected_pack() {
+        let (dir, repo, head) = make_repo();
+        let work = dir.to_str().unwrap();
+        run_git(&["-C", work, "repack", "-ad"]);
+        let old_index = fs::read_dir(repo.join("objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "idx"))
+            .unwrap();
+        fs::write(dir.join("a.txt"), "new content\n").unwrap();
+        run_git(&[
+            "-C",
+            work,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qam",
+            "next",
+        ]);
+        let revision = RevisionId::Git(head.parse().unwrap());
+        let storage = Storage::open(dir.join("storage")).unwrap();
+        let scratch = storage.scratch_dir().unwrap();
+        let local = storage
+            .local_repository_at(
+                &repo,
+                &scratch,
+                Instant::now() + Duration::from_secs(10),
+                true,
+            )
+            .unwrap();
+        let pinned_index = local
+            .path()
+            .join("objects/pack")
+            .join(old_index.file_name().unwrap());
+        let linked_index = pinned_index.clone();
+        let work = work.to_owned();
+        BEFORE_PACK_LINK.set(Some(Box::new(move || {
+            assert!(linked_index.is_file());
+            run_git(&["-C", &work, "repack", "-adf"]);
+            assert!(!old_index.exists());
+        })));
+        assert_single_file(&local, &revision);
+        assert!(!pinned_index.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -1546,7 +1546,7 @@ mod tests {
     use std::path::PathBuf;
     use std::process::Command as StdCommand;
 
-    fn run_git(args: &[&str]) -> String {
+    pub(super) fn run_git(args: &[&str]) -> String {
         let mut command = StdCommand::new("git");
         command
             .env_clear()
@@ -1728,7 +1728,7 @@ mod tests {
     }
 
     /// A small repository on disk: returns (work tree, git dir, HEAD commit).
-    fn make_repo() -> (std::path::PathBuf, std::path::PathBuf, String) {
+    pub(super) fn make_repo() -> (std::path::PathBuf, std::path::PathBuf, String) {
         make_repo_with_format(GitObjectFormat::Sha1)
     }
 

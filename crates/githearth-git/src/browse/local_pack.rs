@@ -5,15 +5,14 @@ use std::io;
 use std::os::unix::fs::FileExt;
 
 pub(super) struct PackIndex {
-    pub(super) name: String,
-    pub(super) file: File,
+    file: File,
     fanout_offset: u64,
     count: u64,
     hash_bytes: usize,
 }
 
 impl PackIndex {
-    pub(super) fn open(name: String, file: File, hash_bytes: usize) -> io::Result<Self> {
+    pub(super) fn open(file: File, hash_bytes: usize) -> io::Result<Self> {
         let mut header = [0; 8];
         file.read_exact_at(&mut header, 0)?;
         let fanout_offset = if &header[..4] == b"\xfftOc" {
@@ -37,7 +36,6 @@ impl PackIndex {
             return Err(io::Error::other("truncated pack index"));
         }
         Ok(Self {
-            name,
             file,
             fanout_offset,
             count,
