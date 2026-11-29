@@ -30,10 +30,11 @@ const MAX_MERGE_PAIRS: usize = 1024;
 const MAX_DIFF_TREE_ENTRIES: usize = 1 << 16;
 const MAX_DIFF_TREE_BYTES: usize = 32 << 20;
 
-// Charge tree work cumulatively across a diff or recursive merge preparation.
+// Bound cumulative preparation work and the memory held at any one time.
 struct TreeBudget {
     entries: usize,
     bytes: usize,
+    scan_bytes: usize,
 }
 
 impl TreeBudget {
@@ -41,6 +42,7 @@ impl TreeBudget {
         Self {
             entries: MAX_DIFF_TREE_ENTRIES,
             bytes: MAX_DIFF_TREE_BYTES,
+            scan_bytes: MAX_DIFF_TREE_BYTES,
         }
     }
 
@@ -51,6 +53,12 @@ impl TreeBudget {
             4 * size_of::<(Option<ObjectId>, Option<ObjectId>)>() + 64 + name_len + 2 * oid_len;
         charge_work(&mut self.entries, 1)?;
         charge_work(&mut self.bytes, bytes)
+    }
+
+    fn release_tree(&mut self, data: Vec<u8>) {
+        let capacity = data.capacity();
+        drop(data);
+        self.bytes += capacity;
     }
 }
 
@@ -212,6 +220,7 @@ pub struct LocalRepository<'a> {
     path: PathBuf,
     _scratch: &'a ScratchDir,
     deadline: Instant,
+    repo: PathBuf,
     source: OwnedFd,
     scoped: bool,
     hash_len: OnceCell<usize>,
@@ -252,6 +261,7 @@ impl<'a> LocalRepository<'a> {
             path,
             _scratch: scratch,
             deadline,
+            repo,
             source,
             scoped,
             hash_len: OnceCell::new(),
@@ -546,16 +556,7 @@ impl<'a> LocalRepository<'a> {
                 .and_then(|size| std::str::from_utf8(size).ok())
                 .and_then(|size| size.parse::<usize>().ok())
                 .ok_or_else(|| StorageError::Invalid("invalid object header".into()))?;
-            if size > max_bytes {
-                return Err(if max_bytes == MAX_GIT_ALLOCATION {
-                    StorageError::MemoryLimit
-                } else {
-                    StorageError::TooLarge {
-                        size: size as u64,
-                        limit: max_bytes,
-                    }
-                });
-            }
+            check_metadata_size(size as u64, max_bytes)?;
             let mut content = Vec::new();
             let mut chunk = [0; 8192];
             loop {
@@ -575,21 +576,35 @@ impl<'a> LocalRepository<'a> {
             return Ok(Some((kind, content)));
         }
 
-        // Determine the kind before requesting contents so a non-commit ref
-        // such as a tag to a blob never causes the blob to be read here.
+        // Ask for the kind and uncompressed size without reading contents.
+        // Git can otherwise hit its allocation limit before we see any bytes.
         let mut command = bounded_immutable_cmd(self.path());
-        command.args(["cat-file", "-t", id.as_str()]);
-        let result = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, self.deadline, false)?;
+        command.args(["cat-file", "--batch-check=%(objecttype) %(objectsize)"]);
+        let input = format!("{id}\n");
+        let result = run_bounded_impl(
+            command,
+            Some(input.as_bytes()),
+            MAX_OUTPUT_BYTES,
+            self.deadline,
+            false,
+        )?;
         if lookup_failed(&result)? {
             return Ok(None);
         }
-        let name = utf8(&result.stdout)?;
-        let Some(kind) = metadata_kind(name.trim().as_bytes()).filter(|kind| kinds.contains(kind))
-        else {
+        let output = utf8(&result.stdout)?;
+        let (name, size) = output
+            .trim_end()
+            .split_once(' ')
+            .ok_or_else(|| StorageError::Invalid("invalid object metadata".into()))?;
+        let Some(kind) = metadata_kind(name.as_bytes()).filter(|kind| kinds.contains(kind)) else {
             return Ok(None);
         };
+        let size = size
+            .parse()
+            .map_err(|_| StorageError::Invalid("invalid object size".into()))?;
+        check_metadata_size(size, max_bytes)?;
         let mut command = bounded_immutable_cmd(self.path());
-        command.args(["cat-file", name.trim(), id.as_str()]);
+        command.args(["cat-file", name, id.as_str()]);
         let content = run_until(command, None, max_bytes, self.deadline)?;
         Ok(Some((kind, content)))
     }
@@ -811,6 +826,47 @@ impl<'a> LocalRepository<'a> {
             return Ok(None);
         };
         Ok(self.is_published(&id)?.then_some(id))
+    }
+
+    /// Enable the repository's configured alternates for legacy GETs once
+    /// every requested revision is reachable from a branch or tag.
+    pub fn resolve_published_with_alternates<const N: usize>(
+        &self,
+        revs: &[String; N],
+    ) -> Result<Option<[ObjectId; N]>, StorageError> {
+        let objects = self.repo.join("objects");
+        if self.scoped || !objects.join("info/alternates").try_exists()? {
+            return Ok(None);
+        }
+        let mut ids = Vec::with_capacity(N);
+        for rev in revs {
+            let Some(id) =
+                resolve_commit_until(bounded_immutable_cmd(&self.repo), rev, self.deadline)?
+            else {
+                return Ok(None);
+            };
+            let mut command = bounded_immutable_cmd(&self.repo);
+            command.args([
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                "--contains",
+                id.as_str(),
+                "refs/heads",
+                "refs/tags",
+            ]);
+            if run_until(command, None, MAX_OUTPUT_BYTES, self.deadline)?.is_empty() {
+                return Ok(None);
+            }
+            ids.push(id);
+        }
+        // Let Git follow nested and relative alternates from the real object
+        // directory. The fixed relative path also handles arbitrary repo paths.
+        symlink(objects, self.path.join("source-objects"))?;
+        let info = self.path.join("objects/info");
+        fs::create_dir(&info)?;
+        fs::write(info.join("alternates"), "../source-objects\n")?;
+        Ok(Some(ids.try_into().expect("one ID per revision")))
     }
 
     pub fn is_published(&self, id: &ObjectId) -> Result<bool, StorageError> {
@@ -1223,14 +1279,14 @@ impl<'a> LocalRepository<'a> {
             if left == right {
                 continue;
             }
-            let left = self.diff_tree_data(left.as_ref(), budget)?;
-            let right = self.diff_tree_data(right.as_ref(), budget)?;
+            let left_data = self.diff_tree_data(left.as_ref(), budget)?;
+            let right_data = self.diff_tree_data(right.as_ref(), budget)?;
             let mut left = TreeRecords {
-                rest: &left,
+                rest: &left_data,
                 id_bytes,
             };
             let mut right = TreeRecords {
-                rest: &right,
+                rest: &right_data,
                 id_bytes,
             };
             let mut old = left.next()?;
@@ -1265,6 +1321,8 @@ impl<'a> LocalRepository<'a> {
                     }
                 }
             }
+            budget.release_tree(left_data);
+            budget.release_tree(right_data);
         }
         Ok(())
     }
@@ -1280,13 +1338,14 @@ impl<'a> LocalRepository<'a> {
         charge_work(&mut budget.entries, 1)?;
         // Include Vec growth, the old allocation during a resize, and
         // the extra byte used to detect truncation for packed trees.
-        let limit = (budget.bytes / 3).saturating_sub(1);
+        let limit = (budget.bytes / 3).saturating_sub(1).min(budget.scan_bytes);
         let data = match self.metadata_with_limit(tree, false, &[Kind::Tree], limit) {
             Err(StorageError::TooLarge { .. }) => return Err(StorageError::MemoryLimit),
             result => result?,
         };
         let (_, data) = data
             .ok_or_else(|| StorageError::Invalid("tree missing from local object store".into()))?;
+        charge_work(&mut budget.scan_bytes, data.len())?;
         charge_work(&mut budget.bytes, data.capacity())?;
         Ok(data)
     }
@@ -1346,6 +1405,7 @@ impl<'a> LocalRepository<'a> {
                     self.expose_attributes(&entry)?;
                 }
             }
+            budget.release_tree(data);
         }
         Ok(())
     }
@@ -1420,6 +1480,17 @@ impl<'a> LocalRepository<'a> {
         }
         Ok(())
     }
+}
+
+fn check_metadata_size(size: u64, limit: usize) -> Result<(), StorageError> {
+    if size <= limit as u64 {
+        return Ok(());
+    }
+    Err(if limit == MAX_GIT_ALLOCATION {
+        StorageError::MemoryLimit
+    } else {
+        StorageError::TooLarge { size, limit }
+    })
 }
 
 fn commit_link(link: &[u8], id: &ObjectId) -> Result<ObjectId, StorageError> {
@@ -1584,12 +1655,14 @@ mod tests {
         let (dir, repo, root) = make_repo();
         let blob = run_git(&["-C", dir.to_str().unwrap(), "rev-parse", "HEAD:a.txt"]);
         let edited = git_input(&repo, &["hash-object", "-w", "--stdin"], "edited\n");
+        let padding = "x".repeat(94);
+        let target = format!("target{padding}");
         let make_tree = |last: &str| {
             let mut input = String::new();
             for index in 0..39_999 {
-                writeln!(input, "100644 blob {blob}\t{index:06}").unwrap();
+                writeln!(input, "100644 blob {blob}\t{index:06}{padding}").unwrap();
             }
-            writeln!(input, "100644 blob {last}\ttarget.txt").unwrap();
+            writeln!(input, "100644 blob {last}\t{target}").unwrap();
             git_input(&repo, &["mktree"], &input)
         };
         let base = make_commit(&repo, &make_tree(&blob), &root);
@@ -1610,7 +1683,7 @@ mod tests {
         let [file] = comparison.files.as_slice() else {
             panic!("expected one changed file");
         };
-        assert_eq!(file.new_path, "target.txt");
+        assert_eq!(file.new_path, target);
         assert!(file.patch.contains("+edited"));
         fs::remove_dir_all(dir).unwrap();
     }

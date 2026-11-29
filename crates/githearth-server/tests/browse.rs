@@ -13,6 +13,7 @@ use githearth_server::{AppState, MIGRATOR, config::Config, connect, router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tower::ServiceExt;
@@ -424,6 +425,93 @@ async fn tree_lists_directories_first_with_kind_and_size() {
     assert_eq!(bin["size"], 6);
     let link = entries.iter().find(|e| e["name"] == "link").unwrap();
     assert_eq!(link["kind"], "symlink");
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn oversized_tree_listing_returns_413_loose_and_packed() {
+    let f = build_fixture().await;
+    let repo = f.repo_path.to_str().unwrap();
+    let blob = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "rev-parse",
+        &format!("{}:README.md", f.root_commit),
+    ]))
+    .await;
+    let raw_id = hex::decode(blob).unwrap();
+    let input = f.storage_root.join("large-tree");
+    {
+        let mut data = std::io::BufWriter::new(std::fs::File::create(&input).unwrap());
+        let padding = "x".repeat(94);
+        for index in 0..340_000 {
+            write!(data, "100644 {index:06}{padding}\0").unwrap();
+            data.write_all(&raw_id).unwrap();
+        }
+        data.flush().unwrap();
+    }
+    assert!(std::fs::metadata(&input).unwrap().len() > 40 << 20);
+    let mut hash = git_cmd(&[
+        "--git-dir",
+        repo,
+        "hash-object",
+        "-t",
+        "tree",
+        "-w",
+        "--stdin",
+    ]);
+    hash.stdin(std::fs::File::open(input).unwrap());
+    let tree = git_output(hash).await;
+    let commit = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit-tree",
+        &tree,
+        "-m",
+        "wide tree",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/wide",
+        &commit,
+    ]))
+    .await;
+    let (fanout, name) = tree.split_at(2);
+    let loose_tree = f.repo_path.join("objects").join(fanout).join(name);
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    for packed in [false, true] {
+        if packed {
+            git_ok(git_cmd(&["--git-dir", repo, "repack", "-ad", "--window=0"])).await;
+        }
+        assert_eq!(loose_tree.exists(), !packed);
+        for token in [&f.token, &scoped] {
+            let (status, body) = request(
+                &f.app,
+                "GET",
+                &format!("{}/tree/wide", f.base()),
+                Some(token),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "packed={packed}: {body}"
+            );
+            assert_eq!(body, json!({"error": "response too large"}));
+        }
+    }
     finish(f).await;
 }
 
@@ -2027,6 +2115,53 @@ async fn batch_read_rejects_published_snapshots_with_alternate_only_objects() {
             {"path": ":(glob)*.txt", "status": "missing"},
         ])
     );
+    // The branch now relies on the alternate even for its commit. Legacy
+    // GETs support that published snapshot, including abbreviated IDs.
+    let (fanout, name) = commit.split_at(2);
+    std::fs::remove_file(f.repo_path.join("objects").join(fanout).join(name)).unwrap();
+    let (_, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    for (suffix, field, value) in [
+        ("tree/incomplete".into(), "id", commit.as_str()),
+        (
+            format!("blob/{}?path=outside.txt", &commit[..12]),
+            "text",
+            "alternate-only blob\n",
+        ),
+        (
+            format!("blob/git:sha1:{commit}?path=nested/child.txt"),
+            "text",
+            "alternate-only subtree\n",
+        ),
+        ("commits/incomplete".into(), "id", commit.as_str()),
+        (format!("commit/{commit}"), "id", commit.as_str()),
+        (
+            "compare/main...incomplete".into(),
+            "head_id",
+            commit.as_str(),
+        ),
+    ] {
+        let url = format!("{}/{suffix}", f.base());
+        for token in [&f.token, &legacy] {
+            let (status, body) = request(&f.app, "GET", &url, Some(token), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{suffix}: {body}");
+            assert_eq!(body[field], value, "{suffix}");
+        }
+        let (status, body) = request(&f.app, "GET", &url, Some(&scoped), Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{suffix}: {body}");
+    }
+    for token in [&f.token, &legacy, &scoped] {
+        let (status, body) = batch(
+            &f,
+            &f.repo_name,
+            token,
+            json!({"commit": commit, "paths": ["outside.txt"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body, json!({"error": "revision not found"}));
+    }
     finish(f).await;
 }
 

@@ -267,8 +267,9 @@ where
     .map_err(|error| map_storage_error(repo_id, error))
 }
 
-// Resolve and authorize exact local IDs in the same leased repository used
-// for the read. Scoped credentials require publication on a branch or tag.
+// Resolve exact IDs for the leased read. Scoped credentials require local
+// publication. Legacy credentials can also read published alternate-backed
+// snapshots, or local revisions pinned by a pull request they can read.
 async fn git_revision_read<T, const N: usize>(
     state: &AppState,
     loaded: Loaded,
@@ -291,6 +292,9 @@ where
         deadline,
         scoped,
         move |local, scratch| {
+            if let Some(ids) = local.resolve_published_with_alternates(&revs)? {
+                return work(local, scratch, ids).map(|result| Ok(Some(result)));
+            }
             let mut ids = Vec::with_capacity(N);
             let mut unpublished = Vec::new();
             for rev in revs {
