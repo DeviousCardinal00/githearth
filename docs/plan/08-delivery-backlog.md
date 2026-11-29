@@ -367,21 +367,25 @@ On the private two-VM staging installation, a signed-in account read a file by f
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 9.1.a | Authorize scoped reads and extend the existing tree and blob operations | A token limited to one repository, the API audience and `repo:read` reads paths at a full commit ID. Bounded batches return the correct text, binary and missing-path results. |
-| 9.1.b | Implement the remote CLI | It reads two files plus their diff without downloading a complete repository. |
-| 9.1.c | Handle large files and path limits | The [batch API](../api/batch-read.md) documents truncation and rejects over-budget requests without returning bytes from another repository. |
+| 9.1.a | Authorize scoped reads and extend the existing tree and blob operations ✓ | A token limited to one repository, the API audience and `repo:read` reads paths at a full commit ID. Bounded batches return the correct text, binary and missing-path results. |
+| 9.1.b | Implement the remote CLI ✓ | It reads two files plus their diff without downloading a complete repository. |
+| 9.1.c | Handle large files and path limits ✓ | The [batch API](../api/batch-read.md) documents truncation and rejects over-budget requests without returning bytes from another repository. |
 
-**Task is finished when** the same revision and paths return the expected Git bytes and typed IDs.
+✓ **Task is finished when** the same revision and paths return the expected Git bytes and typed IDs.
+
+Scoped batch reads, the remote CLI and tree listing limit handling merged on `main`. [Scoped batch reads](https://github.com/DeviousCardinal00/githearth/pull/9) · [Remote CLI](https://github.com/DeviousCardinal00/githearth/pull/10) · [Tree listing limits](https://github.com/DeviousCardinal00/githearth/pull/17)
 
 <a id="task-9-2"></a>
 ### 9.2 Check access and cost
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 9.2.a | Exercise scoped principals and revocation | An expired, wrong-repository or revoked credential receives no file data, including from a cache. |
+| 9.2.a | Exercise scoped principals and revocation ✓ | An expired, wrong-repository or revoked credential receives no file data, including from a cache. |
 | 9.2.b | Benchmark on the private topology | Report bytes transferred, time to the first file, p95 latency, CPU and memory versus the existing Git workflow on the same fixture. |
 
 **Task is finished when** access tests pass and reproducible cold/warm measurements establish a baseline.
+
+Scoped access and revocation tests merged on `main`. The benchmark harness is ready for a run on the private topology. [Access and revocation tests](https://github.com/DeviousCardinal00/githearth/pull/14) · [Benchmark harness](https://github.com/DeviousCardinal00/githearth/pull/11)
 
 
 <a id="delivery-10"></a>
@@ -396,18 +400,20 @@ On the private two-VM staging installation, a signed-in account read a file by f
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 10.1.a | [Apply base-relative edits](../api/edits.md) | Add, modify, delete and rename yield the expected tree and preserve file modes. |
-| 10.1.b | Inject a lost acknowledgement and competing writer | A retry returns the same result and a stale target cannot overwrite history. |
+| 10.1.a | [Apply base-relative edits](../api/edits.md) ✓ | Add, modify, delete and rename yield the expected tree and preserve file modes. |
+| 10.1.b | Inject a lost acknowledgement and competing writer ✓ | A retry returns the same result and a stale target cannot overwrite history. |
 
-**Task is finished when** one API edit becomes one Git commit and the operation ID resolves a retry.
+✓ **Task is finished when** one API edit becomes one Git commit and the operation ID resolves a retry.
+
+The edits API and its same-content follow-up merged on `main`. [Base-relative edits and retry coverage](https://github.com/DeviousCardinal00/githearth/pull/16) · [Same-content edits](https://github.com/DeviousCardinal00/githearth/pull/18)
 
 <a id="task-10-2"></a>
 ### 10.2 Bind approval and checks to the candidate
 
 | Subtask | Work | Subtask is finished when |
 | --- | --- | --- |
-| 10.2.a | Bring forward U39 | A changed target or a failure visible only on the merged tree blocks the earlier candidate. |
-| 10.2.b | Cross the client boundary | A Git client fetches the API change, an API user reviews a Git push, and restore reproduces both. |
+| 10.2.a | Bring forward U39 ✓ | A changed target or a failure visible only on the merged tree blocks the earlier candidate. |
+| 10.2.b | Cross the client boundary ✓ | A Git client fetches the API change, an API user reviews a Git push, and restore reproduces both. |
 | 10.2.c | Recover after a server interruption | A restored or reconciled review still points to the commit that passed the protected checks. If the implementation uses a derived source API index, rebuilding it returns the same results at that revision. |
 
 The Phase 10.2.a gate accepts reviews and check results on a prepared commit.
@@ -415,6 +421,8 @@ It invalidates old evidence when either tip changes. Phase 13 runs the same
 gate with real workflow jobs. [Candidate review contract](../decisions/0004-merge-execution.md#preparing-and-evaluating-a-protected-candidate)
 
 **Task is finished when** the exact tested commit is the one published on the protected target.
+
+The U39 candidate gate, required-check producer binding and cross-client verification merged on `main`. [U39 candidate gate](https://github.com/DeviousCardinal00/githearth/pull/20) · [Required-check producer binding](https://github.com/DeviousCardinal00/githearth/pull/23) · [Producer binding follow-up](https://github.com/DeviousCardinal00/githearth/pull/25) · [Cross-client verification](https://github.com/DeviousCardinal00/githearth/pull/22)
 
 
 <a id="delivery-11"></a>
