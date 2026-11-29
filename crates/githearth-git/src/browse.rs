@@ -210,34 +210,21 @@ impl StderrDiagnostics {
         }
     }
 
-    fn retain(&mut self, bytes: &[u8]) {
-        let retained = bytes.len().min(STDERR_RETAINED_BYTES - self.bytes.len());
-        self.bytes.extend_from_slice(&bytes[..retained]);
-    }
-
     fn push(&mut self, chunk: &[u8]) {
+        let retained = chunk.len().min(STDERR_RETAINED_BYTES - self.bytes.len());
+        self.bytes.extend_from_slice(&chunk[..retained]);
         if self.found_fatal {
-            self.retain(chunk);
             return;
         }
         for line in chunk.split_inclusive(|&byte| byte == b'\n') {
-            if !self.found_fatal
-                && let Some(matched) = self.line_prefix
-            {
+            if let Some(matched) = self.line_prefix {
                 let remaining = &FATAL_PREFIX[matched..];
                 if line.starts_with(remaining) {
                     self.found_fatal = true;
-                    if line.len() > STDERR_RETAINED_BYTES - self.bytes.len() {
-                        // Prefer the fatal diagnostic when the retained prefix
-                        // cannot hold it. Reconstruct any split marker bytes.
-                        self.bytes.clear();
-                        self.bytes.extend_from_slice(&FATAL_PREFIX[..matched]);
-                    }
-                } else {
-                    self.line_prefix = remaining.starts_with(line).then_some(matched + line.len());
+                    return;
                 }
+                self.line_prefix = remaining.starts_with(line).then_some(matched + line.len());
             }
-            self.retain(line);
             if line.ends_with(b"\n") {
                 self.line_prefix = Some(0);
             }
@@ -247,7 +234,7 @@ impl StderrDiagnostics {
 
 struct StderrReader {
     cancel: mpsc::Sender<()>,
-    worker: Option<JoinHandle<Vec<u8>>>,
+    worker: Option<JoinHandle<StderrDiagnostics>>,
 }
 
 impl StderrReader {
@@ -259,7 +246,7 @@ impl StderrReader {
             let mut buf = [0u8; 8192];
             loop {
                 match stderr.read(&mut buf) {
-                    Ok(0) => return diagnostics.bytes,
+                    Ok(0) => return diagnostics,
                     Ok(n) => diagnostics.push(&buf[..n]),
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -269,7 +256,7 @@ impl StderrReader {
                             break;
                         }
                     }
-                    Err(_) => return diagnostics.bytes,
+                    Err(_) => return diagnostics,
                 }
                 if cancelled.try_recv() != Err(TryRecvError::Empty) {
                     break;
@@ -287,7 +274,7 @@ impl StderrReader {
                     Err(_) => break,
                 }
             }
-            diagnostics.bytes
+            diagnostics
         });
         Ok(Self {
             cancel,
@@ -299,9 +286,9 @@ impl StderrReader {
         self.worker.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    fn finish(&mut self) -> Result<Vec<u8>, StorageError> {
+    fn finish(&mut self) -> Result<StderrDiagnostics, StorageError> {
         let Some(worker) = self.worker.take() else {
-            return Ok(Vec::new());
+            return Ok(StderrDiagnostics::new());
         };
         let _ = self.cancel.send(());
         worker
@@ -322,18 +309,21 @@ pub(crate) struct RunResult {
     pub(crate) code: Option<i32>,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
+    fatal_at_cap: bool,
     pub(crate) truncated: bool,
 }
 
 impl RunResult {
     fn failed(&self) -> bool {
-        !self.success && (!self.terminated_by_runner || self.has_fatal_diagnostic())
-    }
-
-    fn has_fatal_diagnostic(&self) -> bool {
-        self.stderr
-            .split(|&byte| byte == b'\n')
-            .any(|line| line.starts_with(FATAL_PREFIX))
+        !self.success
+            && (!self.terminated_by_runner
+                || if self.truncated {
+                    self.fatal_at_cap
+                } else {
+                    self.stderr
+                        .split(|&byte| byte == b'\n')
+                        .any(|line| line.starts_with(FATAL_PREFIX))
+                })
     }
 
     fn oversize(&self, limit: usize) -> StorageError {
@@ -535,7 +525,11 @@ fn run_bounded_impl(
             let _ = child.wait();
         });
     }
-    let stderr = stderr_reader.finish()?;
+    let StderrDiagnostics {
+        bytes: stderr,
+        found_fatal,
+        ..
+    } = stderr_reader.finish()?;
     let success = status.is_some_and(|status| status.success());
     let stdout = stdout.map_err(|err| {
         if success || stderr.is_empty() {
@@ -555,6 +549,7 @@ fn run_bounded_impl(
         truncated: stdout.len() > max_output,
         stdout,
         stderr,
+        fatal_at_cap: capped && found_fatal,
     })
 }
 
@@ -3152,7 +3147,7 @@ mod tests {
     }
 
     #[test]
-    fn capped_listing_preserves_fatal_stderr_after_the_retention_limit() {
+    fn capped_listing_fails_on_fatal_stderr_after_the_retention_limit() {
         let mut commands = BrowseCommands::legacy(Path::new("."), Duration::from_secs(5));
         commands.command = |_| {
             let mut command = Command::new("/bin/sh");
@@ -3160,7 +3155,7 @@ mod tests {
                 "-c",
                 r#"
                     printf x
-                    printf '%65537s\n' '' >&2
+                    printf '%-65536s\n' 'warning: test warning' >&2
                     printf 'fatal: test failure\n' >&2
                     printf y
                     exec sleep 30
@@ -3168,9 +3163,37 @@ mod tests {
             ]);
             command
         };
+        let result = commands.run(commands.command(), 1).unwrap();
+        assert!(result.truncated && result.terminated_by_runner);
         assert!(matches!(
             tree_impl(commands, "HEAD", None, 1),
-            Err(StorageError::Git(message)) if message == "fatal: test failure"
+            Err(StorageError::Git(message)) if message == "warning: test warning"
+        ));
+    }
+
+    #[test]
+    fn scoped_under_cap_failure_classifies_only_the_retained_stderr_prefix() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"
+                printf x
+                printf '%-65536s\n' 'warning: test warning' >&2
+                printf 'fatal: Out of memory\n' >&2
+                exit 128
+            "#,
+        ]);
+        let result = run_bounded(command, 2, Duration::from_secs(5)).unwrap();
+        assert_eq!(result.code, Some(128));
+        assert_eq!(result.stdout, b"x");
+        let mut warnings = b"warning: test warning".to_vec();
+        warnings.resize(STDERR_RETAINED_BYTES - 1, b' ');
+        warnings.push(b'\n');
+        assert!(result.stderr == warnings);
+        // The server maps Git errors to HTTP 500 and memory-limit errors to 503.
+        assert!(matches!(
+            checked_output(result, 2, true),
+            Err(StorageError::Git(message)) if message == "warning: test warning"
         ));
     }
 
@@ -3187,9 +3210,9 @@ mod tests {
             let fatal = b"fatal: test failure\n";
             diagnostics.push(&fatal[..split]);
             diagnostics.push(&fatal[split..]);
-            assert_eq!(diagnostics.bytes, fatal);
+            assert!(diagnostics.found_fatal);
             diagnostics.push(&noise);
-            assert_eq!(diagnostics.bytes.len(), STDERR_RETAINED_BYTES);
+            assert_eq!(diagnostics.bytes, noise);
         }
     }
 

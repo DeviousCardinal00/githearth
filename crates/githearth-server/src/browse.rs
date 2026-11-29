@@ -1147,8 +1147,13 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            map_storage_error(repo_id, StorageError::Git("boom".into())).status_code(),
+            map_storage_error(repo_id, StorageError::Git("warning: test warning".into()))
+                .status_code(),
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            map_storage_error(repo_id, StorageError::MemoryLimit).status_code(),
+            StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
             map_storage_error(repo_id, StorageError::Invalid("boom".into())).status_code(),
