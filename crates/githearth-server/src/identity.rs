@@ -42,8 +42,8 @@
 //!
 //! # External identities
 //!
-//! [`link_external_identity`] is the account-takeover boundary used by 8B's
-//! OIDC callback. It creates a link only when the provider says the email is
+//! [`link_external_identity`] implements the account-linking decision for a
+//! future OIDC callback. It creates a link only when the provider says the email is
 //! verified **and** that address is already the account's verified address. An
 //! absent, unverified or mismatched provider email never links.
 
@@ -155,29 +155,30 @@ pub struct ExternalIdentity {
 ///
 /// The rule is ADR 0015's account-takeover boundary:
 ///
-///  * an existing `(issuer, subject)` link resolves to its account and never
-///    moves to another account;
+///  * an existing `(issuer, subject)` link never moves to another account
+///    and resolves only while that account is enabled;
 ///  * a new link requires a present email, the provider's `email_verified`
 ///    claim, a syntactically valid address, and an account whose own address is
 ///    that same value **and** is verified;
 ///  * every other case returns `None` and writes nothing, so an unverified or
 ///    absent provider email can never take over an existing account.
 ///
-/// `None` means "no existing account to link"; 8B's sign-up path may then create
-/// a new account. It never means "linked to somebody else".
+/// The caller must validate the provider assertion before passing its claims.
+/// `None` means no usable link, which includes a link to a suspended account.
 pub async fn link_external_identity(
     pool: &PgPool,
     identity: &ExternalIdentity,
 ) -> Result<Option<Uuid>, sqlx::Error> {
-    if let Some(account_id) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT account_id FROM external_identities WHERE issuer = $1 AND subject = $2",
+    if let Some((account_id, suspended)) = sqlx::query_as::<_, (Uuid, bool)>(
+        "SELECT a.id, a.suspended FROM external_identities ei \
+         JOIN accounts a ON a.id = ei.account_id WHERE ei.issuer = $1 AND ei.subject = $2",
     )
     .bind(&identity.issuer)
     .bind(&identity.subject)
     .fetch_optional(pool)
     .await?
     {
-        return Ok(Some(account_id));
+        return Ok((!suspended).then_some(account_id));
     }
     if !identity.email_verified {
         return Ok(None);
@@ -193,7 +194,7 @@ pub async fn link_external_identity(
     // linked. An unverified account address is not evidence.
     let account: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts \
-         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended",
+         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended FOR UPDATE",
     )
     .bind(&email)
     .fetch_optional(&mut *tx)
@@ -218,15 +219,16 @@ pub async fn link_external_identity(
     // A concurrent callback may have linked the same subject first. Reading
     // the row back makes both callbacks agree on one account instead of
     // trusting the insert's own target.
-    let linked: Uuid = sqlx::query_scalar(
-        "SELECT account_id FROM external_identities WHERE issuer = $1 AND subject = $2",
+    let linked: Option<Uuid> = sqlx::query_scalar(
+        "SELECT a.id FROM external_identities ei JOIN accounts a ON a.id = ei.account_id \
+         WHERE ei.issuer = $1 AND ei.subject = $2 AND NOT a.suspended",
     )
     .bind(&identity.issuer)
     .bind(&identity.subject)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Some(linked))
+    Ok(linked)
 }
 
 // ---------------------------------------------------------------------------
@@ -495,38 +497,37 @@ pub(crate) async fn confirm_change_inner(
     }
     let hash = token_hash(token);
     let mut tx = state.pool.begin().await?;
-    let live: Option<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT ec.id, ec.previous_email, ec.new_email \
-         FROM email_changes ec JOIN accounts a ON a.id = ec.account_id \
-         WHERE ec.token_hash = $1 AND ec.used_at IS NULL \
-           AND ec.expires_at > clock_timestamp() AND ec.account_id = $2 \
-           AND a.email = ec.previous_email AND a.email_verified_at IS NOT NULL \
-           AND NOT a.suspended \
-         FOR UPDATE OF ec, a",
+    // Requests lock the account before superseding tokens. Take locks in the
+    // same order so a confirmation can race a new request without deadlocking.
+    let previous_email: Option<String> = sqlx::query_scalar(
+        "SELECT email FROM accounts WHERE id = $1 AND email_verified_at IS NOT NULL \
+         AND NOT suspended FOR UPDATE",
     )
-    .bind(&hash)
     .bind(account_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((change_id, previous_email, new_email)) = live else {
+    let Some(previous_email) = previous_email else {
         return Err(change_refused());
     };
-    // The lookup is the single-use guard: `used_at IS NULL` plus the row lock
-    // means a replay waits, re-reads and is not found. This write records it.
-    sqlx::query("UPDATE email_changes SET used_at = clock_timestamp() WHERE id = $1")
-        .bind(change_id)
-        .execute(&mut *tx)
-        .await?;
-    // `a.email = ec.previous_email` is checked again by the UPDATE, so an
-    // address that moved between the lookup and this write cannot be replaced
-    // by a stale request.
+    let live: Option<(Uuid, String)> = sqlx::query_as(
+        "UPDATE email_changes SET used_at = clock_timestamp() \
+         WHERE token_hash = $1 AND account_id = $2 AND previous_email = $3 \
+           AND used_at IS NULL AND expires_at > clock_timestamp() \
+         RETURNING id, new_email",
+    )
+    .bind(&hash)
+    .bind(account_id)
+    .bind(previous_email)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((change_id, new_email)) = live else {
+        return Err(change_refused());
+    };
     let verified = match sqlx::query(
-        "UPDATE accounts SET email = $2, email_verified_at = clock_timestamp() \
-         WHERE id = $1 AND email = $3 AND email_verified_at IS NOT NULL",
+        "UPDATE accounts SET email = $2, email_verified_at = clock_timestamp() WHERE id = $1",
     )
     .bind(account_id)
     .bind(&new_email)
-    .bind(&previous_email)
     .execute(&mut *tx)
     .await
     {
@@ -544,6 +545,15 @@ pub(crate) async fn confirm_change_inner(
     if verified.rows_affected() != 1 {
         return Err(change_refused());
     }
+    // Retire links sent to the previous address permanently, including if the
+    // account verifies that address again before the links expire.
+    sqlx::query(
+        "UPDATE password_reset_tokens SET used_at = clock_timestamp() \
+         WHERE account_id = $1 AND used_at IS NULL AND purpose = 'self_service'",
+    )
+    .bind(account_id)
+    .execute(&mut *tx)
+    .await?;
     event_with(
         &mut tx,
         None,
@@ -659,7 +669,7 @@ async fn request_recovery(
     let mut tx = state.pool.begin().await?;
     let account: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts \
-         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended",
+         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended FOR UPDATE",
     )
     .bind(&email)
     .fetch_optional(&mut *tx)
@@ -849,8 +859,8 @@ pub(crate) async fn confirm_recovery_inner(
     // Look the token up before hashing the password: this public endpoint must
     // not let a wrong token buy an Argon2 hash and starve the authentication
     // slot (the same rule as the administrator code path).
-    let live: Option<Uuid> = sqlx::query_scalar(
-        "SELECT t.id FROM password_reset_tokens t JOIN accounts a ON a.id = t.account_id \
+    let account_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT a.id FROM password_reset_tokens t JOIN accounts a ON a.id = t.account_id \
          WHERE t.token_hash = $1 AND t.used_at IS NULL \
            AND t.expires_at > clock_timestamp() \
            AND t.purpose = 'self_service' AND t.email = $2 \
@@ -860,49 +870,43 @@ pub(crate) async fn confirm_recovery_inner(
     .bind(&email)
     .fetch_optional(&state.pool)
     .await?;
-    if live.is_none() {
+    let Some(account_id) = account_id else {
         return Err(recovery_refused());
-    }
+    };
     // A live token is the only way to reach the policy refusal, so a weak
     // password cannot be told apart from a bad token without proving the
     // token.
     crate::account_admin::check_password(new_password.expose())?;
     let password_hash = crate::account_admin::hash_password_async(state, new_password).await?;
     let mut tx = state.pool.begin().await?;
-    // Re-check and claim under the row lock: two concurrent redemptions of the
-    // same token produce exactly one success.
-    let token_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT t.id FROM password_reset_tokens t JOIN accounts a ON a.id = t.account_id \
-         WHERE t.token_hash = $1 AND t.used_at IS NULL \
-           AND t.expires_at > clock_timestamp() \
-           AND t.purpose = 'self_service' AND t.email = $2 \
-           AND a.email = $2 AND a.email_verified_at IS NOT NULL AND NOT a.suspended \
-         FOR UPDATE OF t",
+    // Serialize with address changes, suspension and reset issuance before
+    // consuming the token. The verified address may have moved during hashing.
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE id = $1 AND email = $2 \
+         AND email_verified_at IS NOT NULL AND NOT suspended FOR UPDATE",
     )
-    .bind(&hash)
+    .bind(account_id)
     .bind(&email)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(token_id) = token_id else {
+    if owner.is_none() {
         return Err(recovery_refused());
-    };
-    let account_id: Uuid = sqlx::query_scalar(
+    }
+    let claimed = sqlx::query(
         "UPDATE password_reset_tokens SET used_at = clock_timestamp() \
-         WHERE id = $1 RETURNING account_id",
+         WHERE token_hash = $1 AND account_id = $2 AND email = $3 \
+           AND purpose = 'self_service' AND used_at IS NULL AND expires_at > clock_timestamp()",
     )
-    .bind(token_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let revoked =
-        crate::account_admin::replace_password(&mut tx, account_id, &password_hash, None).await?;
-    // One successful recovery retires the account's other self-service links.
-    sqlx::query(
-        "UPDATE password_reset_tokens SET used_at = clock_timestamp() \
-         WHERE account_id = $1 AND used_at IS NULL AND purpose = 'self_service'",
-    )
+    .bind(&hash)
     .bind(account_id)
+    .bind(&email)
     .execute(&mut *tx)
     .await?;
+    if claimed.rows_affected() != 1 {
+        return Err(recovery_refused());
+    }
+    let revoked =
+        crate::account_admin::replace_password(&mut tx, account_id, &password_hash, None).await?;
     event_with(
         &mut tx,
         None,

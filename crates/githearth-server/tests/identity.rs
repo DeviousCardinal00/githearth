@@ -736,10 +736,15 @@ async fn request_change(f: &Fixture, session: &str, email: &str) -> (StatusCode,
 /// Requests a change, drains the mail, and returns the token from the link sent
 /// to the new address.
 async fn request_change_token(f: &Fixture, user: &User, new_email: &str) -> String {
+    let previous_mail_count = mails_to(&f.mail, new_email).len();
     let (status, body, text) = request_change(f, &user.session, new_email).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body} {text}");
     drain(&f.state).await;
-    let delivered = mails_to(&f.mail, new_email);
+    let delivered: Vec<_> = mails_to(&f.mail, new_email)
+        .into_iter()
+        .skip(previous_mail_count)
+        .filter(|message| message.body.contains("/change-email/"))
+        .collect();
     assert_eq!(delivered.len(), 1, "one change link to the new address");
     token_from(&delivered[0], "/change-email/")
 }
@@ -926,6 +931,70 @@ async fn a_change_of_address_waits_for_the_new_address_and_the_old_address_keeps
         "the new address does"
     );
 
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn returning_to_a_previous_address_does_not_revive_its_old_recovery_link() {
+    let db = DisposableDatabase::fresh("githearth_identity").await;
+    let f = fixture(&db.url).await;
+    let u = user(&f.pool, "roundtrip").await;
+    let old_link = request_recovery_token(&f, &u.email).await;
+    let new_email = format!("new-{}@example.com", Uuid::new_v4().simple());
+
+    for address in [&new_email, &u.email] {
+        let change = request_change_token(&f, &u, address).await;
+        let result = confirm_change(&f, &u.session, &change).await;
+        assert_eq!(result.status, StatusCode::NO_CONTENT, "{}", result.text());
+    }
+
+    let result = confirm_recovery(&f, &u.email, &old_link, "stale-recovery-password").await;
+    assert_eq!(result.status, StatusCode::UNAUTHORIZED, "{}", result.text());
+    let fresh_link = request_recovery_token(&f, &u.email).await;
+    let result = confirm_recovery(&f, &u.email, &fresh_link, "fresh-recovery-password").await;
+    assert_eq!(result.status, StatusCode::NO_CONTENT, "{}", result.text());
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn recovery_rejects_the_other_reset_purpose_and_retires_outstanding_codes() {
+    let db = DisposableDatabase::fresh("githearth_identity").await;
+    let f = fixture(&db.url).await;
+    let u = user(&f.pool, "reset-purpose").await;
+    let admin_code = githearth_server::reset_admin(&f.pool, &u.username)
+        .await
+        .unwrap()
+        .code;
+    let mail_token = request_recovery_token(&f, &u.email).await;
+    let redeem_admin = |code: &str| {
+        let input = json!({
+            "username": u.username,
+            "code": code,
+            "new_password": "administrator-reset-password",
+        });
+        let app = &f.app;
+        async move {
+            raw(
+                app,
+                "POST",
+                "/api/v1/password-reset/redeem",
+                None,
+                Some(&input),
+            )
+            .await
+        }
+    };
+
+    let result = redeem_admin(&mail_token).await;
+    assert_eq!(result.status, StatusCode::UNAUTHORIZED, "{}", result.text());
+    let result = confirm_recovery(&f, &u.email, &admin_code, "self-service-password").await;
+    assert_eq!(result.status, StatusCode::UNAUTHORIZED, "{}", result.text());
+    let result = confirm_recovery(&f, &u.email, &mail_token, "self-service-password").await;
+    assert_eq!(result.status, StatusCode::NO_CONTENT, "{}", result.text());
+    let result = redeem_admin(&admin_code).await;
+    assert_eq!(result.status, StatusCode::UNAUTHORIZED, "{}", result.text());
     finish(f).await;
 }
 
@@ -1566,6 +1635,45 @@ async fn linking_an_external_identity_requires_a_verified_matching_address() {
             .await
             .unwrap();
     assert_eq!(rows, 1, "only the verified matching link was written");
+
+    // Later claims for an already-linked subject cannot transfer ownership,
+    // even if the new claim names another locally verified address.
+    sqlx::query("UPDATE accounts SET email_verified_at = clock_timestamp() WHERE id = $1")
+        .bind(b.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let changed_claim = ExternalIdentity {
+        email: Some(b.email),
+        ..matching
+    };
+    assert_eq!(
+        link_external_identity(&f.pool, &changed_claim)
+            .await
+            .unwrap(),
+        Some(a.id)
+    );
+    sqlx::query("UPDATE accounts SET suspended = true WHERE id = $1")
+        .bind(a.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        link_external_identity(&f.pool, &changed_claim)
+            .await
+            .unwrap(),
+        None,
+        "a suspended link must neither resolve nor rebind to another owner"
+    );
+    let owner: Uuid = sqlx::query_scalar(
+        "SELECT account_id FROM external_identities WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(issuer)
+    .bind(changed_claim.subject)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(owner, a.id);
 
     finish(f).await;
 }
