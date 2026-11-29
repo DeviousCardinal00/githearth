@@ -3287,6 +3287,12 @@ pub(crate) async fn apply_pull_suggestion(
         Err(crate::pushes::ReplayError::Storage(error)) => {
             return Err(suggestion_storage_error(error));
         }
+        Err(crate::pushes::ReplayError::Quota(_)) => {
+            return Err(ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "suggestion exceeds storage quota",
+            ));
+        }
         Err(error) => {
             tracing::warn!(error = %error, "cannot checkpoint suggestion");
             return Err(ApiError(

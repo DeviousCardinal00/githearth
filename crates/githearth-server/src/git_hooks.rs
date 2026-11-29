@@ -84,10 +84,13 @@ fn pre_receive(env: &HashMap<String, String>, stdin: &mut dyn Read, stderr: &mut
         let _ = writeln!(stderr, "{REFUSE}");
         return 1;
     }
-    if let Err(message) = check_quota(env) {
-        let _ = writeln!(stderr, "{message}");
-        return 1;
-    }
+    let object_bytes = match check_quota(env) {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            let _ = writeln!(stderr, "{message}");
+            return 1;
+        }
+    };
     let socket = env[HOOK_SOCKET].as_str();
     let token = env[HOOK_TOKEN].as_str();
     // The quarantine object directory (unset for a delete-only push): forwarded
@@ -117,7 +120,7 @@ fn pre_receive(env: &HashMap<String, String>, stdin: &mut dyn Read, stderr: &mut
         let ff = !is_zero(old) && !is_zero(new) && fast_forward(old, new);
         updates.push((old.to_owned(), new.to_owned(), reference.to_owned(), ff));
     }
-    match query_policy(socket, token, object_dir, &updates) {
+    match query_policy(socket, token, object_dir, object_bytes, &updates) {
         Ok(()) => 0,
         Err(reason) => {
             let _ = writeln!(stderr, "{reason}");
@@ -126,19 +129,9 @@ fn pre_receive(env: &HashMap<String, String>, stdin: &mut dyn Read, stderr: &mut
     }
 }
 
-/// Refuses a push that brings new objects into a repository whose `objects/`
-/// plus the incoming quarantine exceed `GITHEARTH_QUOTA_BYTES`, or whose
-/// repository bytes plus the rest of its organization exceed
-/// `GITHEARTH_ORGANIZATION_QUOTA_BYTES` (0 or unset = unlimited for each).
-///
-/// The organization figure is measured by the server (it needs PostgreSQL and
-/// the organization's other repository directories) and passed as
-/// `GITHEARTH_ORGANIZATION_OTHER_BYTES`; the hook only adds it to what it can
-/// see on disk. Merge-created objects are not pushed through this hook: the
-/// merge path measures the same two figures after building the candidate and
-/// refuses the merge before the ref moves (see `merge::execute_intent`), so
-/// every object the server creates is charged to the same quotas.
-fn check_quota(env: &HashMap<String, String>) -> Result<(), String> {
+/// Measure objects once, before Git can migrate quarantine. The checkpoint
+/// later adds the journal charge to these same object bytes.
+fn check_quota(env: &HashMap<String, String>) -> Result<u64, String> {
     let quota: u64 = env
         .get(HOOK_QUOTA_BYTES)
         .and_then(|v| v.parse().ok())
@@ -148,28 +141,28 @@ fn check_quota(env: &HashMap<String, String>) -> Result<(), String> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     if quota == 0 && organization_quota == 0 {
-        return Ok(());
+        return Ok(0);
     }
-    let Some(quarantine) = env.get("GIT_QUARANTINE_PATH") else {
-        return Ok(());
-    };
     let measured = |e: std::io::Error| format!("cannot measure repository size: {e}");
-    // Git creates the quarantine (with an empty pack/) for every non-delete push,
-    // so "brings objects" is decided by bytes, not by entries.
-    let incoming =
-        githearth_git::layout::dir_size(Path::new(quarantine), None).map_err(measured)?;
-    if incoming == 0 {
-        return Ok(());
-    }
-    // Git runs hooks with GIT_DIR="." and an absolute quarantine path inside objects/;
-    // canonicalize both so the quarantine is excluded from objects/ and counted once.
-    let quarantine = Path::new(quarantine).canonicalize().map_err(measured)?;
+    let quarantine = env
+        .get("GIT_QUARANTINE_PATH")
+        .map(|path| Path::new(path).canonicalize())
+        .transpose()
+        .map_err(measured)?;
     let objects = Path::new(env.get("GIT_DIR").map_or(".", String::as_str))
         .join("objects")
         .canonicalize()
         .map_err(measured)?;
+    // A receive-pack quarantine is under objects/. This walk counts it once.
     let used =
-        githearth_git::layout::dir_size(&objects, Some(&quarantine)).map_err(measured)? + incoming;
+        githearth_git::layout::dir_size(&objects, quarantine.as_deref()).map_err(measured)?;
+    let incoming = quarantine
+        .as_deref()
+        .map(|path| githearth_git::layout::dir_size(path, None))
+        .transpose()
+        .map_err(measured)?
+        .unwrap_or(0);
+    let used = used.saturating_add(incoming);
     if quota > 0 && used > quota {
         return Err(format!(
             "repository storage quota exceeded: {used} of {quota} bytes"
@@ -187,17 +180,20 @@ fn check_quota(env: &HashMap<String, String>) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    Ok(used)
 }
 
 fn query_policy(
     socket: &str,
     token: &str,
     object_dir: &str,
+    object_bytes: u64,
     updates: &[(String, String, String, bool)],
 ) -> Result<(), String> {
     let mut request = String::with_capacity(64 + 64 * updates.len());
     request.push_str(token);
+    request.push('\n');
+    request.push_str(&object_bytes.to_string());
     request.push('\n');
     request.push_str(object_dir);
     request.push('\n');
@@ -684,8 +680,7 @@ mod tests {
             // The quarantine lives inside objects/ and must be counted once: 600k + 300k fits.
             (600_000, 300_000, true, None),
             (100_000, 50_000, true, None),
-            // Nothing incoming: allowed even when already over quota.
-            (2 * mib, 0, true, None),
+            (2 * mib, 0, true, Some("repository storage quota exceeded")),
             (100, 100, false, Some("cannot measure repository size")),
         ];
         for (objects, incoming, with_dir, refused) in cases {
@@ -741,8 +736,12 @@ mod tests {
                 Some("organization storage quota exceeded: 1100000 of 1048576 bytes"),
             ),
             (600_000, 300_000, 50_000, None),
-            // Nothing incoming: allowed even when the tenant is already over.
-            (2 * mib, 0, 5 * mib, None),
+            (
+                2 * mib,
+                0,
+                5 * mib,
+                Some("organization storage quota exceeded"),
+            ),
         ];
         for (objects, incoming, other, refused) in cases {
             let (repo, quarantine) = quota_repo(objects, incoming);

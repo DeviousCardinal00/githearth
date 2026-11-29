@@ -1,20 +1,26 @@
 //! PostgreSQL is the trust root for journal bytes. Git must wait for the
 //! preparation checkpoint before publishing refs.
 
+use anyhow::Context;
+
 use crate::AppState;
 use crate::pushes::ReplayError;
+use crate::storage_quota::{self, OrganizationStorage};
 use githearth_git::journal::{Frame, Journal, JournalError, Record};
 use serde::{Deserialize, Serialize};
 use sqlx::{Executor, PgConnection, PgPool, Postgres, pool::PoolConnection};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
+// An empty committed/aborted frame, including a recovery target and
+// maximum-width sequence fields, fits in this reservation.
+const OUTCOME_RESERVE_BYTES: i64 = 512;
 const LIVE_JOURNAL_LIMIT: u64 = 4 * 1024 * 1024;
 const DATABASE_DEADLINE: Duration = Duration::from_secs(8);
 
@@ -76,7 +82,7 @@ impl CheckpointTransaction {
         before_deadline(deadline, async {
             tx.connection()
                 .execute(
-                    "BEGIN; SET LOCAL synchronous_commit = on; \
+                    "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit = on; \
                      SET LOCAL statement_timeout = '5s'; SET LOCAL lock_timeout = '3s'; \
                      SET LOCAL idle_in_transaction_session_timeout = '10s'",
                 )
@@ -252,7 +258,7 @@ fn authenticate_snapshot(
     repository: Uuid,
     checkpoint: Checkpoint,
     missing: Option<&Frame>,
-) -> Result<(), JournalError> {
+) -> Result<i64, JournalError> {
     let archives = journal.all_archived_frames()?;
     verify_chain(
         repository,
@@ -260,8 +266,14 @@ fn authenticate_snapshot(
         Checkpoint::default(),
         checkpoint,
     )?;
+    let bytes = archives
+        .iter()
+        .chain(journal.live_frames())
+        .chain(missing)
+        .map(|frame| frame.bytes().len() as i64)
+        .sum();
     journal.use_verified_archive(archives);
-    Ok(())
+    Ok(bytes)
 }
 
 fn missing_frame(head: &Head, last: u64, expected: u64) -> Result<Option<Frame>, JournalError> {
@@ -292,12 +304,22 @@ pub(crate) fn repair_snapshot(
     head: &Head,
     checkpoint: Checkpoint,
 ) -> Result<u64, JournalError> {
+    let (journal, _) = repair_snapshot_and_measure(path, repository, head, checkpoint)?;
+    Ok(journal.last_sequence())
+}
+
+fn repair_snapshot_and_measure(
+    path: &Path,
+    repository: Uuid,
+    head: &Head,
+    checkpoint: Checkpoint,
+) -> Result<(Journal, i64), JournalError> {
     let mut journal = Journal::inspect(path, true)?;
     let missing = missing_frame(head, journal.last_sequence(), checkpoint.sequence)?;
-    authenticate_snapshot(&mut journal, repository, checkpoint, missing.as_ref())?;
+    let bytes = authenticate_snapshot(&mut journal, repository, checkpoint, missing.as_ref())?;
     repair_tail(&mut journal, missing)?;
     journal.sync_live()?;
-    Ok(journal.last_sequence())
+    Ok((journal, bytes))
 }
 
 async fn inspect(path: PathBuf) -> Result<Journal, ReplayError> {
@@ -440,6 +462,7 @@ async fn checkpoint_frame(
     mut record: Record,
     durable_sequence: Option<u64>,
     write_guards: Option<Arc<dyn Send + Sync>>,
+    quota: Option<(&crate::config::Config, OrganizationStorage)>,
 ) -> Result<(Journal, Frame), ReplayError> {
     let journal = inspect(path).await?;
     let deadline = Instant::now() + DATABASE_DEADLINE;
@@ -479,18 +502,31 @@ async fn checkpoint_frame(
         .map_err(|_| ReplayError::Invalid("journal sequence exhausted"))?;
     let frame = Frame::encode(record)?;
     checkpoint.add(repository, &frame)?;
+    let reserved = outcome_reservation(Some(&frame));
     before_deadline(tx.deadline, async {
+        if let Some((config, objects)) = quota {
+            check_publication_quota(
+                tx.connection(),
+                repository,
+                config,
+                objects,
+                frame.bytes().len() as u64 + reserved as u64,
+            )
+            .await?;
+        }
         sqlx::query(
             "WITH prefix AS ( \
                  INSERT INTO repository_journal_prefixes (repository_id, sequence, digest) \
                  VALUES ($1, $2, $3) \
-             ) UPDATE repository_journal_heads SET sequence = $2, digest = $3, last_frame = $4 \
+             ) UPDATE repository_journal_heads SET sequence = $2, digest = $3, last_frame = $4, \
+                 journal_bytes = journal_bytes + octet_length($4::bytea), reserved_bytes = $5 \
              WHERE repository_id = $1",
         )
         .bind(repository)
         .bind(sequence)
         .bind(checkpoint.digest.as_slice())
         .bind(frame.bytes())
+        .bind(reserved)
         .execute(tx.connection())
         .await?;
         Ok(())
@@ -500,13 +536,52 @@ async fn checkpoint_frame(
     Ok((journal, frame))
 }
 
+fn outcome_reservation(frame: Option<&Frame>) -> i64 {
+    if frame.is_some_and(|frame| frame.record().kind == githearth_git::journal::Kind::Prepared) {
+        OUTCOME_RESERVE_BYTES
+    } else {
+        0
+    }
+}
+
+async fn check_publication_quota(
+    conn: &mut PgConnection,
+    repository: Uuid,
+    config: &crate::config::Config,
+    objects: OrganizationStorage,
+    growth: u64,
+) -> Result<(), ReplayError> {
+    let organization_limited = config.organization_quota_bytes > 0;
+    if organization_limited {
+        // Serialize competing preparations only through the checkpoint commit.
+        // The read after this lock sees the previous preparation's commit.
+        // Outcomes replace their reservation with a smaller charge.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended(organization_id::text, 72)) \
+             FROM repositories WHERE id = $1",
+        )
+        .bind(repository)
+        .execute(&mut *conn)
+        .await?;
+    }
+    let journal = storage_quota::journal_usage(conn, repository, organization_limited).await?;
+    match objects.with_journal(journal, growth).refusal(
+        config.repository_quota_bytes,
+        config.organization_quota_bytes,
+    ) {
+        Some(reason) => Err(ReplayError::Quota(reason)),
+        None => Ok(()),
+    }
+}
+
 pub(crate) async fn append_recovery_marker(
     pool: &PgPool,
     path: PathBuf,
     repository: Uuid,
     record: Record,
 ) -> Result<(), ReplayError> {
-    let (mut journal, frame) = checkpoint_frame(pool, path, repository, record, None, None).await?;
+    let (mut journal, frame) =
+        checkpoint_frame(pool, path, repository, record, None, None, None).await?;
     // Replay owns the repository guard. Finish this exceptional write inline
     // so cancellation cannot leave an unguarded filesystem task behind.
     journal.append_frame(frame)?;
@@ -518,15 +593,18 @@ async fn write_head(
     repository: Uuid,
     checkpoint: Checkpoint,
     last: Option<&Frame>,
+    bytes: i64,
 ) -> Result<(), ReplayError> {
     sqlx::query(
-        "UPDATE repository_journal_heads SET legacy = false, sequence = $2, digest = $3, last_frame = $4 \
-         WHERE repository_id = $1",
+        "UPDATE repository_journal_heads SET legacy = false, sequence = $2, digest = $3, last_frame = $4, \
+             journal_bytes = $5, reserved_bytes = $6 WHERE repository_id = $1",
     )
     .bind(repository)
     .bind(checkpoint.sequence as i64)
     .bind(checkpoint.digest.as_slice())
     .bind(last.map(Frame::bytes))
+    .bind(bytes)
+    .bind(outcome_reservation(last))
     .execute(conn)
     .await?;
     Ok(())
@@ -595,7 +673,8 @@ pub async fn anchor_legacy_journals(
     )
     .await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT repository_id FROM repository_journal_heads WHERE legacy ORDER BY repository_id",
+        "SELECT repository_id FROM repository_journal_heads \
+         WHERE legacy OR journal_bytes IS NULL ORDER BY repository_id",
     )
     .fetch_all(&state.pool)
     .await?;
@@ -603,6 +682,8 @@ pub async fn anchor_legacy_journals(
         let _guard = state.storage.lock_repository(repository).await?;
         let path = state.storage.repository_path(repository);
         let path = if path.is_dir() {
+            Some(path)
+        } else if let Some(path) = state.storage.retained_journal(repository)? {
             Some(path)
         } else {
             state
@@ -616,6 +697,30 @@ pub async fn anchor_legacy_journals(
             .await?;
         let head = read_head(&mut tx, repository, true).await?;
         if !head.legacy {
+            let uninitialized: bool = sqlx::query_scalar(
+                "SELECT journal_bytes IS NULL FROM repository_journal_heads WHERE repository_id = $1",
+            )
+            .bind(repository)
+            .fetch_one(&mut *tx)
+            .await?;
+            if uninitialized {
+                let path = path.context("cannot initialize journal quota: storage missing")?;
+                let checkpoint = head.checkpoint()?;
+                let (journal, bytes) = tokio::task::spawn_blocking(move || {
+                    repair_snapshot_and_measure(&path, repository, &head, checkpoint)
+                })
+                .await??;
+                sqlx::query(
+                    "UPDATE repository_journal_heads SET journal_bytes = $2, reserved_bytes = $3 \
+                     WHERE repository_id = $1",
+                )
+                .bind(repository)
+                .bind(bytes)
+                .bind(outcome_reservation(journal.live_frames().last()))
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }
             continue;
         }
         let (status, applied, max_push): (String, i64, i64) = sqlx::query_as(
@@ -636,7 +741,7 @@ pub async fn anchor_legacy_journals(
                     anyhow::anyhow!("cannot re-anchor repository {repository}: {error}")
                 })?;
         } else {
-            write_head(&mut tx, repository, Checkpoint::default(), None).await?;
+            write_head(&mut tx, repository, Checkpoint::default(), None, 0).await?;
         }
         tx.commit().await?;
         tracing::info!(repository_id = %repository, "anchored legacy push journal");
@@ -651,7 +756,7 @@ async fn anchor_legacy(
     applied: i64,
     max_push: i64,
 ) -> Result<(), ReplayError> {
-    let (journal, sequences, digests, checkpoint) = tokio::task::spawn_blocking(move || {
+    let (journal, sequences, digests, checkpoint, bytes) = tokio::task::spawn_blocking(move || {
         let mut journal = Journal::inspect(&path, true)?;
         let first = journal
             .live_frames()
@@ -665,13 +770,15 @@ async fn anchor_legacy(
         let mut checkpoint = Checkpoint::default();
         let mut sequences = Vec::new();
         let mut digests = Vec::new();
+        let mut bytes = 0;
         for frame in archives.iter().chain(journal.live_frames()) {
             checkpoint.add(repository, frame)?;
             sequences.push(checkpoint.sequence as i64);
             digests.push(checkpoint.digest.to_vec());
+            bytes += frame.bytes().len() as i64;
         }
         journal.discard_torn_tail()?;
-        Ok((journal, sequences, digests, checkpoint))
+        Ok((journal, sequences, digests, checkpoint, bytes))
     })
     .await
     .map_err(|_| ReplayError::Invalid("journal upgrade task panicked"))??;
@@ -686,7 +793,14 @@ async fn anchor_legacy(
         .execute(&mut *conn)
         .await?;
     }
-    write_head(conn, repository, checkpoint, journal.live_frames().last()).await
+    write_head(
+        conn,
+        repository,
+        checkpoint,
+        journal.live_frames().last(),
+        bytes,
+    )
+    .await
 }
 
 /// An unguessable, operation-scoped capability held by the Git child.
@@ -697,6 +811,8 @@ pub struct Publication {
     actor: Uuid,
     principal: Option<githearth_git::journal::Principal>,
     origin: Option<githearth_git::journal::Origin>,
+    object_usage: Arc<OnceLock<OrganizationStorage>>,
+    quota_refusal: OnceLock<String>,
     closed: AtomicBool,
     transaction: tokio::sync::Mutex<TransactionState>,
     // An in-flight hook can outlive its Git child on timeout. The callback
@@ -732,26 +848,37 @@ impl Publication {
         principal: Option<githearth_git::journal::Principal>,
         origin: Option<githearth_git::journal::Origin>,
         write_guards: Arc<dyn Send + Sync>,
-    ) -> crate::git_http::HookTokenGuard {
+        object_usage: Arc<OnceLock<OrganizationStorage>>,
+    ) -> (crate::git_http::HookTokenGuard, Arc<Self>) {
         let token = crate::git_http::new_hook_token();
+        let publication = Arc::new(Self {
+            repository,
+            operation,
+            actor,
+            principal,
+            origin,
+            object_usage,
+            quota_refusal: OnceLock::new(),
+            closed: AtomicBool::new(false),
+            transaction: tokio::sync::Mutex::new(TransactionState::default()),
+            write_guards,
+        });
         state
             .hook_tokens
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 token.clone(),
-                crate::git_http::HookCapability::Journal(Arc::new(Self {
-                    repository,
-                    operation,
-                    actor,
-                    principal,
-                    origin,
-                    closed: AtomicBool::new(false),
-                    transaction: tokio::sync::Mutex::new(TransactionState::default()),
-                    write_guards,
-                })),
+                crate::git_http::HookCapability::Journal(publication.clone()),
             );
-        crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token)
+        (
+            crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token),
+            publication,
+        )
+    }
+
+    pub(crate) fn quota_refusal(&self) -> Option<&str> {
+        self.quota_refusal.get().map(String::as_str)
     }
 
     pub(crate) async fn close(&self) -> PublicationFinish {
@@ -829,6 +956,9 @@ impl Publication {
             Ok(sequence) => Some(sequence),
             Err(error) => {
                 let message = error.to_string();
+                if let ReplayError::Quota(reason) = &error {
+                    let _ = self.quota_refusal.set(reason.clone());
+                }
                 if kind == Kind::Prepared {
                     transaction.prepared_error = Some(error);
                 }
@@ -845,6 +975,18 @@ impl Publication {
         durable_sequence: Option<u64>,
         record: Record,
     ) -> Result<u64, ReplayError> {
+        let quota = if record.kind == githearth_git::journal::Kind::Prepared
+            && (state.config.repository_quota_bytes > 0
+                || state.config.organization_quota_bytes > 0)
+        {
+            let objects = self
+                .object_usage
+                .get()
+                .ok_or(ReplayError::Invalid("missing object usage"))?;
+            Some((&state.config, *objects))
+        } else {
+            None
+        };
         let (mut journal, frame) = checkpoint_frame(
             &state.checkpoint_pool,
             state.storage.repository_path(self.repository),
@@ -852,6 +994,7 @@ impl Publication {
             record,
             durable_sequence,
             Some(self.write_guards.clone()),
+            quota,
         )
         .await?;
         if frame.record().kind == githearth_git::journal::Kind::Committed {
@@ -885,7 +1028,38 @@ pub fn update_ref_expected(
     timeout: std::time::Duration,
     write_guards: Arc<dyn Send + Sync>,
 ) -> Result<ReplayDisposition, ReplayError> {
-    let journal = Publication::register(
+    let objects = tokio::runtime::Handle::current()
+        .block_on(storage_quota::publication_objects(state, repository))?;
+    update_ref_expected_with_objects(
+        state,
+        repository,
+        reference,
+        new_oid,
+        expected_old_oid,
+        operation,
+        actor,
+        origin,
+        timeout,
+        write_guards,
+        objects,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_ref_expected_with_objects(
+    state: &AppState,
+    repository: Uuid,
+    reference: &str,
+    new_oid: &str,
+    expected_old_oid: &str,
+    operation: Uuid,
+    actor: Uuid,
+    origin: githearth_git::journal::Origin,
+    timeout: std::time::Duration,
+    write_guards: Arc<dyn Send + Sync>,
+    objects: OrganizationStorage,
+) -> Result<ReplayDisposition, ReplayError> {
+    let (journal, _) = Publication::register(
         state,
         repository,
         operation,
@@ -893,6 +1067,7 @@ pub fn update_ref_expected(
         None,
         Some(origin),
         write_guards,
+        Arc::new(OnceLock::from(objects)),
     );
     let result = githearth_git::merge::update_ref_expected_with_journal(
         &state.storage.repository_path(repository),

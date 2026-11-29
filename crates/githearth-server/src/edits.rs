@@ -523,6 +523,9 @@ fn push_error(error: GitHttpError) -> ApiError {
             ApiError(StatusCode::SERVICE_UNAVAILABLE, "git requests busy")
         }
         GitHttpError::ReceiveDeadline => storage_error(StorageError::Timeout),
+        GitHttpError::StorageQuota(_) => {
+            ApiError(StatusCode::PAYLOAD_TOO_LARGE, "storage quota exceeded")
+        }
         GitHttpError::PayloadTooLarge => {
             ApiError(StatusCode::PAYLOAD_TOO_LARGE, "edit pack exceeds limit")
         }

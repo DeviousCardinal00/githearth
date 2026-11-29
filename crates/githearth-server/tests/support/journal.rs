@@ -19,6 +19,7 @@ pub async fn checkpoint_fixture(pool: &PgPool, repository: Uuid, path: &Path) {
     let mut digest: [u8; 32] = digest.try_into().unwrap();
     let mut next = sequence + 1;
     let mut last = None;
+    let mut added_bytes = 0i64;
     for frame in archives.iter().chain(journal.live_frames()) {
         let sequence = frame.record().sequence as i64;
         if sequence < next {
@@ -37,15 +38,17 @@ pub async fn checkpoint_fixture(pool: &PgPool, repository: Uuid, path: &Path) {
         .await
         .unwrap();
         last = Some(frame);
+        added_bytes += frame.bytes().len() as i64;
     }
     if let Some(last) = last {
         sqlx::query(
-            "UPDATE repository_journal_heads SET sequence = $2, digest = $3, last_frame = $4              WHERE repository_id = $1 AND NOT legacy",
+            "UPDATE repository_journal_heads SET sequence = $2, digest = $3, last_frame = $4, journal_bytes = journal_bytes + $5 WHERE repository_id = $1 AND NOT legacy",
         )
         .bind(repository)
         .bind(next - 1)
         .bind(digest.as_slice())
         .bind(last.bytes())
+        .bind(added_bytes)
         .execute(&mut *tx)
         .await
         .unwrap();

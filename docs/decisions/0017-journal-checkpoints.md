@@ -50,8 +50,20 @@ under the repository guard before moving storage to trash. A resumed delete
 can also repair a directory that already moved. At trash expiry, reconciliation authenticates the full chain, moves the journal
 directory to `retained-journals/<repository-id>/githearth`, and syncs that
 move before reclaiming the Git objects. The journal's new location also
-records expiry if the purge stops partway through. Its bytes count toward the
-organization quota.
+records expiry if the purge stops partway through. Journal frames count
+toward repository and organization quotas throughout the live, trash and
+retained stages. Rotation and expiry preserve the charge.
+
+Migration 0072 adds incremental byte counts to checkpoint heads. Startup
+initializes older authenticated journals from the verified chain and counts
+legacy journals during re-anchoring. Each new checkpoint charges the exact
+encoded frame size, including a final frame recoverable from PostgreSQL.
+Before committing a preparation for a push, merge or suggestion, the server
+checks the object totals and journal counters with the prospective frame and
+a 512-byte outcome reservation. The organization check serializes competing
+preparations through checkpoint commit. Outcome and recovery writes consume
+the reservation without a quota check. This accounting reads no additional
+journal files during publication.
 
 Backup format 5 records the PostgreSQL head from the exported dump snapshot in the encrypted manifest. While writers are stopped or drained, backup authenticates the complete journal chain with any missing final frame from that head before repairing a short or torn live tail. Backup repairs the journal under the repository lock before the snapshot, so it can proceed after PostgreSQL recovers even when maintenance has paused reconciliation. Backup hashes the complete archive and live chain, including journals in repository trash and retained journals, after `pg_dump` finishes and the exporting transaction closes. The 10-second pool idle timeout is disabled locally on the exporter during snapshot capture and dump import. Expired repositories have journal evidence and no Git refs to replay. Restore compares the manifest heads against the restored PostgreSQL heads before publishing storage. The database dump includes the prefix index and recovery frame. Keep it with the matching storage snapshot. Formats 1–4 retain their historical verification rules and need the upgrade procedure after restore.
 

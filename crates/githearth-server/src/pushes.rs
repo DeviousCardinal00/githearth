@@ -521,6 +521,7 @@ pub enum ReplayError {
     Storage(githearth_git::StorageError),
     Database(sqlx::Error),
     Invalid(&'static str),
+    Quota(String),
 }
 
 impl fmt::Display for ReplayError {
@@ -537,6 +538,7 @@ impl fmt::Display for ReplayError {
             ReplayError::Storage(e) => write!(f, "storage error: {e}"),
             ReplayError::Database(e) => write!(f, "database error: {e}"),
             ReplayError::Invalid(m) => write!(f, "invalid journal record: {m}"),
+            ReplayError::Quota(reason) => f.write_str(reason),
         }
     }
 }
@@ -547,7 +549,7 @@ impl std::error::Error for ReplayError {
             ReplayError::Journal(e) => Some(e),
             ReplayError::Storage(e) => Some(e),
             ReplayError::Database(e) => Some(e),
-            ReplayError::Diverged { .. } | ReplayError::Invalid(_) => None,
+            ReplayError::Diverged { .. } | ReplayError::Invalid(_) | ReplayError::Quota(_) => None,
         }
     }
 }

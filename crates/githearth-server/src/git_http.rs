@@ -558,7 +558,8 @@ pub(crate) async fn receive_admitted(
     };
     let repo_guard = Arc::new(repo_guard);
     let maintenance_permit = Arc::new(maintenance_permit);
-    let journal_guard = crate::journal_auth::Publication::register(
+    let object_usage = Arc::new(std::sync::OnceLock::new());
+    let (journal_guard, publication) = crate::journal_auth::Publication::register(
         &state,
         repo_id,
         operation,
@@ -566,8 +567,9 @@ pub(crate) async fn receive_admitted(
         principal,
         None,
         Arc::new((repo_guard.clone(), maintenance_permit.clone())),
+        object_usage.clone(),
     );
-    let token_guard = register_push_admission(&state, admitted.clone());
+    let token_guard = register_push_admission(&state, admitted.clone(), storage, object_usage);
     let mut hook_cmd = tokio::process::Command::from(cmd);
     hook_cmd
         .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
@@ -785,6 +787,11 @@ pub(crate) async fn receive_admitted(
         return Err(GitHttpError::BadRequest("invalid git request body"));
     }
     if first_output.is_none() && matches!(done_rx.await, Ok(false)) {
+        // A denied reference-transaction hook can make Git exit before
+        // emitting a receive status. Preserve the definitive quota refusal.
+        if let Some(reason) = publication.quota_refusal() {
+            return Err(GitHttpError::StorageQuota(reason.into()));
+        }
         return Err(GitHttpError::MissingReceiveStatus);
     }
     let body = Body::from_stream(output);
@@ -815,21 +822,37 @@ pub(crate) fn new_hook_token() -> String {
 
 #[doc(hidden)]
 pub enum HookCapability {
-    Admission(Box<git_admission::Admitted>),
+    Admission(Box<PushAdmission>),
     Journal(Arc<crate::journal_auth::Publication>),
+}
+
+#[doc(hidden)]
+pub struct PushAdmission {
+    admitted: git_admission::Admitted,
+    other_objects: u64,
+    object_usage: Arc<std::sync::OnceLock<crate::storage_quota::OrganizationStorage>>,
 }
 
 /// Register a one-use pre-receive admission capability.
 pub(crate) fn register_push_admission(
     state: &AppState,
     admitted: git_admission::Admitted,
+    other_objects: u64,
+    object_usage: Arc<std::sync::OnceLock<crate::storage_quota::OrganizationStorage>>,
 ) -> HookTokenGuard {
     let token = new_hook_token();
     state
         .hook_tokens
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(token.clone(), HookCapability::Admission(Box::new(admitted)));
+        .insert(
+            token.clone(),
+            HookCapability::Admission(Box::new(PushAdmission {
+                admitted,
+                other_objects,
+                object_usage,
+            })),
+        );
     HookTokenGuard::new(state.hook_tokens.clone(), token)
 }
 
@@ -950,14 +973,15 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
             admitted
         };
 
-        // The second line carries the receive-pack quarantine object directory
-        // (empty when the push brought no objects), so signature verification
-        // can read commits that exist only in the incoming pack.
+        // The hook passes the object size it measured and the quarantine
+        // directory where signature verification can read incoming commits.
+        let (object_bytes, rest) = rest.split_once('\n').ok_or("missing object usage")?;
+        let object_bytes = object_bytes.parse().map_err(|_| "invalid object usage")?;
         let (object_dir, rest) = rest.split_once('\n').unwrap_or((rest, ""));
         let object_dir = object_dir.trim();
         let updates = parse_hook_updates(rest)?;
 
-        let fresh = git_admission::reload(&state, &admitted)
+        let fresh = git_admission::reload(&state, &admitted.admitted)
             .await
             .map_err(|e| match e.0 {
                 StatusCode::NOT_FOUND => "repository is no longer available".to_owned(),
@@ -968,7 +992,14 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
                 return Err(reason.to_owned());
             }
         }
-        verify_signed_commits(&state, &fresh, object_dir, &updates).await
+        verify_signed_commits(&state, &fresh, object_dir, &updates).await?;
+        admitted
+            .object_usage
+            .set(crate::storage_quota::OrganizationStorage {
+                repository: object_bytes,
+                other_repositories: admitted.other_objects,
+            })
+            .map_err(|_| "object usage already recorded".to_owned())
     })
     .await;
 
@@ -1683,6 +1714,7 @@ pub(crate) enum GitHttpError {
     ConcurrencyExhausted,
     RateLimited,
     PayloadTooLarge,
+    StorageQuota(String),
     ServerError,
     UnsupportedContentEncoding,
     Diverged,
@@ -1715,6 +1747,7 @@ impl IntoResponse for GitHttpError {
             Self::PayloadTooLarge => {
                 (StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds limit").into_response()
             }
+            Self::StorageQuota(reason) => (StatusCode::PAYLOAD_TOO_LARGE, reason).into_response(),
             Self::ServerError => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
             }

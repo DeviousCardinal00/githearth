@@ -395,8 +395,9 @@ impl russh::server::Handler for SshHandler {
         } else {
             None
         };
+        let object_usage = std::sync::Arc::new(std::sync::OnceLock::new());
         let journal_guard = operation.zip(repo_guard.as_ref()).map(|(op_id, guard)| {
-            crate::journal_auth::Publication::register(
+            let (journal, _) = crate::journal_auth::Publication::register(
                 &state,
                 repo_id,
                 op_id,
@@ -404,11 +405,18 @@ impl russh::server::Handler for SshHandler {
                 None,
                 None,
                 Arc::new((guard.clone(), maintenance_permit.clone())),
+                object_usage.clone(),
+            );
+            journal
+        });
+        let token_guard = storage.map(|other_objects| {
+            crate::git_http::register_push_admission(
+                &state,
+                admitted.clone(),
+                other_objects,
+                object_usage,
             )
         });
-        let token_guard = journal_guard
-            .as_ref()
-            .map(|_| crate::git_http::register_push_admission(&state, admitted.clone()));
         let mut hook_cmd = tokio::process::Command::from(cmd);
         if let (Some(token), Some(storage), Some(journal)) = (&token_guard, storage, &journal_guard)
         {

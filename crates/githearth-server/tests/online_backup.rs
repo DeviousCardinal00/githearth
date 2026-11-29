@@ -2330,6 +2330,20 @@ fn expired_push_trash_reclaims_objects_and_round_trips_journal_evidence() {
     let work = source.path.join("work");
     prepare_work(&work);
     let mut expired = Vec::new();
+    let rt = runtime();
+    let pool = rt
+        .block_on(sqlx::PgPool::connect(&source.database.url))
+        .unwrap();
+    let journal_usage = |pool: &sqlx::PgPool, repository| {
+        rt.block_on(
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT journal_bytes, reserved_bytes FROM repository_journal_heads WHERE repository_id = $1",
+            )
+            .bind(repository)
+            .fetch_one(pool),
+        )
+        .unwrap()
+    };
     let storage = Storage::open_existing(source.storage()).unwrap();
 
     for cycle in 0..2 {
@@ -2350,6 +2364,9 @@ fn expired_push_trash_reclaims_objects_and_round_trips_journal_evidence() {
         let oid = commit(&work, &format!("cycle {cycle}"));
         let pushed = push(&work, &source.url());
         assert!(pushed.status.success(), "{}", both(&pushed));
+        let live_usage = journal_usage(&pool, id);
+        assert!(live_usage.0 > 0);
+        assert_eq!(live_usage.1, 0);
 
         let (status, body) = http(
             source.http_port,
@@ -2363,25 +2380,45 @@ fn expired_push_trash_reclaims_objects_and_round_trips_journal_evidence() {
         assert!(cat_file(&trash, &oid));
         // Rotate an applied prefix and expire the entry without waiting days.
         // Hold the same lock as reconciliation while changing the fixture.
-        let rt = runtime();
+        assert_eq!(
+            journal_usage(&pool, id),
+            live_usage,
+            "trash still charges the live journal"
+        );
         let _guard = rt.block_on(storage.lock_repository(id)).unwrap();
         Journal::open(&trash).unwrap().rotate(0, 1).unwrap();
         let aged = trash.with_file_name(format!("{}.1.git", id.simple()));
         fs::rename(trash, &aged).unwrap();
-        expired.push((id, aged));
+        expired.push((id, aged, live_usage));
     }
     let deadline = Instant::now() + Duration::from_secs(20);
-    while expired.iter().any(|(_, path)| path.exists()) {
+    while expired.iter().any(|(_, path, _)| path.exists()) {
         assert!(Instant::now() < deadline, "trash was not purged");
         thread::sleep(Duration::from_millis(50));
     }
-    for (id, _) in &expired {
+    for (id, _, live_usage) in &expired {
+        assert_eq!(
+            journal_usage(&pool, *id),
+            *live_usage,
+            "expiry preserves the journal charge"
+        );
         let evidence = storage.retained_journal(*id).unwrap().unwrap();
         assert!(evidence.join("githearth/journal.1").is_file());
         assert!(!evidence.join("objects").exists());
         assert_eq!(githearth_git::journal::verify(&evidence).unwrap(), 2);
     }
     source.stop();
+    // Simulate startup after migration 0072 on an older format 5 installation.
+    rt.block_on(
+        sqlx::query("UPDATE repository_journal_heads SET journal_bytes = NULL").execute(&pool),
+    )
+    .unwrap();
+    source.start();
+    for (id, _, live_usage) in &expired {
+        assert_eq!(journal_usage(&pool, *id), *live_usage);
+    }
+    source.stop();
+    rt.block_on(pool.close());
 
     let secret = "test retained journal key";
     let key = key_file(&source.path, "backup.key", secret);
@@ -2408,11 +2445,15 @@ fn expired_push_trash_reclaims_objects_and_round_trips_journal_evidence() {
     let restored = restore_into(&destination, &archive, secret, &source.installation_key());
     assert!(restored.status.success(), "{}", both(&restored));
     let restored = Storage::open_existing(destination.path.join("restored-storage")).unwrap();
-    let rt = runtime();
     let pool = rt
         .block_on(sqlx::PgPool::connect(&destination.database.url))
         .unwrap();
-    for (id, _) in expired {
+    for (id, _, live_usage) in expired {
+        assert_eq!(
+            journal_usage(&pool, id),
+            live_usage,
+            "restore preserves the journal charge"
+        );
         let position = manifest
             .repositories
             .iter()

@@ -290,28 +290,18 @@ pub(crate) async fn storage_quota_exceeded(
 ) -> Result<Option<String>, MergeError> {
     let storage = crate::storage_quota::measure(state, organization_id, repository_id)
         .await
-        .map_err(|error| match error.downcast::<sqlx::Error>() {
-            Ok(error) => MergeError::Database(error),
-            Err(error) => MergeError::Accounting(format!("{error:#}")),
-        })?;
-    if state.config.repository_quota_bytes > 0
-        && storage.repository > state.config.repository_quota_bytes
-    {
-        return Ok(Some(format!(
-            "repository storage quota exceeded: {} of {} bytes",
-            storage.repository, state.config.repository_quota_bytes
-        )));
+        .map_err(storage_accounting_error)?;
+    Ok(storage.refusal(
+        state.config.repository_quota_bytes,
+        state.config.organization_quota_bytes,
+    ))
+}
+
+fn storage_accounting_error(error: anyhow::Error) -> MergeError {
+    match error.downcast::<sqlx::Error>() {
+        Ok(error) => MergeError::Database(error),
+        Err(error) => MergeError::Accounting(format!("{error:#}")),
     }
-    if state.config.organization_quota_bytes > 0
-        && storage.organization_total() > state.config.organization_quota_bytes
-    {
-        return Ok(Some(format!(
-            "organization storage quota exceeded: {} of {} bytes",
-            storage.organization_total(),
-            state.config.organization_quota_bytes
-        )));
-    }
-    Ok(None)
 }
 
 /// Transaction-scoped fence shared by merge publication and evidence writers.
@@ -689,16 +679,16 @@ pub async fn execute_intent(
     // point, so the candidate's objects survive a prune and a retry reuses the
     // same commit. The update is fenced on `executing`, so a cancelled intent
     // is not resurrected.
-    //
-    // First charge what the merge just wrote to the published quotas. The push
-    // hook cannot see this path, so without this check a server-side merge
-    // (and a cross-repository fork fetch, which copies objects in before the
-    // candidate) could take a repository or an organization past its limit
-    // with no refusal. Both figures are measured on disk after the candidate
-    // exists and before the ref moves; the cost is one walk of the tenant's
-    // `objects/` set per merge (see `storage_quota`).
-    if let Some(reason) = storage_quota_exceeded(state, repo.organization_id, repository_id).await?
-    {
+
+    // Measure the candidate's objects before taking the publication fence.
+    // The hook uses this snapshot plus the current journal ledger.
+    let objects = crate::storage_quota::measure_objects(state, repo.organization_id, repository_id)
+        .await
+        .map_err(storage_accounting_error)?;
+    if let Some(reason) = objects.refusal(
+        state.config.repository_quota_bytes,
+        state.config.organization_quota_bytes,
+    ) {
         return Ok(MergeOutcome::Failed { reason });
     }
 
@@ -764,7 +754,7 @@ pub async fn execute_intent(
     let state_for_update = state.clone();
     let update = tokio::task::spawn_blocking(move || {
         let _publication = publication;
-        crate::journal_auth::update_ref_expected(
+        crate::journal_auth::update_ref_expected_with_objects(
             &state_for_update,
             repository_id,
             &target_ref_for_update,
@@ -775,6 +765,7 @@ pub async fn execute_intent(
             githearth_git::journal::Origin::Merge,
             timeout,
             publication_guards,
+            objects,
         )
     })
     .await?;
@@ -785,6 +776,7 @@ pub async fn execute_intent(
                 reason: "target moved".into(),
             });
         }
+        Err(ReplayError::Quota(reason)) => return Ok(MergeOutcome::Failed { reason }),
         Err(ReplayError::Storage(error)) => return Err(MergeError::Storage(error)),
         Err(ReplayError::Database(error)) => return Err(MergeError::Database(error)),
         Err(error) => return Err(MergeError::Replay(error)),
