@@ -3351,6 +3351,9 @@ pub(crate) async fn apply_suggestion_record(
             crate::AuditActor::account(actor),
         )
         .await?;
+        if let Some(branch) = update.reference.strip_prefix("refs/heads/") {
+            crate::workflows::source_pushed(&mut tx, repository, &[branch]).await?;
+        }
         let organization_id: Option<Uuid> =
             sqlx::query_scalar("SELECT organization_id FROM repositories WHERE id = $1")
                 .bind(repository)

@@ -1,0 +1,7 @@
+version: 2
+on: workflow_dispatch
+jobs:
+  check:
+    runs-on: dedicated
+    steps:
+      - run: echo fixture

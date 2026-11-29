@@ -1147,6 +1147,9 @@ pub async fn record_merge_result(
         .bind(operation_id)
         .fetch_optional(&mut *tx)
         .await?;
+        if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
+            crate::workflows::source_pushed(&mut tx, repository_id, &[branch]).await?;
+        }
         sqlx::query(
             "UPDATE merge_intents SET state = 'merged', result_oid = $1, journal_sequence = $2, \
              updated_at = now() WHERE operation_id = $3 AND repository_id = $4",

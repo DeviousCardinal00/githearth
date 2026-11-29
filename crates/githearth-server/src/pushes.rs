@@ -145,6 +145,7 @@ pub async fn apply_committed(
             .filter_map(|u| u.reference.strip_prefix("refs/heads/"))
             .collect();
         if !branches.is_empty() {
+            crate::workflows::source_pushed(&mut tx, repository_id, &branches).await?;
             // The source branch lives in `source_repository_id` (the repository
             // itself for a same-repository pull, the fork for a cross-repository
             // one), so a push there is what can move an open pull's head. Each
