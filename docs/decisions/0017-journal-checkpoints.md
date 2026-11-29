@@ -18,6 +18,8 @@ HTTP, SSH, merges and suggestions pass a short-lived capability to their Git chi
 
 If closing the capability times out, publication skips inline replay. The reconciler acquires the repository lock after the callback releases it, so recovery and the callback cannot both append the same frame.
 
+Publication reserves one pooled PostgreSQL connection for both checkpoints. HTTP and SSH pushes reserve it after pre-receive admission, before Git locks refs. Suggestions reserve it before starting the ref update. Merges reserve it before taking the advisory lock that fences required status and review writes. Those writes may wait on the advisory lock while holding a pool connection. The merge holds the lock on a separate connection so publication works with a one-slot pool.
+
 Each online checkpoint transaction sets `SET LOCAL synchronous_commit = on` and updates the head, the prefix index and the exact bytes of the new final frame together. The server authenticates the live segment once per frame, commits the checkpoint, then appends and syncs the frame using the same open journal under the repository guard. The prepared hook must receive success before Git publishes the refs. The committed or aborted callback runs after Git decides the outcome. PostgreSQL and Git use separate transactions. An authenticated preparation is the durable intent across that boundary, and replay can infer its outcome from the refs and checkpoint a recovery marker. The transaction uses a five-second PostgreSQL statement timeout, a three-second lock timeout, a ten-second idle transaction timeout and an eight-second client deadline. The client discards the connection if checkpointing fails. After an ambiguous commit, the next attempt locks the PostgreSQL head and repairs the final frame before assigning a new sequence. Replay resolves a preparation whose hook could not acknowledge it using the observed refs.
 
 The merge worker keeps the full lease backoff on database errors. Migration 0071 separates the monotonic lease claim counter from the budget for recorded execution failures and retargets. Existing intents start with a fresh failure budget because historical lease claims do not identify which failures were chargeable. The worker removes stale Git ref locks under the repository guard before replay.
@@ -32,7 +34,7 @@ The writer can rotate the applied prefix when the live journal exceeds 4 MiB. Ro
 
 Repository deletion and delete reconciliation repair any checkpointed tail under the repository guard before moving storage to trash. A resumed delete can also repair a directory that already moved.
 
-Backup format 5 records the PostgreSQL head from the exported dump snapshot in the encrypted manifest. Under the stopped-server fence, backup authenticates the complete journal chain with any missing final frame from that head before repairing a short or torn tail and recording its position. Backup hashes the complete archive and live chain, including journals in repository trash, after `pg_dump` finishes and the exporting transaction closes. The 10-second pool idle timeout is disabled locally on the exporter during snapshot capture and dump import. Restore compares the manifest heads against the restored PostgreSQL heads before publishing storage. The database dump includes the prefix index and recovery frame. Keep it with the matching storage snapshot. Formats 1–4 retain their historical verification rules and need the upgrade procedure after restore.
+Backup format 5 records the PostgreSQL head from the exported dump snapshot in the encrypted manifest. While writers are stopped or drained, backup authenticates the complete journal chain with any missing final frame from that head before repairing a short or torn live tail. Backup repairs the journal under the repository lock before the snapshot, so it can proceed after PostgreSQL recovers even when maintenance has paused reconciliation. Backup hashes the complete archive and live chain, including journals in repository trash, after `pg_dump` finishes and the exporting transaction closes. The 10-second pool idle timeout is disabled locally on the exporter during snapshot capture and dump import. Restore compares the manifest heads against the restored PostgreSQL heads before publishing storage. The database dump includes the prefix index and recovery frame. Keep it with the matching storage snapshot. Formats 1–4 retain their historical verification rules and need the upgrade procedure after restore.
 
 ### Upgrade
 
@@ -64,15 +66,15 @@ wall time across all writers. Pool wait is SQLx acquisition latency, including
 its connection health check, sampled across requests and replay during the
 measurement window.
 
-One run on an Apple M5 with macOS 26.6, Git 2.50.1, debug Rust builds and
-PostgreSQL 17.12 in Docker produced the following measurements. These are
-small pushes against growing journals on a shared host. The main four-writer
-p99 was 212.97 ms in a separate run, so the table captures run-to-run host
-variability as well as code differences.
+The round-5 run used an Apple M5 with macOS 26.6, Git 2.50.1, debug Rust
+builds and PostgreSQL 17.12 in Docker. The checkpoint branch includes
+directory syncs and retains a pool slot through publication. The host was
+also running CI, so these measurements reflect host load as well as code
+differences.
 
 | Revision | Writers | Push p50 / p99 (ms) | Pushes/s | Pool wait p50 / p99 (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Main `f1c7308` | 1 | 179.55 / 351.46 | 5.24 | 0.404 / 2.003 |
-| Checkpoint branch | 1 | 125.22 / 151.27 | 7.92 | 0.271 / 0.874 |
-| Main `f1c7308` | 4 | 225.79 / 642.91 | 15.28 | 0.729 / 15.389 |
-| Checkpoint branch | 4 | 227.08 / 273.71 | 18.23 | 0.815 / 9.540 |
+| Main `f1c7308` | 1 | 142.74 / 449.71 | 5.25 | 0.384 / 1.813 |
+| Checkpoint branch | 1 | 195.83 / 317.51 | 4.85 | 0.411 / 1.546 |
+| Main `f1c7308` | 4 | 395.14 / 585.40 | 10.33 | 0.827 / 14.474 |
+| Checkpoint branch | 4 | 609.08 / 1475.40 | 5.54 | 7.870 / 172.966 |

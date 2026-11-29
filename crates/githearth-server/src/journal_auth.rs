@@ -26,20 +26,40 @@ fn database_timeout() -> ReplayError {
     .into()
 }
 
-// Own the pool slot across filesystem recovery. Any early exit, including
+/// Keep one pool slot across Git's preparation and outcome callbacks.
+pub(crate) struct CheckpointConnection(Option<PoolConnection<Postgres>>);
+
+impl CheckpointConnection {
+    pub(crate) async fn reserve(pool: &PgPool) -> Result<Self, sqlx::Error> {
+        let connection = timeout(DATABASE_DEADLINE, pool.acquire())
+            .await
+            .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        Ok(Self(Some(connection)))
+    }
+}
+
+impl Drop for CheckpointConnection {
+    fn drop(&mut self) {
+        if let Some(mut connection) = self.0.take() {
+            // Bound SQLx's return-to-pool health check.
+            tokio::spawn(timeout(DATABASE_DEADLINE, connection.return_to_pool()));
+        }
+    }
+}
+
+// Own the reserved slot across filesystem recovery. Any early exit, including
 // cancellation or an unacknowledged COMMIT, closes the socket without waiting
 // for PostgreSQL to answer a rollback or a pool health check.
 struct CheckpointTransaction {
-    connection: Option<PoolConnection<Postgres>>,
+    connection: Option<CheckpointConnection>,
     deadline: Instant,
 }
 
 impl CheckpointTransaction {
-    async fn begin(pool: &PgPool) -> Result<Self, ReplayError> {
-        let deadline = Instant::now() + DATABASE_DEADLINE;
-        let connection = timeout_at(deadline, pool.acquire())
-            .await
-            .map_err(|_| database_timeout())??;
+    async fn begin(
+        connection: CheckpointConnection,
+        deadline: Instant,
+    ) -> Result<Self, ReplayError> {
         let mut tx = Self {
             connection: Some(connection),
             deadline,
@@ -61,20 +81,17 @@ impl CheckpointTransaction {
     fn connection(&mut self) -> &mut PgConnection {
         self.connection
             .as_mut()
+            .and_then(|connection| connection.0.as_mut())
             .expect("checkpoint transaction open")
     }
 
-    async fn commit(mut self) -> Result<(), ReplayError> {
+    async fn commit(mut self) -> Result<CheckpointConnection, ReplayError> {
         before_deadline(self.deadline, async {
             self.connection().execute("COMMIT").await?;
             Ok(())
         })
         .await?;
-        let mut connection = self.connection.take().expect("checkpoint transaction open");
-        // SQLx pings on return. Bound that I/O without extending the hook.
-        let release = connection.return_to_pool();
-        tokio::spawn(timeout(DATABASE_DEADLINE, release));
-        Ok(())
+        Ok(self.connection.take().expect("checkpoint transaction open"))
     }
 }
 
@@ -92,7 +109,11 @@ async fn before_deadline<T>(
 
 impl Drop for CheckpointTransaction {
     fn drop(&mut self) {
-        if let Some(connection) = self.connection.take() {
+        if let Some(connection) = self
+            .connection
+            .as_mut()
+            .and_then(|connection| connection.0.take())
+        {
             drop(connection.detach());
         }
     }
@@ -254,7 +275,7 @@ fn repair_tail(journal: &mut Journal, missing: Option<Frame>) -> Result<(), Jour
     Ok(())
 }
 
-/// Repair under the stopped-server backup fence using its exported head.
+/// Repair under the drained backup fence using its exported head.
 pub(crate) fn repair_snapshot(
     path: &Path,
     repository: Uuid,
@@ -374,7 +395,9 @@ pub(crate) async fn repair_checkpoint(
     path: PathBuf,
     repository: Uuid,
 ) -> Result<(u64, Journal), ReplayError> {
-    let mut tx = CheckpointTransaction::begin(pool).await?;
+    let deadline = Instant::now() + DATABASE_DEADLINE;
+    let connection = CheckpointConnection::reserve(pool).await?;
+    let mut tx = CheckpointTransaction::begin(connection, deadline).await?;
     let (head, applied) = load_locked(&mut tx, repository).await?;
     let (tx, mut journal, missing) =
         open_locked(tx, path, repository, &head, applied, true).await?;
@@ -386,13 +409,14 @@ pub(crate) async fn repair_checkpoint(
 }
 
 async fn checkpoint_frame(
-    pool: &PgPool,
+    connection: CheckpointConnection,
+    deadline: Instant,
     path: PathBuf,
     repository: Uuid,
     mut record: Record,
     write_guards: Option<Arc<dyn Send + Sync>>,
-) -> Result<(Journal, Frame), ReplayError> {
-    let mut tx = CheckpointTransaction::begin(pool).await?;
+) -> Result<(CheckpointConnection, Journal, Frame), ReplayError> {
+    let mut tx = CheckpointTransaction::begin(connection, deadline).await?;
     // The head row lock makes an earlier ambiguous COMMIT settle before we
     // pick a sequence. Recover its frame before checkpointing anything new.
     // A failed prepare stays denied, even if its COMMIT actually succeeded.
@@ -437,8 +461,8 @@ async fn checkpoint_frame(
         write_head(conn, repository, checkpoint, Some(&frame)).await
     })
     .await?;
-    tx.commit().await?;
-    Ok((journal, frame))
+    let connection = tx.commit().await?;
+    Ok((connection, journal, frame))
 }
 
 pub(crate) async fn append_recovery_marker(
@@ -447,7 +471,10 @@ pub(crate) async fn append_recovery_marker(
     repository: Uuid,
     record: Record,
 ) -> Result<(), ReplayError> {
-    let (mut journal, frame) = checkpoint_frame(pool, path, repository, record, None).await?;
+    let deadline = Instant::now() + DATABASE_DEADLINE;
+    let connection = CheckpointConnection::reserve(pool).await?;
+    let (_, mut journal, frame) =
+        checkpoint_frame(connection, deadline, path, repository, record, None).await?;
     // Replay owns the repository guard. Finish this exceptional write inline
     // so cancellation cannot leave an unguarded filesystem task behind.
     journal.append_frame(frame)?;
@@ -658,11 +685,13 @@ pub enum ReplayDisposition {
 
 #[derive(Default)]
 struct TransactionState {
+    connection: Option<CheckpointConnection>,
     pending: Option<Vec<githearth_git::journal::Update>>,
     prepared_error: Option<ReplayError>,
 }
 
 impl Publication {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn register(
         state: &AppState,
         repository: Uuid,
@@ -671,6 +700,7 @@ impl Publication {
         principal: Option<githearth_git::journal::Principal>,
         origin: Option<githearth_git::journal::Origin>,
         write_guards: Arc<dyn Send + Sync>,
+        connection: Option<CheckpointConnection>,
     ) -> crate::git_http::HookTokenGuard {
         let token = crate::git_http::new_hook_token();
         state
@@ -686,17 +716,37 @@ impl Publication {
                     principal,
                     origin,
                     closed: AtomicBool::new(false),
-                    transaction: tokio::sync::Mutex::default(),
+                    transaction: tokio::sync::Mutex::new(TransactionState {
+                        connection,
+                        ..TransactionState::default()
+                    }),
                     write_guards,
                 })),
             );
         crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token)
     }
 
+    /// Receive-pack calls this at the end of pre-receive, after admission
+    /// queries and before Git takes any ref transaction locks.
+    pub(crate) async fn reserve(&self, pool: &PgPool) -> Result<(), String> {
+        let mut transaction = self.transaction.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("expired journal token".into());
+        }
+        transaction.connection = Some(CheckpointConnection::reserve(pool).await.map_err(|error| {
+            tracing::warn!(repository_id = %self.repository, %error, "cannot reserve push checkpoint connection");
+            "cannot reserve checkpoint connection".to_owned()
+        })?);
+        Ok(())
+    }
+
     pub(crate) async fn close(&self) -> PublicationFinish {
         self.closed.store(true, Ordering::Release);
         match timeout(DATABASE_DEADLINE, self.transaction.lock()).await {
-            Ok(mut transaction) => PublicationFinish::Drained(transaction.prepared_error.take()),
+            Ok(mut transaction) => {
+                transaction.connection.take();
+                PublicationFinish::Drained(transaction.prepared_error.take())
+            }
             Err(_) => {
                 // The callback still holds the repository lock and the
                 // maintenance permit through its last write.
@@ -751,6 +801,7 @@ impl Publication {
         let result = self
             .append(
                 state,
+                &mut transaction.connection,
                 Record {
                     sequence: 0,
                     operation: self.operation,
@@ -774,15 +825,25 @@ impl Publication {
         Ok(())
     }
 
-    async fn append(&self, state: &AppState, record: Record) -> Result<(), ReplayError> {
-        let (mut journal, frame) = checkpoint_frame(
-            &state.pool,
+    async fn append(
+        &self,
+        state: &AppState,
+        connection: &mut Option<CheckpointConnection>,
+        record: Record,
+    ) -> Result<(), ReplayError> {
+        let reserved = connection
+            .take()
+            .ok_or(ReplayError::Invalid("checkpoint connection is unavailable"))?;
+        let (reserved, mut journal, frame) = checkpoint_frame(
+            reserved,
+            Instant::now() + DATABASE_DEADLINE,
             state.storage.repository_path(self.repository),
             self.repository,
             record,
             Some(self.write_guards.clone()),
         )
         .await?;
+        *connection = Some(reserved);
         if frame.record().kind == githearth_git::journal::Kind::Committed {
             crate::testseam::hold("JOURNAL_COMMITTED_CHECKPOINT").await;
         }
@@ -814,6 +875,37 @@ pub fn update_ref_expected(
     timeout: std::time::Duration,
     write_guards: Arc<dyn Send + Sync>,
 ) -> Result<ReplayDisposition, ReplayError> {
+    let connection =
+        tokio::runtime::Handle::current().block_on(CheckpointConnection::reserve(&state.pool))?;
+    update_ref_expected_reserved(
+        state,
+        repository,
+        reference,
+        new_oid,
+        expected_old_oid,
+        operation,
+        actor,
+        origin,
+        timeout,
+        write_guards,
+        connection,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_ref_expected_reserved(
+    state: &AppState,
+    repository: Uuid,
+    reference: &str,
+    new_oid: &str,
+    expected_old_oid: &str,
+    operation: Uuid,
+    actor: Uuid,
+    origin: githearth_git::journal::Origin,
+    timeout: Duration,
+    write_guards: Arc<dyn Send + Sync>,
+    connection: CheckpointConnection,
+) -> Result<ReplayDisposition, ReplayError> {
     let journal = Publication::register(
         state,
         repository,
@@ -822,6 +914,7 @@ pub fn update_ref_expected(
         None,
         Some(origin),
         write_guards,
+        Some(connection),
     );
     let result = githearth_git::merge::update_ref_expected_with_journal(
         &state.storage.repository_path(repository),

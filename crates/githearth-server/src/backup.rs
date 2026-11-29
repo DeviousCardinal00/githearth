@@ -1905,8 +1905,10 @@ async fn build_backup(
         exported_snapshot: Some(exported.clone()),
     };
 
-    let repair_tail = matches!(fence, crate::maintenance::Fence::NotRunning { .. });
-    let before_snapshot = repository_positions(config, &mut conn, repair_tail).await?;
+    // Every backup fence has drained writers. A PostgreSQL outage may have
+    // prevented inline replay from repairing the final checkpointed frame
+    // before maintenance paused the reconciler.
+    let before_snapshot = repository_positions(config, &mut conn, true).await?;
     // The ref digest is read from the live root now, while the gate (or the
     // fence) still holds writers, so it is the expected ref set of everything
     // that follows: the clone, the archive and the restore. It covers a ref

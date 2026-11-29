@@ -546,19 +546,6 @@ pub(crate) async fn receive_admitted(
             GitHttpError::ServerError
         })?;
 
-    let hook_token = new_hook_token();
-    state
-        .hook_tokens
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            hook_token.clone(),
-            HookCapability::Admission(Box::new(admitted.clone())),
-        );
-    // RAII: a cancelled request or an aborted supervisor still releases the
-    // one-use token.
-    let token_guard = HookTokenGuard::new(state.hook_tokens.clone(), hook_token.clone());
-
     let actor = admitted.actor.audit_actor();
     let principal = match &admitted.actor {
         crate::Actor::Account { .. } => None,
@@ -579,11 +566,13 @@ pub(crate) async fn receive_admitted(
         principal,
         None,
         Arc::new((repo_guard.clone(), maintenance_permit.clone())),
+        None,
     );
+    let token_guard = register_push_admission(&state, admitted.clone(), &journal_guard);
     let mut hook_cmd = tokio::process::Command::from(cmd);
     hook_cmd
         .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
-        .env("GITHEARTH_HOOK_TOKEN", &hook_token)
+        .env("GITHEARTH_HOOK_TOKEN", token_guard.token())
         .env("GITHEARTH_JOURNAL_TOKEN", journal_guard.token())
         .env(
             "GITHEARTH_QUOTA_BYTES",
@@ -827,8 +816,26 @@ pub(crate) fn new_hook_token() -> String {
 
 #[doc(hidden)]
 pub enum HookCapability {
-    Admission(Box<git_admission::Admitted>),
+    Admission(Box<git_admission::Admitted>, String),
     Journal(Arc<crate::journal_auth::Publication>),
+}
+
+/// Link the one-use pre-receive admission to its ref transaction capability.
+pub(crate) fn register_push_admission(
+    state: &AppState,
+    admitted: git_admission::Admitted,
+    journal: &HookTokenGuard,
+) -> HookTokenGuard {
+    let token = new_hook_token();
+    state
+        .hook_tokens
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            token.clone(),
+            HookCapability::Admission(Box::new(admitted), journal.token().to_owned()),
+        );
+    HookTokenGuard::new(state.hook_tokens.clone(), token)
 }
 
 type HookTokens = Arc<std::sync::Mutex<std::collections::HashMap<String, HookCapability>>>;
@@ -937,13 +944,20 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
                 .map_err(|_| "journal callback panicked".to_owned())?;
         }
         // Admission capabilities are single use, even when admission fails.
-        let Some(HookCapability::Admission(admitted)) = state
-            .hook_tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(token.trim_end())
-        else {
-            return Err("invalid or expired hook token".to_owned());
+        let (admitted, publication) = {
+            let mut tokens = state
+                .hook_tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(HookCapability::Admission(admitted, journal_token)) =
+                tokens.remove(token.trim_end())
+            else {
+                return Err("invalid or expired hook token".to_owned());
+            };
+            let Some(HookCapability::Journal(publication)) = tokens.get(&journal_token) else {
+                return Err("invalid or expired journal token".to_owned());
+            };
+            (admitted, publication.clone())
         };
 
         // The second line carries the receive-pack quarantine object directory
@@ -965,7 +979,7 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
             }
         }
         verify_signed_commits(&state, &fresh, object_dir, &updates).await?;
-        Ok(())
+        publication.reserve(&state.pool).await
     })
     .await;
 

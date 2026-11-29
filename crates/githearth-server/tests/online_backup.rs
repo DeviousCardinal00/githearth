@@ -2218,3 +2218,101 @@ fn stalled_checkpoint_callback_defers_replay_until_it_releases_the_repository() 
     );
     assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 4);
 }
+
+#[test]
+fn backup_repairs_a_checkpointed_tail_after_inline_replay_loses_postgres() {
+    use githearth_git::journal::Journal;
+
+    let mut installation = Installation::new("backup-checkpoint-outage");
+    installation.setup();
+    installation.append_config("reconcile_interval_seconds = 3600");
+    let reflink =
+        githearth_server::backup::copy_on_write_supported(&installation.storage()).unwrap();
+    if !reflink {
+        installation.append_config("backup_snapshot_mode = \"fence\"");
+    }
+    let marker = installation.path.join("push-exit.marker");
+    installation.start_with(|command| {
+        command.env("GITHEARTH_TEST_HOLD_HTTP_PUSH_AFTER_EXIT", &marker);
+        command.env("GITHEARTH_DATABASE_TIMEOUT_SECONDS", "1");
+    });
+    let repo_id: Uuid = installation.create_org_and_repo()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bare = repo_path(&installation.storage(), repo_id);
+    let work = installation.path.join("work");
+    prepare_work(&work);
+    commit(&work, "checkpointed outcome");
+    let url = installation.url();
+    let push_thread = thread::spawn(move || push(&work, &url));
+    wait_marker(&marker);
+
+    // Emulate losing the final file append after its PostgreSQL commit, then
+    // drop all database connections before the admitted push can replay.
+    let journal = Journal::inspect(&bare, false).unwrap();
+    assert_eq!(journal.last_sequence(), 2);
+    let prepared_len = journal.live_frames()[0].bytes().len() as u64;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(bare.join("githearth/journal"))
+        .unwrap()
+        .set_len(prepared_len)
+        .unwrap();
+    let rt = runtime();
+    let admin = rt.block_on(sqlx::PgPool::connect(&base_url())).unwrap();
+    let database = installation.database.name();
+    let allow_connections = |allow| {
+        rt.block_on(
+            sqlx::query(&format!(
+                "ALTER DATABASE \"{database}\" ALLOW_CONNECTIONS {allow}"
+            ))
+            .execute(&admin),
+        )
+        .unwrap();
+    };
+    allow_connections(false);
+    rt.block_on(
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1",
+        )
+        .bind(database)
+        .execute(&admin),
+    )
+    .unwrap();
+    let status = installation.maintenance("POST", githearth_server::maintenance::START_PATH);
+    assert_eq!(status.phase, githearth_server::maintenance::Phase::Draining);
+    release(&marker);
+    let push = push_thread.join().unwrap();
+    assert!(push.status.success(), "{}", both(&push));
+    wait_drained(&installation);
+    let log = fs::read_to_string(installation.path.join("serve.log")).unwrap();
+    assert!(log.contains("post-push journal replay failed"), "{log}");
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 1);
+
+    let archive = installation.path.join("checkpoint-outage.backup");
+    let secret = "checkpoint outage backup";
+    let key = key_file(&installation.path, "backup.key", secret);
+    let failed = installation.backup(&archive, &key);
+    allow_connections(true);
+    rt.block_on(admin.close());
+    assert!(!failed.status.success(), "{}", both(&failed));
+    assert!(!archive.exists());
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 1);
+
+    let output = installation.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+    let expected_fence = if reflink {
+        "online-snapshot"
+    } else {
+        "maintenance"
+    };
+    assert!(stdout(&output).contains(&format!("fence: {expected_fence}")));
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 2);
+    let manifest = open_archive(&archive, secret).manifest();
+    let position = &manifest.repositories[0];
+    assert_eq!(position.id, repo_id);
+    assert_eq!(position.journal_position, 2);
+    assert_eq!(position.journal_applied, 0);
+}

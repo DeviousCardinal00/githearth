@@ -390,29 +390,11 @@ impl russh::server::Handler for SshHandler {
             None
         };
 
-        let hook_token = if want == Want::Push {
-            let token = crate::git_http::new_hook_token();
-            state
-                .hook_tokens
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    token.clone(),
-                    crate::git_http::HookCapability::Admission(Box::new(admitted.clone())),
-                );
-            Some(token)
-        } else {
-            None
-        };
         let operation = if want == Want::Push {
             Some(Uuid::new_v4())
         } else {
             None
         };
-        let token_guard = hook_token
-            .clone()
-            .map(|token| crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token));
-
         let journal_guard = operation.zip(repo_guard.as_ref()).map(|(op_id, guard)| {
             crate::journal_auth::Publication::register(
                 &state,
@@ -422,14 +404,18 @@ impl russh::server::Handler for SshHandler {
                 None,
                 None,
                 Arc::new((guard.clone(), maintenance_permit.clone())),
+                None,
             )
         });
+        let token_guard = journal_guard.as_ref().map(|journal| {
+            crate::git_http::register_push_admission(&state, admitted.clone(), journal)
+        });
         let mut hook_cmd = tokio::process::Command::from(cmd);
-        if let (Some(token), Some(storage), Some(journal)) = (&hook_token, storage, &journal_guard)
+        if let (Some(token), Some(storage), Some(journal)) = (&token_guard, storage, &journal_guard)
         {
             hook_cmd
                 .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
-                .env("GITHEARTH_HOOK_TOKEN", token)
+                .env("GITHEARTH_HOOK_TOKEN", token.token())
                 .env("GITHEARTH_JOURNAL_TOKEN", journal.token())
                 .env(
                     "GITHEARTH_QUOTA_BYTES",

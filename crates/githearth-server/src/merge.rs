@@ -726,6 +726,9 @@ pub async fn execute_intent(
     // Keep the fence on its own connection. The Git hook needs a pool slot
     // to commit the preparation even when the configured pool size is one.
     let mut publication = state.pool.acquire().await?.detach();
+    // A status writer can wait for this fence while holding a pool slot.
+    // Reserve the hook's slot before taking the fence.
+    let checkpoint = crate::journal_auth::CheckpointConnection::reserve(&state.pool).await?;
     sqlx::query("BEGIN").execute(&mut publication).await?;
     // Git's deadline bounds the publication. An idle session timeout must
     // not release the evidence fence while the prepared hook waits on I/O.
@@ -764,7 +767,7 @@ pub async fn execute_intent(
     let state_for_update = state.clone();
     let update = tokio::task::spawn_blocking(move || {
         let _publication = publication;
-        crate::journal_auth::update_ref_expected(
+        crate::journal_auth::update_ref_expected_reserved(
             &state_for_update,
             repository_id,
             &target_ref_for_update,
@@ -775,6 +778,7 @@ pub async fn execute_intent(
             githearth_git::journal::Origin::Merge,
             timeout,
             publication_guards,
+            checkpoint,
         )
     })
     .await?;

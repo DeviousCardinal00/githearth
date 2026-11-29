@@ -1347,6 +1347,97 @@ async fn lost_checkpoint_commit_reply_releases_guard_and_reconciles_before_retry
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
+async fn required_status_cannot_starve_merge_checkpoint_with_one_pool_slot() {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let f = Fixture::new(false).await;
+    let (candidate, op) = f.ready().await;
+    let config = Config {
+        database_max_connections: 1,
+        database_timeout_seconds: 1,
+        ..f.config.clone()
+    };
+    let pool = connect(&config).await.unwrap();
+    let state = AppState::new(pool.clone(), config).await.unwrap();
+
+    // Hold Git after the merge has fenced its evidence but before the
+    // prepared hook can issue a checkpoint.
+    let hook = f.config.storage_root.join("hooks/reference-transaction");
+    let original = std::fs::read_to_string(&hook).unwrap();
+    let marker = f.temp.path().join("prepared");
+    let release = f.temp.path().join("release");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = prepared ]; then\n  touch '{}'\n  while [ ! -e '{}' ]; do sleep 0.02; done\nfi\n{}",
+            marker.display(),
+            release.display(),
+            original.strip_prefix("#!/bin/sh\n").unwrap(),
+        ),
+    )
+    .unwrap();
+    let repository = f.repo;
+    let merge_state = state.clone();
+    let merge =
+        tokio::spawn(async move { merge_worker::run_once(&merge_state, Some(repository)).await });
+    timeout(Duration::from_secs(10), async {
+        while !marker.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("merge never reached the prepared hook");
+
+    let route = format!("{}/commits/{}/statuses", Fixture::REPO, oid(&candidate));
+    let token = f.token.clone();
+    let candidate_id = candidate["id"].clone();
+    let status = tokio::spawn(async move {
+        request(
+            &state,
+            &token,
+            "POST",
+            &route,
+            None,
+            json!({"candidate_id":candidate_id,"context":"ci","state":"failure"}),
+        )
+        .await
+    });
+    sleep(Duration::from_millis(200)).await;
+    let idle = pool.num_idle();
+    let status_finished = status.is_finished();
+    std::fs::write(release, "").unwrap();
+
+    assert_eq!(
+        timeout(Duration::from_secs(10), merge)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    let (code, body) = timeout(Duration::from_secs(10), status)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !status_finished,
+        "required status crossed the publication fence"
+    );
+    assert_eq!(idle, 0, "the hook did not reserve the only pool slot");
+    assert!(
+        matches!(code, StatusCode::CREATED | StatusCode::CONFLICT),
+        "{code}: {body}"
+    );
+    assert_eq!(f.intent(op).await.0, "merged");
+    assert_eq!(f.tip(), oid(&candidate));
+    assert_eq!(journal::verify(&f.bare()).unwrap(), 2);
+    pool.close().await;
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
 async fn retry_cleans_ref_lock_left_by_killed_prepared_transaction() {
     let f = Fixture::new(false).await;
     let (candidate, op) = f.ready().await;
