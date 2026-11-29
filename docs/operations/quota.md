@@ -33,12 +33,14 @@ to this allowance. It starts unused at cutover and resets on a preparation
 that fits within the normal quotas. These frames still count toward total
 journal usage.
 
-**Cost.** Each publication measures the relevant object trees once. Quota
-checks read PostgreSQL counters, and organization checks serialize from the
-quota measurement through the relevant Git outcomes. Each preparation adds
-the encoded frame and reserves 512 bytes for an outcome or recovery marker.
+**Cost.** Organization admission serializes quota measurement and reservation
+in a short transaction. It reads PostgreSQL journal counters and measures
+the relevant object trees, using a reserved projection for each receive-pack
+that has yet to checkpoint its first preparation. Each preparation consumes
+its allocation and reserves 512 bytes for an outcome or recovery marker.
 The marker replaces this reservation with its actual size. The operation
-releases the remaining pre-receive reservation when it finishes or times out.
+releases unused capacity when it finishes, with expiry covering interrupted
+cleanup.
 
 **How to raise it:** increase `repository_quota_bytes` or
 `organization_quota_bytes` in configuration, or set either

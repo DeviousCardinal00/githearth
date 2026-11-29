@@ -3267,6 +3267,207 @@ async fn commit_quota_blob(work: &Path, bytes: usize) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn storage_quota_concurrent_publications_in_one_organization() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const QUOTA: u64 = 2 * 1024 * 1024;
+    const REFS: usize = 64;
+    let fx = setup_with_quotas(0, QUOTA).await;
+    let (org_id, owner): (Uuid, Uuid) =
+        sqlx::query_as("SELECT organization_id, created_by FROM repositories WHERE id = $1")
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    let other_name = tag("other");
+    let other_id = create_active_repo(&fx.pool, org_id, &other_name, owner).await;
+    let other_path = fx
+        .state
+        .storage
+        .create(other_id, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    let other_url = format!(
+        "http://{}:testpass@127.0.0.1:{}/{}/{}.git",
+        fx.username, fx.port, fx.org_slug, other_name
+    );
+    let clone = tempfile::tempdir().unwrap();
+    let work = clone.path().to_str().unwrap();
+    git_ok(git_cmd(&["clone", "--", &fx.url(), work])).await;
+    seed_bare(other_path.to_str().unwrap(), work, "main:refs/heads/main").await;
+    commit_quota_blob(clone.path(), 256 * 1024).await;
+
+    // An interrupted publication's expired reservation must free its quota.
+    sqlx::query(
+        "INSERT INTO repository_quota_reservations \
+         (repository_id, operation_id, object_bytes, journal_bytes, expires_at) \
+         VALUES ($1, $2, $3, $3, statement_timestamp() - interval '1 second')",
+    )
+    .bind(other_id)
+    .bind(Uuid::new_v4())
+    .bind(QUOTA as i64)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+
+    // Hold the batch once before quarantine migration and once inside its
+    // first prepared ref transaction. The second repository uses normal hooks.
+    let hooks = fx.storage_root.join("hooks");
+    for hook_name in ["pre-receive", "reference-transaction"] {
+        let hook = hooks.join(hook_name);
+        std::fs::rename(&hook, hook.with_extension("original")).unwrap();
+        std::fs::write(
+            &hook,
+            r#"#!/bin/sh
+input=$(cat)
+printf '%s\n' "$input" | "$0.original" "$@" || exit $?
+case "${0##*/}:${1-}:$input" in
+    pre-receive::*refs/tags/batch-000*|reference-transaction:prepared:*refs/tags/batch-000*)
+        touch "$0.held"
+        for i in $(seq 1 400); do
+            [ ! -e "$0.release" ] || exit 0
+            sleep 0.05
+        done
+        exit 1
+        ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let refspecs = (0..REFS)
+        .map(|i| format!("HEAD:refs/tags/batch-{i:03}"))
+        .collect::<Vec<_>>();
+    let mut batch_command = git_cmd(&["-C", work, "push", "--no-atomic", "origin"]);
+    batch_command.args(&refspecs);
+    let mut batch = tokio::spawn(git_run(batch_command));
+    let wait_for_hold = |hook: &'static str| {
+        let marker = hooks.join(hook).with_extension("held");
+        tokio::time::timeout(Duration::from_secs(20), async move {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    tokio::select! {
+        out = &mut batch => panic!("batch exited before migrating quarantine: {:?}", out.unwrap()),
+        held = wait_for_hold("pre-receive") => held.unwrap(),
+    }
+    let reservation = || {
+        sqlx::query_as::<_, (Option<i64>, i64)>(
+            "SELECT object_bytes, journal_bytes FROM repository_quota_reservations WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+    };
+    let permanent =
+        |repo: &Path| githearth_git::layout::permanent_objects_size(&repo.join("objects")).unwrap();
+    let (projected, remaining) = reservation().await.unwrap();
+    let projected = projected.unwrap() as u64;
+    assert!(projected >= permanent(&fx.repo_path) + 256 * 1024);
+    assert!(remaining > REFS as i64 * 512);
+
+    // Leave room for either kind of reservation on its own. Both must be
+    // charged even though the batch has yet to migrate objects or checkpoint.
+    let ballast = other_path.join("objects/ballast");
+    let slack = remaining as u64 / 2;
+    std::fs::File::create(&ballast)
+        .unwrap()
+        .set_len(QUOTA - projected - permanent(&other_path) - slack)
+        .unwrap();
+    let other_push = || {
+        git_cmd(&[
+            "-C",
+            work,
+            "push",
+            &other_url,
+            "HEAD~:refs/tags/independent",
+        ])
+    };
+    let refused = git_run(other_push()).await;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && stderr.contains("organization storage quota exceeded"),
+        "{stderr}"
+    );
+    std::fs::remove_file(&ballast).unwrap();
+    std::fs::write(hooks.join("pre-receive.release"), "").unwrap();
+
+    tokio::select! {
+        out = &mut batch => panic!("batch exited before the first ref publication: {:?}", out.unwrap()),
+        held = wait_for_hold("reference-transaction") => held.unwrap(),
+    }
+    let (projected, consumed_remaining) = reservation().await.unwrap();
+    assert_eq!(projected, None);
+    assert!(consumed_remaining > 0 && consumed_remaining < remaining);
+    let checkpoint_bytes: i64 = sqlx::query_scalar(
+        "SELECT journal_bytes + reserved_bytes FROM repository_journal_heads WHERE repository_id = $1",
+    )
+    .bind(fx.repo_id)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    // Leave room for the independent update. Counting the migrated objects
+    // twice would exhaust this headroom.
+    std::fs::File::create(&ballast)
+        .unwrap()
+        .set_len(
+            QUOTA
+                - permanent(&fx.repo_path)
+                - permanent(&other_path)
+                - (checkpoint_bytes + consumed_remaining) as u64
+                - 64 * 1024,
+        )
+        .unwrap();
+    // Keep the first transaction paused until the second push has completed.
+    // Holding the organization lock here would hit the PostgreSQL lock timeout.
+    git_ok(other_push()).await;
+    std::fs::write(hooks.join("reference-transaction.release"), "").unwrap();
+    let out = batch.await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut total = 0;
+    for (id, path, expected_frames) in [
+        (fx.repo_id, &fx.repo_path, 2 * REFS),
+        (other_id, &other_path, 2),
+    ] {
+        wait_for_journal_applied(&fx.pool, id, expected_frames as i64).await;
+        let (journal_bytes, outcome_bytes): (i64, i64) = sqlx::query_as(
+            "SELECT journal_bytes, reserved_bytes FROM repository_journal_heads WHERE repository_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(journal_records(path).len(), expected_frames);
+        assert_eq!(
+            journal_bytes as u64,
+            std::fs::metadata(path.join("githearth/journal"))
+                .unwrap()
+                .len()
+        );
+        assert_eq!(outcome_bytes, 0);
+        total += permanent(path) + journal_bytes as u64;
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM repository_quota_reservations WHERE repository_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap());
+    }
+    assert!(total <= QUOTA);
+    cleanup(&fx.storage_root);
+    fx.pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn storage_quota_rejects_combined_overage_before_quarantine_migration() {
     const QUOTA: u64 = 1_048_576;
     let fx = setup_with_quota(QUOTA).await;

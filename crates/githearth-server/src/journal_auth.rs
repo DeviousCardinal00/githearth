@@ -5,7 +5,7 @@ use anyhow::Context;
 
 use crate::AppState;
 use crate::pushes::ReplayError;
-use crate::storage_quota::{self, OrganizationStorage};
+use crate::storage_quota;
 use githearth_git::journal::{Frame, Journal, JournalError, Kind, Record, Update};
 use serde::{Deserialize, Serialize};
 use sqlx::{Executor, PgConnection, PgPool, Postgres, pool::PoolConnection};
@@ -466,7 +466,7 @@ async fn checkpoint_frame(
     mut record: Record,
     durable_sequence: Option<u64>,
     write_guards: Option<Arc<dyn Send + Sync>>,
-    quota: Option<QuotaCharge>,
+    quota: Option<(QuotaCharge, i64)>,
 ) -> Result<(Journal, Frame), ReplayError> {
     let journal = inspect(path).await?;
     let deadline = Instant::now() + DATABASE_DEADLINE;
@@ -508,19 +508,30 @@ async fn checkpoint_frame(
     checkpoint.add(repository, &frame)?;
     let reserved = outcome_reservation(Some(&frame));
     before_deadline(tx.deadline, async {
-        let deletion_charge = quota.map(|charge| match charge {
+        let deletion_charge = quota.map(|(charge, _)| match charge {
             QuotaCharge::Standard => 0,
             QuotaCharge::Deletion => frame.bytes().len() as i64 + reserved,
         });
-        sqlx::query(
-            "WITH prefix AS ( \
+        let result = sqlx::query(
+            "WITH consumed AS ( \
+                 UPDATE repository_quota_reservations SET journal_bytes = journal_bytes - $7, object_bytes = NULL \
+                 WHERE repository_id = $1 AND operation_id = $8 AND expires_at > statement_timestamp() \
+                   AND journal_bytes > $7 AND $7 >= octet_length($4::bytea) + $5::bigint \
+                 RETURNING repository_id \
+             ), exhausted AS ( \
+                 DELETE FROM repository_quota_reservations \
+                 WHERE repository_id = $1 AND operation_id = $8 AND expires_at > statement_timestamp() \
+                   AND journal_bytes = $7 AND $7 >= octet_length($4::bytea) + $5::bigint \
+                 RETURNING repository_id \
+             ), prefix AS ( \
                  INSERT INTO repository_journal_prefixes (repository_id, sequence, digest) \
                  VALUES ($1, $2, $3) \
              ) UPDATE repository_journal_heads SET sequence = $2, digest = $3, last_frame = $4, \
                  journal_bytes = journal_bytes + octet_length($4::bytea), reserved_bytes = $5, \
                  deletion_bytes = CASE WHEN $6::bigint IS NULL THEN deletion_bytes \
                      WHEN $6 = 0 THEN 0 ELSE deletion_bytes + $6 END \
-             WHERE repository_id = $1",
+             WHERE repository_id = $1 AND ($7::bigint IS NULL OR EXISTS (SELECT 1 FROM consumed) \
+                 OR EXISTS (SELECT 1 FROM exhausted))",
         )
         .bind(repository)
         .bind(sequence)
@@ -528,8 +539,13 @@ async fn checkpoint_frame(
         .bind(frame.bytes())
         .bind(reserved)
         .bind(deletion_charge)
+        .bind(quota.map(|(_, bytes)| bytes))
+        .bind(frame.record().operation)
         .execute(tx.connection())
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(ReplayError::Invalid("missing, expired or insufficient quota reservation"));
+        }
         Ok(())
     })
     .await?;
@@ -554,27 +570,8 @@ enum QuotaCharge {
 struct QuotaReservation {
     // Git may prepare each ref separately or batch refs in one transaction.
     // Keep the unconsumed updates so every prepare is covered exactly once.
-    updates: HashMap<String, Update>,
+    updates: HashMap<String, (Update, i64)>,
     charge: QuotaCharge,
-    _organization_lock: Option<PgConnection>,
-}
-
-/// Hold the organization admission fence across quota measurement, quarantine
-/// migration and checkpointing. Detach the session so dropping the reservation
-/// closes it and PostgreSQL releases the lock, including on timeout or crash.
-async fn lock_organization_quota(
-    state: &AppState,
-    organization: Uuid,
-) -> Result<Option<PgConnection>, ReplayError> {
-    if state.config.organization_quota_bytes == 0 {
-        return Ok(None);
-    }
-    let mut conn = state.checkpoint_pool.acquire().await?.detach();
-    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1::uuid::text, 72))")
-        .bind(organization)
-        .execute(&mut conn)
-        .await?;
-    Ok(Some(conn))
 }
 
 pub(crate) async fn append_recovery_marker(
@@ -815,6 +812,7 @@ pub struct Publication {
     principal: Option<githearth_git::journal::Principal>,
     origin: Option<githearth_git::journal::Origin>,
     quota_refusal: OnceLock<String>,
+    checkpoint_pool: PgPool,
     closed: AtomicBool,
     transaction: tokio::sync::Mutex<TransactionState>,
     // An in-flight hook can outlive its Git child on timeout. The callback
@@ -838,6 +836,7 @@ struct TransactionState {
     durable_sequence: Option<u64>,
     pending: Option<Vec<Update>>,
     quota: Option<QuotaReservation>,
+    quota_cleanup_pending: bool,
     prepared_error: Option<ReplayError>,
 }
 
@@ -859,6 +858,7 @@ impl Publication {
             principal,
             origin,
             quota_refusal: OnceLock::new(),
+            checkpoint_pool: state.checkpoint_pool.clone(),
             closed: AtomicBool::new(false),
             transaction: tokio::sync::Mutex::new(TransactionState::default()),
             write_guards,
@@ -912,7 +912,8 @@ impl Publication {
         if !quota_enabled(state) {
             return Ok(());
         }
-        timeout(DATABASE_DEADLINE, async {
+        let deadline = Instant::now() + DATABASE_DEADLINE;
+        before_deadline(deadline, async {
             let mut transaction = self.transaction.lock().await;
             if self.closed.load(Ordering::Acquire) || transaction.quota.is_some() {
                 return Err(ReplayError::Invalid("publication cannot reserve quota"));
@@ -929,76 +930,117 @@ impl Publication {
             let mut prepared = self.prepared_record(records.clone());
             prepared.sequence = i64::MAX as u64;
             Frame::encode(prepared.clone())?;
-            let mut growth = 0;
-            for update in &records {
+            let mut growth = 0i64;
+            let mut reserved_updates = HashMap::with_capacity(records.len());
+            for update in records {
                 prepared.updates = vec![update.clone()];
-                let frame = Frame::encode(prepared.clone())?;
-                growth += frame.bytes().len() as u64 + OUTCOME_RESERVE_BYTES as u64;
+                let bytes = Frame::encode(prepared.clone())?.bytes().len() as i64
+                    + OUTCOME_RESERVE_BYTES;
+                growth += bytes;
+                reserved_updates.insert(update.reference.clone(), (update, bytes));
+            }
+            if reserved_updates.len() != updates.len() {
+                return Err(ReplayError::Invalid("duplicate ref updates in quota reservation"));
             }
 
-            let organization_limited = state.config.organization_quota_bytes > 0;
-            let organization = match receive {
-                Some((organization, _, _)) => organization,
-                None if organization_limited => {
+            let organization = if state.config.organization_quota_bytes == 0 {
+                None
+            } else if let Some((organization, _, _)) = receive {
+                Some(organization)
+            } else {
+                Some(
                     sqlx::query_scalar("SELECT organization_id FROM repositories WHERE id = $1")
                         .bind(self.repository)
                         .fetch_one(&state.checkpoint_pool)
-                        .await?
-                }
-                None => Uuid::nil(),
+                        .await?,
+                )
             };
-            let organization_lock = lock_organization_quota(state, organization).await?;
-            let (objects, incoming_bytes) = match receive {
-                Some((_, repository, incoming_bytes)) => {
-                    let other_repositories =
-                        storage_quota::other_repositories(state, organization, self.repository)
-                            .await
-                            .map_err(storage_quota::accounting_error)?;
-                    (OrganizationStorage { repository, other_repositories }, incoming_bytes)
-                }
-                None => (
-                    storage_quota::publication_objects(state, organization, self.repository).await?,
-                    0,
-                ),
-            };
+            let incoming = receive.map_or(0, |(_, _, incoming)| incoming);
+            let target_objects = receive.map(|(_, bytes, _)| bytes);
+            let projected_objects = target_objects
+                .filter(|_| incoming > 0)
+                .map(i64::try_from)
+                .transpose()
+                .map_err(|_| ReplayError::Invalid("object quota reservation exceeds bigint"))?;
 
-            let mut conn = state.checkpoint_pool.acquire().await?;
-            let journal = storage_quota::journal_usage(&mut conn, self.repository, organization_limited)
-                .await?;
-            let charge = match objects.with_journal(journal, growth).refusal(
-                state.config.repository_quota_bytes,
-                state.config.organization_quota_bytes,
-            ) {
-                None => QuotaCharge::Standard,
-                Some(reason) => {
-                    let spent: i64 = sqlx::query_scalar(
-                        "SELECT deletion_bytes FROM repository_journal_heads WHERE repository_id = $1",
-                    )
-                    .bind(self.repository)
-                    .fetch_one(&mut *conn)
-                    .await?;
-                    drop(conn);
-                    if incoming_bytes != 0
-                        || spent as u64 + growth > DELETION_BUDGET_BYTES
-                        || !reduces_reachability(state, self.repository, updates).await?
-                    {
-                        return Err(ReplayError::Quota(reason));
-                    }
-                    QuotaCharge::Deletion
+            let mut deletion_allowed = false;
+            loop {
+                let connection = CheckpointConnection::reserve(&state.checkpoint_pool).await?;
+                let mut tx = CheckpointTransaction::begin(connection, deadline).await?;
+                if let Some(organization) = organization {
+                    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 72))")
+                        .bind(organization)
+                        .execute(tx.connection())
+                        .await?;
                 }
-            };
-            if self.closed.load(Ordering::Acquire) {
-                return Err(ReplayError::Invalid("publication closed before quota reservation"));
+
+                let mut usage = storage_quota::publication_usage(
+                    state, tx.connection(), self.repository, organization, target_objects,
+                )
+                .await
+                .map_err(storage_quota::accounting_error)?;
+                usage.repository = usage.repository.saturating_add(growth as u64);
+                let charge = match usage.refusal(
+                    state.config.repository_quota_bytes,
+                    state.config.organization_quota_bytes,
+                ) {
+                    None => QuotaCharge::Standard,
+                    Some(reason) => {
+                        if incoming != 0 {
+                            tx.commit().await?;
+                            return Err(ReplayError::Quota(reason));
+                        }
+                        let spent: i64 = sqlx::query_scalar(
+                            "SELECT deletion_bytes FROM repository_journal_heads WHERE repository_id = $1",
+                        )
+                        .bind(self.repository)
+                        .fetch_one(tx.connection())
+                        .await?;
+                        if spent as u64 + growth as u64 > DELETION_BUDGET_BYTES {
+                            tx.commit().await?;
+                            return Err(ReplayError::Quota(reason));
+                        }
+                        if !deletion_allowed {
+                            tx.commit().await?;
+                            if !reduces_reachability(state, self.repository, updates).await? {
+                                return Err(ReplayError::Quota(reason));
+                            }
+                            deletion_allowed = true;
+                            continue;
+                        }
+                        QuotaCharge::Deletion
+                    }
+                };
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(ReplayError::Invalid("publication closed before quota reservation"));
+                }
+
+                // The repository guard lets a new publication replace a stale
+                // reservation left by a failed or interrupted publication.
+                sqlx::query(
+                    "INSERT INTO repository_quota_reservations \
+                         (repository_id, operation_id, object_bytes, journal_bytes, expires_at) \
+                     VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5)) \
+                     ON CONFLICT (repository_id) DO UPDATE SET operation_id = EXCLUDED.operation_id, \
+                         object_bytes = EXCLUDED.object_bytes, journal_bytes = EXCLUDED.journal_bytes, \
+                         expires_at = EXCLUDED.expires_at",
+                )
+                .bind(self.repository)
+                .bind(self.operation)
+                .bind(projected_objects)
+                .bind(growth)
+                // Leave time for Git's deadline and for the final callback to drain.
+                .bind((state.config.git_timeout_seconds + 2 * DATABASE_DEADLINE.as_secs()) as f64)
+                .execute(tx.connection())
+                .await?;
+                transaction.quota_cleanup_pending = true;
+                tx.commit().await?;
+                transaction.quota = Some(QuotaReservation { updates: reserved_updates, charge });
+                break;
             }
-            transaction.quota = Some(QuotaReservation {
-                updates: records.into_iter().map(|update| (update.reference.clone(), update)).collect(),
-                charge,
-                _organization_lock: organization_lock,
-            });
             Ok(())
         })
         .await
-        .map_err(|_| database_timeout())?
     }
 
     fn prepared_record(&self, updates: Vec<Update>) -> Record {
@@ -1018,6 +1060,26 @@ impl Publication {
         self.closed.store(true, Ordering::Release);
         match timeout(DATABASE_DEADLINE, self.transaction.lock()).await {
             Ok(mut transaction) => {
+                if transaction.quota_cleanup_pending {
+                    let deadline = Instant::now() + DATABASE_DEADLINE;
+                    let cleanup = before_deadline(deadline, async {
+                        let connection =
+                            CheckpointConnection::reserve(&self.checkpoint_pool).await?;
+                        let mut tx = CheckpointTransaction::begin(connection, deadline).await?;
+                        sqlx::query(
+                            "DELETE FROM repository_quota_reservations WHERE repository_id = $1 AND operation_id = $2",
+                        )
+                        .bind(self.repository)
+                        .bind(self.operation)
+                        .execute(tx.connection())
+                        .await?;
+                        tx.commit().await
+                    });
+                    if let Err(error) = cleanup.await {
+                        tracing::warn!(repository_id = %self.repository, operation_id = %self.operation,
+                            %error, "quota reservation cleanup failed; reservation will expire");
+                    }
+                }
                 transaction.quota = None;
                 PublicationFinish::Drained(transaction.prepared_error.take())
             }
@@ -1074,13 +1136,13 @@ impl Publication {
                     .quota
                     .as_ref()
                     .ok_or("missing quota reservation")?;
-                if updates
-                    .iter()
-                    .any(|update| reservation.updates.get(&update.reference) != Some(update))
-                {
-                    return Err("ref transaction does not match its quota reservation".into());
-                }
-                Some(reservation.charge)
+                let bytes = updates.iter().try_fold(0, |bytes, update| {
+                    match reservation.updates.get(&update.reference) {
+                        Some((reserved, allocated)) if reserved == update => Ok(bytes + allocated),
+                        _ => Err("ref transaction does not match its quota reservation"),
+                    }
+                })?;
+                Some((reservation.charge, bytes))
             } else {
                 None
             };
@@ -1124,6 +1186,10 @@ impl Publication {
                 for update in &updates {
                     reservation.updates.remove(&update.reference);
                 }
+                // The checkpoint deletes the row when it consumes the final allocation.
+                if reservation.updates.is_empty() {
+                    transaction.quota_cleanup_pending = false;
+                }
             } else if reservation.updates.is_empty() {
                 transaction.quota = None;
             }
@@ -1137,7 +1203,7 @@ impl Publication {
         state: &AppState,
         durable_sequence: Option<u64>,
         record: Record,
-        charge: Option<QuotaCharge>,
+        charge: Option<(QuotaCharge, i64)>,
     ) -> Result<u64, ReplayError> {
         let (mut journal, frame) = checkpoint_frame(
             &state.checkpoint_pool,

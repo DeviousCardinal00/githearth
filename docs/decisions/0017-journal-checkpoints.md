@@ -60,13 +60,17 @@ legacy journals during re-anchoring. Each new checkpoint charges the exact
 encoded frame size, including a final frame recoverable from PostgreSQL.
 Pre-receive reserves space for the combined object and journal charge before
 Git can migrate quarantine. It covers each proposed ref update and a 512-byte
-outcome reservation for every possible Git transaction. The repository guard
-and an organization quota lock hold that capacity through publication.
-Server-created ref updates reserve space at prepare. Checkpoints consume the
-reservation, and outcomes and recovery markers replace the 512-byte charge
-with their encoded size. The reservation for unprepared updates expires with
-the Git operation. Quota checks read PostgreSQL counters without scanning
-journals.
+outcome reservation for every possible Git transaction. A short PostgreSQL
+transaction takes the organization quota lock and persists the reservation.
+The lock is released before Git migrates quarantine and publishes refs.
+Server-created ref updates reserve space at prepare. Quota checks use the
+reserved object projection until the first preparation confirms migration,
+then charge the permanent objects on disk. Each preparation consumes its
+allocation in the checkpoint transaction. Outcomes and recovery markers
+replace the 512-byte charge with their encoded size. Finishing the operation
+releases any unused reservation, and the expiry bounds the charge if the
+operation cannot clean up. Quota checks read PostgreSQL counters without
+scanning journals.
 
 A repository that reaches quota can spend up to 4 MiB of additional journal
 capacity on ref deletions and non-fast-forward updates whose destination

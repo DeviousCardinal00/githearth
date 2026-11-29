@@ -1170,6 +1170,12 @@ async fn checkpoint_failure_backs_off_and_retry_forces_synchronous_commit() {
             ("executing", claim, 0, true)
         );
         assert_eq!(f.tip(), f.target);
+        assert_eq!(
+            f.count("SELECT count(*) FROM repository_quota_reservations")
+                .await,
+            0,
+            "a failed checkpoint must release its unused reservation"
+        );
         f.sql("UPDATE merge_intents SET lease_expires_at = now() - interval '1 second'")
             .await;
     }
@@ -1235,6 +1241,7 @@ async fn lost_checkpoint_commit_reply_releases_guard_and_reconciles_before_retry
                     let (mut from_client, mut to_client) = client.into_split();
                     let (mut from_server, mut to_server) = server.into_split();
                     let replies = async {
+                        let mut updated_head = false;
                         loop {
                             // PostgreSQL backend messages have a one-byte tag and
                             // a big-endian length including the length field.
@@ -1242,13 +1249,22 @@ async fn lost_checkpoint_commit_reply_releases_guard_and_reconciles_before_retry
                             let len = from_server.read_u32().await?;
                             let mut body = vec![0; (len - 4) as usize];
                             from_server.read_exact(&mut body).await?;
-                            if tag == b'C'
-                                && body == b"COMMIT\0"
-                                && stall_commit.swap(false, Ordering::SeqCst)
-                            {
-                                // The commit succeeded on the server. Leave the
-                                // stream open and send nothing until the client closes.
-                                return std::future::pending::<std::io::Result<()>>().await;
+                            if tag == b'C' {
+                                // Admission inserts a reservation in its own
+                                // transaction. Stall the checkpoint's head update.
+                                if body == b"UPDATE 1\0" {
+                                    updated_head = true;
+                                } else if body == b"COMMIT\0" || body == b"ROLLBACK\0" {
+                                    if body == b"COMMIT\0"
+                                        && updated_head
+                                        && stall_commit.swap(false, Ordering::SeqCst)
+                                    {
+                                        // The checkpoint committed. Withhold its
+                                        // reply until the client closes the socket.
+                                        return std::future::pending::<std::io::Result<()>>().await;
+                                    }
+                                    updated_head = false;
+                                }
                             }
                             to_client.write_u8(tag).await?;
                             to_client.write_u32(len).await?;
@@ -1290,7 +1306,7 @@ async fn lost_checkpoint_commit_reply_releases_guard_and_reconciles_before_retry
             Origin::Merge,
             // Git exits before the callback's database deadline, so finish()
             // must resolve an in-flight callback rather than an already-set error.
-            Duration::from_secs(4),
+            Duration::from_secs(6),
             Arc::new(guard),
         )
     });
@@ -1302,7 +1318,8 @@ async fn lost_checkpoint_commit_reply_releases_guard_and_reconciles_before_retry
     assert!(
         matches!(&error, githearth_server::pushes::ReplayError::Database(sqlx::Error::Io(io))
             if io.kind() == std::io::ErrorKind::TimedOut),
-        "{error}"
+        "{error}; proxy stalled checkpoint commit: {}",
+        !stall_commit.load(Ordering::SeqCst)
     );
     assert!(!stall_commit.load(Ordering::SeqCst));
     assert_eq!(f.tip(), f.target);

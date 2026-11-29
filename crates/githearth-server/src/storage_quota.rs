@@ -1,7 +1,7 @@
 //! Git object accounting and incremental, checkpointed journal accounting.
 
 use anyhow::Context;
-use sqlx::PgConnection;
+use sqlx::{Executor, Postgres};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -33,18 +33,6 @@ impl OrganizationStorage {
             None
         }
     }
-
-    pub fn with_journal(self, journal: Self, growth: u64) -> Self {
-        Self {
-            repository: self
-                .repository
-                .saturating_add(journal.repository)
-                .saturating_add(growth),
-            other_repositories: self
-                .other_repositories
-                .saturating_add(journal.other_repositories),
-        }
-    }
 }
 
 /// Measures [`OrganizationStorage`] for `repository` in `organization`.
@@ -57,40 +45,7 @@ pub(crate) async fn measure(
     organization: Uuid,
     repository: Uuid,
 ) -> anyhow::Result<OrganizationStorage> {
-    let objects = measure_objects(state, organization, repository).await?;
-    let mut conn = state.pool.acquire().await?;
-    let journal = journal_usage(&mut conn, repository, true).await?;
-    Ok(objects.with_journal(journal, 0))
-}
-
-pub(crate) async fn measure_objects(
-    state: &AppState,
-    organization: Uuid,
-    repository: Uuid,
-) -> anyhow::Result<OrganizationStorage> {
-    measure_inner(state, organization, repository, false).await
-}
-
-pub(crate) async fn publication_objects(
-    state: &AppState,
-    organization: Uuid,
-    repository: Uuid,
-) -> Result<OrganizationStorage, crate::pushes::ReplayError> {
-    if state.config.organization_quota_bytes > 0 {
-        return measure_objects(state, organization, repository)
-            .await
-            .map_err(accounting_error);
-    }
-    let path = state.storage.repository_path(repository);
-    let repository = tokio::task::spawn_blocking(move || objects_bytes(&path))
-        .await
-        .context("storage accounting task panicked")
-        .and_then(|result| result.map_err(anyhow::Error::msg))
-        .map_err(accounting_error)?;
-    Ok(OrganizationStorage {
-        repository,
-        other_repositories: 0,
-    })
+    publication_usage(state, &state.pool, repository, Some(organization), None).await
 }
 
 pub(crate) fn accounting_error(error: anyhow::Error) -> crate::pushes::ReplayError {
@@ -102,92 +57,58 @@ pub(crate) fn accounting_error(error: anyhow::Error) -> crate::pushes::ReplayErr
     }
 }
 
-/// Bytes of every repository in the organization except `repository`, for the
-/// push hook. The hook measures the target and its own quarantine separately.
-pub(crate) async fn other_repositories(
+/// Read committed journal charges and reservations in one snapshot, before
+/// walking objects. An active object projection covers both permanent and
+/// incoming bytes. It is cleared only after Git has migrated quarantine, so
+/// the walk can neither miss incoming bytes nor count them twice.
+pub(crate) async fn publication_usage<'c>(
     state: &AppState,
-    organization: Uuid,
+    executor: impl Executor<'c, Database = Postgres>,
     repository: Uuid,
-) -> anyhow::Result<u64> {
-    if state.config.organization_quota_bytes == 0 {
-        return Ok(0);
-    }
-    measure_inner(state, organization, repository, true)
-        .await
-        .map(|storage| storage.other_repositories)
-}
-
-async fn measure_inner(
-    state: &AppState,
-    organization: Uuid,
-    repository: Uuid,
-    skip_repository: bool,
+    organization: Option<Uuid>,
+    target_objects: Option<u64>,
 ) -> anyhow::Result<OrganizationStorage> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM repositories WHERE organization_id = $1 AND status <> 'deleted'",
+    let rows: Vec<(Uuid, bool, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT r.id, r.status <> 'deleted', \
+         h.journal_bytes + h.reserved_bytes + COALESCE(q.journal_bytes, 0), q.object_bytes \
+         FROM repositories r JOIN repository_journal_heads h ON h.repository_id = r.id \
+         LEFT JOIN repository_quota_reservations q ON q.repository_id = r.id AND r.id <> $1 \
+             AND q.expires_at > statement_timestamp() \
+         WHERE r.id = $1 OR r.organization_id = $2",
     )
+    .bind(repository)
     .bind(organization)
-    .fetch_all(&state.checkpoint_pool)
-    .await
-    .context("cannot list repositories for storage accounting")?;
+    .fetch_all(executor)
+    .await?;
 
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || {
-        let mut repository_bytes = 0;
-        let mut other_repositories = 0;
-        for id in ids {
-            if skip_repository && id == repository {
-                continue;
-            }
-            let bytes = objects_bytes(&storage.repository_path(id)).map_err(anyhow::Error::msg)?;
+        let mut usage = OrganizationStorage::default();
+        let mut found_target = false;
+        for (id, has_objects, journal, projected_objects) in rows {
+            let journal = journal.ok_or_else(uninitialized)? as u64;
+            let objects = match (id == repository, target_objects, projected_objects) {
+                (true, Some(bytes), _) => bytes,
+                (_, _, Some(bytes)) if has_objects => bytes as u64,
+                _ if has_objects => {
+                    objects_bytes(&storage.repository_path(id)).map_err(anyhow::Error::msg)?
+                }
+                _ => 0,
+            };
+            let total = objects.saturating_add(journal);
             if id == repository {
-                repository_bytes = bytes;
+                found_target = true;
+                usage.repository = total;
             } else {
-                other_repositories += bytes;
+                usage.other_repositories = usage.other_repositories.saturating_add(total);
             }
         }
-        Ok(OrganizationStorage {
-            repository: repository_bytes,
-            other_repositories,
-        })
+        found_target
+            .then_some(usage)
+            .ok_or_else(|| sqlx::Error::RowNotFound.into())
     })
     .await
     .context("storage accounting task panicked")?
-}
-
-/// Journal charges come from the durable checkpoint, including a recoverable
-/// final frame that has yet to reach disk. Repository status and file moves
-/// leave the charge unchanged.
-pub(crate) async fn journal_usage(
-    conn: &mut PgConnection,
-    repository: Uuid,
-    include_organization: bool,
-) -> Result<OrganizationStorage, sqlx::Error> {
-    let (repository_bytes, other_repositories): (Option<i64>, Option<i64>) = if include_organization
-    {
-        sqlx::query_as(
-                "SELECT MAX(h.journal_bytes + h.reserved_bytes) FILTER (WHERE r.id = $1), \
-                 CASE WHEN count(*) FILTER (WHERE h.journal_bytes IS NULL) = 0 THEN \
-                     COALESCE(SUM(h.journal_bytes + h.reserved_bytes) FILTER (WHERE r.id <> $1), 0)::bigint \
-                 END FROM repositories r JOIN repository_journal_heads h ON h.repository_id = r.id \
-                 WHERE r.organization_id = (SELECT organization_id FROM repositories WHERE id = $1)",
-            )
-            .bind(repository)
-            .fetch_one(conn)
-            .await?
-    } else {
-        sqlx::query_as(
-            "SELECT journal_bytes + reserved_bytes, 0::bigint FROM repository_journal_heads \
-                 WHERE repository_id = $1",
-        )
-        .bind(repository)
-        .fetch_one(conn)
-        .await?
-    };
-    Ok(OrganizationStorage {
-        repository: repository_bytes.ok_or_else(uninitialized)? as u64,
-        other_repositories: other_repositories.ok_or_else(uninitialized)? as u64,
-    })
 }
 
 fn uninitialized() -> sqlx::Error {
