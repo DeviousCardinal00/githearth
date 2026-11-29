@@ -10,7 +10,7 @@ const MANIFEST_PAGE_ROWS: i64 = 64;
 pub(super) struct IndexManifest {
     version: u8,
     repository: Uuid,
-    parents: Vec<String>,
+    pub(super) parents: Vec<String>,
     pub(super) changes: PathChanges,
 }
 

@@ -18,7 +18,7 @@ fn server_command(config: &std::path::Path) -> tokio::process::Command {
     command
 }
 
-async fn wait_for_backup_marker(marker: &std::path::Path, child: &mut tokio::process::Child) {
+async fn wait_for_marker(marker: &std::path::Path, child: &mut tokio::process::Child) {
     tokio::time::timeout(Duration::from_secs(25), async {
         while !marker.is_file() {
             if child.try_wait().unwrap().is_some() {
@@ -31,13 +31,16 @@ async fn wait_for_backup_marker(marker: &std::path::Path, child: &mut tokio::pro
                     .read_to_string(&mut stderr)
                     .await
                     .unwrap();
-                panic!("backup exited before {}: {stderr}", marker.display());
+                panic!(
+                    "server command exited before {}: {stderr}",
+                    marker.display()
+                );
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("backup did not reach {}", marker.display()));
+    .unwrap_or_else(|_| panic!("server command did not reach {}", marker.display()));
 }
 
 #[tokio::test]
@@ -86,6 +89,34 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
     assert_eq!(status, 201, "{baseline}");
     let base: RevisionId = baseline["revision"].as_str().unwrap().parse().unwrap();
     let owner = f.actor.account_id().unwrap();
+    let reader = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO accounts (id, username, password_hash) VALUES ($1, 'reader', 'unused')",
+    )
+    .bind(reader)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO memberships (organization_id, account_id, role) VALUES ($1, $2, 'member')",
+    )
+    .bind(f.organization)
+    .bind(reader)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO grants (id, role, subject_kind, subject_id, scope_kind, scope_id, repository_id, granted_by)
+         VALUES ($1, 'read', 'account', $2, 'repository', $3, $4, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(reader)
+    .bind(f.organization)
+    .bind(f.repository)
+    .bind(owner)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
     let fork = create_repo(&f.db.pool, f.organization, owner, "fork").await;
     sqlx::query("UPDATE repositories SET parent_repository_id=$1 WHERE id=$2")
         .bind(f.repository)
@@ -93,11 +124,33 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
         .execute(&f.db.pool)
         .await
         .unwrap();
+    let ancestor = store
+        .publish(
+            &f.actor,
+            fork,
+            change(None, None, &[], "fork-file", b"ancestor"),
+        )
+        .await
+        .unwrap();
     let pinned = store
         .publish(
             &f.actor,
             fork,
-            change(None, None, &[], "fork-file", b"detached review head"),
+            change(
+                None,
+                None,
+                &[ancestor.revision],
+                "fork-file",
+                b"detached review head",
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .publish(
+            &f.actor,
+            fork,
+            change(None, None, &[], "unrelated", b"unpinned snapshot bytes"),
         )
         .await
         .unwrap();
@@ -189,7 +242,7 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    wait_for_backup_marker(&gate, &mut child).await;
+    wait_for_marker(&gate, &mut child).await;
     let mut late = request.clone();
     late["target_ref"] = json!("refs/heads/late");
     late["edits"][0]["content"] = json!("bGF0ZSBieXRlcw==");
@@ -207,7 +260,7 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
         503
     );
     fs::write(gate.with_extension("release"), "").unwrap();
-    wait_for_backup_marker(&dump, &mut child).await;
+    wait_for_marker(&dump, &mut child).await;
     let (status, late, _, _) = http
         .request("POST", &edit_path, &session, Some(late), Some(late_op))
         .await;
@@ -227,6 +280,10 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
         store.sweep(fork, Duration::ZERO).await.unwrap(),
         Sweep::Removed(1)
     );
+    let fork_dir = f.dir().with_file_name(fork.simple().to_string());
+    assert!(fork_dir.join(digest(b"detached review head")).is_file());
+    assert!(fork_dir.join(digest(b"ancestor")).is_file());
+    assert!(!fork_dir.join(digest(b"unpinned snapshot bytes")).exists());
     fs::write(dump.with_extension("release"), "").unwrap();
     let output = child.wait_with_output().await.unwrap();
     assert!(
@@ -267,12 +324,12 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
     let pool = githearth_server::connect_scion_preview(&restored)
         .await
         .unwrap();
-    for (table, expected) in metadata.into_iter().zip(expected) {
+    for (table, expected) in metadata.into_iter().zip(&expected) {
         let actual: String = sqlx::query_scalar(&snapshot(table))
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(actual, expected, "{table}");
+        assert_eq!(&actual, expected, "{table}");
     }
     let recovered =
         ChangesetStore::open(pool.clone(), restored.installation_mode, &restored_root).unwrap();
@@ -282,7 +339,7 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
     );
     assert_eq!(
         recovered
-            .read_file(&f.actor, f.repository, &base, "file")
+            .read_file(&actor(reader, "reader"), f.repository, &base, "file")
             .await
             .unwrap(),
         b"\0ab\xff"
@@ -336,7 +393,265 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
         .await
         .unwrap_err();
     assert_eq!(denied.status_code(), StatusCode::FORBIDDEN);
+    // Reproject the canonical manifests and compare every restored index row.
+    for repository in [f.repository, fork] {
+        recovered.rebuild_index(repository).await.unwrap();
+    }
+    for (table, expected) in metadata
+        .into_iter()
+        .zip(&expected)
+        .filter(|(table, _)| matches!(*table, "scion_changeset_files" | "scion_changeset_parents"))
+    {
+        let rebuilt: String = sqlx::query_scalar(&snapshot(table))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            &rebuilt, expected,
+            "{table} differs from canonical manifests"
+        );
+    }
     pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn scion_deleted_fork_keeps_pinned_history_until_expiry_or_release() {
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let store = f.open();
+    let fork = create_repo(
+        &f.db.pool,
+        f.organization,
+        f.actor.account_id().unwrap(),
+        "fork",
+    )
+    .await;
+    sqlx::query("UPDATE repositories SET parent_repository_id = $1 WHERE id = $2")
+        .bind(f.repository)
+        .bind(fork)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    let mut revisions = Vec::new();
+    for (parents, bytes) in [
+        (vec![], b"first".as_slice()),
+        (vec![], b"second"),
+        (vec![0, 1], b"pinned"),
+        (vec![], b"expiring"),
+        (vec![], b"unpinned"),
+    ] {
+        let parents: Vec<_> = parents
+            .into_iter()
+            .map(|i| &revisions[i])
+            .cloned()
+            .collect();
+        let receipt = store
+            .publish(&f.actor, fork, change(None, None, &parents, "file", bytes))
+            .await
+            .unwrap();
+        revisions.push(receipt.revision);
+    }
+    let ids: Vec<_> = revisions
+        .iter()
+        .map(|id| match id {
+            RevisionId::Scion(id) => id.as_str(),
+            RevisionId::Git(_) => unreachable!(),
+        })
+        .collect();
+    let pins = [Uuid::new_v4(), Uuid::new_v4()];
+    for (i, pin) in pins.into_iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO pinned_commits (id, repository_id, review_commit_oid, commit_oid, reason, retain_until)
+             VALUES ($1, $2, $3, $3, 'review_commit', CASE WHEN $4 THEN now() + interval '1 hour' END)",
+        )
+        .bind(pin)
+        .bind(fork)
+        .bind(ids[i + 2])
+        .bind(i == 1)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    }
+    let mut conn = f.db.pool.acquire().await.unwrap();
+    for (from, to) in [
+        (RepositoryStatus::Active, RepositoryStatus::Deleting),
+        (RepositoryStatus::Deleting, RepositoryStatus::Deleted),
+    ] {
+        assert!(
+            repositories::set_status(&mut conn, fork, from, to)
+                .await
+                .unwrap()
+        );
+    }
+    drop(conn);
+
+    let fork_dir = f.dir().with_file_name(fork.simple().to_string());
+    let check = |i: usize, bytes: &'static [u8], kept: bool| {
+        let dir = &fork_dir;
+        let pool = &f.db.pool;
+        let id = ids[i];
+        async move {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM scion_changesets WHERE repository_id = $1 AND revision = $2)",
+            )
+            .bind(fork)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, kept, "manifest {id}");
+            assert_eq!(dir.join(digest(bytes)).is_file(), kept, "payload {id}");
+        }
+    };
+    assert_eq!(
+        store.sweep(fork, Duration::ZERO).await.unwrap(),
+        Sweep::Removed(1)
+    );
+    check(0, b"first", true).await;
+    check(1, b"second", true).await;
+    check(2, b"pinned", true).await;
+    check(3, b"expiring", true).await;
+    check(4, b"unpinned", false).await;
+
+    sqlx::query(
+        "UPDATE pinned_commits SET retain_until = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(pins[1])
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        store.sweep(fork, Duration::ZERO).await.unwrap(),
+        Sweep::Removed(1)
+    );
+    check(3, b"expiring", false).await;
+    check(2, b"pinned", true).await;
+
+    sqlx::query("DELETE FROM pinned_commits WHERE id = $1")
+        .bind(pins[0])
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.sweep(fork, Duration::ZERO).await.unwrap(),
+        Sweep::Removed(3)
+    );
+    check(0, b"first", false).await;
+    check(1, b"second", false).await;
+    check(2, b"pinned", false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn scion_quota_lock_survives_a_slow_write_and_transaction_timeout() {
+    use githearth_server::config::Config;
+    use serde_json::json;
+    use std::process::Stdio;
+
+    const QUOTA: usize = 1_048_576;
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let peer = create_repo(
+        &f.db.pool,
+        f.organization,
+        f.actor.account_id().unwrap(),
+        "peer",
+    )
+    .await;
+    let client = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut url = url::Url::parse(&f.db.url).unwrap();
+    url.query_pairs_mut()
+        .append_pair("application_name", "slow_scion_writer");
+    let config = Config {
+        database_url: url.into(),
+        bind: addr,
+        storage_root: f.root.path().into(),
+        installation_mode: InstallationMode::ScionOnly,
+        ssh_enabled: false,
+        installation_key_file: f.keys.path().join("key"),
+        repository_quota_bytes: 0,
+        organization_quota_bytes: QUOTA as u64,
+        ..Config::default()
+    };
+    let config_path = client.path().join("slow_writer.toml");
+    fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+    let marker = client.path().join("slow_write.marker");
+    drop(listener);
+    let mut child = server_command(&config_path)
+        .arg("serve-scion-preview")
+        .env("GITHEARTH_TEST_HOLD_SCION_QUOTA_BEFORE_WRITE", &marker)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(addr).await.is_err() {
+            assert!(child.try_wait().unwrap().is_none(), "Scion preview exited");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let session = f.session().await;
+    let first =
+        tokio::spawn(async move {
+            Http::request_at(
+            addr, "POST", &format!("{SOURCE}/edits"), &session,
+            Some(json!({
+                "base": null, "expected_target": null, "target_ref": MAIN, "message": "slow write",
+                "edits": [{"op": "add", "path": "file", "content": "MTIzNA=="}],
+            })),
+            Some(Uuid::new_v4()),
+        ).await
+        });
+    wait_for_marker(&marker, &mut child).await;
+    let pid: i32 = sqlx::query_scalar(
+        "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+           AND application_name = 'slow_scion_writer' AND state = 'idle in transaction'
+           AND query LIKE 'SELECT id FROM repositories WHERE organization_id%'",
+    )
+    .fetch_one(&f.db.pool)
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let running: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
+                    .bind(pid)
+                    .fetch_one(&f.db.pool)
+                    .await
+                    .unwrap();
+            if !running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("PostgreSQL should terminate the idle publication transaction");
+
+    let store = f.open().with_quotas(0, QUOTA as u64);
+    let peer_bytes = vec![b'x'; QUOTA];
+    let second = store.publish(&f.actor, peer, change(None, None, &[], "file", &peer_bytes));
+    let mut second = std::pin::pin!(second);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut second)
+            .await
+            .is_err()
+    );
+    assert!(!f.dir().join(digest(b"1234")).exists());
+    fs::write(marker.with_extension("release"), "").unwrap();
+    assert_eq!(
+        second.await.unwrap_err().status_code(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    assert!(first.await.unwrap().0 >= 500);
+    assert!(f.dir().join(digest(b"1234")).is_file());
+    let peer_dir = f.dir().with_file_name(peer.simple().to_string());
+    assert!(!peer_dir.join(digest(&peer_bytes)).exists());
+    child.kill().await.unwrap();
 }
 
 #[tokio::test]

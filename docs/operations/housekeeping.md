@@ -274,7 +274,8 @@ source index is fenced for rebuild, collection defers until it is rebuilt.
 Deleting a repository makes it unreadable and closes open fork pull
 requests that use it as their source. The tombstone and link metadata stay
 in PostgreSQL. Once the deletion grace period expires, housekeeping commits
-removal of its native history, refs and receipts, then removes its payloads.
-An interrupted pass can finish removing unreferenced bytes on retry. To
-recover a deleted Scion repository, restore a pre-deletion backup to a fresh
-installation.
+removal of history unreachable from live pins and then removes the
+unreferenced payloads. It preserves each live pin's revision, ancestors and
+payloads until the pin expires or is released. An interrupted pass can finish
+removing unreferenced bytes on retry. To recover a deleted Scion repository,
+restore a pre-deletion backup to a fresh installation.

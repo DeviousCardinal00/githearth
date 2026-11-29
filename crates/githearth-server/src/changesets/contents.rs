@@ -61,6 +61,18 @@ pub(super) fn init(root: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// A permanent lock inode shared by publishers using this storage root.
+pub(super) fn try_quota_lock(root: &File, organization: Uuid) -> io::Result<Option<File>> {
+    let locks = directory(root, "locks", true)?;
+    let quotas = directory(&locks, "scion-quota", true)?;
+    let lock = directory(&quotas, &organization.simple().to_string(), true)?;
+    match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(lock)),
+        Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum LockMode {
     Read,

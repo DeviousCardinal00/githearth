@@ -900,9 +900,19 @@ impl Http {
         body: Option<serde_json::Value>,
         operation: Option<Uuid>,
     ) -> (u16, serde_json::Value, usize, usize) {
+        Self::request_at(self.addr, method, path, token, body, operation).await
+    }
+
+    async fn request_at(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<serde_json::Value>,
+        operation: Option<Uuid>,
+    ) -> (u16, serde_json::Value, usize, usize) {
         use std::io::{Read, Write};
 
-        let addr = self.addr;
         let body = body.map(|body| body.to_string()).unwrap_or_default();
         let operation = operation
             .map(|id| format!("Idempotency-Key: {id}\r\n"))

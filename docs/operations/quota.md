@@ -108,9 +108,10 @@ The same bytes in two repositories occupy and count in both namespaces.
 Historical and detached revisions keep their file objects, so those bytes
 continue to count while the repository is active. Deleted repositories
 stop counting toward the organization total when their tombstone commits,
-and housekeeping reclaims their bytes after the configured grace period.
+and housekeeping reclaims unpinned history after the configured grace period.
 
-Concurrent publications serialize the organization check through object
-durability and metadata commit. A fresh edit that would exceed either
-limit receives HTTP 507. An accepted operation can replay its original
-receipt after the limit is lowered.
+An organization filesystem lock serializes concurrent publications through
+object durability and metadata commit. The lock stays held through the disk
+write if PostgreSQL times out the publication transaction. A fresh edit that
+would exceed either limit receives HTTP 507. An accepted operation can replay
+its original receipt after the limit is lowered.
