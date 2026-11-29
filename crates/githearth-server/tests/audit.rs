@@ -656,7 +656,7 @@ async fn disposable_database_overrides_dbname_query_parameter() {
         .append_pair("dbname", shared.name())
         .append_pair("application_name", "fixture_dbname_test");
 
-    let name = format!("githearth_dbname_{}", Uuid::new_v4().simple());
+    let name = DisposableDatabase::unique_name("githearth_dbname");
     let database = DisposableDatabase::create(base.as_str(), name.clone()).await;
     assert!(
         !url::Url::parse(&database.url)
@@ -822,13 +822,34 @@ async fn disposable_database_is_dropped_during_unwinding() {
     admin.close().await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn duplicate_database_creation_preserves_the_existing_database_and_session() {
+    let database = DisposableDatabase::fresh("githearth_duplicate").await;
+    let mut connection = database.options().connect().await.unwrap();
+    let base = std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap();
+    let name = database.name().to_owned();
+
+    let error = tokio::spawn(async move { DisposableDatabase::create(&base, name).await })
+        .await
+        .err()
+        .expect("duplicate CREATE DATABASE should fail");
+    assert!(error.is_panic());
+    assert!(database.exists().await);
+    let current: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(current, database.name());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn disposable_database_is_dropped_when_creation_is_cancelled() {
     use std::time::Duration;
 
     let base = std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap();
-    let name = format!("githearth_create_cancel_{}", Uuid::new_v4().simple());
+    let name = DisposableDatabase::unique_name("githearth_create_cancel");
     let admin = PgPool::connect(&base).await.unwrap();
 
     // Hold CREATE before it can commit, and observe it from another connection.

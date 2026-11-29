@@ -354,7 +354,7 @@ impl Database {
     }
 
     fn for_restore(label: &str) -> Self {
-        let name = format!("githearth_secrets_{label}_{}", Uuid::new_v4().simple());
+        let name = Self::unique_name(&format!("githearth_secrets_{label}"));
         Self::reserve(&base_url(), name)
     }
 }

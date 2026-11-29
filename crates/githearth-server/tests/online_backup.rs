@@ -64,17 +64,47 @@ static DB: Mutex<()> = Mutex::new(());
 impl Database {
     fn new(label: &str) -> Self {
         let _one = DB.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let name = format!("githearth_ob_{}_{}", label, Uuid::new_v4().simple());
+        let name = Self::unique_name(&format!("githearth_ob_{label}"));
         runtime().block_on(Self::create(&base_url(), name))
     }
 
     fn for_restore(label: &str) -> Self {
-        let name = format!("githearth_ob_{}_{}", label, Uuid::new_v4().simple());
+        let name = Self::unique_name(&format!("githearth_ob_{label}"));
         Self::reserve(&base_url(), name)
     }
 
     fn exists_on_server(&self) -> bool {
         runtime().block_on(self.exists())
+    }
+}
+
+#[test]
+fn restore_database_leak_check_uses_the_bounded_name() {
+    for (label, expected_prefix) in [
+        ("damaged-archive-dest", "githearth_ob_damaged-archive-d"),
+        ("🦀🦀🦀🦀🦀🦀🦀🦀", "githearth_ob_🦀🦀🦀🦀"),
+    ] {
+        let mut database = Database::for_restore(label);
+        let name = database.name().to_owned();
+        assert!(name.len() <= 63);
+        let (prefix, suffix) = name.rsplit_once('_').unwrap();
+        assert_eq!(prefix, expected_prefix);
+        assert_eq!(suffix.len(), 32);
+        assert!(Uuid::try_parse(suffix).is_ok());
+        assert!(!database.exists_on_server());
+
+        runtime().block_on(database.create_reserved());
+        assert!(
+            database.exists_on_server(),
+            "the leak check must find the database"
+        );
+        drop(database);
+
+        let database = Database::reserve(&base_url(), name);
+        assert!(
+            !database.exists_on_server(),
+            "teardown must remove the same database"
+        );
     }
 }
 

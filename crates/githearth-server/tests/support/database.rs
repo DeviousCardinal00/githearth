@@ -8,6 +8,7 @@ use url::{Url, form_urlencoded};
 use uuid::Uuid;
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_IDENTIFIER_BYTES: usize = 63;
 
 /// Owns a database name on the test server and drops it before the fixture exits.
 pub struct DisposableDatabase {
@@ -16,6 +17,7 @@ pub struct DisposableDatabase {
     name: String,
     pub url: String,
     keep: bool,
+    name_taken: bool,
     creation: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -23,10 +25,16 @@ impl DisposableDatabase {
     pub async fn fresh(prefix: &str) -> Self {
         let base = std::env::var("GITHEARTH_TEST_DATABASE_URL")
             .expect("set GITHEARTH_TEST_DATABASE_URL to a disposable PostgreSQL database");
-        // Leave room for the full UUID within PostgreSQL's 63-byte identifier limit.
-        let prefix: String = prefix.chars().take(30).collect();
-        let name = format!("{prefix}_{}", Uuid::new_v4().simple());
-        Self::create(&base, name).await
+        Self::create(&base, Self::unique_name(prefix)).await
+    }
+
+    pub fn unique_name(prefix: &str) -> String {
+        let suffix = format!("_{}", Uuid::new_v4().simple());
+        let mut prefix_len = prefix.len().min(MAX_IDENTIFIER_BYTES - suffix.len());
+        while !prefix.is_char_boundary(prefix_len) {
+            prefix_len -= 1;
+        }
+        format!("{}{suffix}", &prefix[..prefix_len])
     }
 
     pub async fn create(admin_url: &str, name: String) -> Self {
@@ -37,6 +45,10 @@ impl DisposableDatabase {
 
     /// Own a unique name before a restore or setup command might create it.
     pub fn reserve(admin_url: &str, name: String) -> Self {
+        assert!(
+            name.len() <= MAX_IDENTIFIER_BYTES,
+            "test database name exceeds PostgreSQL's identifier limit"
+        );
         // CREATE and DROP connect to the configured database. Resolve pgpass
         // there before deriving the options for the disposable database.
         let admin = admin_url
@@ -69,12 +81,14 @@ impl DisposableDatabase {
             name,
             url: url.into(),
             keep: false,
+            name_taken: false,
             creation: None,
         }
     }
 
     pub async fn create_reserved(&mut self) {
-        self.finish_creation();
+        self.finish_creation()
+            .expect("create the disposable test database");
         let admin = self.admin.clone();
         let name = self.name.clone();
         let (finished, wait) = tokio::sync::oneshot::channel();
@@ -94,16 +108,30 @@ impl DisposableDatabase {
                 .expect("start the test database creation thread"),
         );
         let _ = wait.await;
-        self.finish_creation();
+        self.finish_creation()
+            .expect("create the disposable test database");
     }
 
-    fn finish_creation(&mut self) {
-        if let Some(creation) = self.creation.take() {
-            creation
-                .join()
-                .expect("test database creation thread panicked")
-                .expect("create the disposable test database");
+    fn finish_creation(&mut self) -> anyhow::Result<()> {
+        let Some(creation) = self.creation.take() else {
+            return Ok(());
+        };
+        let result = creation
+            .join()
+            .map_err(|_| anyhow::anyhow!("test database creation thread panicked"))?;
+        match &result {
+            Ok(()) => self.name_taken = false,
+            Err(error)
+                if error
+                    .downcast_ref::<sqlx::Error>()
+                    .and_then(sqlx::Error::as_database_error)
+                    .is_some_and(|error| error.code().as_deref() == Some("42P04")) =>
+            {
+                self.name_taken = true;
+            }
+            Err(_) => {}
         }
+        result
     }
 
     pub fn name(&self) -> &str {
@@ -141,10 +169,10 @@ impl DisposableDatabase {
 
 impl Drop for DisposableDatabase {
     fn drop(&mut self) {
-        if let Some(creation) = self.creation.take() {
-            // The caller cancelled its wait. Once CREATE has settled, the same
-            // DROP handles either outcome.
-            let _ = creation.join();
+        // If the caller cancelled its wait, let CREATE settle before cleanup.
+        let _ = self.finish_creation();
+        if self.name_taken {
+            return;
         }
         if self.keep {
             let _ = writeln!(std::io::stderr(), "keeping test database {}", self.name);

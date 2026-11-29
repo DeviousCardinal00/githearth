@@ -80,12 +80,12 @@ fn exclusive() -> std::sync::MutexGuard<'static, ()> {
 impl Database {
     fn new(label: &str) -> Self {
         let _one = exclusive();
-        let name = format!("githearth_u30a_{}_{}", label, Uuid::new_v4().simple());
+        let name = Self::unique_name(&format!("githearth_u30a_{label}"));
         runtime().block_on(Self::create(&base_url(), name))
     }
 
     fn for_restore(label: &str) -> Self {
-        let name = format!("githearth_u30a_{}_{}", label, Uuid::new_v4().simple());
+        let name = Self::unique_name(&format!("githearth_u30a_{label}"));
         Self::reserve(&base_url(), name)
     }
 

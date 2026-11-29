@@ -48,7 +48,7 @@ impl Database {
     }
 
     fn for_restore(label: &str) -> Self {
-        let name = format!("gth_shred_{label}_{}", Uuid::new_v4().simple());
+        let name = Self::unique_name(&format!("gth_shred_{label}"));
         Self::reserve(&base_url(), name)
     }
 }

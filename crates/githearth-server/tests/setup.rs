@@ -48,7 +48,7 @@ impl Database {
     /// A name and URL for a database that does not exist yet, so a test can
     /// interrupt a run on an unreachable database and then create it.
     fn uncreated() -> Self {
-        let name = format!("githearth_setup_{}", Uuid::new_v4().simple());
+        let name = Self::unique_name("githearth_setup");
         Self::reserve(&base_url(), name)
     }
 
