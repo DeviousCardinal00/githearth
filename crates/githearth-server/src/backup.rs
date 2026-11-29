@@ -1213,22 +1213,12 @@ fn verify_journaled_refs(
         .collect();
     let mut expected: HashMap<String, githearth_core::ObjectId> = HashMap::new();
     let mut deleted: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut index = 0;
-    while index < records.len() {
-        let prepared = &records[index];
-        if prepared.kind != githearth_git::journal::Kind::Prepared {
-            index += 1;
-            continue;
-        }
-        let marker = match records.get(index + 1) {
-            Some(next)
-                if next.kind != githearth_git::journal::Kind::Prepared
-                    && next.operation == prepared.operation =>
-            {
-                Some(next.kind)
-            }
-            _ => None,
-        };
+    let markers = crate::pushes::resolved_markers(&records);
+    for prepared in records
+        .iter()
+        .filter(|record| record.kind == githearth_git::journal::Kind::Prepared)
+    {
+        let marker = markers.get(&prepared.sequence).map(|record| record.kind);
         match githearth_git::journal::classify(prepared, marker, refs_now) {
             githearth_git::journal::Outcome::Committed
             | githearth_git::journal::Outcome::CommittedMarkerLost => {
@@ -1258,7 +1248,6 @@ fn verify_journaled_refs(
                 prepared.sequence
             ),
         }
-        index += if marker.is_some() { 2 } else { 1 };
     }
     for (reference, oid) in &expected {
         if refs_now.get(reference) != Some(oid) {

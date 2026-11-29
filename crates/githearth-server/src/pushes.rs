@@ -1,5 +1,6 @@
 use githearth_git::journal::{Kind, Origin, Principal, Record, classify};
 use sqlx::{Connection, PgConnection};
+use std::collections::HashMap;
 use std::fmt;
 use uuid::Uuid;
 
@@ -273,6 +274,24 @@ pub async fn sweep_credentials(conn: &mut PgConnection) -> Result<u64, sqlx::Err
 // Journal replay (ADR 0003 "Recovery")
 // ---------------------------------------------------------------------------
 
+/// Recovery appends missing markers at the tail. Match each prepared record
+/// with its first later marker, stopping at the next preparation of the same
+/// operation (an aborted attempt can be retried under the same operation ID).
+pub(crate) fn resolved_markers(records: &[Record]) -> HashMap<u64, &Record> {
+    let mut by_operation = HashMap::new();
+    let mut by_prepared_sequence = HashMap::new();
+    for record in records.iter().rev() {
+        if record.kind == Kind::Prepared {
+            if let Some(marker) = by_operation.remove(&record.operation) {
+                by_prepared_sequence.insert(record.sequence, marker);
+            }
+        } else {
+            by_operation.insert(record.operation, record);
+        }
+    }
+    by_prepared_sequence
+}
+
 #[derive(Debug, Default)]
 pub struct ReplaySummary {
     pub committed: usize,
@@ -383,6 +402,7 @@ async fn replay_metadata(
     let mut summary = ReplaySummary::default();
     let mut retargeted = Vec::new();
     let mut conn = state.pool.acquire().await?;
+    let markers = resolved_markers(&records);
     let mut i = 0;
     while i < records.len() {
         let prepared = records[i].clone();
@@ -392,13 +412,12 @@ async fn replay_metadata(
             i += 1;
             continue;
         }
-        let marker = match records.get(i + 1) {
-            Some(next) if next.kind != Kind::Prepared && next.operation == prepared.operation => {
-                Some(next.kind)
-            }
-            _ => None,
-        };
-        match classify(&prepared, marker, &refs_now) {
+        let marker = markers.get(&prepared.sequence);
+        // Advance across a marker only when it is adjacent. A repaired
+        // marker at the tail can have unapplied records before it.
+        let adjacent = marker.filter(|record| record.sequence == prepared.sequence + 1);
+        let through = adjacent.map_or(prepared.sequence, |record| record.sequence);
+        match classify(&prepared, marker.map(|record| record.kind), &refs_now) {
             githearth_git::journal::Outcome::Committed => {
                 match prepared.origin {
                     Some(Origin::Merge) => {
@@ -419,12 +438,9 @@ async fn replay_metadata(
                             .extend(apply_committed(&mut conn, repository, &prepared).await?.1);
                     }
                 }
-                let seq = marker
-                    .map(|_| records[i + 1].sequence)
-                    .unwrap_or(prepared.sequence);
-                advance(&mut conn, repository, seq).await?;
+                advance(&mut conn, repository, through).await?;
                 summary.committed += 1;
-                i += if marker.is_some() { 2 } else { 1 };
+                i += if adjacent.is_some() { 2 } else { 1 };
             }
             githearth_git::journal::Outcome::CommittedMarkerLost => {
                 // Append the marker, but advance only to the prepared record:
@@ -462,9 +478,9 @@ async fn replay_metadata(
                 i += 1;
             }
             githearth_git::journal::Outcome::Aborted => {
-                advance(&mut conn, repository, records[i + 1].sequence).await?;
+                advance(&mut conn, repository, through).await?;
                 summary.aborted += 1;
-                i += 2;
+                i += if adjacent.is_some() { 2 } else { 1 };
             }
             githearth_git::journal::Outcome::AbortedMarkerLost => {
                 append_marker(
