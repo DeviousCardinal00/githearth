@@ -1231,7 +1231,7 @@ async fn ssh_login(app: &axum::Router, username: &str, password: &str) -> String
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn ssh_key_registered_via_api_then_revoked_stops_authentication() {
+async fn ssh_queued_fetch_rechecks_grant_visibility_and_key() {
     if !has_ssh() {
         eprintln!("SKIP: ssh binary not found");
         return;
@@ -1273,8 +1273,30 @@ async fn ssh_key_registered_via_api_then_revoked_stops_authentication() {
         .execute(&pool)
         .await
         .unwrap();
-    let (org_id, org_slug) = fixture_organization(&pool, account_id).await;
-    let repo_id = create_active_repo(&pool, org_id, "testrepo", account_id).await;
+    let owner = fixture_account(&pool, "sshowner").await;
+    let (org_id, org_slug) = fixture_organization(&pool, owner).await;
+    let repo_id = create_active_repo(&pool, org_id, "testrepo", owner).await;
+    sqlx::query(
+        "INSERT INTO memberships (organization_id, account_id, role) VALUES ($1, $2, 'member')",
+    )
+    .bind(org_id)
+    .bind(account_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let grant_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO grants (id, role, subject_kind, subject_id, scope_kind, scope_id, repository_id, granted_by)
+         VALUES ($1, 'read', 'account', $2, 'repository', $3, $4, $5)",
+    )
+    .bind(grant_id)
+    .bind(account_id)
+    .bind(org_id)
+    .bind(repo_id)
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let repo_path = githearth_git::layout::Storage::open(&storage_root)
         .unwrap()
@@ -1324,27 +1346,63 @@ async fn ssh_key_registered_via_api_then_revoked_stops_authentication() {
     git_ok(cmd).await;
     assert!(clone_dir.join("README.md").exists());
 
-    // Hold the only Git slot until the second fetch has passed admission.
-    let permit = state.git_scheduler.acquire(org_id).await;
-    let mut queued = git_cmd(&["ls-remote", &ssh_url]);
-    queued.env("GIT_SSH_COMMAND", &ssh_cmd_env);
-    let queued = tokio::spawn(git_run(queued));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let mut metrics = String::new();
-            githearth_server::metrics::render(&state, &[], &mut metrics, &mut 0).await;
-            if metrics.contains(
-                "githearth_git_admissions_total{outcome=\"succeeded\",reason=\"none\"} 2\n",
-            ) {
-                break;
+    let queue_fetch = async |admissions| {
+        let permit = state.git_scheduler.acquire(org_id).await;
+        let mut queued = git_cmd(&["ls-remote", &ssh_url]);
+        queued.env("GIT_SSH_COMMAND", &ssh_cmd_env);
+        let queued = tokio::spawn(git_run(queued));
+        let admitted = format!(
+            "githearth_git_admissions_total{{outcome=\"succeeded\",reason=\"none\"}} {admissions}\n"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut metrics = String::new();
+                githearth_server::metrics::render(&state, &[], &mut metrics, &mut 0).await;
+                if metrics.contains(&admitted) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("fetch must reach admission while the slot is held");
+        })
+        .await
+        .expect("fetch must reach admission while the slot is held");
+        (permit, queued)
+    };
+    let assert_refused = async |queued: tokio::task::JoinHandle<std::process::Output>| {
+        let output = queued.await.unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains("repository not found"), "{stderr}");
+    };
+
+    let (permit, queued) = queue_fetch(2).await;
+    sqlx::query("UPDATE grants SET revoked_at = now(), revoked_by = $2 WHERE id = $1")
+        .bind(grant_id)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    drop(permit);
+    assert_refused(queued).await;
+
+    let set_visibility = async |visibility| {
+        sqlx::query("UPDATE repositories SET visibility = $2 WHERE id = $1")
+            .bind(repo_id)
+            .bind(visibility)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    set_visibility("public").await;
+    let (permit, queued) = queue_fetch(3).await;
+    set_visibility("private").await;
+    drop(permit);
+    assert_refused(queued).await;
 
     // Revoke through the API before the queued fetch gets its slot.
+    set_visibility("public").await;
+    let (permit, queued) = queue_fetch(4).await;
     use axum::body::Body;
     use tower::ServiceExt;
     let response = app
@@ -1360,10 +1418,7 @@ async fn ssh_key_registered_via_api_then_revoked_stops_authentication() {
     assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
 
     drop(permit);
-    let output = queued.await.unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("repository not found"));
+    assert_refused(queued).await;
 
     let clone2_dir = temp_dir("ssh-e2e-clone2");
     let _ = std::fs::remove_dir_all(&clone2_dir);

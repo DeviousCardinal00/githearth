@@ -470,12 +470,30 @@ impl russh::server::Handler for SshHandler {
         }
 
         if want == Want::Fetch {
-            // Resolve the key again after the scheduler wait. The key and
-            // principal must still match the authenticated connection.
+            // The key and principal must still match the authenticated
+            // connection, and the same repository must still allow fetches.
             match (self.authenticate)(fingerprint).await {
                 Ok(Some(current)) if current == identity => {}
                 Ok(_) => return refuse(session, channel, b"githearth: repository not found\n"),
                 Err(_) => return refuse(session, channel, b"githearth: service unavailable\n"),
+            }
+            match git_admission::admit_identity(
+                &state,
+                &identity,
+                git_admission::CredentialRef::SshKey(identity.key_id),
+                &org,
+                &repo,
+                Want::Fetch,
+            )
+            .await
+            {
+                Ok(current)
+                    if current.repository.id == repo_id
+                        && current.organization == admitted.organization => {}
+                Err(e) if e.0 == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
+                    return refuse(session, channel, b"githearth: service unavailable\n");
+                }
+                _ => return refuse(session, channel, b"githearth: repository not found\n"),
             }
         }
 

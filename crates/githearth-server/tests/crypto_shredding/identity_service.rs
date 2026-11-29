@@ -1105,6 +1105,91 @@ async fn account_erasure_clears_member_add_receipts_and_event_copies() {
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn account_erasure_removes_invitations_issued_before_verification() {
+    let installation = Installation::new("identity-unverified").await;
+    let pool = installation.pool().await;
+    let (state, admin, _) = admin(&installation, &pool).await;
+    let app = router(state);
+    org(&app, &admin, "unverified-erasure").await;
+    let invitations = format!("{ORGANIZATIONS}/unverified-erasure/invitations");
+    let address = "unverified@example.com";
+    let former_holder = insert_account(&pool, "former-holder", address).await;
+    sqlx::query("UPDATE accounts SET email_verified_at = now() WHERE id = $1")
+        .bind(former_holder)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let invite = async || {
+        api(
+            &app,
+            "POST",
+            &invitations,
+            Some(&admin),
+            json!({"email": address, "role": "member"}),
+            StatusCode::CREATED,
+        )
+        .await
+    };
+    let bound = invite().await;
+    sqlx::query("UPDATE accounts SET email = 'holder@example.com' WHERE id = $1")
+        .bind(former_holder)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let account = insert_account(&pool, "unverified", "initial@example.com").await;
+    let account_path = format!("/api/v1/admin/accounts/{account}");
+    api(
+        &app,
+        "POST",
+        &format!("{account_path}/email-verification"),
+        Some(&admin),
+        json!({"email": address}),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let unbound = invite().await;
+    let recipient: Option<Uuid> = sqlx::query_scalar(
+        "SELECT recipient_account_id FROM invitations WHERE id = $1 AND expires_at > now()",
+    )
+    .bind(id(&unbound))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recipient, None);
+    api(
+        &app,
+        "DELETE",
+        &account_path,
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let listed = api(
+        &app,
+        "GET",
+        &invitations,
+        Some(&admin),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    let remaining = listed.as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["id"], bound["id"]);
+    assert_eq!(remaining[0]["email"], address);
+    let recipient: Option<Uuid> =
+        sqlx::query_scalar("SELECT recipient_account_id FROM invitations WHERE id = $1")
+            .bind(id(&bound))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(recipient, Some(former_holder));
+}
+
+#[tokio::test]
 #[ignore = "requires Docker PostgreSQL, git, ssh and backup programs"]
 async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backup() {
     let installation = Installation::new("identity-account").await;

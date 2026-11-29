@@ -33,13 +33,14 @@ async fn delete_account(
     let mut tx = state.pool.begin().await?;
     account_admin::lock_enabled_admins(&mut tx).await?;
     require_current_administrator(&mut tx, &credential).await?;
-    let target: Option<(bool, bool, Option<String>)> = sqlx::query_as(
-        "SELECT is_admin, deleted_at IS NOT NULL, username FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
+    let target: Option<(bool, bool, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT is_admin, deleted_at IS NOT NULL, username, lower(btrim(email))
+         FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let (is_admin, deleted, username) = target.ok_or_else(not_found)?;
+    let (is_admin, deleted, username, email) = target.ok_or_else(not_found)?;
     if !deleted {
         if is_admin && !account_admin::another_enabled_admin(&mut tx, id).await? {
             return Err(ApiError(
@@ -72,12 +73,15 @@ async fn delete_account(
             )
                 .into_response());
         }
-        sqlx::query(
-            "SELECT lock_verified_email(email) FROM verified_email_history
-             WHERE account_id = $1 ORDER BY email",
+        let addresses: Vec<String> = sqlx::query_scalar(
+            "SELECT email, lock_verified_email(email) FROM (
+                 SELECT email FROM verified_email_history WHERE account_id = $1
+                 UNION SELECT $2::text WHERE $2 IS NOT NULL
+             ) addresses ORDER BY email",
         )
         .bind(id)
-        .execute(&mut *tx)
+        .bind(&email)
+        .fetch_all(&mut *tx)
         .await?;
         sqlx::query(
             "UPDATE accounts SET deleted_at = clock_timestamp(), suspended = true,
@@ -122,15 +126,14 @@ async fn delete_account(
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        // Bound offers follow their recipient across address changes. An
-        // unbound offer to a historical address has ambiguous ownership.
+        // Bound offers follow their recipient across address changes. Unbound
+        // offers can refer to the current address or verified address history.
         let invitations: Vec<Uuid> = sqlx::query_scalar(
             "DELETE FROM invitations WHERE used_by = $1 OR recipient_account_id = $1
-             OR (recipient_account_id IS NULL AND email IN (
-                 SELECT email FROM verified_email_history WHERE account_id = $1
-             )) RETURNING id",
+             OR (recipient_account_id IS NULL AND email = ANY($2)) RETURNING id",
         )
         .bind(id)
+        .bind(&addresses)
         .fetch_all(&mut *tx)
         .await?;
         let unclaimed_addresses: Vec<String> = sqlx::query_scalar(
