@@ -2430,6 +2430,13 @@ async fn batch_read_enforces_the_credential_boundary() {
 
 // ---- Scoped reads after credential changes (roadmap 9.2.a) ----
 
+fn assert_uncacheable(headers: &header::HeaderMap, context: &str) {
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{context}");
+    for name in [header::ETAG, header::LAST_MODIFIED, header::EXPIRES] {
+        assert!(!headers.contains_key(&name), "{context}: {name}");
+    }
+}
+
 struct AccessRead {
     suffix: String,
     payload: Option<Value>,
@@ -2443,7 +2450,7 @@ impl AccessRead {
         scenario: &str,
         token: &str,
         status: StatusCode,
-        conditional: bool,
+        validator: Option<(header::HeaderName, &str)>,
     ) {
         let uri = format!("{}/{}", f.base(), self.suffix);
         let mut builder = Request::builder()
@@ -2458,11 +2465,9 @@ impl AccessRead {
             }
             None => Body::empty(),
         };
-        if conditional {
-            // Even an attempt to reuse an existing representation needs authorization.
-            builder = builder
-                .header(header::IF_NONE_MATCH, "*")
-                .header(header::IF_MODIFIED_SINCE, "Fri, 01 Jan 2100 00:00:00 GMT");
+        let context = format!("{scenario}: {uri} (validator: {validator:?})");
+        if let Some((name, value)) = validator {
+            builder = builder.header(name, value);
         }
         let response = f
             .app
@@ -2470,16 +2475,8 @@ impl AccessRead {
             .oneshot(builder.body(body).unwrap())
             .await
             .unwrap();
-        let context = format!("{scenario}: {uri} (conditional: {conditional})");
         assert_eq!(response.status(), status, "{context}");
-        assert_eq!(
-            response.headers()[header::CACHE_CONTROL],
-            "no-store",
-            "{context}"
-        );
-        for name in [header::ETAG, header::LAST_MODIFIED, header::EXPIRES] {
-            assert!(!response.headers().contains_key(&name), "{context}: {name}");
-        }
+        assert_uncacheable(response.headers(), &context);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         match status {
@@ -2507,21 +2504,35 @@ struct RemoteCli {
     server: tokio::task::JoinHandle<()>,
 }
 
+fn remote_cli_binary() -> Option<PathBuf> {
+    let Some(binary) = std::env::var_os("GITHEARTH_TEST_CLI") else {
+        assert_ne!(
+            std::env::var_os("GITHEARTH_REQUIRE_TEST_CLI").as_deref(),
+            Some(std::ffi::OsStr::new("1")),
+            "GITHEARTH_TEST_CLI must point to the branch CLI binary in CI"
+        );
+        return None;
+    };
+    Some(
+        std::fs::canonicalize(&binary)
+            .unwrap_or_else(|error| panic!("invalid GITHEARTH_TEST_CLI path {binary:?}: {error}")),
+    )
+}
+
 impl RemoteCli {
-    async fn start(app: &Router) -> Option<Self> {
-        let binary = std::fs::canonicalize(std::env::var_os("GITHEARTH_TEST_CLI")?).unwrap();
+    async fn start(app: &Router, binary: PathBuf) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let app = app.clone();
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        Some(Self {
+        Self {
             binary,
             url,
             cwd: tempfile::tempdir().unwrap(),
             server,
-        })
+        }
     }
 
     async fn check(&self, f: &Fixture, scenario: &str, token: &str, status: StatusCode) {
@@ -2590,19 +2601,25 @@ impl ReadMatrix<'_> {
     async fn check(&self, scenario: &str, token: &str, status: StatusCode) {
         let f = self.fixture;
         for read in &self.reads {
-            read.check(f, scenario, token, status, false).await;
-            if !status.is_success() {
-                read.check(f, scenario, token, status, true).await;
+            // Each validator must be exercised independently. If-None-Match
+            // takes precedence when both validators are present.
+            for validator in [
+                None,
+                Some((header::IF_NONE_MATCH, "*")),
+                Some((header::IF_MODIFIED_SINCE, "Fri, 01 Jan 2100 00:00:00 GMT")),
+            ] {
+                read.check(f, scenario, token, status, validator).await;
+                assert!(
+                    f.storage_root
+                        .join("tmp")
+                        .read_dir()
+                        .unwrap()
+                        .next()
+                        .is_none(),
+                    "{scenario}: {} left a scratch view behind",
+                    read.suffix,
+                );
             }
-            assert!(
-                f.storage_root
-                    .join("tmp")
-                    .read_dir()
-                    .unwrap()
-                    .next()
-                    .is_none(),
-                "{scenario}: a read left a scratch view behind"
-            );
         }
         if let Some(cli) = &self.cli {
             cli.check(f, scenario, token, status).await;
@@ -2613,18 +2630,40 @@ impl ReadMatrix<'_> {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn scoped_reads_enforce_credential_changes_after_warming_packed_objects() {
+    check_read_access_after_credential_changes(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn scoped_reads_enforce_credential_changes_after_warming_loose_objects() {
+    check_read_access_after_credential_changes(false).await;
+}
+
+async fn check_read_access_after_credential_changes(packed: bool) {
+    let cli_binary = remote_cli_binary();
     let f = build_fixture_with_config(Config {
-        // The matrix replays requests across several tokens for this account.
-        api_requests_per_account: 120,
+        // Keep the credential replays below the account and organization budgets.
+        api_requests_per_account: 600,
+        api_requests_per_organization: 600,
         ..Config::default()
     })
     .await;
     let repo_id = repository_id(&f, &f.repo_name).await;
     let repo = f.repo_path.to_str().unwrap();
-    git_ok(git_cmd(&["--git-dir", repo, "repack", "-ad"])).await;
+    if packed {
+        git_ok(git_cmd(&["--git-dir", repo, "repack", "-ad"])).await;
+    }
     let objects = git_output(git_cmd(&["--git-dir", repo, "count-objects", "-v"])).await;
-    assert!(objects.lines().any(|line| line == "count: 0"), "{objects}");
-    assert!(objects.lines().any(|line| line == "packs: 1"), "{objects}");
+    let object_stat = |name| {
+        objects
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    assert_eq!(object_stat("packs: "), u64::from(packed), "{objects}");
+    assert_eq!(object_stat("count: ") == 0, packed, "{objects}");
 
     let mut reads: Vec<_> = [
         ("refs".to_owned(), "v1.0"),
@@ -2660,7 +2699,10 @@ async fn scoped_reads_enforce_credential_changes_after_warming_packed_objects() 
     let matrix = ReadMatrix {
         fixture: &f,
         reads,
-        cli: RemoteCli::start(&f.app).await,
+        cli: match cli_binary {
+            Some(binary) => Some(RemoteCli::start(&f.app, binary).await),
+            None => None,
+        },
     };
 
     let (id, expired) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
@@ -2683,6 +2725,32 @@ async fn scoped_reads_enforce_credential_changes_after_warming_packed_objects() 
     revoke_read_token(&f, id).await;
     matrix
         .check("revoked", &revoked, StatusCode::UNAUTHORIZED)
+        .await;
+
+    let session = fixture_session(&f.pool, f.owner).await;
+    matrix
+        .check("session before logout", &session, StatusCode::OK)
+        .await;
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        "/api/v1/logout",
+        Some(&session),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    matrix
+        .check("logged-out session", &session, StatusCode::UNAUTHORIZED)
+        .await;
+
+    let (id, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
+    matrix
+        .check("legacy token before revocation", &legacy, StatusCode::OK)
+        .await;
+    revoke_read_token(&f, id).await;
+    matrix
+        .check("revoked legacy token", &legacy, StatusCode::UNAUTHORIZED)
         .await;
 
     let sibling = tag("sibling");
@@ -2779,6 +2847,60 @@ async fn scoped_reads_enforce_credential_changes_after_warming_packed_objects() 
         .check("authorized control", &valid, StatusCode::OK)
         .await;
     drop(matrix);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn browse_extractor_errors_and_request_timeouts_are_uncacheable() {
+    let f = build_fixture_with_config(Config {
+        request_timeout_seconds: 1,
+        ..Config::default()
+    })
+    .await;
+    let batch_url = format!("{}/batch-read", f.base());
+    let stalled_body = Body::from_stream(futures_util::stream::pending::<
+        Result<&'static str, std::io::Error>,
+    >());
+    for (method, uri, body, status) in [
+        (
+            Method::GET,
+            format!("{}/commits/{}?limit=invalid", f.base(), f.root_commit),
+            Body::empty(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Method::POST,
+            batch_url.clone(),
+            Body::from("{"),
+            StatusCode::BAD_REQUEST,
+        ),
+        // The stalled upload reaches the HTTP deadline without invoking Git.
+        (
+            Method::POST,
+            batch_url,
+            stalled_body,
+            StatusCode::REQUEST_TIMEOUT,
+        ),
+    ] {
+        let context = format!("{method} {uri} ({status})");
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {}", f.token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            f.app.clone().oneshot(request),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{context}: no HTTP response"))
+        .unwrap();
+        assert_eq!(response.status(), status, "{context}");
+        assert_uncacheable(response.headers(), &context);
+    }
     finish(f).await;
 }
 
