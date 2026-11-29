@@ -852,7 +852,7 @@ async fn reset_password(
 pub async fn reset_password_inner(state: &AppState, actor: Uuid, id: Uuid) -> ApiResult<ResetCode> {
     let mut tx = state.pool.begin().await?;
     let username: Option<String> =
-        sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1 FOR UPDATE")
+        sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -944,12 +944,13 @@ pub async fn redeem_password_reset_inner(
     let hash = hash_password_async(state, new_password).await?;
     let mut tx = state.pool.begin().await?;
     // Issuance and suspension lock the account before retiring reset codes.
-    let owner: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM accounts WHERE id = $1 AND username = $2 FOR UPDATE")
-            .bind(account_id)
-            .bind(username)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE id = $1 AND username = $2 FOR NO KEY UPDATE",
+    )
+    .bind(account_id)
+    .bind(username)
+    .fetch_optional(&mut *tx)
+    .await?;
     if owner.is_none() {
         return Err(refused());
     }

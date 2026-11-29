@@ -194,7 +194,7 @@ pub async fn link_external_identity(
     // linked. An unverified account address is not evidence.
     let account: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts \
-         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended FOR UPDATE",
+         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended FOR NO KEY UPDATE",
     )
     .bind(&email)
     .fetch_optional(&mut *tx)
@@ -306,7 +306,7 @@ async fn request_email_change(
     let mut tx = state.pool.begin().await?;
     let row: Option<(Option<String>, bool, bool)> = sqlx::query_as(
         "SELECT email, email_verified_at IS NOT NULL, suspended \
-         FROM accounts WHERE id = $1 FOR UPDATE",
+         FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
     )
     .bind(account.id)
     .fetch_optional(&mut *tx)
@@ -501,7 +501,7 @@ pub(crate) async fn confirm_change_inner(
     // same order so a confirmation can race a new request without deadlocking.
     let previous_email: Option<String> = sqlx::query_scalar(
         "SELECT email FROM accounts WHERE id = $1 AND email_verified_at IS NOT NULL \
-         AND NOT suspended FOR UPDATE",
+         AND NOT suspended FOR NO KEY UPDATE",
     )
     .bind(account_id)
     .fetch_optional(&mut *tx)
@@ -669,7 +669,7 @@ async fn request_recovery(
     let mut tx = state.pool.begin().await?;
     let account: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts \
-         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended FOR UPDATE",
+         WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended FOR NO KEY UPDATE",
     )
     .bind(&email)
     .fetch_optional(&mut *tx)
@@ -883,7 +883,7 @@ pub(crate) async fn confirm_recovery_inner(
     // consuming the token. The verified address may have moved during hashing.
     let owner: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts WHERE id = $1 AND email = $2 \
-         AND email_verified_at IS NOT NULL AND NOT suspended FOR UPDATE",
+         AND email_verified_at IS NOT NULL AND NOT suspended FOR NO KEY UPDATE",
     )
     .bind(account_id)
     .bind(&email)

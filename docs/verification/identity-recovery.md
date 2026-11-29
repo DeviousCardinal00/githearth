@@ -30,11 +30,17 @@ U35, U36, U38a, U38b, and U38c belong to [I.2](../plan/08-delivery-backlog.md#ta
 
 Verification, address changes, and reset redemption acquire the account lock before claiming their token. This matches the order used to supersede links or revoke credentials. Recovery rechecks the verified address after password hashing and before the claim. A committed address change retires links sent to the previous address, and a completed password replacement retires outstanding reset credentials. New external identity links lock the verified email owner during linking.
 
+Verification and recovery use `FOR NO KEY UPDATE` on the account so logout can take the audit foreign key's `KEY SHARE` lock while holding the site audit chain. `logout_completes_alongside_verification_recovery_and_reset` checks this ordering for verification redemption, recovery issuance, and both kinds of reset redemption. API and browser sign-in recheck the verified password hash and current account state under the account lock before inserting a session. `sign_in_cannot_create_a_session_with_a_password_recovery_replaced` covers an old-password login that overlaps recovery after session revocation.
+
+Known and unknown recovery addresses receive the same response. Request timing can still differ.
+
 ## Local verification
 
 Email-dependent tests use the application outbox with injected in-process transports. PostgreSQL ran in a disposable `postgres:17-bookworm` container.
 
-- Formatting and workspace Clippy passed with `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`.
-- The server library passed 404 tests, with 34 ignored. The targeted integration runs passed 110 tests across `account_admin`, `binary` (the break-glass command), `doctor`, `email_verification`, `identity`, `limits`, and `ui_login`.
+- Initial qualification passed 404 server library tests, with 34 ignored, and 110 integration tests across `account_admin`, `binary` (the break-glass command), `doctor`, `email_verification`, `identity`, `limits`, and `ui_login`.
+- The review fixes passed `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`.
+- The review fixes also passed 93 integration tests on PostgreSQL 17 across `identity` (22), `account_admin` (37), `email_verification` (11), and `ui_login` (23).
+- Both concurrency regressions failed against the pre-fix code. PostgreSQL reported a deadlock during verification redemption, and the old-password sign-in returned a session after recovery. Both tests passed after restoring the fixes.
 
 Private staging qualification requires the exact prospective merge candidate and access to the private deployment. [Staging verification runbook](staging-candidate.md)

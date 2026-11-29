@@ -130,7 +130,7 @@ async fn request_inner(
     let mut tx = state.pool.begin().await?;
     let row: Option<(Option<String>, bool, bool)> = sqlx::query_as(
         "SELECT email, email_verified_at IS NOT NULL, suspended FROM accounts \
-         WHERE id = $1 FOR UPDATE",
+         WHERE id = $1 FOR NO KEY UPDATE",
     )
     .bind(account_id)
     .fetch_optional(&mut *tx)
@@ -344,7 +344,7 @@ pub(crate) async fn redeem_inner(state: &AppState, token: &str) -> ApiResult<()>
          WHERE ev.token_hash = $1 AND ev.used_at IS NULL \
            AND ev.expires_at > clock_timestamp() AND a.email = ev.email \
            AND a.email_verified_at IS NULL AND NOT a.suspended \
-         FOR UPDATE OF a",
+         FOR NO KEY UPDATE OF a",
     )
     .bind(&hash)
     .fetch_optional(&mut *tx)
