@@ -9,6 +9,9 @@ use crate::{StorageError, git};
 use githearth_core::{ObjectId, RevisionId};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
+
+use rustix::process::{Pid, Signal, kill_process_group};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -45,7 +48,10 @@ pub fn valid_path(path: &str) -> bool {
 }
 
 pub(crate) fn cmd(repo: &Path) -> Command {
-    let mut c = git();
+    repo_cmd(git(), repo)
+}
+
+fn repo_cmd(mut c: Command, repo: &Path) -> Command {
     c.arg("--git-dir")
         .arg(repo)
         .env("GIT_LITERAL_PATHSPECS", "1")
@@ -57,6 +63,107 @@ fn immutable_cmd(repo: &Path) -> Command {
     let mut command = cmd(repo);
     command.env("GIT_NO_REPLACE_OBJECTS", "1");
     command
+}
+
+// Git reconstructs packed deltas before streaming any bytes. Bound individual
+// allocations even on hosts without an enforceable address-space limit, and
+// keep pack windows and cached delta bases small.
+const MAX_GIT_ALLOCATION: usize = 32 << 20;
+
+fn bounded_object_cmd(repo: &Path) -> Command {
+    #[cfg(target_os = "linux")]
+    let command = {
+        // The script is fixed, and Git arguments are passed as positional
+        // parameters. exec preserves the PID so the deadline can kill Git.
+        let mut command = Command::new("/bin/sh");
+        crate::configure_git(&mut command);
+        command.args([
+            "-c",
+            r#"ulimit -Sv 262144 || exit 125; exec git "$@""#,
+            "git",
+        ]);
+        command
+    };
+    #[cfg(not(target_os = "linux"))]
+    let command = git();
+
+    let mut command = repo_cmd(command, repo);
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // Older supported Git versions can still attempt a promisor fetch.
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_ALLOC_LIMIT", MAX_GIT_ALLOCATION.to_string())
+        .args([
+            "-c",
+            "core.deltaBaseCacheLimit=1",
+            "-c",
+            "core.packedGitWindowSize=16m",
+            "-c",
+            "core.packedGitLimit=64m",
+        ]);
+    command
+}
+
+fn bounded_immutable_cmd(repo: &Path) -> Command {
+    let mut command = bounded_object_cmd(repo);
+    command.arg("--no-replace-objects");
+    command
+}
+
+mod local;
+mod local_pack;
+pub use local::LocalRepository;
+
+#[derive(Clone, Copy)]
+struct BrowseCommands<'a> {
+    repo: &'a Path,
+    deadline: Instant,
+    command: fn(&Path) -> Command,
+    local: Option<&'a LocalRepository<'a>>,
+    legacy_timeout: Option<Duration>,
+}
+
+impl<'a> BrowseCommands<'a> {
+    fn legacy(repo: &'a Path, timeout: Duration) -> Self {
+        Self {
+            repo,
+            deadline: Instant::now() + timeout,
+            command: cmd,
+            local: None,
+            legacy_timeout: Some(timeout),
+        }
+    }
+
+    fn command(self) -> Command {
+        (self.command)(self.repo)
+    }
+
+    fn run(self, command: Command, cap: usize) -> Result<RunResult, StorageError> {
+        match self.legacy_timeout {
+            Some(timeout) => run_bounded(command, cap, timeout),
+            None => run_bounded_impl(command, None, cap, self.deadline, false),
+        }
+    }
+
+    fn checked(self, command: Command) -> Result<Vec<u8>, StorageError> {
+        let result = self.run(command, MAX_OUTPUT_BYTES)?;
+        checked_output(result, MAX_OUTPUT_BYTES, self.legacy_timeout.is_none())
+    }
+
+    fn lookup_failed(self, result: &RunResult) -> Result<bool, StorageError> {
+        if self.legacy_timeout.is_some() {
+            Ok(!result.success)
+        } else {
+            lookup_failed(result)
+        }
+    }
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, StorageError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or(StorageError::Timeout)
 }
 
 /// Read a child pipe fully, storing at most `cap + 1` bytes so the caller can
@@ -89,7 +196,7 @@ pub(crate) fn run_bounded(
     max_output: usize,
     timeout: Duration,
 ) -> Result<RunResult, StorageError> {
-    run_bounded_impl(command, None, max_output, timeout)
+    run_bounded_impl(command, None, max_output, Instant::now() + timeout, false)
 }
 
 pub(crate) fn run_bounded_input(
@@ -98,25 +205,34 @@ pub(crate) fn run_bounded_input(
     max_output: usize,
     timeout: Duration,
 ) -> Result<RunResult, StorageError> {
-    run_bounded_impl(command, Some(input), max_output, timeout)
+    run_bounded_impl(
+        command,
+        Some(input),
+        max_output,
+        Instant::now() + timeout,
+        false,
+    )
 }
 
 fn run_bounded_impl(
     mut command: Command,
     input: Option<&[u8]>,
     max_output: usize,
-    timeout: Duration,
+    deadline: Instant,
+    prefix: bool,
 ) -> Result<RunResult, StorageError> {
+    remaining(deadline)?;
     command.stdin(if input.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
     });
     let mut child = command
+        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| StorageError::Invalid("git stdout unavailable".into()))?;
@@ -124,7 +240,15 @@ fn run_bounded_impl(
         .stderr
         .take()
         .ok_or_else(|| StorageError::Invalid("git stderr unavailable".into()))?;
-    let stdout_thread = std::thread::spawn(move || read_capped(stdout, max_output));
+    let stdout_thread = std::thread::spawn(move || -> std::io::Result<_> {
+        if prefix {
+            let mut bytes = vec![0; max_output];
+            stdout.read_exact(&mut bytes)?;
+            Ok(bytes)
+        } else {
+            Ok(read_capped(stdout, max_output))
+        }
+    });
     let stderr_thread = std::thread::spawn(move || read_capped(stderr, 64 * 1024));
 
     // Write stdin from a thread so a child that stops reading cannot block us
@@ -140,17 +264,32 @@ fn run_bounded_impl(
         _ => None,
     };
 
-    let deadline = Instant::now() + timeout;
+    let group = Pid::from_child(&child);
+    let mut exited = None;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
+        let Ok(left) = remaining(deadline) else {
+            let _ = kill_process_group(group, Signal::KILL);
             let _ = child.wait();
             return Err(StorageError::Timeout);
+        };
+        if exited.is_none() {
+            exited = child.try_wait()?;
+            if exited.is_none() && prefix && stdout_thread.is_finished() {
+                let _ = kill_process_group(group, Signal::KILL);
+                exited = Some(child.wait()?);
+            }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        // A Git helper may inherit the pipes and outlive Git itself.
+        if let Some(status) = exited
+            && stdout_thread.is_finished()
+            && stderr_thread.is_finished()
+            && stdin_thread
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished)
+        {
+            break status;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(5)));
     };
     if let Some(writer) = stdin_thread {
         writer
@@ -163,8 +302,18 @@ fn run_bounded_impl(
     let stderr = stderr_thread
         .join()
         .map_err(|_| StorageError::Invalid("git reader panicked".into()))?;
+    let stdout = stdout.map_err(|err| {
+        if status.success() || stderr.is_empty() {
+            err.into()
+        } else {
+            stderr_error(&stderr)
+        }
+    })?;
+    remaining(deadline)?;
     Ok(RunResult {
-        success: status.success(),
+        // In prefix mode, reading the exact number of bytes succeeds even
+        // when we stopped Git before it could exit normally.
+        success: prefix || status.success(),
         code: status.code(),
         truncated: stdout.len() > max_output,
         stdout,
@@ -172,11 +321,40 @@ fn run_bounded_impl(
     })
 }
 
+fn read_prefix(command: Command, bytes: usize, deadline: Instant) -> Result<Vec<u8>, StorageError> {
+    Ok(run_bounded_impl(command, None, bytes, deadline, true)?.stdout)
+}
+
 /// Run a command that must succeed and fit within `max_output`.
 fn run(command: Command, timeout: Duration, max_output: usize) -> Result<Vec<u8>, StorageError> {
-    let result = run_bounded(command, max_output, timeout)?;
+    checked_output(
+        run_bounded(command, max_output, timeout)?,
+        max_output,
+        false,
+    )
+}
+
+fn run_until(
+    command: Command,
+    input: Option<&[u8]>,
+    max_output: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, StorageError> {
+    let result = run_bounded_impl(command, input, max_output, deadline, false)?;
+    checked_output(result, max_output, true)
+}
+
+fn checked_output(
+    result: RunResult,
+    max_output: usize,
+    memory_limited: bool,
+) -> Result<Vec<u8>, StorageError> {
     if !result.success {
-        return Err(stderr_error(&result.stderr));
+        return Err(if memory_limited {
+            stderr_error(&result.stderr)
+        } else {
+            legacy_stderr_error(&result.stderr)
+        });
     }
     if result.truncated {
         return Err(StorageError::TooLarge {
@@ -215,17 +393,48 @@ pub fn resolve_revision(
 }
 
 fn resolve_commit(
-    mut command: Command,
+    command: Command,
     rev: &str,
     timeout: Duration,
+) -> Result<Option<ObjectId>, StorageError> {
+    resolve_commit_impl(
+        command,
+        rev,
+        |command| run_bounded(command, MAX_OUTPUT_BYTES, timeout),
+        false,
+    )
+}
+
+fn resolve_commit_until(
+    command: Command,
+    rev: &str,
+    deadline: Instant,
+) -> Result<Option<ObjectId>, StorageError> {
+    resolve_commit_impl(
+        command,
+        rev,
+        |command| run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, false),
+        true,
+    )
+}
+
+fn resolve_commit_impl(
+    mut command: Command,
+    rev: &str,
+    run: impl FnOnce(Command) -> Result<RunResult, StorageError>,
+    memory_limited: bool,
 ) -> Result<Option<ObjectId>, StorageError> {
     if !valid_rev(rev) {
         return Err(StorageError::Invalid("invalid revision".into()));
     }
     command.args(["rev-parse", "--verify", "--quiet", "--end-of-options"]);
     command.arg(format!("{rev}^{{commit}}"));
-    let result = run_bounded(command, MAX_OUTPUT_BYTES, timeout)?;
-    if !result.success {
+    let result = run(command)?;
+    if if memory_limited {
+        lookup_failed(&result)?
+    } else {
+        !result.success
+    } {
         return Ok(None);
     }
     let oid = utf8(&result.stdout)?
@@ -233,6 +442,39 @@ fn resolve_commit(
         .parse::<ObjectId>()
         .map_err(|_| StorageError::Invalid("invalid resolved commit ID".into()))?;
     Ok(Some(oid))
+}
+
+// Missing objects are ordinary lookup failures. Keep a resource refusal
+// distinct so callers can report it as a service error.
+fn lookup_failed(result: &RunResult) -> Result<bool, StorageError> {
+    if !result.success && matches!(stderr_error(&result.stderr), StorageError::MemoryLimit) {
+        return Err(StorageError::MemoryLimit);
+    }
+    Ok(!result.success)
+}
+
+/// Check branch and tag reachability in the normal repository view.
+pub fn is_published(
+    repo: &Path,
+    id: &str,
+    immutable: bool,
+    timeout: Duration,
+) -> Result<bool, StorageError> {
+    let mut command = if immutable {
+        immutable_cmd(repo)
+    } else {
+        cmd(repo)
+    };
+    command.args([
+        "for-each-ref",
+        "--count=1",
+        "--format=%(refname)",
+        "--contains",
+        id,
+        "refs/heads",
+        "refs/tags",
+    ]);
+    Ok(!run(command, timeout, MAX_OUTPUT_BYTES)?.is_empty())
 }
 
 /// Every branch's tip in one `for-each-ref` call, keyed by branch name. Used
@@ -275,14 +517,29 @@ pub struct Refs {
 }
 
 pub fn refs(repo: &Path, timeout: Duration) -> Result<Refs, StorageError> {
-    let mut command = cmd(repo);
+    refs_impl(BrowseCommands::legacy(repo, timeout))
+}
+
+/// Listing raw ref targets and symbolic HEAD requires no object access.
+pub fn refs_until(repo: &Path, deadline: Instant) -> Result<Refs, StorageError> {
+    refs_impl(BrowseCommands {
+        repo,
+        deadline,
+        command: immutable_cmd,
+        local: None,
+        legacy_timeout: None,
+    })
+}
+
+fn refs_impl(commands: BrowseCommands<'_>) -> Result<Refs, StorageError> {
+    let mut command = commands.command();
     command.args([
         "for-each-ref",
         "--format=%(objectname) %(refname)",
         "refs/heads",
         "refs/tags",
     ]);
-    let out = run(command, timeout, MAX_OUTPUT_BYTES)?;
+    let out = commands.checked(command)?;
 
     let mut branches = Vec::new();
     let mut tags = Vec::new();
@@ -306,9 +563,9 @@ pub fn refs(repo: &Path, timeout: Duration) -> Result<Refs, StorageError> {
         }
     }
 
-    let mut command = cmd(repo);
+    let mut command = commands.command();
     command.args(["symbolic-ref", "--quiet", "HEAD"]);
-    let result = run_bounded(command, MAX_OUTPUT_BYTES, timeout)?;
+    let result = commands.run(command, MAX_OUTPUT_BYTES)?;
     let default_branch = if result.success {
         let name = String::from_utf8_lossy(&result.stdout);
         name.trim().strip_prefix("refs/heads/").map(str::to_owned)
@@ -346,14 +603,18 @@ pub fn tree(
     path: Option<&str>,
     timeout: Duration,
 ) -> Result<Option<Vec<TreeEntry>>, StorageError> {
-    tree_impl(repo, commit, path, timeout, MAX_OUTPUT_BYTES)
+    tree_impl(
+        BrowseCommands::legacy(repo, timeout),
+        commit,
+        path,
+        MAX_OUTPUT_BYTES,
+    )
 }
 
 fn tree_impl(
-    repo: &Path,
+    commands: BrowseCommands<'_>,
     commit: &str,
     path: Option<&str>,
-    timeout: Duration,
     max_output: usize,
 ) -> Result<Option<Vec<TreeEntry>>, StorageError> {
     if let Some(path) = path
@@ -361,7 +622,7 @@ fn tree_impl(
     {
         return Err(StorageError::Invalid("invalid path".into()));
     }
-    let mut command = cmd(repo);
+    let mut command = commands.command();
     match path {
         None => {
             command.args(["ls-tree", "-z", "-l", commit]);
@@ -373,9 +634,9 @@ fn tree_impl(
             command.arg(format!("{commit}:{path}"));
         }
     }
-    let result = run_bounded(command, max_output, timeout)?;
+    let result = commands.run(command, max_output)?;
     // A path that does not exist or is not a tree makes ls-tree fail.
-    if !result.success {
+    if commands.lookup_failed(&result)? {
         return Ok(None);
     }
     if result.truncated {
@@ -452,7 +713,7 @@ pub fn blob(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Option<Blob>, StorageError> {
-    blob_impl(repo, commit, None, path, max_bytes, timeout)
+    legacy_blob(repo, commit, None, path, max_bytes, timeout)
 }
 
 /// Read a path at a directly named commit in this repository's object format.
@@ -465,10 +726,10 @@ pub fn blob_at_revision(
     timeout: Duration,
 ) -> Result<Option<Blob>, StorageError> {
     let RevisionId::Git(oid) = revision;
-    blob_impl(repo, oid.as_str(), Some(oid), path, max_bytes, timeout)
+    legacy_blob(repo, oid.as_str(), Some(oid), path, max_bytes, timeout)
 }
 
-fn blob_impl(
+fn legacy_blob(
     repo: &Path,
     commit: &str,
     expected_commit: Option<&ObjectId>,
@@ -558,6 +819,230 @@ fn blob_impl(
     }))
 }
 
+fn blob_impl(
+    repo: &Path,
+    commit: &str,
+    path: &str,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Option<Blob>, StorageError> {
+    if !valid_path(path) {
+        return Err(StorageError::Invalid("invalid path".into()));
+    }
+    let max_bytes = max_bytes.min(MAX_BLOB_BYTES);
+    let mut command = bounded_immutable_cmd(repo);
+    command
+        .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("{commit}:{path}"));
+    let result = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, false)?;
+    if lookup_failed(&result)? {
+        return Ok(None);
+    }
+    let id = utf8(&result.stdout)?.trim().to_owned();
+
+    let mut command = bounded_immutable_cmd(repo);
+    command.args(["cat-file", "-t", &id]);
+    let kind = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, false)?;
+    // A gitlink points at a commit object that need not exist in this
+    // repository; a missing or non-blob object is "not found", not an error.
+    if lookup_failed(&kind)? || String::from_utf8_lossy(&kind.stdout).trim() != "blob" {
+        return Ok(None);
+    }
+
+    let mut command = bounded_immutable_cmd(repo);
+    command.args(["cat-file", "-s", &id]);
+    let size_out = run_until(command, None, MAX_OUTPUT_BYTES, deadline)?;
+    let size: u64 = String::from_utf8_lossy(&size_out)
+        .trim()
+        .parse()
+        .map_err(|_| StorageError::Invalid("invalid blob size".into()))?;
+
+    let command = bounded_immutable_cmd(repo);
+    let truncated = size > max_bytes as u64;
+    let content = if truncated {
+        blob_prefix(command, &id, max_bytes, deadline)?
+    } else {
+        let mut command = command;
+        command.args(["cat-file", "blob", &id]);
+        run_until(command, None, max_bytes, deadline)?
+    };
+    let binary = content.contains(&0);
+    Ok(Some(Blob {
+        id,
+        size,
+        binary,
+        truncated,
+        content,
+    }))
+}
+
+fn blob_prefix(
+    mut command: Command,
+    id: &str,
+    bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, StorageError> {
+    // Stream large packed base objects without allocating the whole blob.
+    // This option also controls diff classification, so set it only here.
+    command.args(["-c", "core.bigFileThreshold=1m", "cat-file", "blob", id]);
+    read_prefix(command, bytes, deadline)
+}
+
+/// Most paths one batch read may name.
+pub const MAX_BATCH_PATHS: usize = 100;
+/// Largest total of returned blob bytes (after per-file truncation) in one
+/// batch read. A batch over it is refused whole, never cut short.
+pub const MAX_BATCH_BYTES: usize = 8 << 20;
+
+/// The outcome of [`blobs_at_revision`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchRead {
+    /// The commit does not exist in this repository (or has another format).
+    RevisionNotFound,
+    /// The returned bytes would exceed the total budget; no content was read.
+    OverBudget { total: u64 },
+    /// One entry per requested path, in request order; `None` is a missing
+    /// path or a path that names a tree, a submodule or another non-blob.
+    Files(Vec<Option<Blob>>),
+}
+
+/// Read several paths at one directly named commit of this repository. Object
+/// lookups ignore replacement refs and only this repository's object store is
+/// consulted. Each blob is truncated to `max_bytes` (at most
+/// [`MAX_BLOB_BYTES`]); if the truncated contents together exceed `max_total`
+/// the batch is refused before any blob content is read.
+pub fn blobs_at_revision(
+    local: &LocalRepository<'_>,
+    revision: &RevisionId,
+    paths: &[String],
+    max_bytes: usize,
+    max_total: usize,
+) -> Result<BatchRead, StorageError> {
+    let deadline = local.deadline();
+    if paths.is_empty() || paths.len() > MAX_BATCH_PATHS || !paths.iter().all(|p| valid_path(p)) {
+        return Err(StorageError::Invalid("invalid batch".into()));
+    }
+    let repo = local.path();
+    let max_bytes = max_bytes.clamp(1, MAX_BLOB_BYTES);
+    let RevisionId::Git(oid) = revision;
+    if oid.as_str().len() != local.hash_len()? {
+        return Ok(BatchRead::RevisionNotFound);
+    }
+    let resolved = local.resolve(oid.as_str())?;
+    if resolved.as_ref() != Some(oid) {
+        return Ok(BatchRead::RevisionNotFound);
+    }
+
+    let Some(entries) = local.batch_blob_ids(oid, paths)? else {
+        return Ok(BatchRead::RevisionNotFound);
+    };
+    let mut sizes = HashMap::new();
+    for id in entries.values() {
+        sizes.insert(id.as_str(), 0u64);
+    }
+    if !sizes.is_empty() {
+        let input: String = sizes.keys().map(|id| format!("{id}\n")).collect();
+        let mut command = bounded_immutable_cmd(repo);
+        command.arg("cat-file").arg("--batch-check");
+        let listing = run_until(command, Some(input.as_bytes()), MAX_OUTPUT_BYTES, deadline)?;
+        let records = utf8(&listing)?;
+        let mut records = records.lines();
+        for id in input.lines() {
+            let prefix = format!("{id} blob ");
+            let record = records
+                .next()
+                .ok_or_else(|| StorageError::Invalid("unexpected cat-file size output".into()))?;
+            if record.strip_prefix(id) == Some(" missing") {
+                return Ok(BatchRead::RevisionNotFound);
+            }
+            let size = record
+                .strip_prefix(&prefix)
+                .and_then(|size| size.parse::<u64>().ok())
+                .ok_or_else(|| StorageError::Invalid("unexpected cat-file blob size".into()))?;
+            *sizes.get_mut(id).expect("queried blob ID") = size;
+        }
+    }
+    let found: Vec<_> = paths
+        .iter()
+        .map(|p| {
+            entries
+                .get(p.as_str())
+                .map(|id| (id.as_str(), sizes[id.as_str()]))
+        })
+        .collect();
+    let total: u64 = found
+        .iter()
+        .flatten()
+        .map(|(_, size)| (*size).min(max_bytes as u64))
+        .sum();
+    if total > max_total as u64 {
+        return Ok(BatchRead::OverBudget { total });
+    }
+
+    // Blobs that fit are read in one `cat-file --batch`; a larger blob is read
+    // alone with its output capped, so Git never streams more than needed.
+    let mut contents: HashMap<String, (Vec<u8>, bool)> = HashMap::new();
+    let mut whole: Vec<(&str, u64)> = Vec::new();
+    for &(id, size) in found.iter().flatten() {
+        if contents.contains_key(id) || whole.iter().any(|(w, _)| *w == id) {
+            continue;
+        }
+        if size > max_bytes as u64 {
+            let content = blob_prefix(bounded_immutable_cmd(repo), id, max_bytes, deadline)?;
+            contents.insert(id.to_owned(), (content, true));
+        } else {
+            whole.push((id, size));
+        }
+    }
+    if !whole.is_empty() {
+        let input: String = whole.iter().map(|(id, _)| format!("{id}\n")).collect();
+        let expected: usize = whole
+            .iter()
+            .map(|(id, size)| id.len() + 32 + *size as usize)
+            .sum();
+        let mut command = bounded_immutable_cmd(repo);
+        command.args(["cat-file", "--batch"]);
+        let output = run_until(command, Some(input.as_bytes()), expected, deadline)?;
+        let mut rest = output.as_slice();
+        for (id, size) in &whole {
+            let newline = rest
+                .iter()
+                .position(|&b| b == b'\n')
+                .ok_or_else(|| StorageError::Invalid("unexpected cat-file output".into()))?;
+            let header = std::str::from_utf8(&rest[..newline])
+                .map_err(|_| StorageError::Invalid("unexpected cat-file output".into()))?;
+            if header != format!("{id} blob {size}") {
+                return Err(StorageError::Invalid("unexpected cat-file output".into()));
+            }
+            let start = newline + 1;
+            let end = start + *size as usize;
+            if rest.len() <= end || rest[end] != b'\n' {
+                return Err(StorageError::Invalid("unexpected cat-file output".into()));
+            }
+            contents.insert((*id).to_owned(), (rest[start..end].to_vec(), false));
+            rest = &rest[end + 1..];
+        }
+    }
+
+    Ok(BatchRead::Files(
+        found
+            .into_iter()
+            .map(|entry| {
+                entry.map(|(id, size)| {
+                    let (content, truncated) = contents[id].clone();
+                    Blob {
+                        id: id.to_owned(),
+                        size,
+                        binary: content.contains(&0),
+                        truncated,
+                        content,
+                    }
+                })
+            })
+            .collect(),
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitSummary {
     pub id: String,
@@ -581,13 +1066,29 @@ pub fn log(
     count: usize,
     timeout: Duration,
 ) -> Result<Vec<CommitSummary>, StorageError> {
+    log_impl(
+        BrowseCommands::legacy(repo, timeout),
+        commit,
+        path,
+        after,
+        count,
+    )
+}
+
+fn log_impl(
+    commands: BrowseCommands<'_>,
+    commit: &str,
+    path: Option<&str>,
+    after: Option<u64>,
+    count: usize,
+) -> Result<Vec<CommitSummary>, StorageError> {
     if let Some(path) = path
         && !valid_path(path)
     {
         return Err(StorageError::Invalid("invalid path".into()));
     }
     let count = count.min(MAX_LOG_LIMIT + 1);
-    let mut command = cmd(repo);
+    let mut command = commands.command();
     command.args(["log", "-z", &format!("--format={LOG_FORMAT}")]);
     if let Some(after) = after {
         command.arg(format!("--skip={after}"));
@@ -597,7 +1098,7 @@ pub fn log(
     if let Some(path) = path {
         command.arg("--").arg(path);
     }
-    let out = run(command, timeout, MAX_OUTPUT_BYTES)?;
+    let out = commands.checked(command)?;
     parse_commits(&out, true)
 }
 
@@ -669,19 +1170,18 @@ pub fn commit(
     id: &str,
     timeout: Duration,
 ) -> Result<Option<CommitDetail>, StorageError> {
-    commit_impl(repo, id, timeout, MAX_OUTPUT_BYTES)
+    commit_impl(BrowseCommands::legacy(repo, timeout), id, MAX_OUTPUT_BYTES)
 }
 
 fn commit_impl(
-    repo: &Path,
+    commands: BrowseCommands<'_>,
     id: &str,
-    timeout: Duration,
     max_output: usize,
 ) -> Result<Option<CommitDetail>, StorageError> {
-    let mut command = cmd(repo);
+    let mut command = commands.command();
     command.args(["log", "-1", "-z", &format!("--format={DETAIL_FORMAT}"), id]);
-    let result = run_bounded(command, MAX_OUTPUT_BYTES, timeout)?;
-    if !result.success {
+    let result = commands.run(command, MAX_OUTPUT_BYTES)?;
+    if commands.lookup_failed(&result)? {
         return Ok(None);
     }
     let summaries = parse_commits(&result.stdout, false)?;
@@ -702,7 +1202,7 @@ fn commit_impl(
                 .as_str(),
         )
     };
-    let (files, truncated) = diff_between(repo, left, id, timeout, max_output)?;
+    let (files, truncated) = diff_between(commands, left, id, max_output)?;
 
     Ok(Some(CommitDetail {
         id: summary.id,
@@ -723,24 +1223,22 @@ fn commit_impl(
 /// the same per-file shape, bounds and truncation flags as `commit`. Shared by
 /// [`commit_impl`] and [`compare`].
 fn diff_between(
-    repo: &Path,
+    commands: BrowseCommands<'_>,
     left: Option<&str>,
     right: &str,
-    timeout: Duration,
     max_output: usize,
 ) -> Result<(Vec<FileDiff>, bool), StorageError> {
+    if let Some(local) = commands.local {
+        local.prepare_diff(left, right)?;
+    }
     // Runs one of the three diff-tree listings against `left..right`.
-    fn diff(
-        repo: &Path,
-        left: Option<&str>,
-        right: &str,
-        flags: &[&str],
-        cap: usize,
-        timeout: Duration,
-    ) -> Result<RunResult, StorageError> {
-        let mut command = cmd(repo);
+    let diff = |flags: &[&str], cap| -> Result<RunResult, StorageError> {
+        let mut command = commands.command();
         command.arg("-c").arg("core.quotePath=false");
-        command.arg("diff-tree").arg("-r").arg("-M");
+        command.args(["diff-tree", "-r", "-M"]);
+        if commands.local.is_some() {
+            command.args(["--no-ext-diff", "--no-textconv"]);
+        }
         command.args(flags);
         command.arg("--no-commit-id");
         match left {
@@ -751,37 +1249,27 @@ fn diff_between(
                 command.arg(left).arg(right);
             }
         }
-        run_bounded(command, cap, timeout)
-    }
+        let result = commands.run(command, cap)?;
+        if commands.local.is_some() && !result.success {
+            return Err(stderr_error(&result.stderr));
+        }
+        Ok(result)
+    };
 
     // Status + paths for every changed file. A listing larger than
     // `max_output` is truncated: only complete records are kept and the
     // result is flagged, not failed.
-    let name_status = diff(
-        repo,
-        left,
-        right,
-        &["--name-status", "-z"],
-        max_output,
-        timeout,
-    )?;
+    let name_status = diff(&["--name-status", "-z"], max_output)?;
     let mut truncated = name_status.truncated;
     let statuses = parse_name_status(&name_status.stdout, name_status.truncated)?;
 
     // Per-file addition/deletion counts.
-    let numstat = diff(repo, left, right, &["--numstat", "-z"], max_output, timeout)?;
+    let numstat = diff(&["--numstat", "-z"], max_output)?;
     truncated |= numstat.truncated;
     let counts = parse_numstat(&numstat.stdout, numstat.truncated)?;
 
     // Bounded unified patch text.
-    let patch = diff(
-        repo,
-        left,
-        right,
-        &["-p", "--no-ext-diff", "--no-textconv"],
-        MAX_PATCH_BYTES,
-        timeout,
-    )?;
+    let patch = diff(&["-p", "--no-ext-diff", "--no-textconv"], MAX_PATCH_BYTES)?;
     truncated |= patch.truncated;
     let patch_text = String::from_utf8_lossy(&patch.stdout).into_owned();
 
@@ -858,6 +1346,7 @@ fn changed_files_impl(
     if !valid_rev(base) || !valid_rev(head) {
         return Err(StorageError::Invalid("invalid revision".into()));
     }
+    let commands = BrowseCommands::legacy(repo, timeout);
     let Some(base_id) = resolve(repo, base, timeout)? else {
         return Ok(None);
     };
@@ -865,21 +1354,9 @@ fn changed_files_impl(
         return Ok(None);
     };
 
-    let merge_base = {
-        let mut command = cmd(repo);
-        command.args(["merge-base", &base_id, &head_id]);
-        let result = run_bounded(command, MAX_OUTPUT_BYTES, timeout)?;
-        if result.success {
-            Some(String::from_utf8_lossy(&result.stdout).trim().to_owned())
-        } else if result.code == Some(1) {
-            None
-        } else {
-            return Err(stderr_error(&result.stderr));
-        }
-    };
-
-    let diff_left = merge_base.as_deref().unwrap_or(&base_id);
-    let (files, truncated) = diff_between(repo, Some(diff_left), &head_id, timeout, max_output)?;
+    let merge_base = merge_base(commands, base_id.as_str(), head_id.as_str())?;
+    let diff_left = merge_base.as_deref().unwrap_or(base_id.as_str());
+    let (files, truncated) = diff_between(commands, Some(diff_left), head_id.as_str(), max_output)?;
     Ok(Some((files, truncated)))
 }
 
@@ -919,61 +1396,95 @@ pub fn compare(
     if !valid_rev(base) || !valid_rev(head) {
         return Err(StorageError::Invalid("invalid revision".into()));
     }
-    let Some(base_id) = resolve(repo, base, timeout)? else {
+    let Some(base) = resolve(repo, base, timeout)? else {
         return Ok(None);
     };
-    let Some(head_id) = resolve(repo, head, timeout)? else {
+    let Some(head) = resolve(repo, head, timeout)? else {
         return Ok(None);
     };
+    compare_resolved(repo, scratch, base, head, timeout).map(Some)
+}
 
-    // `git merge-base` exits 1 when the histories share no ancestor.
-    let merge_base = {
-        let mut command = cmd(repo);
-        command.args(["merge-base", &base_id, &head_id]);
-        let result = run_bounded(command, MAX_OUTPUT_BYTES, timeout)?;
-        if result.success {
-            Some(String::from_utf8_lossy(&result.stdout).trim().to_owned())
-        } else if result.code == Some(1) {
-            None
-        } else {
-            return Err(stderr_error(&result.stderr));
-        }
-    };
+/// Compare two already resolved commit IDs in the repository's normal Git view.
+pub fn compare_resolved(
+    repo: &Path,
+    scratch: &Path,
+    base: String,
+    head: String,
+    timeout: Duration,
+) -> Result<Comparison, StorageError> {
+    if [&base, &head]
+        .iter()
+        .any(|id| id.parse::<ObjectId>().is_err())
+    {
+        return Err(StorageError::Invalid("invalid resolved commit ID".into()));
+    }
+    compare_impl(BrowseCommands::legacy(repo, timeout), scratch, base, head)
+}
+
+fn merge_base(
+    commands: BrowseCommands<'_>,
+    base: &str,
+    head: &str,
+) -> Result<Option<String>, StorageError> {
+    let mut command = commands.command();
+    command.args(["merge-base", base, head]);
+    let result = commands.run(command, MAX_OUTPUT_BYTES)?;
+    // Exit 1 means the histories share no ancestor.
+    if result.success {
+        Ok(Some(
+            String::from_utf8_lossy(&result.stdout).trim().to_owned(),
+        ))
+    } else if result.code == Some(1) {
+        Ok(None)
+    } else if commands.legacy_timeout.is_some() {
+        Err(legacy_stderr_error(&result.stderr))
+    } else {
+        Err(stderr_error(&result.stderr))
+    }
+}
+
+fn compare_impl(
+    commands: BrowseCommands<'_>,
+    scratch: &Path,
+    base_id: String,
+    head_id: String,
+) -> Result<Comparison, StorageError> {
+    let merge_base = merge_base(commands, &base_id, &head_id)?;
 
     let (ahead_by, behind_by) = {
-        let mut command = cmd(repo);
+        let mut command = commands.command();
         command.args([
             "rev-list",
             "--left-right",
             "--count",
             &format!("{base_id}...{head_id}"),
         ]);
-        let out = run(command, timeout, MAX_OUTPUT_BYTES)?;
+        let out = commands.checked(command)?;
         parse_left_right(&out)?
     };
 
     // Commits in head but not in base, newest first, capped at 250.
-    let mut command = cmd(repo);
+    let mut command = commands.command();
     command.args(["log", "-z", &format!("--format={LOG_FORMAT}")]);
     command.arg(format!("--max-count={}", MAX_COMPARE_COMMITS + 1));
     command.arg(format!("{base_id}..{head_id}"));
-    let out = run(command, timeout, MAX_OUTPUT_BYTES)?;
+    let out = commands.checked(command)?;
     let mut commits = parse_commits(&out, true)?;
     let commits_truncated = commits.len() > MAX_COMPARE_COMMITS;
     commits.truncate(MAX_COMPARE_COMMITS);
 
     // Three-dot diff: merge base to head; unrelated histories diff base..head.
     let diff_left = merge_base.as_deref().unwrap_or(&base_id);
-    let (files, truncated) =
-        diff_between(repo, Some(diff_left), &head_id, timeout, MAX_OUTPUT_BYTES)?;
+    let (files, truncated) = diff_between(commands, Some(diff_left), &head_id, MAX_OUTPUT_BYTES)?;
 
     let mergeable = match &merge_base {
         None => Mergeability::Unrelated,
         Some(_) if ahead_by == 0 => Mergeability::UpToDate,
-        Some(_) => run_merge_tree(repo, scratch, &base_id, &head_id, timeout)?,
+        Some(_) => run_merge_tree(commands, scratch, &base_id, &head_id)?,
     };
 
-    Ok(Some(Comparison {
+    Ok(Comparison {
         base_id,
         head_id,
         merge_base,
@@ -984,7 +1495,7 @@ pub fn compare(
         mergeable,
         files,
         truncated,
-    }))
+    })
 }
 
 /// Parse `rev-list --left-right --count base...head` output
@@ -1004,13 +1515,15 @@ fn parse_left_right(bytes: &[u8]) -> Result<(u64, u64), StorageError> {
 /// (NUL-separated with `-z`); anything else is an error. A scratch directory
 /// removed mid-run makes Git fail here rather than return a wrong answer.
 fn run_merge_tree(
-    repo: &Path,
+    commands: BrowseCommands<'_>,
     scratch: &Path,
     base: &str,
     head: &str,
-    timeout: Duration,
 ) -> Result<Mergeability, StorageError> {
-    let mut command = cmd(repo);
+    if let Some(local) = commands.local {
+        local.prepare_merge(base, head)?;
+    }
+    let mut command = commands.command();
     command
         .args([
             "merge-tree",
@@ -1022,8 +1535,17 @@ fn run_merge_tree(
         .arg(base)
         .arg(head)
         .env("GIT_OBJECT_DIRECTORY", scratch)
-        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", repo.join("objects"));
-    let result = run_bounded(command, MAX_OUTPUT_BYTES, timeout)?;
+        .env(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            commands.repo.join("objects"),
+        );
+    let result = commands.run(command, MAX_OUTPUT_BYTES)?;
+    if commands.legacy_timeout.is_none()
+        && !result.success
+        && matches!(stderr_error(&result.stderr), StorageError::MemoryLimit)
+    {
+        return Err(StorageError::MemoryLimit);
+    }
     Ok(
         match parse_merge_tree(
             result.code,
@@ -1078,11 +1600,11 @@ pub(crate) fn parse_merge_tree(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(MergeTree::Conflicts(paths))
         }
-        _ => Err(stderr_error(stderr)),
+        _ => Err(legacy_stderr_error(stderr)),
     }
 }
 
-pub(crate) fn stderr_error(stderr: &[u8]) -> StorageError {
+fn legacy_stderr_error(stderr: &[u8]) -> StorageError {
     let message = String::from_utf8_lossy(stderr);
     let message = message.trim();
     StorageError::Git(if message.is_empty() {
@@ -1090,6 +1612,20 @@ pub(crate) fn stderr_error(stderr: &[u8]) -> StorageError {
     } else {
         message.to_owned()
     })
+}
+
+pub(crate) fn stderr_error(stderr: &[u8]) -> StorageError {
+    let message = String::from_utf8_lossy(stderr);
+    let message = message.trim();
+    if message.lines().any(|line| {
+        line.starts_with("fatal: attempting to allocate ")
+            || line.starts_with("error: attempting to allocate ")
+            || line.starts_with("fatal: Out of memory")
+            || line.starts_with("fatal: packfile ") && line.contains("cannot be mapped")
+    }) {
+        return StorageError::MemoryLimit;
+    }
+    legacy_stderr_error(stderr)
 }
 
 type NameStatus = (String, String, String);
@@ -1189,9 +1725,12 @@ fn split_patch(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use githearth_core::GitObjectFormat;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
     use std::process::Command as StdCommand;
 
-    fn run_git(args: &[&str]) -> String {
+    pub(super) fn run_git(args: &[&str]) -> String {
         let mut command = StdCommand::new("git");
         command
             .env_clear()
@@ -1285,9 +1824,13 @@ mod tests {
         let repo = dir.join(".git");
         // A listing cap too small for three records keeps only the complete
         // ones and flags the result, instead of failing.
-        let detail = commit_impl(&repo, &head, Duration::from_secs(10), 15)
-            .unwrap()
-            .unwrap();
+        let detail = commit_impl(
+            BrowseCommands::legacy(&repo, Duration::from_secs(10)),
+            &head,
+            15,
+        )
+        .unwrap()
+        .unwrap();
         assert!(detail.truncated);
         assert!(!detail.files.is_empty());
         assert!(detail.files.len() < 3);
@@ -1369,7 +1912,7 @@ mod tests {
     }
 
     /// A small repository on disk: returns (work tree, git dir, HEAD commit).
-    fn make_repo() -> (std::path::PathBuf, std::path::PathBuf, String) {
+    pub(super) fn make_repo() -> (std::path::PathBuf, std::path::PathBuf, String) {
         make_repo_with_format(GitObjectFormat::Sha1)
     }
 
@@ -1458,6 +2001,548 @@ mod tests {
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    fn blobs_at_revision(
+        repo: &Path,
+        revision: &RevisionId,
+        paths: &[String],
+        max_bytes: usize,
+        max_total: usize,
+        timeout: Duration,
+    ) -> Result<BatchRead, StorageError> {
+        let storage = crate::layout::Storage::open(repo.parent().unwrap().join("storage"))?;
+        let scratch = storage.scratch_dir()?;
+        let local = storage.local_repository_at(repo, &scratch, Instant::now() + timeout)?;
+        super::blobs_at_revision(&local, revision, paths, max_bytes, max_total)
+    }
+
+    fn batch_files(read: BatchRead) -> Vec<Option<Blob>> {
+        match read {
+            BatchRead::Files(files) => files,
+            other => panic!("expected files, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn batch_read_returns_text_binary_truncated_and_missing_in_order() {
+        for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
+            let (dir, repo, _) = make_repo_with_format(format);
+            let work = dir.to_str().unwrap();
+            let timeout = Duration::from_secs(5);
+            std::fs::create_dir_all(dir.join("nested/deeper")).unwrap();
+            std::fs::write(dir.join("nested/deeper/x.rs"), "fn x() {}\n").unwrap();
+            std::fs::write(dir.join("bin.dat"), [0u8, 1, 2, 0xff]).unwrap();
+            std::fs::write(dir.join("big.txt"), "z".repeat(100)).unwrap();
+            std::fs::write(dir.join("--"), "dashes\n").unwrap();
+            std::fs::write(dir.join("-n"), "opt\n").unwrap();
+            std::fs::write(dir.join("sp ace"), "space\n").unwrap();
+            run_git(&["-C", work, "add", "-A"]);
+            run_git(&[
+                "-C",
+                work,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "batch",
+            ]);
+            let revision = resolve_revision(&repo, "main", timeout).unwrap().unwrap();
+            let paths: Vec<String> = [
+                "a.txt",
+                "nested/deeper/x.rs",
+                "bin.dat",
+                "big.txt",
+                "nope.txt",
+                "nested",
+                "a.txt",
+                "--",
+                "-n",
+                "sp ace",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            let files = batch_files(
+                blobs_at_revision(&repo, &revision, &paths, 10, MAX_BATCH_BYTES, timeout).unwrap(),
+            );
+            assert_eq!(files.len(), paths.len());
+            let a = files[0].as_ref().unwrap();
+            assert_eq!(
+                (a.content.as_slice(), a.binary, a.truncated),
+                (&b"hello\n"[..], false, false)
+            );
+            assert_eq!(files[1].as_ref().unwrap().content, b"fn x() {}\n");
+            let bin = files[2].as_ref().unwrap();
+            assert!(bin.binary && !bin.truncated);
+            assert_eq!(bin.content, [0u8, 1, 2, 0xff]);
+            let big = files[3].as_ref().unwrap();
+            assert!(big.truncated);
+            assert_eq!((big.size, big.content.len()), (100, 10));
+            assert_eq!(files[4], None, "a missing path");
+            assert_eq!(files[5], None, "a tree is not a blob");
+            assert_eq!(files[6], files[0], "duplicates are answered per occurrence");
+            assert_eq!(files[7].as_ref().unwrap().content, b"dashes\n");
+            assert_eq!(files[8].as_ref().unwrap().content, b"opt\n");
+            assert_eq!(files[9].as_ref().unwrap().content, b"space\n");
+            assert_eq!(
+                a.id,
+                run_git(&["-C", work, "rev-parse", "HEAD:a.txt"]),
+                "the blob ID is Git's"
+            );
+
+            // The total budget counts truncated sizes and refuses the batch whole.
+            assert_eq!(
+                blobs_at_revision(&repo, &revision, &paths, 10, 20, timeout).unwrap(),
+                BatchRead::OverBudget { total: 53 }
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn batch_read_resolves_only_the_requested_entries() {
+        let (dir, repo, _) = make_repo();
+        let work = dir.to_str().unwrap();
+        let blob = run_git(&["-C", work, "rev-parse", "HEAD:a.txt"]);
+        let records: String = (0..6_000)
+            .map(|i| format!("100644 blob {blob}\t{i:04}{}.txt\n", "x".repeat(150)))
+            .collect();
+        assert!(records.len() > MAX_OUTPUT_BYTES);
+        let timeout = Duration::from_secs(5);
+        let mut command = cmd(&repo);
+        command.arg("mktree");
+        let tree = run_bounded_input(command, records.as_bytes(), 128, timeout).unwrap();
+        assert!(tree.success);
+        let tree = utf8(&tree.stdout).unwrap();
+        let mut command = cmd(&repo);
+        command.arg("mktree");
+        let input = format!("040000 tree {}\twide\n", tree.trim());
+        let root = run_bounded_input(command, input.as_bytes(), 128, timeout).unwrap();
+        assert!(root.success);
+        let root = utf8(&root.stdout).unwrap();
+        let commit = run_git(&[
+            "-C",
+            work,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "commit-tree",
+            root.trim(),
+            "-m",
+            "wide tree",
+        ]);
+        run_git(&["-C", work, "update-ref", "refs/heads/wide", &commit]);
+        let revision = RevisionId::Git(commit.parse().unwrap());
+        let paths = [
+            "wide".to_owned(),
+            format!("wide/0000{}.txt", "x".repeat(150)),
+        ];
+        let files = batch_files(
+            blobs_at_revision(&repo, &revision, &paths, 10, MAX_BATCH_BYTES, timeout).unwrap(),
+        );
+        assert_eq!(files[0], None);
+        assert_eq!(files[1].as_ref().unwrap().content, b"hello\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batch_read_never_resolves_a_commit_from_another_repository() {
+        let (dir_a, repo_a, _) = make_repo();
+        let (dir_b, repo_b, _) = make_repo_with_format(GitObjectFormat::Sha1);
+        let work_b = dir_b.to_str().unwrap();
+        std::fs::write(dir_b.join("secret.txt"), "only in b\n").unwrap();
+        run_git(&["-C", work_b, "add", "-A"]);
+        run_git(&[
+            "-C",
+            work_b,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "secret",
+        ]);
+        let timeout = Duration::from_secs(5);
+        let other = resolve_revision(&repo_b, "main", timeout).unwrap().unwrap();
+        let paths = vec!["secret.txt".to_owned(), "a.txt".to_owned()];
+        fs::write(
+            repo_a.join("objects/info/alternates"),
+            format!("{}\n", repo_b.join("objects").display()),
+        )
+        .unwrap();
+        let RevisionId::Git(other_oid) = &other;
+        assert_eq!(
+            resolve_revision(&repo_a, other_oid.as_str(), timeout).unwrap(),
+            Some(other.clone()),
+            "plain Git must see the alternate for this fixture"
+        );
+        let local = resolve_revision(&repo_a, "main", timeout).unwrap().unwrap();
+        let files = batch_files(
+            blobs_at_revision(&repo_a, &local, &paths, 2, MAX_BATCH_BYTES, timeout).unwrap(),
+        );
+        assert_eq!(files[1].as_ref().unwrap().content, b"he");
+        assert_eq!(
+            blobs_at_revision(
+                &repo_a,
+                &other,
+                &paths,
+                MAX_BLOB_BYTES,
+                MAX_BATCH_BYTES,
+                timeout
+            )
+            .unwrap(),
+            BatchRead::RevisionNotFound
+        );
+        assert!(matches!(
+            blobs_at_revision(
+                &repo_a,
+                &other,
+                &[],
+                MAX_BLOB_BYTES,
+                MAX_BATCH_BYTES,
+                timeout
+            ),
+            Err(StorageError::Invalid(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn local_browse_excludes_symlinked_loose_objects() {
+        let (dir, repo, head) = make_repo();
+        let (other_dir, other_repo, _) = make_repo();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
+        let first_scratch = storage.scratch_dir().unwrap();
+        let first = storage
+            .local_repository_at(&repo, &first_scratch, deadline)
+            .unwrap();
+        let head = first.resolve(&head).unwrap().unwrap();
+        assert_eq!(
+            first.blob(&head, "a.txt", 5).unwrap().unwrap().content,
+            b"hello"
+        );
+
+        let blob_id = run_git(&["-C", dir.to_str().unwrap(), "rev-parse", "HEAD:a.txt"]);
+        let (fanout, name) = blob_id.split_at(2);
+        let object = Path::new("objects").join(fanout).join(name);
+        fs::remove_file(repo.join(&object)).unwrap();
+        symlink(other_repo.join(&object), repo.join(&object)).unwrap();
+        assert_eq!(
+            run_git(&["-C", dir.to_str().unwrap(), "cat-file", "blob", &blob_id]),
+            "hello",
+        );
+
+        let scratch = storage.scratch_dir().unwrap();
+        let local = storage
+            .local_repository_at(&repo, &scratch, deadline)
+            .unwrap();
+        assert_eq!(local.resolve(head.as_str()).unwrap().as_ref(), Some(&head));
+        assert_eq!(local.blob(&head, "a.txt", 1).unwrap(), None);
+        assert!(local.blob(&head, "docs/guide.md", 1).unwrap().is_some());
+        assert_eq!(
+            first.blob(&head, "a.txt", 5).unwrap().unwrap().content,
+            b"hello"
+        );
+        drop((local, first));
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(other_dir).unwrap();
+    }
+
+    #[test]
+    fn local_pack_lookup_handles_odd_prefixes_and_rejects_symlinked_packs() {
+        for (format, index_version) in
+            [(GitObjectFormat::Sha1, "1"), (GitObjectFormat::Sha256, "2")]
+        {
+            let (dir, repo, head) = make_repo_with_format(format);
+            run_git(&[
+                "--git-dir",
+                repo.to_str().unwrap(),
+                "-c",
+                &format!("pack.indexVersion={index_version}"),
+                "repack",
+                "-ad",
+            ]);
+            let objects = repo.join("objects");
+            assert!(!objects.join(&head[..2]).join(&head[2..]).exists());
+            let pack = fs::read_dir(objects.join("pack"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+                .unwrap();
+            let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let scratch = storage.scratch_dir().unwrap();
+            let local = storage
+                .local_repository_at(&repo, &scratch, deadline)
+                .unwrap();
+            let resolved = local.resolve(&head[..11]).unwrap().unwrap();
+            assert_eq!(resolved.as_str(), head);
+            assert_eq!(
+                local.blob(&resolved, "a.txt", 5).unwrap().unwrap().content,
+                b"hello"
+            );
+
+            let elsewhere = dir.join("external.pack");
+            fs::rename(&pack, &elsewhere).unwrap();
+            symlink(elsewhere, pack).unwrap();
+            let next_scratch = storage.scratch_dir().unwrap();
+            let next = storage
+                .local_repository_at(&repo, &next_scratch, deadline)
+                .unwrap();
+            assert!(next.resolve(&head).unwrap().is_none());
+            drop((next, local));
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn reconciliation_preserves_scratch_between_git_commands() {
+        let (dir, repo, head) = make_repo();
+        let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
+        let scratch = storage.scratch_dir().unwrap();
+        let local = storage
+            .local_repository_at(&repo, &scratch, Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let head = local.resolve(&head).unwrap().unwrap();
+
+        let candidates = storage.list_tmp().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            storage.clean_tmp(&candidates, &Default::default()).unwrap(),
+            0
+        );
+        let blob = local.blob(&head, "a.txt", 5).unwrap().unwrap();
+        assert_eq!(blob.content, b"hello");
+
+        let scratch_path = scratch.path().to_owned();
+        drop(local);
+        drop(scratch);
+        assert!(!scratch_path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn large_delta_repo(paths: [&str; 2]) -> (PathBuf, PathBuf, [String; 2], usize) {
+        let (dir, repo, _) = make_repo();
+        let work = dir.to_str().unwrap();
+        let mut content = vec![b'x'; MAX_GIT_ALLOCATION + (1 << 20)];
+        // Use matching, varied blocks so Git can find and store a delta.
+        for (index, chunk) in content.chunks_mut(4096).enumerate() {
+            chunk[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        }
+        let mut versions = Vec::new();
+        for (path, marker) in paths.into_iter().zip(*b"12") {
+            if path != paths[0] {
+                run_git(&["-C", work, "mv", paths[0], path]);
+            }
+            content[1234] = marker;
+            fs::write(dir.join(path), &content).unwrap();
+            run_git(&[
+                "-C",
+                work,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qam",
+                "large blob",
+            ]);
+            versions.push((
+                run_git(&["-C", work, "rev-parse", "HEAD"]),
+                run_git(&["-C", work, "rev-parse", &format!("HEAD:{path}")]),
+            ));
+        }
+        drop(content);
+        run_git(&["-C", work, "-c", "pack.threads=1", "repack", "-adf"]);
+        let index = fs::read_dir(repo.join("objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "idx"))
+            .unwrap();
+        let listing = run_git(&["-C", work, "verify-pack", "-v", index.to_str().unwrap()]);
+        let delta = versions
+            .iter()
+            .position(|(_, id)| {
+                listing
+                    .lines()
+                    .any(|line| line.starts_with(id) && line.split_whitespace().count() == 7)
+            })
+            .expect("the test must exercise a delta-packed blob");
+        let commits = versions
+            .into_iter()
+            .map(|(commit, _)| commit)
+            .collect::<Vec<_>>();
+        (dir, repo, commits.try_into().unwrap(), delta)
+    }
+
+    #[test]
+    fn scoped_diff_keeps_large_text_patches_and_line_counts() {
+        let (dir, repo, _) = make_repo();
+        let work = dir.to_str().unwrap();
+        let rest = "a line of text\n".repeat((2 << 20) / 15 + 1);
+        let commit = |first_line, message| {
+            fs::write(dir.join("large.txt"), format!("{first_line}\n{rest}")).unwrap();
+            run_git(&["-C", work, "add", "large.txt"]);
+            run_git(&[
+                "-C",
+                work,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                message,
+            ]);
+            run_git(&["-C", work, "rev-parse", "HEAD"])
+        };
+        let base = commit("old marker", "large text");
+        let head = commit("new marker", "edit large text");
+        let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
+        let scratch = storage.scratch_dir().unwrap();
+        let local = storage
+            .local_repository_at(&repo, &scratch, Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let base = local.resolve(&base).unwrap().unwrap();
+        let head = local.resolve(&head).unwrap().unwrap();
+        let detail = local.commit(&head).unwrap().unwrap();
+        let comparison = local.compare(scratch.path(), &base, &head).unwrap();
+        for files in [detail.files, comparison.files] {
+            assert_eq!(files.len(), 1);
+            let file = &files[0];
+            assert!(!file.binary);
+            assert_eq!((file.additions, file.deletions), (1, 1));
+            let patch = &file.patch;
+            assert!(patch.contains("-old marker\n+new marker\n"), "{patch}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scoped_diff_caps_packed_blob_reconstruction() {
+        // Rename detection has to compare the bytes to score the similarity.
+        let (dir, repo, [base, head], _) = large_delta_repo(["a.txt", "moved.txt"]);
+        let storage = crate::layout::Storage::open(dir.join("storage")).unwrap();
+        let scratch = storage.scratch_dir().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let local = storage
+            .local_repository_at(&repo, &scratch, deadline)
+            .unwrap();
+        let base = local.resolve(&base).unwrap().unwrap();
+        let head = local.resolve(&head).unwrap().unwrap();
+        assert!(matches!(
+            local.commit(&head),
+            Err(StorageError::MemoryLimit)
+        ));
+        assert!(matches!(
+            local.compare(scratch.path(), &base, &head),
+            Err(StorageError::MemoryLimit)
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn subprocess_pipes_do_not_extend_the_deadline_after_git_exits() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 5 &"]);
+        let start = Instant::now();
+        assert!(matches!(
+            run_bounded(command, MAX_OUTPUT_BYTES, Duration::from_millis(250)),
+            Err(StorageError::Timeout)
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn comparison_commands_share_an_absolute_deadline() {
+        fn delayed_command(_repo: &Path) -> Command {
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                "-c",
+                "sleep 0.3; case \"$1\" in merge-base) echo base;; rev-list) echo '0 1';; esac",
+                "git",
+            ]);
+            command
+        }
+        let commands = BrowseCommands {
+            repo: Path::new("."),
+            deadline: Instant::now() + Duration::from_millis(750),
+            command: delayed_command,
+            local: None,
+            legacy_timeout: None,
+        };
+        assert!(matches!(
+            compare_impl(commands, Path::new("."), "base".into(), "head".into()),
+            Err(StorageError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn batch_read_caps_delta_reconstruction_before_returning_a_prefix() {
+        let (dir, repo, commits, delta) = large_delta_repo(["a.txt"; 2]);
+        let commit = &commits[delta];
+        let timeout = Duration::from_secs(10);
+        let revision = RevisionId::Git(commit.parse().unwrap());
+        assert!(matches!(
+            blobs_at_revision(
+                &repo,
+                &revision,
+                &["a.txt".into()],
+                1,
+                MAX_BATCH_BYTES,
+                timeout
+            ),
+            Err(StorageError::MemoryLimit)
+        ));
+        // The other version is stored whole and still streams a one-byte prefix.
+        let base = RevisionId::Git(commits[1 - delta].parse().unwrap());
+        let files = batch_files(
+            blobs_at_revision(&repo, &base, &["a.txt".into()], 1, MAX_BATCH_BYTES, timeout)
+                .unwrap(),
+        );
+        let blob = files[0].as_ref().unwrap();
+        assert!(blob.truncated);
+        assert_eq!(blob.content, [0]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn single_blob_reads_only_a_prefix_and_honors_its_deadline() {
+        let (dir, repo, _) = make_repo();
+        let work = dir.to_str().unwrap();
+        let size = 2 * MAX_BLOB_BYTES;
+        fs::write(dir.join("a.txt"), vec![b'x'; size]).unwrap();
+        run_git(&[
+            "-C",
+            work,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qam",
+            "oversized blob",
+        ]);
+        let timeout = Duration::from_secs(5);
+        let revision = resolve_revision(&repo, "HEAD", timeout).unwrap().unwrap();
+        let blob = blob_at_revision(&repo, &revision, "a.txt", 1, timeout)
+            .unwrap()
+            .unwrap();
+        assert!(blob.truncated);
+        assert_eq!(blob.size, size as u64);
+        assert_eq!(blob.content, b"x");
+        assert!(matches!(
+            blob_at_revision(&repo, &revision, "a.txt", 1, Duration::ZERO),
+            Err(StorageError::Timeout)
+        ));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1579,7 +2664,12 @@ mod tests {
     fn tree_flags_oversized_listing() {
         let (dir, repo, head) = make_repo();
         assert!(matches!(
-            tree_impl(&repo, &head, None, Duration::from_secs(5), 8),
+            tree_impl(
+                BrowseCommands::legacy(&repo, Duration::from_secs(5)),
+                &head,
+                None,
+                8
+            ),
             Err(StorageError::TooLarge { .. })
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2022,6 +3112,29 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefix_read_stops_the_child_and_reuses_the_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut command = Command::new("sh");
+        // Keep the pipe open after the prefix until the runner kills the child.
+        command.args(["-c", "printf x; exec sleep 30"]);
+        assert_eq!(read_prefix(command, 1, deadline).unwrap(), b"x");
+
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        assert!(matches!(
+            read_prefix(command, 1, deadline),
+            Err(StorageError::Timeout)
+        ));
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf x"]);
+        assert!(matches!(
+            read_prefix(command, 1, deadline),
+            Err(StorageError::Timeout)
+        ));
     }
 
     #[test]

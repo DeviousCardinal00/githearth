@@ -156,25 +156,24 @@ and deletes only loose objects outside it:
 
 8. **A fork pull request's target-side copy.** A fork pull request's head
    objects are copied into the target repository whenever the target has to
-   resolve the head there (create, mergeability, code-owner checks), because
-   `compare` and mergeability run in the target. The copy is pinned in the
-   target as well, charged to the target organization — the bytes are in the
-   target's `objects/`, which is what the quota measures, and
-   `repository_fork_fetches` records the attribution. A copy is bounded by
-   `housekeeping_fork_fetch_limit_bytes` (64 MiB by default), measured before
-   anything is copied (the missing objects' stored size), so an oversized fork
-   head cannot fill the target; the request then renders from the fork's own
-   pin. The target-side copy is readable while the target's pin is live: the
-   request's lifetime, then `housekeeping_pin_retention_days` after it closes
-   or merges, the same window as every other pin. Once that pin expires a
-   target prune releases the copy, and the target no longer renders the fork
-   request's diff (`compare` on the target answers `revision not found`). No
-   object is lost: the authoritative objects remain in the fork, under the
-   fork's own pin, which is what the pull request and its diff in the fork's
-   repository read. Restoring the target copy on the next read is **not**
-   implemented: `pulls::resolve_cross_repo_head` runs only on the target's
-   mergeability and code-owner paths, and both skip a closed request whose
-   head comes from its pin. The authoritative copy is always the fork's.
+   resolve the head there (create, mergeability, code-owner checks and pull
+   request diffs). The copy is pinned and charged to the target organization.
+   The quota measures the target's `objects/` directory, and
+   `repository_fork_fetches` records the attribution. The server checks the
+   stored size of missing objects before copying them, subject to
+   `housekeeping_fork_fetch_limit_bytes` (64 MiB by default).
+
+   The target pin keeps the copy for the lifetime of the request and for
+   `housekeeping_pin_retention_days` after it closes or merges. Sessions and
+   legacy tokens with pull request read access can compare the target copy
+   by full commit ID while the pin is live. Scoped comparisons and batch
+   reads require a branch or tag in the named repository to reach the head.
+
+   Once the target pin expires, a target prune releases the copy.
+   The authoritative objects remain in the fork under its own pin.
+   `pulls::resolve_cross_repo_head` refreshes the target copy for mergeability
+   and code-owner checks. Both paths skip closed requests whose head comes
+   from a pin.
 
 Objects that are in no quarantine, reachable from no ref and reachable from no
 keep point or pin are the only deletion candidates.

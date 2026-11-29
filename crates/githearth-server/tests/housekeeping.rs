@@ -1486,16 +1486,11 @@ async fn a_closed_pull_requests_pinned_head_renders_after_its_branch_is_pruned()
 
     // The diff endpoint renders the pinned commit: the UI's "Files changed"
     // path uses the same base and head.
-    let (status, diff) = call(
-        &fx,
-        "GET",
-        &format!(
-            "/api/v1/organizations/{}/repositories/{}/compare/main...{head}",
-            fx.org_slug, fx.repo_name
-        ),
-        None,
-    )
-    .await;
+    let compare_url = format!(
+        "/api/v1/organizations/{}/repositories/{}/compare/main...{head}",
+        fx.org_slug, fx.repo_name
+    );
+    let (status, diff) = call(&fx, "GET", &compare_url, None).await;
     assert_eq!(status, StatusCode::OK, "{diff}");
     assert!(
         diff["files"]
@@ -1505,6 +1500,38 @@ async fn a_closed_pull_requests_pinned_head_renders_after_its_branch_is_pruned()
             .any(|file| file["new_path"] == "side.txt"),
         "the diff names the changed file: {diff}"
     );
+
+    let (status, scoped) = call(
+        &fx,
+        "POST",
+        "/api/v1/user/tokens",
+        Some(serde_json::json!({
+            "name": "scoped compare",
+            "scopes": ["repo:read"],
+            "resource_set": [{"type": "repository", "id": fx.repo_id}],
+            "audience": ["api"],
+            "expires_in_seconds": 600,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{scoped}");
+    let response = router(fx.state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(&compare_url)
+                .header(
+                    "authorization",
+                    format!("Bearer {}", scoped["token"].as_str().unwrap()),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"], "revision not found");
 
     let _ = std::fs::remove_dir_all(&dir);
     teardown(fx).await;

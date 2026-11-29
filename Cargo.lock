@@ -1378,6 +1378,7 @@ version = "0.0.1"
 name = "githearth-git"
 version = "0.0.1"
 dependencies = [
+ "flate2",
  "githearth-core",
  "hex",
  "rustix",

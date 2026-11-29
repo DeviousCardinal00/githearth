@@ -25,6 +25,7 @@ pub enum StorageError {
         limit: usize,
     },
     Timeout,
+    MemoryLimit,
     RefMoved(String),
     /// Maintenance refused to touch the repository (ADR 0013).
     Deferred(maintenance::Deferred),
@@ -48,6 +49,7 @@ impl fmt::Display for StorageError {
             Self::Git(e) => write!(f, "Git failed: {e}"),
             Self::TooLarge { size, limit } => write!(f, "blob is {size} bytes; limit is {limit}"),
             Self::Timeout => write!(f, "git process timed out"),
+            Self::MemoryLimit => write!(f, "git process exceeded its memory budget"),
             Self::RefMoved(e) => write!(f, "ref moved: {e}"),
             Self::Deferred(e) => write!(f, "maintenance deferred: {e}"),
             Self::Injected(point) => write!(f, "run interrupted at {point}"),
@@ -67,6 +69,11 @@ impl From<io::Error> for StorageError {
 
 fn git() -> Command {
     let mut command = Command::new("git");
+    configure_git(&mut command);
+    command
+}
+
+fn configure_git(command: &mut Command) {
     command
         .env_clear()
         // Fixed system locations only (the server environment is not trusted); covers Homebrew too.
@@ -76,7 +83,6 @@ fn git() -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(Stdio::null());
-    command
 }
 
 fn checked(output: Output) -> Result<Vec<u8>, StorageError> {

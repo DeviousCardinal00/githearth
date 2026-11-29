@@ -365,7 +365,7 @@ pub async fn fence(
         || method == axum::http::Method::OPTIONS;
     // Smart HTTP uses POST for fetches too; only receive-pack is a write.
     let is_fetch = path.ends_with("/git-upload-pack");
-    if read || is_fetch {
+    if read || is_fetch || crate::browse::is_batch_read(method, path) {
         return next.run(request).await;
     }
     match state.maintenance.admit_write() {
