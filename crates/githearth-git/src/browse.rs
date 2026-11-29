@@ -4035,7 +4035,7 @@ mod tests {
         assert!(
             Command::new("mkfifo")
                 .current_dir(&dir)
-                .arg("leader")
+                .args(["ready", "leader"])
                 .status()
                 .unwrap()
                 .success()
@@ -4047,11 +4047,19 @@ mod tests {
                 r#"
                     set -m
                     (
+                        if [ "$1" = 0 ]; then
+                            printf 'fatal: helper failed\n' >&2 || exit 1
+                        fi
+                        printf 'ready\n' > ready
                         # EOF arrives when the runner kills the leader.
                         read -r unused < leader
-                        if [ "$1" != 0 ]; then sleep "$1"; fi
-                        printf 'fatal: helper failed\n' >&2
+                        if [ "$1" != 0 ]; then
+                            sleep "$1"
+                            printf 'fatal: helper failed\n' >&2
+                        fi
                     ) >/dev/null &
+                    # The prefix starts cleanup only after the helper signals readiness.
+                    read -r ready < ready || exit 1
                     exec 3> leader
                     printf x
                     wait
