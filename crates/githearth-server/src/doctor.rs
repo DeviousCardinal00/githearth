@@ -1,4 +1,4 @@
-use crate::config::{Config, SmtpTls};
+use crate::config::{Config, InstallationMode, SmtpTls};
 use sqlx::PgPool;
 use std::path::Path;
 use uuid::Uuid;
@@ -104,7 +104,10 @@ async fn legacy_tokens_check(pool: &PgPool, config: &Config) -> Check {
 pub async fn report(config: &Config) -> Vec<Check> {
     let mut checks = Vec::new();
 
-    check_git(&mut checks);
+    let hybrid = config.installation_mode == InstallationMode::Hybrid;
+    if hybrid {
+        check_git(&mut checks);
+    }
 
     check_storage(config, &mut checks);
 
@@ -126,29 +129,31 @@ pub async fn report(config: &Config) -> Vec<Check> {
             });
             checks.push(legacy_tokens_check(&pool, config).await);
             checks.push(installation_key_check(config, &pool).await);
-            checks.push(
-                match lifecycle_check(&pool, config.reconcile_grace_seconds).await {
-                    Ok(0) => Check::ok("lifecycle", "no stuck repositories"),
-                    Ok(n) => Check::warn(
-                        "lifecycle",
-                        format_args!("reconciler will retry {} repo(s)", n),
-                    ),
-                    Err(d) => Check::fail("lifecycle", d),
-                },
-            );
-            // Kinds the outbox relay owns. `jobs` and `outbox` are separate
-            // checks because a dead delivery is an outbox problem with its own
-            // command (`jobs requeue`), not a stuck runner.
-            let outbox_kinds = vec![crate::notifications::OUTBOX_JOB_KIND.to_string()];
-            checks.push(jobs_check(&pool, config.job_timeout_seconds, &outbox_kinds).await);
-            checks.push(outbox_check(&pool).await);
-            checks.push(housekeeping_check(&pool, config).await);
-            // Only reported when it has something to report: a clean install
-            // has no skipped request. So `doctor` runs fourteen checks there
-            // and fifteen on an install whose base backfill warned, which is
-            // what `docs/operations/install.md` documents.
-            if let Some(check) = base_backfill_check(&pool).await {
-                checks.push(check);
+            if hybrid {
+                checks.push(
+                    match lifecycle_check(&pool, config.reconcile_grace_seconds).await {
+                        Ok(0) => Check::ok("lifecycle", "no stuck repositories"),
+                        Ok(n) => Check::warn(
+                            "lifecycle",
+                            format_args!("reconciler will retry {} repo(s)", n),
+                        ),
+                        Err(d) => Check::fail("lifecycle", d),
+                    },
+                );
+                // Kinds the outbox relay owns. `jobs` and `outbox` are separate
+                // checks because a dead delivery is an outbox problem with its own
+                // command (`jobs requeue`), not a stuck runner.
+                let outbox_kinds = vec![crate::notifications::OUTBOX_JOB_KIND.to_string()];
+                checks.push(jobs_check(&pool, config.job_timeout_seconds, &outbox_kinds).await);
+                checks.push(outbox_check(&pool).await);
+                checks.push(housekeeping_check(&pool, config).await);
+                // Only reported when it has something to report: a clean install
+                // has no skipped request. So `doctor` runs fourteen checks there
+                // and fifteen on an install whose base backfill warned, which is
+                // what `docs/operations/install.md` documents.
+                if let Some(check) = base_backfill_check(&pool).await {
+                    checks.push(check);
+                }
             }
             pool.close().await;
         }
@@ -157,10 +162,12 @@ pub async fn report(config: &Config) -> Vec<Check> {
             checks.push(Check::skip("schema"));
             checks.push(Check::skip("tokens"));
             checks.push(Check::skip("installation key"));
-            checks.push(Check::skip("lifecycle"));
-            checks.push(Check::skip("jobs"));
-            checks.push(Check::skip("outbox"));
-            checks.push(Check::skip("housekeeping"));
+            if hybrid {
+                checks.push(Check::skip("lifecycle"));
+                checks.push(Check::skip("jobs"));
+                checks.push(Check::skip("outbox"));
+                checks.push(Check::skip("housekeeping"));
+            }
         }
     }
 
@@ -303,7 +310,11 @@ fn check_storage(config: &Config, checks: &mut Vec<Check>) {
     });
 
     // serve creates these subdirectories; when the root exists, check each that also exists.
-    for sub in ["repositories", "tmp", "trash", "orphans"] {
+    let subdirectories: &[&str] = match config.installation_mode {
+        InstallationMode::Hybrid => &["repositories", "tmp", "trash", "orphans"],
+        InstallationMode::ScionOnly => &[crate::changesets::ROOT_DIR],
+    };
+    for sub in subdirectories {
         let subpath = root.join(sub);
         let shown = subpath.display();
         let check = match std::fs::symlink_metadata(&subpath) {
@@ -363,7 +374,10 @@ fn check_disk(config: &Config, checks: &mut Vec<Check>) {
                 stat.f_bsize,
                 stat.f_bavail,
                 stat.f_blocks,
-                config.git_push_limit_bytes as u64,
+                match config.installation_mode {
+                    InstallationMode::Hybrid => config.git_push_limit_bytes as u64,
+                    InstallationMode::ScionOnly => config.body_limit_bytes as u64,
+                },
             );
             let free_gib = format!("{:.2} GiB free", free as f64 / f64::from(1u32 << 30));
             if warn {
@@ -654,7 +668,8 @@ async fn db_connect(config: &Config) -> anyhow::Result<PgPool> {
     let mut c = config.clone();
     c.database_max_connections = 1;
     c.database_timeout_seconds = c.database_timeout_seconds.min(5);
-    crate::connect(&c).await
+    c.validate_setup()?;
+    crate::connect_validated(&c).await
 }
 
 pub async fn schema_check(pool: &PgPool) -> Result<String, String> {
@@ -892,6 +907,18 @@ async fn base_backfill_check(pool: &PgPool) -> Option<Check> {
 }
 
 pub async fn run(config: &Config) -> i32 {
+    let mode = config.installation_mode;
+    let (profile, services) = match mode {
+        InstallationMode::Hybrid => ("Hybrid", "PostgreSQL, Git >= 2.40"),
+        InstallationMode::ScionOnly => ("Scion only", "PostgreSQL"),
+    };
+    let mut protocols = crate::capabilities::transports(mode, config.ssh_enabled).join(", ");
+    if mode == InstallationMode::Hybrid {
+        protocols.push_str(", git-source-api-v1");
+    }
+    println!("profile: {profile} ({})", mode.as_str());
+    println!("required services and tools: {services}");
+    println!("supported protocols: {protocols}");
     let checks = report(config).await;
     let mut failed = 0usize;
     let mut warnings = 0usize;

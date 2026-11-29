@@ -493,7 +493,7 @@ pub async fn connect_scion_preview(config: &Config) -> anyhow::Result<PgPool> {
     connect_validated(config).await
 }
 
-async fn connect_validated(config: &Config) -> anyhow::Result<PgPool> {
+pub(crate) async fn connect_validated(config: &Config) -> anyhow::Result<PgPool> {
     let options = PgConnectOptions::from_str(&config.database_url)
         .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection URL"))?
         .disable_statement_logging();
@@ -527,6 +527,17 @@ async fn connect_validated(config: &Config) -> anyhow::Result<PgPool> {
 pub fn router(state: AppState) -> Router {
     let preview = state.scion.is_some();
     let base = Router::new()
+        .route("/health/live", get(|| async { StatusCode::OK }))
+        .route("/health/ready", get(ready))
+        .route("/api/v1/capabilities", get(capabilities::discover))
+        .route(
+            "/api/v1/organizations",
+            post(create_organization).get(list_organizations),
+        )
+        .route(
+            "/api/v1/organizations/{org}/repositories",
+            post(repository_api::create).get(repository_api::list),
+        )
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/me", get(me))
@@ -542,9 +553,7 @@ pub fn router(state: AppState) -> Router {
             delete(repository_api::delete),
         )
     } else {
-        base.route("/health/live", get(|| async { StatusCode::OK }))
-            .route("/health/ready", get(ready))
-            .route("/api/v1/capabilities", get(capabilities::discover))
+        base
             // The team and invitation API and pages. They are merged deliberately,
             // not appended as empty nested routers: axum 0.8 routes by path shape
             // and method, so each route below is registered like every other one.
@@ -555,10 +564,6 @@ pub fn router(state: AppState) -> Router {
             .merge(teams_ui::router())
             .merge(invitations_ui::router())
             .merge(invitations_ui::accept_router())
-            .route(
-                "/api/v1/organizations",
-                post(create_organization).get(list_organizations),
-            )
             .route("/api/v1/organizations/{id}", get(read_organization))
             .merge(issues::router())
             .merge(forks::router())
@@ -578,10 +583,6 @@ pub fn router(state: AppState) -> Router {
             .merge(notification_email::router())
             .merge(ssh_keys::router())
             .merge(notifications::router())
-            .route(
-                "/api/v1/organizations/{org}/repositories",
-                post(repository_api::create).get(repository_api::list),
-            )
             .route(
                 "/api/v1/organizations/{org}/repositories/{name}",
                 get(repository_api::read)

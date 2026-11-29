@@ -17,7 +17,7 @@ use rustix::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub(super) const STORE: &str = "scion-v1";
+pub(crate) const STORE: &str = "scion-v1";
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -27,7 +27,7 @@ pub(super) fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub(super) fn open_root(path: &Path) -> io::Result<File> {
+pub(crate) fn open_root(path: &Path) -> io::Result<File> {
     let start = if path.is_absolute() { "/" } else { "." };
     let mut dir = File::from(openat(CWD, start, DIRECTORY_FLAGS, Mode::empty())?);
     for component in path.components() {

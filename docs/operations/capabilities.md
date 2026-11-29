@@ -25,5 +25,22 @@ name. A Hybrid installation with a running SSH listener returns this JSON.
   enabled and bound. The transport list describes server support. Routing
   through a proxy or firewall and repository permissions still apply.
 
+A Scion only installation advertises native typed revisions and its sparse
+HTTP API.
+
+```json
+{
+  "installation_mode": "scion_only",
+  "revision_formats": [
+    { "format": "scion", "algorithms": ["sha256"] }
+  ],
+  "transports": ["scion-source-api-v1"]
+}
+```
+
+Pass the complete `scion:sha256:<id>` revision to the source API and
+`githearth remote read`. For a write, pass the typed base and expected branch
+tip to `githearth remote edit`. [Scion client setup](install.md#first-client-round-trip)
+
 The response carries `Cache-Control: no-store` because transport availability
 can change. It contains installation-wide capabilities only.

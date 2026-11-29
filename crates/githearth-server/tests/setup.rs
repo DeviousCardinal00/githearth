@@ -418,7 +418,11 @@ fn setup_rerun_checks_the_recorded_storage_and_mode_before_writing() {
     const URL: &str = "postgres://githearth@127.0.0.1:1/unused";
     let installation = Installation::new();
     fs::create_dir_all(installation.config().parent().unwrap()).unwrap();
-    let recorded = installation.join("recorded-storage");
+    let recorded = installation
+        .path
+        .canonicalize()
+        .unwrap()
+        .join("recorded-storage");
     fs::create_dir(&recorded).unwrap();
     fs::set_permissions(&recorded, fs::Permissions::from_mode(0o700)).unwrap();
     let marker = recorded.join(".githearth-installation-mode");
@@ -453,7 +457,7 @@ fn setup_rerun_checks_the_recorded_storage_and_mode_before_writing() {
     let output = run(setup(&installation, URL));
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
-        stderr(&output).contains("installation_mode = \"scion_only\" is unavailable"),
+        stderr(&output).contains("records installation mode hybrid"),
         "{}",
         both(&output)
     );
@@ -743,6 +747,16 @@ fn clean_host_reaches_a_doctor_clean_running_installation() {
     command.args(["--config", config_path.to_str().unwrap(), "doctor"]);
     let doctor = run(command);
     assert!(doctor.status.success(), "{}", stdout(&doctor));
+    let report = stdout(&doctor);
+    assert!(report.contains("profile: Hybrid (hybrid)"), "{report}");
+    assert!(
+        report.contains("required services and tools: PostgreSQL, Git >= 2.40"),
+        "{report}"
+    );
+    assert!(
+        report.contains("supported protocols: git-smart-http, git-ssh, git-source-api-v1"),
+        "{report}"
+    );
 
     // Directories and the host key are private.
     for directory in [installation.join("githearth"), installation.storage()] {
@@ -789,6 +803,97 @@ fn clean_host_reaches_a_doctor_clean_running_installation() {
         installation.ssh_port
     );
     assert!(stopped.success(), "serve shut down with {stopped}");
+}
+
+#[test]
+fn scion_setup_rejects_a_symlinked_storage_ancestor_before_writing() {
+    let installation = Installation::new();
+    let root = installation.path.canonicalize().unwrap();
+    fs::create_dir(root.join("real")).unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("linked")).unwrap();
+    let mut command = server();
+    command
+        .env("GITHEARTH_DATABASE_URL", "postgres://127.0.0.1:1/unused")
+        .args(["setup", "--installation-mode", "scion_only", "--config"])
+        .arg(installation.config())
+        .arg("--storage-root")
+        .arg(root.join("linked/scion"));
+    let output = run(command);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("use a path with no symlink components"),
+        "{}",
+        both(&output)
+    );
+    assert!(!installation.config().exists());
+    assert!(!root.join("real/scion").exists());
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn scion_only_setup_and_serve_work_without_git_or_ssh() {
+    let installation = Installation::new();
+    let database = Database::new();
+    let storage = installation.path.canonicalize().unwrap().join("scion");
+    let mut command = server();
+    command
+        .env("PATH", &installation.path)
+        .env("GITHEARTH_DATABASE_URL", &database.url)
+        .args(["setup", "--installation-mode", "scion_only", "--config"])
+        .arg(installation.config())
+        .arg("--storage-root")
+        .arg(&storage)
+        .args(["--http-port", &installation.http_port.to_string()]);
+    let setup = run_with_stdin(command, PASSWORD.as_bytes());
+    assert!(setup.status.success(), "{}", both(&setup));
+    let report = stdout(&setup);
+    for line in [
+        "profile: Scion only (scion_only)",
+        "required services and tools: PostgreSQL",
+        "supported protocols: scion-source-api-v1",
+        "9 checks, 0 failed",
+    ] {
+        assert!(
+            report.lines().any(|actual| actual.contains(line)),
+            "{report}"
+        );
+    }
+    assert!(!report.contains("ok   git:"), "{report}");
+    assert!(!installation.host_key().exists());
+    assert_eq!(admin_count(&database), 1);
+    let marker = storage.join(".githearth-installation-mode");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "scion_only\n");
+
+    let mut serve = server();
+    serve
+        .env("PATH", &installation.path)
+        .args(["serve", "--config"])
+        .arg(installation.config())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    let mut child = serve.spawn().unwrap();
+    let ready = wait_for_ready(&mut child, installation.http_port);
+    let stopped = shutdown::terminate(&mut child).unwrap();
+    assert!(ready, "Scion readiness never returned 200");
+    assert!(stopped.success(), "serve shut down with {stopped}");
+
+    let mut rerun = server();
+    rerun
+        .env("PATH", &installation.path)
+        .args(["setup", "--config"])
+        .arg(installation.config());
+    let output = run(rerun);
+    assert!(output.status.success(), "{}", both(&output));
+    assert!(!installation.host_key().exists());
+    assert_eq!(admin_count(&database), 1);
+
+    let mut mismatched = server();
+    mismatched
+        .args(["setup", "--installation-mode", "hybrid", "--config"])
+        .arg(installation.config());
+    let output = run(mismatched);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("records installation mode scion_only"));
 }
 
 #[test]

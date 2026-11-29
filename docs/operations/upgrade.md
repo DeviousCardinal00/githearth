@@ -3,10 +3,15 @@
 Before upgrading: read the release notes for the supported upgrade window.  
 Upgrades are forward-only; an older binary refuses a newer schema.
 
-Existing Git-backed installations are Hybrid. The server reads a configuration
+The M4.2 Git baseline upgrades to Hybrid. Existing Git-backed installations use Hybrid. The server reads a configuration
 without `installation_mode` as Hybrid. If you rerun setup, it checks the storage
 root and records the mode there while preserving your configuration and Git
 repositories. Backups created before installation modes restore as Hybrid.
+Scion only upgrades in place with its existing `scion_only` marker,
+configuration, database and installation key. A service that previously used
+`serve-scion-preview` can use `serve` with the same configuration. The preview
+command remains available. Whole-site conversion has its own qualification
+gate. [Phase 12.2](../plan/08-delivery-backlog.md#task-12-2)
 
 ## Steps
 
@@ -54,8 +59,12 @@ repositories. Backups created before installation modes restore as Hybrid.
    ```
    systemctl start githearth-server
    ```
-   Verify: log in via the web UI, clone a repository, push a change.  
-   Optionally run `githearth check <storage-root>` on the storage (read-only).
+   Check `/health/ready` and `/api/v1/capabilities`. In Hybrid, clone a
+   repository and push a change, and check the web login. In Scion only, read
+   a known typed revision and publish an edit with the expected branch tip.
+   Use the [client round trips](install.md#first-client-round-trip) for the
+   corresponding commands. For an offline Git storage check in Hybrid, use
+   `githearth check <storage-root>`.
 
 ## Rollback
 

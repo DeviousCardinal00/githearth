@@ -1,10 +1,4 @@
-use axum::{
-    Json,
-    extract::State,
-    http::{StatusCode, header::CACHE_CONTROL},
-    response::IntoResponse,
-};
-use githearth_core::GitObjectFormat;
+use axum::{Json, extract::State, http::header::CACHE_CONTROL, response::IntoResponse};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 
@@ -13,43 +7,45 @@ use crate::{AppState, config::InstallationMode};
 #[derive(Serialize)]
 struct Capabilities {
     installation_mode: InstallationMode,
-    revision_formats: [RevisionFormat; 1],
+    revision_formats: &'static [RevisionFormat],
     transports: &'static [&'static str],
 }
 
 #[derive(Serialize)]
 struct RevisionFormat {
     format: &'static str,
-    algorithms: [&'static str; 2],
+    algorithms: &'static [&'static str],
 }
 
-pub(crate) async fn discover(
-    State(state): State<AppState>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let installation_mode = state.config.installation_mode;
-    if installation_mode != InstallationMode::Hybrid {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+pub(crate) fn transports(mode: InstallationMode, ssh: bool) -> &'static [&'static str] {
+    match mode {
+        InstallationMode::Hybrid if ssh => &["git-smart-http", "git-ssh"],
+        InstallationMode::Hybrid => &["git-smart-http"],
+        InstallationMode::ScionOnly => &["scion-source-api-v1"],
     }
-    let transports: &[_] =
-        if state.config.ssh_enabled && state.ssh_listeners.load(Ordering::Relaxed) > 0 {
-            &["git-smart-http", "git-ssh"]
-        } else {
-            &["git-smart-http"]
-        };
-    Ok((
+}
+
+pub(crate) async fn discover(State(state): State<AppState>) -> impl IntoResponse {
+    let installation_mode = state.config.installation_mode;
+    let ssh = state.config.ssh_enabled && state.ssh_listeners.load(Ordering::Relaxed) > 0;
+    let revision_formats: &[_] = match installation_mode {
+        InstallationMode::Hybrid => &[RevisionFormat {
+            format: "git",
+            algorithms: &["sha1", "sha256"],
+        }],
+        InstallationMode::ScionOnly => &[RevisionFormat {
+            format: "scion",
+            algorithms: &["sha256"],
+        }],
+    };
+    (
         [(CACHE_CONTROL, "no-store")],
         Json(Capabilities {
             installation_mode,
-            revision_formats: [RevisionFormat {
-                format: "git",
-                algorithms: [
-                    GitObjectFormat::Sha1.as_str(),
-                    GitObjectFormat::Sha256.as_str(),
-                ],
-            }],
-            transports,
+            revision_formats,
+            transports: transports(installation_mode, ssh),
         }),
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -59,7 +55,7 @@ mod tests {
     use axum::{
         Router,
         body::{Body, to_bytes},
-        http::{Request, header::CONTENT_TYPE},
+        http::{Request, StatusCode, header::CONTENT_TYPE},
     };
     use serde_json::{Value, json};
     use sqlx::postgres::PgPoolOptions;

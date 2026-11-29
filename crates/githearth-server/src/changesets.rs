@@ -1,6 +1,7 @@
 //! Authoritative history for the Scion-only preview storage backend.
 
 mod contents;
+pub(crate) use contents::{STORE as ROOT_DIR, open_root as open_storage_root};
 mod index;
 pub mod operations;
 pub(crate) mod source;

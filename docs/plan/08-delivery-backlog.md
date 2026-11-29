@@ -492,6 +492,8 @@ The U39 candidate gate, required-check producer binding and cross-client verific
 
 **Task is finished when** both qualified install choices have tested client instructions and reproducible workload results.
 
+[Setup and client instructions](../operations/install.md) · [Profile verification and measurements](../verification/installation-profiles.md)
+
 
 <a id="delivery-i"></a>
 ## Parallel identity work — Identity alongside phases 8–12

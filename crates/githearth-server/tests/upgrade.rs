@@ -97,14 +97,47 @@ async fn query_admin_count(pool: &PgPool) -> i64 {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn previous_release_schema_upgrades_and_keeps_data() {
+    verify_previous_schema_upgrade(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn previous_scion_schema_upgrades_without_git() {
+    verify_previous_schema_upgrade(true).await;
+}
+
+async fn verify_previous_schema_upgrade(scion: bool) {
     let database = DisposableDatabase::fresh("githearth_tupg_prev").await;
     let database_url = database.url.clone();
     let storage_root = temp_storage_root();
     fs::create_dir_all(&storage_root).unwrap();
+    let storage_root = storage_root.canonicalize().unwrap();
     let root_str = storage_root.to_str().unwrap();
 
     let config_path = temp_file("prev.toml");
     write_config(&config_path, &database_url, root_str);
+    if scion {
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&config_path)
+            .unwrap()
+            .write_all(b"installation_mode = \"scion_only\"\n")
+            .unwrap();
+        fs::write(
+            storage_root.join(".githearth-installation-mode"),
+            "scion_only\n",
+        )
+        .unwrap();
+    }
+    let command = || {
+        let mut command = server();
+        command.arg("--config").arg(&config_path);
+        if scion {
+            command.env("PATH", &storage_root);
+        }
+        command
+    };
 
     let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
 
@@ -121,16 +154,14 @@ async fn previous_release_schema_upgrades_and_keeps_data() {
     prev_migrator.run(&pool).await.unwrap();
 
     // Create representative data at that schema
-    bootstrap_admin(&pool).await;
+    let admin = bootstrap_admin(&pool).await;
     assert_eq!(query_admin_count(&pool).await, 1);
 
     pool.close().await;
 
     // serve must exit 1 with mismatch
-    let mut serve_cmd = server();
-    serve_cmd.args(["--config", config_path.to_str().unwrap(), "serve"]);
-    serve_cmd.env("GITHEARTH_DATABASE_URL", &database_url);
-    serve_cmd.env("GITHEARTH_STORAGE_ROOT", root_str);
+    let mut serve_cmd = command();
+    serve_cmd.arg("serve");
     serve_cmd.stdin(Stdio::null());
     serve_cmd.stderr(Stdio::piped());
     serve_cmd.stdout(Stdio::piped());
@@ -150,10 +181,8 @@ async fn previous_release_schema_upgrades_and_keeps_data() {
     assert!(serve_stderr.contains("pending"), "stderr: {serve_stderr}");
 
     // doctor reports fail schema: 1 pending migrations
-    let mut doctor_cmd = server();
-    doctor_cmd.args(["--config", config_path.to_str().unwrap(), "doctor"]);
-    doctor_cmd.env("GITHEARTH_DATABASE_URL", &database_url);
-    doctor_cmd.env("GITHEARTH_STORAGE_ROOT", root_str);
+    let mut doctor_cmd = command();
+    doctor_cmd.arg("doctor");
     let doctor_output = run(doctor_cmd);
     let doctor_out = stdout(&doctor_output);
     assert!(
@@ -162,10 +191,8 @@ async fn previous_release_schema_upgrades_and_keeps_data() {
     );
 
     // migrate
-    let mut migrate_cmd = server();
-    migrate_cmd.args(["--config", config_path.to_str().unwrap(), "migrate"]);
-    migrate_cmd.env("GITHEARTH_DATABASE_URL", &database_url);
-    migrate_cmd.env("GITHEARTH_STORAGE_ROOT", root_str);
+    let mut migrate_cmd = command();
+    migrate_cmd.arg("migrate");
     let migrate_output = run(migrate_cmd);
     assert!(
         migrate_output.status.success(),
@@ -174,12 +201,20 @@ async fn previous_release_schema_upgrades_and_keeps_data() {
     );
 
     // doctor schema is ok
-    let mut doctor2_cmd = server();
-    doctor2_cmd.args(["--config", config_path.to_str().unwrap(), "doctor"]);
-    doctor2_cmd.env("GITHEARTH_DATABASE_URL", &database_url);
-    doctor2_cmd.env("GITHEARTH_STORAGE_ROOT", root_str);
+    let mut doctor2_cmd = command();
+    doctor2_cmd.arg("doctor");
     let doctor2_output = run(doctor2_cmd);
     let doctor2_out = stdout(&doctor2_output);
+    assert!(doctor2_output.status.success(), "{doctor2_out}");
+    let profile = if scion {
+        "Scion only (scion_only)"
+    } else {
+        "Hybrid (hybrid)"
+    };
+    assert!(
+        doctor2_out.contains(&format!("profile: {profile}")),
+        "{doctor2_out}"
+    );
     assert!(
         doctor2_out.contains("ok   schema:"),
         "doctor2 stdout: {doctor2_out}"
@@ -187,7 +222,11 @@ async fn previous_release_schema_upgrades_and_keeps_data() {
 
     // data created before is still there
     let pool2 = sqlx::PgPool::connect(&database_url).await.unwrap();
-    assert_eq!(query_admin_count(&pool2).await, 1);
+    let preserved: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE is_admin")
+        .fetch_one(&pool2)
+        .await
+        .unwrap();
+    assert_eq!(preserved, admin);
     pool2.close().await;
 
     let _ = fs::remove_file(&config_path);

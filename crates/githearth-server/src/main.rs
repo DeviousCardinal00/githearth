@@ -2,8 +2,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use githearth_server::audit_retention::{self, DEFAULT_BATCH_SIZE};
 use githearth_server::{
-    AppState, MIGRATOR, bootstrap_admin, config::Config, connect, connect_scion_preview, doctor,
-    jobs, reconcile, reset_admin, router, setup, ssh,
+    AppState, MIGRATOR, bootstrap_admin,
+    config::{Config, InstallationMode},
+    connect, connect_scion_preview, doctor, jobs, reconcile, reset_admin, router, setup, ssh,
 };
 use std::{
     io::{self, BufRead, IsTerminal, Read},
@@ -57,23 +58,7 @@ enum Command {
     /// first administrator, then the doctor checks. Safe to run again.
     /// The database URL comes from GITHEARTH_DATABASE_URL or stdin; the
     /// administrator password from stdin (never from command arguments).
-    Setup {
-        /// Configuration file to write; when absent, the global --config is
-        /// used, and otherwise /etc/githearth/config.toml. The two flags are
-        /// mutually exclusive, so the tool never silently prefers one.
-        #[arg(long, conflicts_with = "config")]
-        config_path: Option<PathBuf>,
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-        http_port: Option<u16>,
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-        ssh_port: Option<u16>,
-        #[arg(long)]
-        no_ssh: bool,
-        #[arg(long)]
-        storage_root: Option<PathBuf>,
-        #[arg(long)]
-        ssh_host_key_path: Option<PathBuf>,
-    },
+    Setup(SetupArgs),
     /// Repository lifecycle commands.
     Repository {
         #[command(subcommand)]
@@ -156,6 +141,28 @@ enum Command {
         #[arg(long)]
         accept_shredded: bool,
     },
+}
+
+#[derive(clap::Args)]
+struct SetupArgs {
+    /// Configuration file to write; when absent, the global --config is
+    /// used, and otherwise /etc/githearth/config.toml. The two flags are
+    /// mutually exclusive, so the tool never silently prefers one.
+    #[arg(long, conflicts_with = "config")]
+    config_path: Option<PathBuf>,
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    http_port: Option<u16>,
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    ssh_port: Option<u16>,
+    #[arg(long)]
+    no_ssh: bool,
+    #[arg(long)]
+    storage_root: Option<PathBuf>,
+    #[arg(long)]
+    ssh_host_key_path: Option<PathBuf>,
+    /// Storage and protocol profile for a new installation.
+    #[arg(long, value_parser = ["hybrid", "scion_only"])]
+    installation_mode: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -274,25 +281,8 @@ async fn run_cli(args: Args) {
     }
 }
 async fn run(args: Args) -> Result<()> {
-    if let Command::Setup {
-        config_path,
-        http_port,
-        ssh_port,
-        no_ssh,
-        storage_root,
-        ssh_host_key_path,
-    } = args.command
-    {
-        return run_setup(
-            args.config,
-            config_path,
-            http_port,
-            ssh_port,
-            no_ssh,
-            storage_root,
-            ssh_host_key_path,
-        )
-        .await;
+    if let Command::Setup(setup) = args.command {
+        return run_setup(args.config, setup).await;
     }
     if let Command::Import {
         archive,
@@ -368,35 +358,15 @@ async fn run(args: Args) -> Result<()> {
             println!("rebuilt {revisions} Scion revisions in {repository}");
             return Ok(());
         }
-        let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
-        githearth_server::secrets::startup_with_data_keys(
-            &pool,
-            keys.as_ref(),
-            Some(&config.data_key_directory()),
-            githearth_server::secrets::BACKFILL_BATCH,
-        )
-        .await?;
-        let listener = tokio::net::TcpListener::bind(config.bind).await?;
-        let state = AppState::for_scion_preview(pool, config).await?;
-        let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
-        let housekeeping = githearth_server::housekeeping::spawn_scion(
-            state.clone(),
-            housekeeping_shutdown.clone(),
-        );
-        let result = axum::serve(
-            listener,
-            router(state).into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown())
-        .await;
-        housekeeping_shutdown.cancel();
-        housekeeping.await?;
-        result?;
-        return Ok(());
+        return serve_scion(config, pool).await;
     }
     let config = if matches!(
         args.command,
-        Command::Backup { .. }
+        Command::Serve
+            | Command::Doctor
+            | Command::Migrate
+            | Command::BootstrapAdmin { .. }
+            | Command::Backup { .. }
             | Command::Maintenance { .. }
             | Command::Housekeeping { .. }
             | Command::Export { .. }
@@ -464,9 +434,8 @@ async fn run(args: Args) -> Result<()> {
         }
         return Ok(());
     }
-    let scion_reset = matches!(args.command, Command::ResetAdmin { .. })
-        && config.installation_mode == githearth_server::config::InstallationMode::ScionOnly;
-    let pool = if scion_reset {
+    let scion = config.installation_mode == InstallationMode::ScionOnly;
+    let pool = if scion {
         connect_scion_preview(&config).await?
     } else {
         config.check_storage_mode()?;
@@ -476,7 +445,7 @@ async fn run(args: Args) -> Result<()> {
         Command::Doctor | Command::ServeScionPreview | Command::RebuildScionIndex { .. } => {
             unreachable!("handled above")
         }
-        Command::Setup { .. } => unreachable!("handled above"),
+        Command::Setup(_) => unreachable!("handled above"),
         Command::Backup { .. }
         | Command::Restore { .. }
         | Command::Export { .. }
@@ -550,7 +519,7 @@ async fn run(args: Args) -> Result<()> {
                     tracing::info!(id = %credential.id, "administrator reset");
                     println!("single-use credential (shown once): {}", credential.code);
                     println!("redeem before: {}", credential.expires_at);
-                    let browser = if scion_reset {
+                    let browser = if scion {
                         ""
                     } else {
                         " or /reset in the browser"
@@ -572,6 +541,12 @@ async fn run(args: Args) -> Result<()> {
             }
         }
         Command::SshKeygen => unreachable!("handled above"),
+        Command::Serve if scion => {
+            if let Err(message) = doctor::schema_check(&pool).await {
+                bail!("database schema does not match this binary: {message}");
+            }
+            return serve_scion(config, pool).await;
+        }
         Command::Serve => {
             if let Err(message) = doctor::schema_check(&pool).await {
                 bail!("database schema does not match this binary: {message}");
@@ -944,18 +919,50 @@ async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
+async fn serve_scion(config: Config, pool: sqlx::PgPool) -> Result<()> {
+    let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
+    githearth_server::secrets::startup_with_data_keys(
+        &pool,
+        keys.as_ref(),
+        Some(&config.data_key_directory()),
+        githearth_server::secrets::BACKFILL_BATCH,
+    )
+    .await?;
+    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let state = AppState::for_scion_preview(pool, config).await?;
+    let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
+    let housekeeping =
+        githearth_server::housekeeping::spawn_scion(state.clone(), housekeeping_shutdown.clone());
+    let result = axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await;
+    housekeeping_shutdown.cancel();
+    housekeeping.await?;
+    result?;
+    Ok(())
+}
+
 /// `githearth-server setup`: resolves the explicit settings, reads the
 /// database URL from the environment or stdin, then installs. The URL is never
 /// accepted as an argument, and it is never printed.
-async fn run_setup(
-    global_config: Option<PathBuf>,
-    config: Option<PathBuf>,
-    http_port: Option<u16>,
-    ssh_port: Option<u16>,
-    no_ssh: bool,
-    storage_root: Option<PathBuf>,
-    ssh_host_key_path: Option<PathBuf>,
-) -> Result<()> {
+async fn run_setup(global_config: Option<PathBuf>, args: SetupArgs) -> Result<()> {
+    let SetupArgs {
+        config_path: config,
+        http_port,
+        ssh_port,
+        no_ssh,
+        storage_root,
+        ssh_host_key_path,
+        installation_mode,
+    } = args;
+    if installation_mode.as_deref() == Some("scion_only")
+        && (ssh_port.is_some() || ssh_host_key_path.is_some())
+    {
+        bail!("Scion only does not support --ssh-port or --ssh-host-key-path");
+    }
     // clap only rejects the two flags when the global `--config` is parsed
     // inside the subcommand; written before `setup` it is a separate scope. Both
     // values are visible here, so the ambiguity is refused for either order.
@@ -981,6 +988,11 @@ async fn run_setup(
     let mut options = setup::Options::new(path, database_url_from_environment_or_stdin(recorded)?)?;
     // Named in the report when an existing configuration overrides them, so a
     // supplied value is never ignored without a word.
+    options.installation_mode = installation_mode.as_deref().map(|mode| match mode {
+        "hybrid" => InstallationMode::Hybrid,
+        "scion_only" => InstallationMode::ScionOnly,
+        _ => unreachable!("validated by clap"),
+    });
     let mut supplied_flags = Vec::new();
     if let Some(port) = http_port {
         supplied_flags.push("--http-port");

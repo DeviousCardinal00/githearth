@@ -9,7 +9,7 @@
 use crate::{
     MIGRATOR, bootstrap_admin,
     config::{Config, InstallationMode},
-    connect, doctor, ssh,
+    connect_validated, doctor, ssh,
 };
 use anyhow::{Context, Result, bail};
 use githearth_git::layout::Storage;
@@ -35,6 +35,7 @@ pub const DEFAULT_INSTALLATION_KEY_FILE: &str = "installation.key";
 
 /// Explicit settings for the configuration file `setup` writes.
 pub struct Options {
+    pub installation_mode: Option<InstallationMode>,
     /// Where to write the configuration; the default is `/etc/githearth/config.toml`.
     pub config: PathBuf,
     /// The database URL. Callers that read it from the environment or stdin
@@ -70,6 +71,7 @@ impl Options {
             .unwrap_or_else(|| PathBuf::from("/"));
         Ok(Self {
             config,
+            installation_mode: None,
             database_url,
             storage_root: PathBuf::from("/var/lib/githearth/repositories"),
             bind: "127.0.0.1:8080".parse().expect("fixed default address"),
@@ -84,12 +86,15 @@ impl Options {
     /// The configuration `setup` writes and every later step uses. It is
     /// validated as the server would load it.
     fn configuration(&self) -> Result<Config> {
+        let installation_mode = self.installation_mode.unwrap_or_default();
+        let ssh_enabled = installation_mode == InstallationMode::Hybrid && self.ssh_enabled;
         let mut config = Config {
+            installation_mode,
             storage_root: self.storage_root.clone(),
             bind: self.bind,
-            ssh_enabled: self.ssh_enabled,
+            ssh_enabled,
             ssh_bind: self.ssh_bind,
-            ssh_host_key_path: if self.ssh_enabled {
+            ssh_host_key_path: if ssh_enabled {
                 self.ssh_host_key_path.clone()
             } else {
                 PathBuf::new()
@@ -110,7 +115,7 @@ impl Options {
             );
         }
         config.database_url = self.database_url.clone();
-        config.validate()?;
+        config.validate_setup()?;
         if let Some(port) = shared_listener_port(&config) {
             bail!("--http-port and --ssh-port must differ; both are {port}");
         }
@@ -224,7 +229,8 @@ pub async fn run(options: &Options, password: &mut dyn PasswordSource) -> Result
             report.step_result("storage directory", check_storage(&config))?;
             // Do not publish installation files until PostgreSQL accepts the
             // supplied URL. Use the same pool for the schema step.
-            let pool = report.step_result("database connection", connect(&config).await)?;
+            let pool =
+                report.step_result("database connection", connect_validated(&config).await)?;
             let outcome = write_config(&options.config, &config);
             (config, outcome, Some(pool))
         }
@@ -318,7 +324,7 @@ fn read_existing(path: &Path) -> Result<Option<Existing>> {
             path.display()
         )
     })?;
-    config.validate().map_err(|error| {
+    config.validate_setup().map_err(|error| {
         anyhow::anyhow!(
             "the existing configuration file {} is not a usable configuration \
              and was left unchanged: {error:#}",
@@ -379,6 +385,16 @@ fn recorded_settings(
     mode: u32,
     options: &Options,
 ) -> Result<Outcome> {
+    if let Some(requested) = options.installation_mode
+        && requested != recorded.installation_mode
+    {
+        bail!(
+            "{} records installation mode {}; use a compatible configuration and storage directory for {}",
+            path.display(),
+            recorded.installation_mode.as_str(),
+            requested.as_str()
+        );
+    }
     if recorded.database_url != options.database_url {
         bail!(
             "{} records a different database URL from the one supplied for this run; \
@@ -776,25 +792,46 @@ fn host_key_directory(path: &Path) -> Result<Outcome> {
 /// marked root, or the legacy Git layout. Never adopt an unrecognized tree.
 fn check_storage(config: &Config) -> Result<()> {
     let root = &config.storage_root;
-    if private_directory_mode(root, current_uid())?.is_none() {
+    let root_exists = private_directory_mode(root, current_uid())?.is_some();
+    if config.installation_mode == InstallationMode::ScionOnly {
+        // Native storage opens every component without following symlinks.
+        // Check the existing prefix before setup publishes any files.
+        let existing = root
+            .ancestors()
+            .find(|path| std::fs::symlink_metadata(path).is_ok())
+            .unwrap_or(Path::new("."));
+        crate::changesets::open_storage_root(existing).with_context(|| {
+            format!(
+                "cannot open Scion storage {}; use a path with no symlink components",
+                root.display()
+            )
+        })?;
+    }
+    if !root_exists {
         return Ok(());
     }
-    // A changeset carrier makes this root ambiguous even if its Git layout
-    // or installation marker otherwise looks compatible.
-    let changesets = root.join("changesets");
-    match std::fs::symlink_metadata(&changesets) {
-        Ok(_) => bail!(
-            "storage {} is incompatible with installation mode {}: found {}",
-            root.display(),
-            config.installation_mode.as_str(),
-            changesets.display()
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot inspect {}", changesets.display()));
+    let marked = config.installation_mode.check_storage(root)?;
+    let incompatible: &[&str] = match config.installation_mode {
+        InstallationMode::Hybrid => &["changesets", crate::changesets::ROOT_DIR],
+        InstallationMode::ScionOnly if marked => &[],
+        InstallationMode::ScionOnly => &["repositories"],
+    };
+    for name in incompatible {
+        let path = root.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => bail!(
+                "storage {} is incompatible with installation mode {}: found {}",
+                root.display(),
+                config.installation_mode.as_str(),
+                path.display()
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+            }
         }
     }
-    if config.installation_mode.check_storage(root)? {
+    if marked {
         return Ok(());
     }
 
@@ -981,7 +1018,7 @@ fn host_key(path: &Path) -> Result<Outcome> {
 async fn migrate_with(config: &Config, pool: Option<sqlx::PgPool>) -> Result<Outcome> {
     let pool = match pool {
         Some(pool) => pool,
-        None => connect(config).await?,
+        None => connect_validated(config).await?,
     };
     let outcome = migrate(&pool, config.housekeeping_pin_retention_days).await;
     pool.close().await;
@@ -989,7 +1026,7 @@ async fn migrate_with(config: &Config, pool: Option<sqlx::PgPool>) -> Result<Out
 }
 
 async fn bootstrap_with(config: &Config, source: &mut dyn PasswordSource) -> Result<Outcome> {
-    let pool = connect(config).await?;
+    let pool = connect_validated(config).await?;
     let outcome = bootstrap(&pool, source).await;
     pool.close().await;
     outcome
@@ -1232,7 +1269,7 @@ mod tests {
         let config = options.configuration().unwrap();
         assert!(!config.ssh_enabled);
         assert!(config.ssh_host_key_path.as_os_str().is_empty());
-        assert!(config.validate().is_ok());
+        assert!(config.validate_setup().is_ok());
     }
 
     #[test]
