@@ -27,7 +27,6 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::{ConnectOptions, Connection, PgPool, postgres::PgConnectOptions};
 use std::{
-    path::PathBuf,
     str::FromStr,
     sync::{
         Arc, Mutex, OnceLock,
@@ -102,7 +101,7 @@ struct Fixture {
     app: Router,
     state: AppState,
     pool: PgPool,
-    storage_root: PathBuf,
+    _storage: tempfile::TempDir,
 }
 
 async fn user(pool: &PgPool, prefix: &str) -> User {
@@ -141,13 +140,13 @@ async fn fixture_with(
     mailer: Arc<dyn MailTransport>,
     adjust: impl FnOnce(&mut Config),
 ) -> Fixture {
-    let storage_root = std::env::temp_dir().join(format!("githearth-email-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&storage_root).unwrap();
+    // AppState binds a Unix hook socket beneath the storage root.
+    let storage = tempfile::tempdir_in("/tmp").unwrap();
     let mut config = Config {
         database_url: url.to_owned(),
         database_max_connections: 4,
         database_timeout_seconds: 3,
-        storage_root: storage_root.clone(),
+        storage_root: storage.path().to_owned(),
         job_poll_interval_ms: 50,
         public_url: "https://forge.example".into(),
         ..Config::default()
@@ -164,12 +163,11 @@ async fn fixture_with(
         app,
         state,
         pool,
-        storage_root,
+        _storage: storage,
     }
 }
 
 async fn finish(f: Fixture) {
-    let _ = std::fs::remove_dir_all(&f.storage_root);
     f.pool.close().await;
 }
 
@@ -770,17 +768,16 @@ async fn an_smtp_credential_is_not_in_an_error_body_or_a_job_error() {
     let db = Db::new().await;
     let logs = install_log_capture();
     logs.0.lock().unwrap().clear();
-    let directory = std::env::temp_dir().join(format!("githearth-email-cred-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let storage_root = directory.join("repositories");
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let storage_root = directory.path().join("repositories");
     let secret = "smtp-credential-must-not-appear-7f3a";
-    let credential_file = directory.join("smtp-password");
+    let credential_file = directory.path().join("smtp-password");
     std::fs::write(&credential_file, format!("{secret}\n")).unwrap();
     let config = Config {
         database_url: db.url.clone(),
         database_max_connections: 4,
         database_timeout_seconds: 3,
-        storage_root: storage_root.clone(),
+        storage_root,
         smtp_host: "smtp.example.com".into(),
         smtp_port: 587,
         smtp_from: "githearth@example.com".into(),
@@ -861,7 +858,6 @@ async fn an_smtp_credential_is_not_in_an_error_body_or_a_job_error() {
         "a log line leaked the SMTP credential"
     );
 
-    let _ = std::fs::remove_dir_all(&directory);
     pool.close().await;
     db.drop_db().await;
 }

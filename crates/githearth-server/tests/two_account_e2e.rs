@@ -124,42 +124,36 @@ impl Drop for Database {
 // Installation and process control
 // ---------------------------------------------------------------------------
 
-fn nonce() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64
-}
-
 /// A private temporary installation directory. The name is short because the
 /// hook socket path is bounded by the Unix socket limit.
 struct Installation {
-    path: PathBuf,
+    directory: tempfile::TempDir,
     http_port: u16,
     ssh_port: u16,
 }
 
 impl Installation {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("gb7-{}-{}", std::process::id(), nonce()));
-        std::fs::create_dir(&path).unwrap();
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
         let http_port = free_port();
         let mut ssh_port = free_port();
         while ssh_port == http_port {
             ssh_port = free_port();
         }
         Self {
-            path,
+            directory,
             http_port,
             ssh_port,
         }
     }
 
     fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
+        self.directory.path().join(name)
     }
 
     fn config(&self) -> PathBuf {
@@ -168,12 +162,6 @@ impl Installation {
 
     fn storage(&self) -> PathBuf {
         self.join("data/repositories")
-    }
-}
-
-impl Drop for Installation {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 

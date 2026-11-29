@@ -93,7 +93,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_config_exposes_anonymous_hybrid_discovery_without_ssh() {
-        let installation = tempfile::tempdir().unwrap();
+        let installation = tempfile::tempdir_in("/tmp").unwrap();
         let mut config: Config = toml::from_str(
             r#"database_url = "postgres://githearth:secret@127.0.0.1:1/unused"
 public_url = "https://operator.example"
@@ -114,13 +114,13 @@ ssh_enabled = false"#,
 
     #[tokio::test]
     async fn discovery_tracks_an_enabled_ssh_listener_that_can_bind() {
-        let installation = tempfile::tempdir().unwrap();
+        let installation = tempfile::tempdir_in("/tmp").unwrap();
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = Config {
             database_url: "postgres://127.0.0.1:1/unused".into(),
             storage_root: installation.path().join("storage"),
             ssh_enabled: true,
-            ssh_bind: occupied.local_addr().unwrap(),
+            ssh_bind: "127.0.0.1:0".parse().unwrap(),
             ssh_host_key_path: installation.path().join("ssh_host_key"),
             ..Config::default()
         };
@@ -129,7 +129,9 @@ ssh_enabled = false"#,
         let app = router(state.clone());
         let authenticate: ssh::Authenticate = Arc::new(|_| Box::pin(async { Ok(None) }));
 
-        let (failed, bound) = ssh::spawn(state.clone(), authenticate.clone());
+        let mut blocked_state = state.clone();
+        blocked_state.config.ssh_bind = occupied.local_addr().unwrap();
+        let (failed, bound) = ssh::spawn(blocked_state, authenticate.clone());
         assert!(
             bound.await.is_err(),
             "an occupied port must refuse the bind"
@@ -140,7 +142,7 @@ ssh_enabled = false"#,
             json!(["git-smart-http"])
         );
 
-        drop(occupied);
+        // Let the kernel allocate and bind the successful listener in one step.
         let (running, bound) = ssh::spawn(state, authenticate);
         let address = bound.await.unwrap();
         assert_eq!(

@@ -1,16 +1,14 @@
 //! Real process contract tests for the server binary; database cases opt in with --ignored.
 use githearth_server::{AppState, config::Config, maintenance};
+use sqlx::{ConnectOptions, Postgres, migrate::MigrateDatabase, postgres::PgConnectOptions};
 use std::{
     fs,
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -31,13 +29,7 @@ fn server() -> Command {
     command
 }
 
-/// One short-lived command at a time. `migrate` (sqlx's migration advisory lock)
-/// and `bootstrap-admin` take database-wide locks under the server's 3 s
-/// `lock_timeout`; run in parallel on a loaded machine, waiters time out spuriously.
-static RUN: Mutex<()> = Mutex::new(());
-
 fn run(mut command: Command) -> Output {
-    let _one = RUN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -46,7 +38,6 @@ fn run(mut command: Command) -> Output {
 }
 
 fn run_with_stdin(mut command: Command, input: &[u8]) -> Output {
-    let _one = RUN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -96,25 +87,27 @@ fn execute_scalar(url: &str, statement: &str) -> String {
     })
 }
 
-fn schema_url(base: &str, schema: &str) -> String {
-    let separator = if base.contains('?') { '&' } else { '?' };
-    format!("{base}{separator}options=-c%20search_path%3D{schema}")
-}
-
-struct Schema {
-    base: String,
-    name: String,
+// SQLx takes its migration advisory lock per database, even with a custom search path.
+// Keep each CLI fixture on a separate database so other test processes cannot block it.
+struct Database {
     url: String,
 }
-impl Schema {
+impl Database {
     fn new() -> Self {
         let base = std::env::var("GITHEARTH_TEST_DATABASE_URL").expect(
             "set GITHEARTH_TEST_DATABASE_URL to a disposable PostgreSQL database; see docs/foundation.md",
         );
-        let name = format!("gh_bin_{}_{}", std::process::id(), nonce());
-        execute(&base, &format!("CREATE SCHEMA {name}"));
-        let url = schema_url(&base, &name);
-        Self { base, name, url }
+        let name = format!("gh_bin_{}", Uuid::new_v4().simple());
+        let url = base
+            .parse::<PgConnectOptions>()
+            .unwrap()
+            .database(&name)
+            .to_url_lossy()
+            .to_string();
+        runtime()
+            .block_on(Postgres::create_database(&url))
+            .expect("cannot create the CLI test database");
+        Self { url }
     }
     fn url(&self) -> &str {
         &self.url
@@ -123,39 +116,27 @@ impl Schema {
         execute(&self.url, statement);
     }
 }
-impl Drop for Schema {
+impl Drop for Database {
     fn drop(&mut self) {
-        let _ = runtime().block_on(async {
-            let pool = sqlx::PgPool::connect(&self.base).await?;
-            sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.name))
-                .execute(&pool)
-                .await?;
-            pool.close().await;
-            Ok::<(), sqlx::Error>(())
-        });
+        let _ = runtime().block_on(Postgres::force_drop_database(&self.url));
     }
 }
 
 struct StorageGuard {
-    path: PathBuf,
+    directory: tempfile::TempDir,
 }
 impl StorageGuard {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "githearth-bin-storage-{}-{}",
-            std::process::id(),
-            nonce()
-        ));
-        let _ = fs::create_dir_all(&path);
-        Self { path }
+        // The server binds a Unix hook socket under this directory.
+        Self {
+            directory: tempfile::tempdir_in("/tmp").unwrap(),
+        }
+    }
+    fn path(&self) -> &Path {
+        self.directory.path()
     }
     fn env(&self) -> (&'static str, &str) {
-        ("GITHEARTH_STORAGE_ROOT", self.path.to_str().unwrap())
-    }
-}
-impl Drop for StorageGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        ("GITHEARTH_STORAGE_ROOT", self.path().to_str().unwrap())
     }
 }
 
@@ -259,29 +240,29 @@ fn send_signal(pid: u32, signal: &str) {
     assert!(status.success());
 }
 
-fn migrate(schema: &Schema) -> Output {
+fn migrate(database: &Database) -> Output {
     let mut command = server();
-    command.env("GITHEARTH_DATABASE_URL", schema.url());
+    command.env("GITHEARTH_DATABASE_URL", database.url());
     command.arg("migrate");
     run(command)
 }
 
-fn bootstrap(schema: &Schema, username: &str, password: &[u8]) -> Output {
+fn bootstrap(database: &Database, username: &str, password: &[u8]) -> Output {
     let mut command = server();
-    command.env("GITHEARTH_DATABASE_URL", schema.url());
+    command.env("GITHEARTH_DATABASE_URL", database.url());
     command.args(["bootstrap-admin", "--username", username]);
     run_with_stdin(command, password)
 }
 
 fn graceful_signal(signal: &str) {
-    let schema = Schema::new();
+    let database = Database::new();
     let storage = StorageGuard::new();
-    let migrated = migrate(&schema);
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
     let port = free_port();
     let mut command = server();
-    command.env("GITHEARTH_DATABASE_URL", schema.url());
+    command.env("GITHEARTH_DATABASE_URL", database.url());
     command.env("GITHEARTH_BIND", format!("127.0.0.1:{port}"));
     command.env("GITHEARTH_METRICS_ENABLED", "true");
     command.env(storage.env().0, storage.env().1);
@@ -516,7 +497,7 @@ fn maintenance_reports_unavailable_control_state_without_changing_it() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let bind = listener.local_addr().unwrap();
     let token_path = storage
-        .path
+        .path()
         .join("run")
         .join(maintenance::CONTROL_TOKEN_FILE);
     let command = |action| {
@@ -566,7 +547,7 @@ fn maintenance_reports_unavailable_control_state_without_changing_it() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
-    let schema = Schema::new();
+    let database = Database::new();
     let root = tempfile::tempdir().unwrap();
     let retired = root.path().join("retired.toml");
     let current = root.path().join("current.toml");
@@ -575,9 +556,9 @@ fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
     for key in [&retired, &current] {
         githearth_server::secrets::generate_raw_key_file(key).unwrap();
     }
-    let migrate_out = migrate(&schema);
+    let migrate_out = migrate(&database);
     assert!(migrate_out.status.success(), "{}", stderr(&migrate_out));
-    schema.execute(
+    database.execute(
         "INSERT INTO audit_ip_keys (id, key) VALUES
             (gen_random_uuid(), decode(repeat('01',32), 'hex')),
             (gen_random_uuid(), decode(repeat('02',32), 'hex'))",
@@ -586,7 +567,7 @@ fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
         let mut command = server();
         command
             .args(args)
-            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_DATABASE_URL", database.url())
             .env("GITHEARTH_INSTALLATION_KEY_FILE", key)
             .env("GITHEARTH_STORAGE_ROOT", &storage);
         if previous {
@@ -609,7 +590,7 @@ fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
     assert!(stdout(&migrated).contains("encrypted 2 existing plaintext audit IP key(s)"));
     assert_eq!(
         execute_scalar(
-            schema.url(),
+            database.url(),
             "SELECT count(*) FROM audit_ip_keys WHERE key IS NOT NULL"
         ),
         "0"
@@ -636,7 +617,7 @@ fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
     assert!(stdout(&prepared_doctor).contains("rotation incomplete; keep the previous key"));
 
     runtime().block_on(async {
-        let pool = sqlx::PgPool::connect(schema.url()).await.unwrap();
+        let pool = sqlx::PgPool::connect(database.url()).await.unwrap();
         let mut transaction = pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM secret_data_keys ORDER BY id LIMIT 1 FOR UPDATE")
             .fetch_one(&mut *transaction)
@@ -666,7 +647,7 @@ fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
     fs::write(
         &config,
         toml::to_string(&Config {
-            database_url: schema.url().to_owned(),
+            database_url: database.url().to_owned(),
             storage_root: storage,
             installation_key_file: current,
             installation_key_previous_file: retired.clone(),
@@ -734,9 +715,9 @@ fn unreachable_database_is_reported() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn migrate_is_idempotent() {
-    let schema = Schema::new();
+    let database = Database::new();
     for _ in 0..2 {
-        let output = migrate(&schema);
+        let output = migrate(&database);
         assert!(output.status.success(), "{}", stderr(&output));
         assert!(stdout(&output).contains("schema migrated"));
     }
@@ -745,9 +726,9 @@ fn migrate_is_idempotent() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn migrate_reports_failure() {
-    let schema = Schema::new();
-    schema.execute("CREATE TABLE accounts (id integer)");
-    let output = migrate(&schema);
+    let database = Database::new();
+    database.execute("CREATE TABLE accounts (id integer)");
+    let output = migrate(&database);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         stderr(&output),
@@ -758,15 +739,15 @@ fn migrate_reports_failure() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn bootstrap_admin_validates_and_refuses_duplicates() {
-    let schema = Schema::new();
-    let migrated = migrate(&schema);
+    let database = Database::new();
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
-    let output = bootstrap(&schema, "operator", b"correct horse battery staple\r\n");
+    let output = bootstrap(&database, "operator", b"correct horse battery staple\r\n");
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("administrator created"));
 
-    let output = bootstrap(&schema, "other-operator", b"another secure password");
+    let output = bootstrap(&database, "other-operator", b"another secure password");
     assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr(&output).contains("an administrator already exists"),
@@ -774,19 +755,19 @@ fn bootstrap_admin_validates_and_refuses_duplicates() {
         stderr(&output)
     );
 
-    let output = bootstrap(&schema, "Bad", b"another secure password");
+    let output = bootstrap(&database, "Bad", b"another secure password");
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("username must"));
 
-    let output = bootstrap(&schema, "valid-name", b"short");
+    let output = bootstrap(&database, "valid-name", b"short");
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("password must"));
 
-    let output = bootstrap(&schema, "valid-name", &[b'a'; 1026]);
+    let output = bootstrap(&database, "valid-name", &[b'a'; 1026]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(stderr(&output), "password input exceeds limit\n");
 
-    let output = bootstrap(&schema, "valid-name", &[0xff, 0xfe]);
+    let output = bootstrap(&database, "valid-name", &[0xff, 0xfe]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(stderr(&output), "cannot read password from stdin\n");
 }
@@ -794,10 +775,10 @@ fn bootstrap_admin_validates_and_refuses_duplicates() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn reset_admin_prints_a_single_use_credential_and_takes_no_password() {
-    let schema = Schema::new();
-    let migrated = migrate(&schema);
+    let database = Database::new();
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
-    let boot = bootstrap(&schema, "breakglass", b"correct horse battery staple");
+    let boot = bootstrap(&database, "breakglass", b"correct horse battery staple");
     assert!(boot.status.success(), "{}", stderr(&boot));
 
     for (name, expected) in [
@@ -805,7 +786,7 @@ fn reset_admin_prints_a_single_use_credential_and_takes_no_password() {
         ("missing-admin", "no account named"),
     ] {
         let mut command = server();
-        command.env("GITHEARTH_DATABASE_URL", schema.url());
+        command.env("GITHEARTH_DATABASE_URL", database.url());
         command.args(["reset-admin", "--username", name]);
         let rejected = run(command);
         assert_eq!(rejected.status.code(), Some(1));
@@ -819,7 +800,7 @@ fn reset_admin_prints_a_single_use_credential_and_takes_no_password() {
 
     let run_reset = || {
         let mut command = server();
-        command.env("GITHEARTH_DATABASE_URL", schema.url());
+        command.env("GITHEARTH_DATABASE_URL", database.url());
         command.args(["reset-admin", "--username", "breakglass"]);
         // stdin is /dev/null: the command must not wait for or accept a password.
         run(command)
@@ -839,7 +820,7 @@ fn reset_admin_prints_a_single_use_credential_and_takes_no_password() {
 
     let (live, must_change, hash_len, stored): (i64, bool, i32, String) =
         runtime().block_on(async {
-            let pool = sqlx::PgPool::connect(&schema.url).await.unwrap();
+            let pool = sqlx::PgPool::connect(&database.url).await.unwrap();
             let row = sqlx::query_as(
                 "SELECT (SELECT count(*) FROM password_reset_tokens WHERE used_at IS NULL), \
              (SELECT must_change_password FROM accounts WHERE username = 'breakglass'), \
@@ -867,7 +848,7 @@ fn reset_admin_prints_a_single_use_credential_and_takes_no_password() {
         "the old code is not printed again"
     );
     let (live, used): (i64, i64) = runtime().block_on(async {
-        let pool = sqlx::PgPool::connect(&schema.url).await.unwrap();
+        let pool = sqlx::PgPool::connect(&database.url).await.unwrap();
         let row = sqlx::query_as(
             "SELECT (SELECT count(*) FROM password_reset_tokens WHERE used_at IS NULL), \
              (SELECT count(*) FROM password_reset_tokens WHERE used_at IS NOT NULL)",
@@ -884,8 +865,8 @@ fn reset_admin_prints_a_single_use_credential_and_takes_no_password() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn bootstrap_admin_reports_missing_schema() {
-    let schema = Schema::new();
-    let output = bootstrap(&schema, "operator", b"correct horse battery staple");
+    let database = Database::new();
+    let output = bootstrap(&database, "operator", b"correct horse battery staple");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         stderr(&output),
@@ -896,9 +877,9 @@ fn bootstrap_admin_reports_missing_schema() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn reset_admin_reports_missing_schema_without_a_credential() {
-    let schema = Schema::new();
+    let database = Database::new();
     let mut command = server();
-    command.env("GITHEARTH_DATABASE_URL", schema.url());
+    command.env("GITHEARTH_DATABASE_URL", database.url());
     command.args(["reset-admin", "--username", "operator"]);
     let output = run(command);
     assert_eq!(output.status.code(), Some(1));
@@ -913,18 +894,19 @@ fn reset_admin_reports_missing_schema_without_a_credential() {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn maintenance_cli_waits_for_admitted_writes_and_reports_timeout() {
     use maintenance::Phase;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-    let schema = Schema::new();
+    let database = Database::new();
     let storage = StorageGuard::new();
-    let migrated = migrate(&schema);
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
     runtime().block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = Config {
             bind: listener.local_addr().unwrap(),
-            database_url: schema.url().to_owned(),
-            storage_root: storage.path.clone(),
+            database_url: database.url().to_owned(),
+            storage_root: storage.path().to_owned(),
             ..Config::default()
         };
         let pool = githearth_server::connect(&config).await.unwrap();
@@ -979,7 +961,7 @@ fn maintenance_cli_waits_for_admitted_writes_and_reports_timeout() {
         let maintenance_command = |action, timeout: u64| {
             let mut command = tokio::process::Command::from(server());
             command
-                .env("GITHEARTH_DATABASE_URL", schema.url())
+                .env("GITHEARTH_DATABASE_URL", database.url())
                 .env("GITHEARTH_BIND", config.bind.to_string())
                 .env(
                     "GITHEARTH_MAINTENANCE_DRAIN_TIMEOUT_SECONDS",
@@ -997,25 +979,32 @@ fn maintenance_cli_waits_for_admitted_writes_and_reports_timeout() {
         assert_eq!(stdout(&out), "maintenance: Active (in_flight 0)\n");
 
         let permit = fence.admit_write().unwrap();
-        let mut start = maintenance_command("start", 5);
-        let start = tokio::spawn(async move { start.output().await.unwrap() });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while fence.phase() != Phase::Draining {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("maintenance start did not fence the running server");
+        let mut start = maintenance_command("start", 5)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut start_stdout = BufReader::new(start.stdout.take().unwrap());
+        let mut output = String::new();
+        tokio::time::timeout(Duration::from_secs(5), start_stdout.read_line(&mut output))
+            .await
+            .expect("maintenance start did not report draining")
+            .unwrap();
+        assert!(
+            output.contains("draining (1 write(s) in flight)"),
+            "{output}"
+        );
+        assert_eq!(fence.phase(), Phase::Draining);
         assert!(fence.admit_write().is_none(), "new writes must be refused");
         assert!(
-            !start.is_finished(),
+            start.try_wait().unwrap().is_none(),
             "start must wait for the admitted write"
         );
         drop(permit);
-        let out = start.await.unwrap();
+        start_stdout.read_to_string(&mut output).await.unwrap();
+        let out = start.wait_with_output().await.unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
-        assert!(stdout(&out).contains("draining (1 write(s) in flight)"));
-        assert!(stdout(&out).ends_with("maintenance: Drained (in_flight 0); backup may proceed\n"));
+        assert!(output.ends_with("maintenance: Drained (in_flight 0); backup may proceed\n"));
 
         let out = maintenance_command("stop", 5).output().await.unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
@@ -1053,15 +1042,15 @@ fn serve_stops_gracefully_on_sigint() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn serve_reports_bind_failure() {
-    let schema = Schema::new();
+    let database = Database::new();
     let storage = StorageGuard::new();
-    let migrated = migrate(&schema);
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut command = server();
-    command.env("GITHEARTH_DATABASE_URL", schema.url());
+    command.env("GITHEARTH_DATABASE_URL", database.url());
     command.env("GITHEARTH_BIND", format!("127.0.0.1:{port}"));
     command.env(storage.env().0, storage.env().1);
     command.arg("serve");
@@ -1076,13 +1065,13 @@ fn serve_reports_bind_failure() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn serve_refuses_a_missing_or_invalid_host_key_before_listening() {
-    let schema = Schema::new();
+    let database = Database::new();
     let storage = StorageGuard::new();
     let keys = tempfile::tempdir().unwrap();
     let missing = keys.path().join("missing.key");
     let invalid = keys.path().join("invalid.key");
     fs::write(&invalid, "not an OpenSSH private key").unwrap();
-    let migrated = migrate(&schema);
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
     for (key, diagnosis) in [
@@ -1092,7 +1081,7 @@ fn serve_refuses_a_missing_or_invalid_host_key_before_listening() {
         let mut command = server();
         command
             .arg("serve")
-            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_DATABASE_URL", database.url())
             .env("GITHEARTH_BIND", format!("127.0.0.1:{}", free_port()))
             .env("GITHEARTH_SSH_ENABLED", "true")
             .env("GITHEARTH_SSH_BIND", "127.0.0.1:0")
@@ -1114,20 +1103,20 @@ fn serve_refuses_a_missing_or_invalid_host_key_before_listening() {
 fn serve_recovers_from_an_unreadable_smtp_credential_without_echoing_it() {
     use std::os::unix::fs::PermissionsExt;
 
-    let schema = Schema::new();
+    let database = Database::new();
     let storage = StorageGuard::new();
     let files = tempfile::tempdir().unwrap();
     let damaged = files.path().join("smtp-password");
     fs::write(&damaged, b"fixture-private\xff\n").unwrap();
     fs::set_permissions(&damaged, fs::Permissions::from_mode(0o600)).unwrap();
-    let migrated = migrate(&schema);
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
     let port = free_port();
     let command = |credential_path: &std::path::Path| {
         let mut command = server();
         command
             .arg("serve")
-            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_DATABASE_URL", database.url())
             .env("GITHEARTH_BIND", format!("127.0.0.1:{port}"))
             .env(storage.env().0, storage.env().1)
             .env("GITHEARTH_SMTP_HOST", "localhost")
@@ -1180,14 +1169,14 @@ fn serve_recovers_from_an_unreadable_smtp_credential_without_echoing_it() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn serve_needs_a_key_to_encrypt_legacy_audit_material_before_becoming_ready() {
-    let schema = Schema::new();
+    let database = Database::new();
     let storage = StorageGuard::new();
     let key_dir = tempfile::tempdir().unwrap();
     let key = key_dir.path().join("installation.key");
     githearth_server::secrets::generate_raw_key_file(&key).unwrap();
-    let migrated = migrate(&schema);
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
-    schema.execute(
+    database.execute(
         "INSERT INTO audit_ip_keys (id, key)
          VALUES (gen_random_uuid(), decode(repeat('03',32), 'hex'))",
     );
@@ -1196,7 +1185,7 @@ fn serve_needs_a_key_to_encrypt_legacy_audit_material_before_becoming_ready() {
         let mut command = server();
         command
             .arg("serve")
-            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_DATABASE_URL", database.url())
             .env("GITHEARTH_BIND", format!("127.0.0.1:{port}"))
             .env(storage.env().0, storage.env().1);
         if with_key {
@@ -1216,7 +1205,7 @@ fn serve_needs_a_key_to_encrypt_legacy_audit_material_before_becoming_ready() {
     );
     assert_eq!(
         execute_scalar(
-            schema.url(),
+            database.url(),
             "SELECT count(*) FROM audit_ip_keys WHERE key IS NOT NULL"
         ),
         "1"
@@ -1226,7 +1215,7 @@ fn serve_needs_a_key_to_encrypt_legacy_audit_material_before_becoming_ready() {
     wait_for_health(&mut serving, port, "/health/ready");
     assert_eq!(
         execute_scalar(
-            schema.url(),
+            database.url(),
             "SELECT count(*) FROM audit_ip_keys WHERE key IS NULL AND secret_id IS NOT NULL"
         ),
         "1"
@@ -1244,18 +1233,18 @@ fn serve_needs_a_key_to_encrypt_legacy_audit_material_before_becoming_ready() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn startup_reports_failed_background_registration_and_retries_after_repair() {
-    let schema = Schema::new();
+    let database = Database::new();
     let storage = StorageGuard::new();
-    let migrated = migrate(&schema);
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
-    schema.execute("ALTER TABLE pinned_commits RENAME TO unavailable_pinned_commits");
-    schema.execute("ALTER TABLE outbox_consumers RENAME TO unavailable_outbox_consumers");
+    database.execute("ALTER TABLE pinned_commits RENAME TO unavailable_pinned_commits");
+    database.execute("ALTER TABLE outbox_consumers RENAME TO unavailable_outbox_consumers");
 
     let serve_once = || {
         let port = free_port();
         let mut command = server();
         command
-            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_DATABASE_URL", database.url())
             .env("GITHEARTH_BIND", format!("127.0.0.1:{port}"))
             .env(storage.env().0, storage.env().1)
             .arg("serve");
@@ -1286,8 +1275,8 @@ fn startup_reports_failed_background_registration_and_retries_after_repair() {
         assert!(degraded.contains(table), "{degraded}");
     }
 
-    schema.execute("ALTER TABLE unavailable_pinned_commits RENAME TO pinned_commits");
-    schema.execute("ALTER TABLE unavailable_outbox_consumers RENAME TO outbox_consumers");
+    database.execute("ALTER TABLE unavailable_pinned_commits RENAME TO pinned_commits");
+    database.execute("ALTER TABLE unavailable_outbox_consumers RENAME TO outbox_consumers");
     let repaired = serve_once();
     assert!(
         !repaired.contains("pull-request base pin backfill failed"),
@@ -1302,11 +1291,11 @@ fn startup_reports_failed_background_registration_and_retries_after_repair() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn repository_operator_commands_refuse_a_storage_root_that_is_a_file() {
-    let schema = Schema::new();
+    let database = Database::new();
     let root = tempfile::tempdir().unwrap();
     let occupied = root.path().join("storage");
     fs::write(&occupied, b"keep this unrelated file").unwrap();
-    let migrated = migrate(&schema);
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
     for args in [
         &[
@@ -1327,7 +1316,7 @@ fn repository_operator_commands_refuse_a_storage_root_that_is_a_file() {
     ] {
         let mut command = server();
         command
-            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_DATABASE_URL", database.url())
             .env("GITHEARTH_STORAGE_ROOT", &occupied)
             .args(args);
         let output = run(command);
@@ -1345,12 +1334,12 @@ fn repository_operator_commands_refuse_a_storage_root_that_is_a_file() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn audit_prune_ips_rejects_invalid_days() {
-    let schema = Schema::new();
-    let migrated = migrate(&schema);
+    let database = Database::new();
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
     let mut command = server();
-    command.env("GITHEARTH_DATABASE_URL", schema.url());
+    command.env("GITHEARTH_DATABASE_URL", database.url());
     command.args(["audit", "prune-ips", "--older-than", "0"]);
     let output = run(command);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
@@ -1361,7 +1350,7 @@ fn audit_prune_ips_rejects_invalid_days() {
     );
 
     let mut command2 = server();
-    command2.env("GITHEARTH_DATABASE_URL", schema.url());
+    command2.env("GITHEARTH_DATABASE_URL", database.url());
     command2.args(["audit", "prune-ips", "--older-than", "-5"]);
     let output2 = run(command2);
     assert_eq!(output2.status.code(), Some(2), "{}", stderr(&output2));
@@ -1370,12 +1359,12 @@ fn audit_prune_ips_rejects_invalid_days() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn audit_prune_ips_dry_run_counts_rows() {
-    let schema = Schema::new();
-    let migrated = migrate(&schema);
+    let database = Database::new();
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
     let mut command = server();
-    command.env("GITHEARTH_DATABASE_URL", schema.url());
+    command.env("GITHEARTH_DATABASE_URL", database.url());
     command.args(["audit", "prune-ips", "--older-than", "1", "--dry-run"]);
     let output = run(command);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -1388,15 +1377,15 @@ fn audit_prune_ips_dry_run_counts_rows() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn audit_rotate_ip_key_creates_key() {
-    let schema = Schema::new();
-    let migrated = migrate(&schema);
+    let database = Database::new();
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
     let key_path = temp_file("rotate-installation.key");
     githearth_server::secrets::generate_raw_key_file(&key_path).unwrap();
     let rotate = |key: Option<&std::path::Path>, dry_run: bool| {
         let mut command = server();
-        command.env("GITHEARTH_DATABASE_URL", schema.url());
+        command.env("GITHEARTH_DATABASE_URL", database.url());
         if let Some(key) = key {
             command.env("GITHEARTH_INSTALLATION_KEY_FILE", key);
         }
@@ -1414,7 +1403,7 @@ fn audit_rotate_ip_key_creates_key() {
     assert!(preview.status.success(), "{}", stderr(&preview));
     assert!(stdout(&preview).contains("DRY RUN: would create new key (id:"));
     assert_eq!(
-        execute_scalar(schema.url(), "SELECT count(*) FROM audit_ip_keys"),
+        execute_scalar(database.url(), "SELECT count(*) FROM audit_ip_keys"),
         "0"
     );
     let output = rotate(Some(&key_path), false);
@@ -1429,30 +1418,30 @@ fn audit_rotate_ip_key_creates_key() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn audit_drop_ip_keys_dry_run_counts_keys() {
-    let schema = Schema::new();
-    let migrated = migrate(&schema);
+    let database = Database::new();
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
     // Insert two keys: a newer one (not a candidate) and an old one.
     let old_key_id = Uuid::new_v4();
-    schema.execute(&format!(
+    database.execute(&format!(
         "INSERT INTO audit_ip_keys (id, key, created_at) \
          VALUES ('{old_key_id}', decode(repeat('01',32),'hex'), \
          clock_timestamp() - '3 years'::interval)"
     ));
     // A newer key so the old one isn't the newest.
-    schema.execute(
+    database.execute(
         "INSERT INTO audit_ip_keys (id, key) \
          VALUES (gen_random_uuid(), decode(repeat('02',32),'hex'))",
     );
 
-    let pre_count: i64 = execute_scalar(schema.url(), "SELECT COUNT(*) FROM audit_ip_keys")
+    let pre_count: i64 = execute_scalar(database.url(), "SELECT COUNT(*) FROM audit_ip_keys")
         .parse()
         .unwrap();
     assert_eq!(pre_count, 2);
 
     let mut command = server();
-    command.env("GITHEARTH_DATABASE_URL", schema.url());
+    command.env("GITHEARTH_DATABASE_URL", database.url());
     command.args(["audit", "drop-ip-keys", "--older-than", "1", "--dry-run"]);
     let output = run(command);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -1463,7 +1452,7 @@ fn audit_drop_ip_keys_dry_run_counts_keys() {
         "output must list the old key id: {out}"
     );
 
-    let post_count: i64 = execute_scalar(schema.url(), "SELECT COUNT(*) FROM audit_ip_keys")
+    let post_count: i64 = execute_scalar(database.url(), "SELECT COUNT(*) FROM audit_ip_keys")
         .parse()
         .unwrap();
     assert_eq!(post_count, pre_count, "dry-run must not delete keys");
@@ -1472,25 +1461,25 @@ fn audit_drop_ip_keys_dry_run_counts_keys() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn audit_drop_ip_keys_deletes_old_non_newest_key() {
-    let schema = Schema::new();
-    let migrated = migrate(&schema);
+    let database = Database::new();
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
     // Old key (candidate) + newer key (not candidate, keeps old key from being newest).
     let old_key_id = Uuid::new_v4();
     let new_key_id = Uuid::new_v4();
-    schema.execute(&format!(
+    database.execute(&format!(
         "INSERT INTO audit_ip_keys (id, key, created_at) \
          VALUES ('{old_key_id}', decode(repeat('01',32),'hex'), \
          clock_timestamp() - '3 years'::interval)"
     ));
-    schema.execute(&format!(
+    database.execute(&format!(
         "INSERT INTO audit_ip_keys (id, key) \
          VALUES ('{new_key_id}', decode(repeat('02',32),'hex'))"
     ));
 
     let mut command = server();
-    command.env("GITHEARTH_DATABASE_URL", schema.url());
+    command.env("GITHEARTH_DATABASE_URL", database.url());
     command.args(["audit", "drop-ip-keys", "--older-than", "1"]);
     let output = run(command);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -1503,14 +1492,14 @@ fn audit_drop_ip_keys_deletes_old_non_newest_key() {
 
     // Old key is gone, newest key remains.
     let old_exists: i64 = execute_scalar(
-        schema.url(),
+        database.url(),
         &format!("SELECT COUNT(*) FROM audit_ip_keys WHERE id = '{old_key_id}'"),
     )
     .parse()
     .unwrap();
     assert_eq!(old_exists, 0, "old key must be deleted");
     let new_exists: i64 = execute_scalar(
-        schema.url(),
+        database.url(),
         &format!("SELECT COUNT(*) FROM audit_ip_keys WHERE id = '{new_key_id}'"),
     )
     .parse()
@@ -1521,8 +1510,8 @@ fn audit_drop_ip_keys_deletes_old_non_newest_key() {
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn audit_cli_prunes_aged_addresses_and_removes_unused_wrapped_keys() {
-    let schema = Schema::new();
-    let migrated = migrate(&schema);
+    let database = Database::new();
+    let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
     let root = tempfile::tempdir().unwrap();
     let key_path = root.path().join("installation.key");
@@ -1531,16 +1520,16 @@ fn audit_cli_prunes_aged_addresses_and_removes_unused_wrapped_keys() {
     let used = Uuid::new_v4();
     let unused = Uuid::new_v4();
     let current = Uuid::new_v4();
-    schema.execute(&format!(
+    database.execute(&format!(
         "INSERT INTO accounts (id, username, password_hash) VALUES ('{actor}', 'audit-fixture', 'unused')"
     ));
-    schema.execute(&format!(
+    database.execute(&format!(
         "INSERT INTO audit_ip_keys (id, key, created_at) VALUES
              ('{used}', decode(repeat('01',32), 'hex'), now() - interval '2 years'),
              ('{unused}', decode(repeat('02',32), 'hex'), now() - interval '3 years'),
              ('{current}', decode(repeat('03',32), 'hex'), now())"
     ));
-    schema.execute(&format!(
+    database.execute(&format!(
         "INSERT INTO audit_events (id, actor_id, kind, client_ip, client_ip_key_id, client_ip_digest, created_at)
          VALUES (gen_random_uuid(), '{actor}', 'audit.fixture.digested', '192.0.2.8', '{used}',
                  decode(repeat('a1',32), 'hex'), now() - interval '2 years'),
@@ -1550,7 +1539,7 @@ fn audit_cli_prunes_aged_addresses_and_removes_unused_wrapped_keys() {
     let operator = |args: &[&str]| {
         let mut command = server();
         command
-            .env("GITHEARTH_DATABASE_URL", schema.url())
+            .env("GITHEARTH_DATABASE_URL", database.url())
             .env("GITHEARTH_INSTALLATION_KEY_FILE", &key_path)
             .args(args);
         let output = run(command);
@@ -1559,7 +1548,7 @@ fn audit_cli_prunes_aged_addresses_and_removes_unused_wrapped_keys() {
     };
     assert!(operator(&["migrate"]).contains("encrypted 3 existing plaintext audit IP key(s)"));
     assert_eq!(
-        execute_scalar(schema.url(), "SELECT count(*) FROM secret_data_keys"),
+        execute_scalar(database.url(), "SELECT count(*) FROM secret_data_keys"),
         "3"
     );
 
@@ -1570,7 +1559,7 @@ fn audit_cli_prunes_aged_addresses_and_removes_unused_wrapped_keys() {
         "{dropped}"
     );
     assert_eq!(
-        execute_scalar(schema.url(), "SELECT count(*) FROM secret_data_keys"),
+        execute_scalar(database.url(), "SELECT count(*) FROM secret_data_keys"),
         "2"
     );
 
@@ -1581,7 +1570,7 @@ fn audit_cli_prunes_aged_addresses_and_removes_unused_wrapped_keys() {
     );
     assert_eq!(
         execute_scalar(
-            schema.url(),
+            database.url(),
             "SELECT count(*) FROM audit_events WHERE
                 (kind = 'audit.fixture.digested' AND client_ip IS NULL AND client_ip_digest IS NOT NULL)
                 OR (kind = 'audit.fixture.legacy' AND host(client_ip) = '192.0.2.9')",
@@ -1593,16 +1582,16 @@ fn audit_cli_prunes_aged_addresses_and_removes_unused_wrapped_keys() {
     assert!(dropped.contains(&format!("  {used}")), "{dropped}");
     assert!(!dropped.contains(&current.to_string()), "{dropped}");
     assert_eq!(
-        execute_scalar(schema.url(), "SELECT count(*) FROM stored_secrets"),
+        execute_scalar(database.url(), "SELECT count(*) FROM stored_secrets"),
         "1"
     );
     assert_eq!(
-        execute_scalar(schema.url(), "SELECT count(*) FROM secret_data_keys"),
+        execute_scalar(database.url(), "SELECT count(*) FROM secret_data_keys"),
         "1"
     );
 
     runtime().block_on(async {
-        let pool = sqlx::PgPool::connect(schema.url()).await.unwrap();
+        let pool = sqlx::PgPool::connect(database.url()).await.unwrap();
         let mut tx = pool.begin().await.unwrap();
         assert!(
             githearth_server::audit::verify(&mut tx, None)

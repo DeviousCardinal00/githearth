@@ -12,6 +12,9 @@ use std::path::PathBuf;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/database.rs"]
+mod database;
+
 async fn request(
     app: &Router,
     method: &str,
@@ -263,29 +266,37 @@ async fn two_organizations_have_independent_chains() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn update_delete_truncate_are_refused() {
-    let (_, pool, storage_root, owner, _slug, org_id) = setup().await;
+    // TRUNCATE CASCADE needs exclusive locks on the audit table and its dependents.
+    let db = database::TestDb::new().await;
+    let config = Config {
+        database_url: db.url.clone(),
+        ..Config::default()
+    };
+    let pool = connect(&config).await.unwrap();
+    let owner = fixture_account(&pool, &tag("owner"), false).await;
+    let (org_id, _) = fixture_org(&pool, owner).await;
     let id = insert_event(&pool, Some(org_id), owner, "doomed").await;
     let err = sqlx::query("UPDATE audit_events SET kind='edited' WHERE id=$1")
         .bind(id)
         .execute(&pool)
         .await
         .unwrap_err();
-    assert!(violation(&err), "UPDATE is refused");
+    assert!(violation(&err), "UPDATE is refused: {err:?}");
     let err = sqlx::query("DELETE FROM audit_events WHERE id=$1")
         .bind(id)
         .execute(&pool)
         .await
         .unwrap_err();
-    assert!(violation(&err), "DELETE is refused");
+    assert!(violation(&err), "DELETE is refused: {err:?}");
     // The outbox FK would refuse a bare TRUNCATE; CASCADE lets the TRUNCATE
     // trigger be the thing that raises 23514.
     let err = sqlx::query("TRUNCATE audit_events CASCADE")
         .execute(&pool)
         .await
         .unwrap_err();
-    assert!(violation(&err), "TRUNCATE is refused");
-    cleanup(&storage_root);
+    assert!(violation(&err), "TRUNCATE is refused: {err:?}");
     pool.close().await;
+    db.drop_db().await;
 }
 
 #[tokio::test]
