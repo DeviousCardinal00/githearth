@@ -8,14 +8,16 @@
 use crate::{StorageError, git};
 use githearth_core::{ObjectId, RevisionId};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{ChildStderr, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Largest blob we will ever read into memory.
@@ -31,6 +33,7 @@ pub const MAX_LOG_LIMIT: usize = 100;
 /// Most commits reported by a comparison's commit list.
 pub const MAX_COMPARE_COMMITS: usize = 250;
 const OVERFLOW_CLEANUP_GRACE: Duration = Duration::from_millis(100);
+const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub fn valid_rev(rev: &str) -> bool {
     !rev.is_empty()
@@ -141,21 +144,16 @@ impl<'a> BrowseCommands<'a> {
         (self.command)(self.repo)
     }
 
-    fn run(
-        self,
-        command: Command,
-        cap: usize,
-        legacy_mode: OutputMode,
-    ) -> Result<RunResult, StorageError> {
+    fn run(self, command: Command, cap: usize) -> Result<RunResult, StorageError> {
         let (deadline, mode) = match self.legacy_timeout {
-            Some(timeout) => (Instant::now() + timeout, legacy_mode),
+            Some(timeout) => (Instant::now() + timeout, OutputMode::Capped),
             None => (self.deadline, OutputMode::Drain),
         };
         run_bounded_impl(command, None, cap, deadline, mode)
     }
 
-    fn checked(self, command: Command, legacy_mode: OutputMode) -> Result<Vec<u8>, StorageError> {
-        let result = self.run(command, MAX_OUTPUT_BYTES, legacy_mode)?;
+    fn checked(self, command: Command) -> Result<Vec<u8>, StorageError> {
+        let result = self.run(command, MAX_OUTPUT_BYTES)?;
         checked_output(result, MAX_OUTPUT_BYTES, self.legacy_timeout.is_none())
     }
 
@@ -179,24 +177,84 @@ fn remaining(deadline: Instant) -> Result<Duration, StorageError> {
 
 /// Read a child pipe fully, storing at most `cap + 1` bytes so the caller can
 /// detect truncation while the child never blocks on a full pipe.
-fn read_capped(reader: impl Read, cap: usize) -> Vec<u8> {
+fn read_capped(mut reader: impl Read, cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    drain_capped(reader, cap, |bytes| out.extend_from_slice(bytes));
-    out
-}
-
-fn drain_capped(mut reader: impl Read, cap: usize, mut retain: impl FnMut(&[u8])) {
     let mut buf = [0u8; 8192];
-    let mut remaining = cap.saturating_add(1);
     while let Ok(n) = reader.read(&mut buf) {
         if n == 0 {
             break;
         }
-        let retained = n.min(remaining);
-        if retained > 0 {
-            retain(&buf[..retained]);
-            remaining -= retained;
-        }
+        let retained = n.min(cap.saturating_add(1) - out.len());
+        out.extend_from_slice(&buf[..retained]);
+    }
+    out
+}
+
+struct StderrReader {
+    cancel: mpsc::Sender<()>,
+    worker: Option<JoinHandle<Vec<u8>>>,
+}
+
+impl StderrReader {
+    fn start(mut stderr: ChildStderr) -> std::io::Result<Self> {
+        fcntl_setfl(&stderr, fcntl_getfl(&stderr)? | OFlags::NONBLOCK)?;
+        let (cancel, cancelled) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            // Preserve diagnostics already in the pipe even when cancellation
+            // races the reader. Once the retained buffer is full, cancellation
+            // can also stop a helper that keeps writing.
+            const RETAINED_BYTES: usize = 64 * 1024 + 1;
+            let mut out = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let retained = n.min(RETAINED_BYTES - out.len());
+                        out.extend_from_slice(&buf[..retained]);
+                        if out.len() == RETAINED_BYTES
+                            && cancelled.try_recv() != Err(TryRecvError::Empty)
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        if cancelled.recv_timeout(PIPE_POLL_INTERVAL)
+                            != Err(RecvTimeoutError::Timeout)
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            out
+        });
+        Ok(Self {
+            cancel,
+            worker: Some(worker),
+        })
+    }
+
+    fn is_finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    fn finish(&mut self) -> Result<Vec<u8>, StorageError> {
+        let Some(worker) = self.worker.take() else {
+            return Ok(Vec::new());
+        };
+        let _ = self.cancel.send(());
+        worker
+            .join()
+            .map_err(|_| StorageError::Invalid("git stderr reader panicked".into()))
+    }
+}
+
+impl Drop for StderrReader {
+    fn drop(&mut self) {
+        let _ = self.finish();
     }
 }
 
@@ -218,6 +276,25 @@ impl RunResult {
         self.stderr
             .split(|&byte| byte == b'\n')
             .any(|line| line.starts_with(b"fatal:"))
+    }
+
+    fn oversize(&self, limit: usize) -> StorageError {
+        StorageError::TooLarge {
+            size: self.stdout.len() as u64,
+            limit,
+        }
+    }
+
+    // Tiny legacy lookups interpret under-cap exit statuses at the call site.
+    fn check_legacy_metadata(&self) -> Result<(), StorageError> {
+        if !self.truncated {
+            return Ok(());
+        }
+        Err(if self.failed() {
+            legacy_stderr_error(&self.stderr)
+        } else {
+            self.oversize(MAX_OUTPUT_BYTES)
+        })
     }
 }
 
@@ -283,6 +360,32 @@ fn run_bounded_impl(
         .stderr
         .take()
         .ok_or_else(|| StorageError::Invalid("git stderr unavailable".into()))?;
+    let group = Pid::from_child(&child);
+    let terminate_group = || -> std::io::Result<bool> {
+        // Observe an existing exit without reaping it. Its PID still reserves
+        // the process group ID while we signal any helpers holding pipes open.
+        let exited = retry_on_intr(|| {
+            waitid(
+                WaitId::Pid(group),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            )
+        })?
+        .is_some();
+        match kill_process_group(group, Signal::KILL) {
+            Ok(()) => Ok(!exited),
+            // macOS can return EPERM while the last member is exiting.
+            Err(Errno::SRCH | Errno::PERM) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    };
+    let mut stderr_reader = match StderrReader::start(stderr) {
+        Ok(reader) => reader,
+        Err(err) => {
+            terminate_group()?;
+            child.wait()?;
+            return Err(err.into());
+        }
+    };
     let stdout_thread = std::thread::spawn(move || {
         let bytes = match mode {
             OutputMode::Prefix => {
@@ -303,17 +406,6 @@ fn run_bounded_impl(
         // SIGPIPE just because the reader reached its limit.
         (stdout, bytes)
     });
-    // Keep diagnostics already read even if a helper holds stderr open.
-    let stderr_bytes = Arc::new(Mutex::new(Vec::new()));
-    let stderr_thread = std::thread::spawn({
-        let stderr_bytes = Arc::clone(&stderr_bytes);
-        move || {
-            drain_capped(stderr, 64 * 1024, |bytes| {
-                stderr_bytes.lock().unwrap().extend_from_slice(bytes);
-            });
-        }
-    });
-
     // Write stdin from a thread so a child that stops reading cannot block us
     // past the deadline; killing the child breaks the pipe and ends the write.
     // The child's exit status reports a short write, so EPIPE is ignored.
@@ -327,24 +419,6 @@ fn run_bounded_impl(
         _ => None,
     };
 
-    let group = Pid::from_child(&child);
-    let terminate_group = || -> std::io::Result<bool> {
-        // Observe an existing exit without reaping it. Its PID still reserves
-        // the process group ID while we signal any helpers holding pipes open.
-        let exited = retry_on_intr(|| {
-            waitid(
-                WaitId::Pid(group),
-                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-            )
-        })?
-        .is_some();
-        match kill_process_group(group, Signal::KILL) {
-            Ok(()) => Ok(!exited),
-            // macOS can return EPERM while the last member is exiting.
-            Err(Errno::SRCH | Errno::PERM) => Ok(false),
-            Err(err) => Err(err.into()),
-        }
-    };
     let timeout = |child: &mut std::process::Child| {
         terminate_group()?;
         child.wait()?;
@@ -354,7 +428,7 @@ fn run_bounded_impl(
         let Ok(left) = remaining(deadline) else {
             return timeout(&mut child);
         };
-        std::thread::sleep(left.min(Duration::from_millis(5)));
+        std::thread::sleep(left.min(PIPE_POLL_INTERVAL));
     }
     let (stdout_pipe, stdout) = match stdout_thread.join() {
         Ok(read) => read,
@@ -377,7 +451,7 @@ fn run_bounded_impl(
     };
     let (status, pipes_finished) = loop {
         // Reap only when every pipe is done and no group signal can follow.
-        if stderr_thread.is_finished()
+        if stderr_reader.is_finished()
             && stdin_thread
                 .as_ref()
                 .is_none_or(std::thread::JoinHandle::is_finished)
@@ -391,28 +465,19 @@ fn run_bounded_impl(
             }
             return timeout(&mut child);
         };
-        std::thread::sleep(left.min(Duration::from_millis(5)));
+        std::thread::sleep(left.min(PIPE_POLL_INTERVAL));
     };
-    if pipes_finished {
-        if let Some(writer) = stdin_thread {
-            writer
-                .join()
-                .map_err(|_| StorageError::Invalid("git writer panicked".into()))?;
-        }
-        stderr_thread
+    if pipes_finished && let Some(writer) = stdin_thread {
+        writer
             .join()
-            .map_err(|_| StorageError::Invalid("git reader panicked".into()))?;
+            .map_err(|_| StorageError::Invalid("git writer panicked".into()))?;
     }
     if status.is_none() {
         std::thread::spawn(move || {
             let _ = child.wait();
         });
     }
-    let stderr = std::mem::take(
-        &mut *stderr_bytes
-            .lock()
-            .map_err(|_| StorageError::Invalid("git reader panicked".into()))?,
-    );
+    let stderr = stderr_reader.finish()?;
     let success = status.is_some_and(|status| status.success());
     let stdout = stdout.map_err(|err| {
         if success || stderr.is_empty() {
@@ -443,13 +508,23 @@ fn read_prefix(command: Command, bytes: usize, deadline: Instant) -> Result<Vec<
     Ok(result.stdout)
 }
 
+fn run_legacy(
+    command: Command,
+    timeout: Duration,
+    max_output: usize,
+) -> Result<RunResult, StorageError> {
+    run_bounded_impl(
+        command,
+        None,
+        max_output,
+        Instant::now() + timeout,
+        OutputMode::Capped,
+    )
+}
+
 /// Run a command that must succeed and fit within `max_output`.
 fn run(command: Command, timeout: Duration, max_output: usize) -> Result<Vec<u8>, StorageError> {
-    checked_output(
-        run_bounded(command, max_output, timeout)?,
-        max_output,
-        false,
-    )
+    checked_output(run_legacy(command, timeout, max_output)?, max_output, false)
 }
 
 fn run_until(
@@ -475,10 +550,7 @@ fn checked_output(
         });
     }
     if result.truncated {
-        return Err(StorageError::TooLarge {
-            size: result.stdout.len() as u64,
-            limit: max_output,
-        });
+        return Err(result.oversize(max_output));
     }
     Ok(result.stdout)
 }
@@ -518,7 +590,7 @@ fn resolve_commit(
     resolve_commit_impl(
         command,
         rev,
-        |command| run_bounded(command, MAX_OUTPUT_BYTES, timeout),
+        |command| run_legacy(command, timeout, MAX_OUTPUT_BYTES),
         false,
     )
 }
@@ -548,6 +620,9 @@ fn resolve_commit_impl(
     command.args(["rev-parse", "--verify", "--quiet", "--end-of-options"]);
     command.arg(format!("{rev}^{{commit}}"));
     let result = run(command)?;
+    if !memory_limited {
+        result.check_legacy_metadata()?;
+    }
     if if memory_limited {
         lookup_failed(&result)?
     } else {
@@ -657,7 +732,7 @@ fn refs_impl(commands: BrowseCommands<'_>) -> Result<Refs, StorageError> {
         "refs/heads",
         "refs/tags",
     ]);
-    let out = commands.checked(command, OutputMode::Drain)?;
+    let out = commands.checked(command)?;
 
     let mut branches = Vec::new();
     let mut tags = Vec::new();
@@ -683,7 +758,10 @@ fn refs_impl(commands: BrowseCommands<'_>) -> Result<Refs, StorageError> {
 
     let mut command = commands.command();
     command.args(["symbolic-ref", "--quiet", "HEAD"]);
-    let result = commands.run(command, MAX_OUTPUT_BYTES, OutputMode::Drain)?;
+    let result = commands.run(command, MAX_OUTPUT_BYTES)?;
+    if commands.legacy_timeout.is_some() {
+        result.check_legacy_metadata()?;
+    }
     let default_branch = if result.success {
         let name = String::from_utf8_lossy(&result.stdout);
         name.trim().strip_prefix("refs/heads/").map(str::to_owned)
@@ -752,7 +830,7 @@ fn tree_impl(
             command.arg(format!("{commit}:{path}"));
         }
     }
-    let result = commands.run(command, max_output, OutputMode::Capped)?;
+    let result = commands.run(command, max_output)?;
     // A path that does not exist or is not a tree makes ls-tree fail.
     if commands.lookup_failed(&result)? {
         return Ok(None);
@@ -884,7 +962,8 @@ fn legacy_blob(
         format!("{commit}:{path}")
     };
     command.arg("--end-of-options").arg(blob_expression);
-    let result = run_bounded(command, MAX_OUTPUT_BYTES, timeout)?;
+    let result = run_legacy(command, timeout, MAX_OUTPUT_BYTES)?;
+    result.check_legacy_metadata()?;
     if !result.success {
         return Ok(None);
     }
@@ -903,7 +982,8 @@ fn legacy_blob(
 
     let mut command = make_command();
     command.args(["cat-file", "-t", &id]);
-    let kind = run_bounded(command, MAX_OUTPUT_BYTES, timeout)?;
+    let kind = run_legacy(command, timeout, MAX_OUTPUT_BYTES)?;
+    kind.check_legacy_metadata()?;
     // A gitlink points at a commit object that need not exist in this
     // repository; a missing or non-blob object is "not found", not an error.
     if !kind.success || String::from_utf8_lossy(&kind.stdout).trim() != "blob" {
@@ -1232,7 +1312,7 @@ fn log_impl(
     if let Some(path) = path {
         command.arg("--").arg(path);
     }
-    let out = commands.checked(command, OutputMode::Capped)?;
+    let out = commands.checked(command)?;
     parse_commits(&out, true)
 }
 
@@ -1314,7 +1394,7 @@ fn commit_impl(
 ) -> Result<Option<CommitDetail>, StorageError> {
     let mut command = commands.command();
     command.args(["log", "-1", "-z", &format!("--format={DETAIL_FORMAT}"), id]);
-    let result = commands.run(command, MAX_OUTPUT_BYTES, OutputMode::Capped)?;
+    let result = commands.run(command, MAX_OUTPUT_BYTES)?;
     if commands.lookup_failed(&result)? {
         return Ok(None);
     }
@@ -1381,7 +1461,7 @@ fn run_diff(
             command.arg(left).arg(right);
         }
     }
-    let result = commands.run(command, cap, OutputMode::Capped)?;
+    let result = commands.run(command, cap)?;
     if commands.local.is_some() && !result.success {
         return Err(stderr_error(&result.stderr));
     }
@@ -1579,7 +1659,10 @@ fn merge_base(
 ) -> Result<Option<String>, StorageError> {
     let mut command = commands.command();
     command.args(["merge-base", base, head]);
-    let result = commands.run(command, MAX_OUTPUT_BYTES, OutputMode::Drain)?;
+    let result = commands.run(command, MAX_OUTPUT_BYTES)?;
+    if commands.legacy_timeout.is_some() {
+        result.check_legacy_metadata()?;
+    }
     // Exit 1 means the histories share no ancestor.
     if result.success {
         Ok(Some(
@@ -1610,7 +1693,7 @@ fn compare_impl(
             "--count",
             &format!("{base_id}...{head_id}"),
         ]);
-        let out = commands.checked(command, OutputMode::Drain)?;
+        let out = commands.checked(command)?;
         parse_left_right(&out)?
     };
 
@@ -1619,7 +1702,7 @@ fn compare_impl(
     command.args(["log", "-z", &format!("--format={LOG_FORMAT}")]);
     command.arg(format!("--max-count={}", MAX_COMPARE_COMMITS + 1));
     command.arg(format!("{base_id}..{head_id}"));
-    let out = commands.checked(command, OutputMode::Capped)?;
+    let out = commands.checked(command)?;
     let mut commits = parse_commits(&out, true)?;
     let commits_truncated = commits.len() > MAX_COMPARE_COMMITS;
     commits.truncate(MAX_COMPARE_COMMITS);
@@ -1689,7 +1772,15 @@ fn run_merge_tree(
             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
             commands.repo.join("objects"),
         );
-    let result = commands.run(command, MAX_OUTPUT_BYTES, OutputMode::Drain)?;
+    let result = commands.run(command, MAX_OUTPUT_BYTES)?;
+    // Exit 1 is a conflict result. If we killed Git on overflow, there may
+    // be no exit code yet, but a fatal diagnostic still takes precedence.
+    if commands.legacy_timeout.is_some()
+        && result.truncated
+        && (result.code == Some(1) || !result.failed())
+    {
+        return Err(result.oversize(MAX_OUTPUT_BYTES));
+    }
     if commands.legacy_timeout.is_none()
         && !result.success
         && matches!(stderr_error(&result.stderr), StorageError::MemoryLimit)
@@ -2836,9 +2927,7 @@ mod tests {
             command
         };
 
-        let result = commands
-            .run(commands.command(), 1, OutputMode::Capped)
-            .unwrap();
+        let result = commands.run(commands.command(), 1).unwrap();
         assert!(result.terminated_by_runner);
         assert!(!result.success);
         assert!(matches!(
@@ -2848,35 +2937,73 @@ mod tests {
     }
 
     #[test]
-    fn capped_tree_listing_survives_delayed_stderr_cleanup() {
-        let mut commands = BrowseCommands::legacy(Path::new("."), Duration::from_millis(400));
-        commands.command = |_| {
+    fn capped_tree_listing_joins_stderr_reader_with_live_helper() {
+        let root = std::env::temp_dir().join(format!("ghtt-{}", uuid::Uuid::new_v4()));
+        let storage = crate::layout::Storage::open(root.clone()).unwrap();
+        let scratch = storage.scratch_dir().unwrap();
+        let dir = scratch.path();
+        let mut commands = BrowseCommands::legacy(dir, Duration::from_secs(10));
+        commands.command = |dir| {
             let mut command = Command::new("/bin/bash");
-            // Job control gives the stderr holder a separate process group.
-            command.args([
-                "-c",
-                "set -m; sleep 0.8 >/dev/null & printf xy; exec sleep 30",
-            ]);
+            // Job control puts the stderr holder in its own group. It opens
+            // no output pipe other than stderr and probes it after the return.
+            command
+                .args([
+                    "-c",
+                    r#"
+                        set -m
+                        (
+                            trap '' PIPE
+                            : > "$1/ready"
+                            while [ ! -f "$1/probe" ]; do
+                                [ -d "$1" ] || exit 1
+                                sleep 0.01
+                            done
+                            # Concurrent forks can briefly inherit the read end
+                            # before exec. A leaked reader keeps it open.
+                            while dd if=/dev/zero bs=1 count=1 >&2 2>/dev/null; do
+                                [ -d "$1" ] || exit 1
+                                sleep 0.01
+                            done
+                            : > "$1/closed"
+                        ) >/dev/null &
+                        while [ ! -f "$1/ready" ]; do sleep 0.01; done
+                        if [ -f "$1/fatal" ]; then echo 'fatal: test failure' >&2; fi
+                        printf xy
+                        exec sleep 30
+                    "#,
+                    "bash",
+                ])
+                .arg(dir);
             command
         };
 
-        assert!(matches!(
-            tree_impl(commands, "HEAD", None, 1),
-            Err(StorageError::TooLarge { size: 2, limit: 1 })
-        ));
-
-        commands.command = |_| {
-            let mut command = Command::new("/bin/bash");
-            command.args([
-                "-c",
-                "set -m; sleep 0.8 >/dev/null & echo 'fatal: test failure' >&2; printf xy; exec sleep 30",
-            ]);
-            command
-        };
-        assert!(matches!(
-            tree_impl(commands, "HEAD", None, 1),
-            Err(StorageError::Git(message)) if message == "fatal: test failure"
-        ));
+        for fatal in [false, true] {
+            if fatal {
+                fs::write(dir.join("fatal"), "").unwrap();
+            }
+            let result = tree_impl(commands, "HEAD", None, 1);
+            assert!(dir.join("ready").is_file());
+            fs::write(dir.join("probe"), "").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !dir.join("closed").is_file() {
+                let left = remaining(deadline).expect("stderr reader must release the pipe");
+                thread::sleep(left.min(PIPE_POLL_INTERVAL));
+            }
+            for marker in ["ready", "probe", "closed"] {
+                fs::remove_file(dir.join(marker)).unwrap();
+            }
+            if fatal {
+                assert!(matches!(result, Err(StorageError::Git(m)) if m == "fatal: test failure"));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(StorageError::TooLarge { size: 2, limit: 1 })
+                ));
+            }
+        }
+        drop(scratch);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2904,9 +3031,7 @@ mod tests {
             ]);
             command
         };
-        let result = commands
-            .run(commands.command(), 1, OutputMode::Capped)
-            .unwrap();
+        let result = commands.run(commands.command(), 1).unwrap();
         assert!(result.truncated);
         assert_eq!(result.code, Some(128));
         assert!(!result.success);
@@ -2934,9 +3059,7 @@ mod tests {
             ]);
             command
         };
-        let result = commands
-            .run(commands.command(), 1, OutputMode::Capped)
-            .unwrap();
+        let result = commands.run(commands.command(), 1).unwrap();
         assert!(result.truncated && result.terminated_by_runner);
         assert!(matches!(
             tree_impl(commands, "HEAD", None, 1),
@@ -3086,9 +3209,7 @@ mod tests {
             &format!("--format={DETAIL_FORMAT}"),
             "HEAD",
         ]);
-        let result = commands
-            .run(command, MAX_OUTPUT_BYTES, OutputMode::Capped)
-            .unwrap();
+        let result = commands.run(command, MAX_OUTPUT_BYTES).unwrap();
         assert!(result.stdout.ends_with(&"€".as_bytes()[..2]));
         assert!(matches!(
             commit(&repo, "HEAD", Duration::from_secs(5)),
@@ -3225,6 +3346,59 @@ mod tests {
             run_bounded(command, 1024, Duration::from_millis(20)),
             Err(StorageError::Timeout)
         ));
+    }
+
+    #[test]
+    fn legacy_merge_tree_caps_output_and_preserves_failures() {
+        let mut commands = BrowseCommands::legacy(Path::new("."), Duration::from_secs(5));
+        commands.command = |_| {
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                "-c",
+                r#"
+                    case "$7" in
+                        clean) printf 'tree\000'; exit 0 ;;
+                        conflict) printf 'tree\000path\000'; exit 1 ;;
+                    esac
+                    head -c "$1" /dev/zero || exit 2
+                    case "$7" in
+                        failed|conflict-overflow)
+                            sh -c '
+                                while :; do
+                                    case "$(ps -o stat= -p "$1")" in
+                                        *Z*) printf x; exit ;;
+                                    esac
+                                    sleep 0.01
+                                done
+                            ' sh "$$" &
+                            if [ "$7" = conflict-overflow ]; then exit 1; fi
+                            echo 'test failure' >&2
+                            exit 128
+                            ;;
+                        fatal) echo 'fatal: test failure' >&2 ;;
+                    esac
+                    printf x
+                    exec sleep 30
+                "#,
+                "sh",
+                &MAX_OUTPUT_BYTES.to_string(),
+            ]);
+            command
+        };
+        let merge = |base| run_merge_tree(commands, Path::new("."), base, "head");
+        assert!(matches!(merge("clean"), Ok(Mergeability::Clean)));
+        assert!(
+            matches!(merge("conflict"), Ok(Mergeability::Conflicts(paths)) if paths == ["path"])
+        );
+        for base in ["overflow", "conflict-overflow"] {
+            assert!(matches!(
+                merge(base),
+                Err(StorageError::TooLarge { size, limit: MAX_OUTPUT_BYTES })
+                    if size == MAX_OUTPUT_BYTES as u64 + 1
+            ));
+        }
+        assert!(matches!(merge("failed"), Err(StorageError::Git(m)) if m == "test failure"));
+        assert!(matches!(merge("fatal"), Err(StorageError::Git(m)) if m == "fatal: test failure"));
     }
 
     #[test]
