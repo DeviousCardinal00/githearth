@@ -239,7 +239,8 @@ fn the_transport_is_private_and_resolves_in_exactly_one_place() {
         "the SMTP destination resolves in exactly one checked helper"
     );
     assert!(
-        source.contains("TcpStream::connect_timeout(&connection.address"),
+        source.contains("connect: TcpStream::connect_timeout")
+            && source.contains("connect(&connection.address,"),
         "the transport connects to the checked SocketAddr, never a name"
     );
 
