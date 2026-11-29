@@ -25,6 +25,7 @@ use base64::Engine;
 use githearth_git::layout::ObjectFormat;
 use githearth_server::{
     AppState, MIGRATOR, config::Config, connect, git_admission, hash_password, router, ssh,
+    workflows as ci,
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -971,6 +972,86 @@ async fn a_transfer_keeps_the_id_the_history_and_the_storage_path() {
     assert_eq!(read["id"], json!(f.repo_id));
 
     let _ = std::fs::remove_dir_all(&clone);
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_transfer_cancels_workflows_and_fences_old_org_runners() {
+    let f = fixture("workflow").await;
+    let commit = rev_parse(&f.path(f.repo_id), "refs/heads/main").await;
+    let workflow = ci::parse(include_str!("fixtures/workflows/manual.yaml"), &[]).unwrap();
+    let dispatch = || ci::Dispatch {
+        id: Uuid::new_v4(),
+        repository_id: f.repo_id,
+        triggered_by: f.owner.id,
+        event: ci::Event::WorkflowDispatch,
+        commit: &commit,
+        branch: "main",
+        pull_request_id: None,
+        delay: Duration::ZERO,
+    };
+    let (_, old_runner) = ci::enroll(&f.pool, f.org_id, f.owner.id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let active = dispatch();
+    let active_id = active.id;
+    assert!(ci::dispatch(&f.pool, active, &workflow).await.unwrap());
+    let claim = ci::claim(&f.pool, &old_runner).await.unwrap().unwrap();
+    assert_eq!(claim.run_id, active_id);
+    assert!(ci::renew(&f.pool, &old_runner, &claim).await.unwrap());
+
+    let queued = dispatch();
+    let queued_id = queued.id;
+    assert!(ci::dispatch(&f.pool, queued, &workflow).await.unwrap());
+    let (status, body) = f
+        .transfer(
+            &f.owner.token,
+            &f.org_slug,
+            &f.repo_name,
+            &f.other_slug,
+            "refuse",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert!(ci::claim(&f.pool, &old_runner).await.unwrap().is_none());
+    assert!(!ci::renew(&f.pool, &old_runner, &claim).await.unwrap());
+    assert!(
+        !ci::finish(
+            &f.pool,
+            &old_runner,
+            &claim,
+            ci::ExecutionOutcome::Succeeded
+        )
+        .await
+        .unwrap()
+    );
+    for run in [active_id, queued_id] {
+        let cancelled: bool = sqlx::query_scalar(
+            "SELECT r.status = 'cancelled' AND r.ended_at IS NOT NULL
+                 AND j.state = 'dead' AND j.last_error = 'cancelled'
+                 AND j.lease_holder IS NULL AND j.lease_expires_at IS NULL
+             FROM ci_runs r JOIN ci_workflow_jobs c ON c.run_id = r.id
+             JOIN jobs j ON j.id = c.job_id WHERE r.id = $1",
+        )
+        .bind(run)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(cancelled, "{run}");
+    }
+
+    let (_, new_runner) = ci::enroll(&f.pool, f.other_id, f.owner.id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let fresh = dispatch();
+    let fresh_id = fresh.id;
+    assert!(ci::dispatch(&f.pool, fresh, &workflow).await.unwrap());
+    assert!(ci::claim(&f.pool, &old_runner).await.unwrap().is_none());
+    let claim = ci::claim(&f.pool, &new_runner).await.unwrap().unwrap();
+    assert_eq!(claim.run_id, fresh_id);
+    assert_eq!(claim.organization_id, f.other_id);
     f.finish().await;
 }
 

@@ -1,7 +1,7 @@
 # Workflow compatibility and local qualification
 
 Phase 13.1 implements a versioned GitHub Actions YAML subset and PostgreSQL
-scheduling for Hybrid repositories. [ADR 0017](../decisions/0017-workflow-scheduling.md)
+scheduling for Hybrid repositories. [ADR 0018](../decisions/0018-workflow-scheduling.md)
 describes the runner and fork admission contracts.
 
 ## Compatibility matrix
@@ -21,7 +21,7 @@ following behavior.
 | `external-action.yaml` | Accept an explicit `https://host/owner/repository[/path]@<sha>` when the exact `https://host/owner/repository` is on the installation operator's allowlist. Otherwise return `external_action_denied`. |
 | `floating-action.yaml`, `invalid-action-path.yaml` | Missing, abbreviated or floating action pins return `action_pin_required`. Invalid source paths return `unsupported_action_source`. |
 | `matrix.yaml`, `expression.yaml`, `reusable-workflow.yaml` | Return `unsupported_syntax`. Job-level `uses`, variables, secrets, permissions, concurrency groups, event types and path filters are also outside v1. |
-| `version.yaml`, `missing-version.yaml`, `invalid-yaml.yaml` | Return `unsupported_version` for a missing or unsupported version and `invalid_yaml` for malformed YAML. |
+| `version.yaml`, `missing-version.yaml`, `invalid-yaml.yaml` | Return `unsupported_version` for a missing or unsupported version and `invalid_yaml` for malformed YAML, anchors or aliases. |
 | `branch-glob.yaml`, `cycle.yaml`, `unknown-runner.yaml` | Return `unsupported_event_filter` for branch globs, `invalid_workflow` for cyclic or unknown dependencies and `unsupported_runner` for a runner other than `dedicated`. |
 | Cancellation, deadline and retry | Cancellation fences active attempts, signals the worker backend and prevents queued jobs from starting. The first claim starts a deadline of 1–60 minutes (default 10). An expired deadline records `deadline_exceeded`. An explicit retry resets only the selected failed job; previous successes remain valid. |
 | Enrollment and leases | Only the enrolled organization can claim. Expired or revoked credentials cannot claim, renew or finish. Lease recovery retains the deadline and advances the attempt number on reclaim. Duplicate and stale results cannot overwrite the winning result. |

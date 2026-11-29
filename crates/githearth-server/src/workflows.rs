@@ -116,9 +116,10 @@ async fn is_owner(
     .await
 }
 
-async fn repository_org(conn: &mut PgConnection, repository: Uuid) -> Result<Uuid, Error> {
+async fn lock_repository_org(conn: &mut PgConnection, repository: Uuid) -> Result<Uuid, Error> {
     sqlx::query_scalar(
-        "SELECT organization_id FROM repositories WHERE id = $1 AND status = 'active' AND NOT archived",
+        "SELECT organization_id FROM repositories WHERE id = $1 AND status = 'active' AND NOT archived
+         FOR SHARE",
     )
     .bind(repository)
     .fetch_optional(conn)
@@ -143,7 +144,7 @@ pub async fn approve_fork(
 ) -> Result<(), Error> {
     check_commit(commit)?;
     let mut tx = pool.begin().await?;
-    let organization = repository_org(&mut tx, repository).await?;
+    let organization = lock_repository_org(&mut tx, repository).await?;
     if !is_owner(&mut tx, organization, actor).await? {
         return Err(refuse("approval_denied", "target organization owner required").into());
     }
@@ -182,7 +183,7 @@ pub async fn dispatch(
         return Err(refuse("invalid_dispatch", "event, pull request or delay").into());
     }
     let mut tx = pool.begin().await?;
-    let organization = repository_org(&mut tx, input.repository_id).await?;
+    let organization = lock_repository_org(&mut tx, input.repository_id).await?;
     let pull = if let Some(pull_id) = input.pull_request_id {
         Some(lock_pull(&mut tx, input.repository_id, pull_id, input.commit).await?)
     } else {
@@ -280,7 +281,9 @@ async fn lock_run(
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT r.status FROM ci_runs r JOIN ci_workflow_runs w ON w.run_id = r.id
-         WHERE r.id = $1 AND r.organization_id = $2 FOR NO KEY UPDATE OF r",
+         JOIN repositories p ON p.id = w.repository_id
+         WHERE r.id = $1 AND r.organization_id = $2 AND p.organization_id = $2
+         FOR NO KEY UPDATE OF r",
     )
     .bind(run)
     .bind(organization)
@@ -290,7 +293,8 @@ async fn lock_run(
 
 async fn cancel_locked(conn: &mut PgConnection, run: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE ci_runs SET status = 'cancelled', ended_at = clock_timestamp() WHERE id = $1",
+        "UPDATE ci_runs SET status = 'cancelled', ended_at = clock_timestamp()
+         WHERE id = $1 AND status = 'running'",
     )
     .bind(run)
     .execute(&mut *conn)
@@ -304,6 +308,31 @@ async fn cancel_locked(conn: &mut PgConnection, run: Uuid) -> Result<(), sqlx::E
     .bind(run)
     .execute(conn)
     .await?;
+    Ok(())
+}
+
+/// Transfer already holds the repository write lock, which excludes dispatch
+/// and retry. The run locks serialize cancellation with runner writes.
+pub(crate) async fn repository_transferred(
+    conn: &mut PgConnection,
+    repository: Uuid,
+) -> Result<(), sqlx::Error> {
+    let runs: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT r.id FROM ci_workflow_runs w JOIN ci_runs r ON r.id = w.run_id
+         WHERE w.repository_id = $1 AND (r.status = 'running' OR (
+             r.status = 'failed' AND EXISTS (
+                 SELECT 1 FROM ci_workflow_jobs c JOIN jobs j ON j.id = c.job_id
+                 WHERE c.run_id = r.id AND j.state IN ('pending', 'running')
+             )
+         ))
+         ORDER BY r.id FOR NO KEY UPDATE OF r",
+    )
+    .bind(repository)
+    .fetch_all(&mut *conn)
+    .await?;
+    for run in runs {
+        cancel_locked(conn, run).await?;
+    }
     Ok(())
 }
 
@@ -363,6 +392,20 @@ pub async fn retry_failed(
     name: &str,
 ) -> Result<bool, Error> {
     let mut tx = pool.begin().await?;
+    // A failed run can be revived by retry, so acquire the ownership lock
+    // before looking at the run status or locking its pull.
+    let owns_repository = sqlx::query(
+        "SELECT p.id FROM ci_workflow_runs w JOIN repositories p ON p.id = w.repository_id
+         WHERE w.run_id = $1 AND p.organization_id = $2 FOR SHARE OF p",
+    )
+    .bind(run)
+    .bind(organization)
+    .fetch_optional(&mut *tx)
+    .await?
+    .is_some();
+    if !owns_repository {
+        return Ok(false);
+    }
     // Serialize a fork retry with source updates before taking the run lock.
     sqlx::query(
         "SELECT p.id FROM ci_workflow_runs w JOIN pull_requests p ON p.id = w.pull_request_id

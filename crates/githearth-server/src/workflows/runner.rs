@@ -123,8 +123,9 @@ pub async fn claim(pool: &PgPool, credential: &str) -> Result<Option<Claim>, Err
                 w.untrusted, c.name, c.plan
          FROM jobs j JOIN ci_workflow_jobs c ON c.job_id = j.id
          JOIN ci_workflow_runs w ON w.run_id = c.run_id JOIN ci_runs r ON r.id = c.run_id
+         JOIN repositories p ON p.id = w.repository_id
          WHERE j.kind = 'ci.workflow' AND j.organization_id = $1
-           AND r.organization_id = $1 AND r.status = 'running'
+           AND p.organization_id = $1 AND r.organization_id = $1 AND r.status = 'running'
            AND j.state = 'pending' AND j.not_before <= statement_timestamp()
            AND j.attempt < j.max_attempts
            AND (c.deadline_at IS NULL OR c.deadline_at > statement_timestamp())

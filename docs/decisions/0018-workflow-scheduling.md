@@ -1,4 +1,4 @@
-# ADR 0017: Workflow scheduling and runner admission
+# ADR 0018: Workflow scheduling and runner admission
 
 Implemented for Phase 13.1. See the [workflow compatibility matrix](../operations/workflows.md)
 for the supported YAML and the local qualification boundary.
@@ -18,6 +18,8 @@ stored as a digest. An administrator of the organization receives the credential
 at enrollment. Expiry or revocation fences existing claims. The trusted runner
 adapter polls for cancellation and lease renewal. An execution backend must stop
 work on cancellation and enforce isolation independently of the scheduler.
+Repository transfer cancels outstanding runs and clears their job leases in the
+transfer transaction. Dispatch and runner writes serialize with that change.
 
 Fork approval is a deliberate action by an owner of the target organization.
 It binds to an exact head and the current source-branch generation. A committed

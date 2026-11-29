@@ -823,6 +823,7 @@ impl TransferRows {
         .bind(self.repository_id)
         .execute(&mut **tx)
         .await?;
+        crate::workflows::repository_transferred(tx, self.repository_id).await?;
         // Every repository-scoped grant on the moved repository is revoked: a
         // grant's subject must belong to the organization that owns the
         // repository (ADR 0002), and after the move the source subjects no

@@ -87,6 +87,35 @@ fn compatibility_matrix() {
     refused!("unknown-runner", "unsupported_runner");
 }
 
+#[test]
+fn rejects_alias_expansion_before_workflow_validation() {
+    let bomb = format!(
+        "a: &a [once]\nb: &b [{}]\nc: &c [{}]\nd: &d [{}]\ne: [{}]\n",
+        ["*a"; 100].join(", "),
+        ["*b"; 100].join(", "),
+        ["*c"; 100].join(", "),
+        ["*d"; 100].join(", "),
+    );
+    let repeated_scalar = format!(
+        "{MANUAL}      - run: &command {}\n{}",
+        "a".repeat(32 * 1024),
+        "      - run: *command\n".repeat(62),
+    );
+    for yaml in [&bomb, &repeated_scalar] {
+        assert!(yaml.len() < ci::MAX_WORKFLOW_BYTES);
+        let refusal = ci::parse(yaml, &[]).unwrap_err();
+        assert_eq!(refusal.reason, "invalid_yaml");
+        assert!(refusal.detail.contains("anchor"), "{refusal}");
+    }
+    assert!(
+        ci::parse(
+            &MANUAL.replace("echo fixture", "echo '*literal &text'"),
+            &[]
+        )
+        .is_ok()
+    );
+}
+
 struct Tenant {
     organization: Uuid,
     owner: Uuid,

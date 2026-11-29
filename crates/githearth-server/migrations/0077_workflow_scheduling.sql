@@ -29,6 +29,7 @@ CREATE TABLE ci_workflow_runs (
     CHECK (untrusted = (repository_id <> source_repository_id)),
     CHECK (untrusted = (fork_generation IS NOT NULL))
 );
+CREATE INDEX ci_workflow_runs_repository ON ci_workflow_runs (repository_id);
 CREATE INDEX ci_workflow_runs_pull ON ci_workflow_runs (pull_request_id) WHERE untrusted;
 
 CREATE TABLE ci_workflow_jobs (

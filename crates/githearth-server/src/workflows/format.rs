@@ -1,5 +1,6 @@
 use crate::pushes::valid_oid;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{collections::BTreeMap, fmt};
 
 pub const MAX_WORKFLOW_BYTES: usize = 64 * 1024;
@@ -186,8 +187,19 @@ pub fn parse(yaml: &str, external_allowlist: &[String]) -> Result<Workflow, Refu
     if yaml.len() > MAX_WORKFLOW_BYTES {
         return Err(refuse("workflow_too_large", "maximum size is 64 KiB"));
     }
-    let value: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(yaml).map_err(|err| refuse("invalid_yaml", err.to_string()))?;
+    // Reject anchor definitions and alias events during parsing, before the
+    // deserializer can replay a subtree or copy an aliased scalar.
+    let options = serde_saphyr::options! {
+        budget: serde_saphyr::budget! {
+            max_anchors: 0,
+            max_aliases: 0,
+            max_total_scalar_bytes: MAX_WORKFLOW_BYTES,
+        },
+        merge_keys: serde_saphyr::MergeKeyPolicy::Error,
+        reject_unsupported_tags: true,
+    };
+    let value: Value = serde_saphyr::from_str_with_options(yaml, options)
+        .map_err(|err| refuse("invalid_yaml", err.to_string()))?;
     if value.get("version").and_then(|v| v.as_u64()) != Some(1) {
         return Err(refuse("unsupported_version", "expected integer version: 1"));
     }
@@ -195,12 +207,12 @@ pub fn parse(yaml: &str, external_allowlist: &[String]) -> Result<Workflow, Refu
     if let Some(events) = value.get("on") {
         if let Some(name) = events.as_str() {
             Event::parse(name)?;
-        } else if let Some(names) = events.as_sequence() {
+        } else if let Some(names) = events.as_array() {
             for name in names.iter().filter_map(|v| v.as_str()) {
                 Event::parse(name)?;
             }
-        } else if let Some(names) = events.as_mapping() {
-            for name in names.keys().filter_map(|v| v.as_str()) {
+        } else if let Some(names) = events.as_object() {
+            for name in names.keys() {
                 Event::parse(name)?;
             }
         }
@@ -208,7 +220,7 @@ pub fn parse(yaml: &str, external_allowlist: &[String]) -> Result<Workflow, Refu
     if contains_expression(&value) {
         return Err(refuse("unsupported_syntax", "expressions"));
     }
-    let definition: Definition = serde_yaml_ng::from_value(value)
+    let definition: Definition = serde_json::from_value(value)
         .map_err(|err| refuse("unsupported_syntax", err.to_string()))?;
     debug_assert_eq!(definition.version, 1);
     let events = match definition.on {
@@ -279,15 +291,13 @@ pub fn parse(yaml: &str, external_allowlist: &[String]) -> Result<Workflow, Refu
     })
 }
 
-fn contains_expression(value: &serde_yaml_ng::Value) -> bool {
-    use serde_yaml_ng::Value;
+fn contains_expression(value: &Value) -> bool {
     match value {
         Value::String(text) => text.contains("${{"),
-        Value::Sequence(items) => items.iter().any(contains_expression),
-        Value::Mapping(fields) => fields
+        Value::Array(items) => items.iter().any(contains_expression),
+        Value::Object(fields) => fields
             .iter()
-            .any(|(key, value)| contains_expression(key) || contains_expression(value)),
-        Value::Tagged(tagged) => contains_expression(&tagged.value),
+            .any(|(key, value)| key.contains("${{") || contains_expression(value)),
         _ => false,
     }
 }
