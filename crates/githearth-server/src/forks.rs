@@ -412,6 +412,6 @@ pub(crate) async fn create_fork(
         },
     )
     .await?;
-    repository_api::authorize_replay(state, actor, auth_age, &value, replay, None).await?;
+    repository_api::authorize_replay(state, actor, &value, replay, None).await?;
     Ok((status, value))
 }

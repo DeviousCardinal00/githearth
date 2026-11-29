@@ -323,17 +323,26 @@ pub(crate) async fn require_destination_read(
     )
     .await?
     .ok_or_else(not_found)?;
+    repository_read_allowed(state, &facts, repo, Some(Duration::from_secs(auth_age)))
+        .then_some(())
+        .ok_or_else(not_found)
+}
+
+fn repository_read_allowed(
+    state: &AppState,
+    facts: &facts::Facts,
+    repo: &repositories::RepositoryRow,
+    auth_age: Option<Duration>,
+) -> bool {
     let resource = repositories::authz_repository(repo);
     state
         .authz
         .authorize(&facts.request(
             Action::RepositoryRead,
             Resource::Repository(&resource),
-            Some(Duration::from_secs(auth_age)),
+            auth_age,
         ))
         .is_allowed()
-        .then_some(())
-        .ok_or_else(not_found)
 }
 
 pub(crate) async fn lock_requested_repository(
@@ -436,7 +445,6 @@ pub(crate) async fn authorize_key_refusal<T>(
 pub(crate) async fn authorize_replay(
     state: &AppState,
     actor: &crate::Account,
-    auth_age: u64,
     value: &serde_json::Value,
     replay: Option<idempotency::Replay>,
     grant_id: Option<Uuid>,
@@ -469,8 +477,63 @@ pub(crate) async fn authorize_replay(
         None
     }
     .ok_or_else(not_found)?;
-    require_destination_read(state, &mut tx, actor, auth_age, &repo).await?;
+    let recorded_org = value
+        .get("organization_id")
+        .map(|id| {
+            id.as_str()
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(not_found)
+        })
+        .transpose()?;
+    authorize_receipt(state, &mut tx, actor, &repo, recorded_org, false).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// A receipt follows its repository id. A historical destination in another
+/// organization also discloses that organization, so check its read policy.
+pub(crate) async fn authorize_receipt(
+    state: &AppState,
+    conn: &mut PgConnection,
+    actor: &crate::Account,
+    repo: &repositories::RepositoryRow,
+    recorded_org: Option<Uuid>,
+    allow_restore: bool,
+) -> Result<(), ApiError> {
+    let facts = facts::account_snapshot(
+        conn,
+        actor.id,
+        repo.organization_id,
+        actor.is_read_only(),
+        actor.confinement.clone(),
+    )
+    .await?
+    .ok_or_else(not_found)?;
+    // For an unchanged restore path, check restore authority without the
+    // freshness gate. Returning a stored receipt performs no mutation.
+    let can_read_receipt = repository_read_allowed(state, &facts, repo, None)
+        || (allow_restore && crate::repository_restore::may_restore(state, &facts, repo, 0));
+    if !can_read_receipt {
+        return Err(not_found());
+    }
+    if let Some(org_id) = recorded_org.filter(|org_id| *org_id != repo.organization_id) {
+        let facts = facts::account_snapshot(
+            conn,
+            actor.id,
+            org_id,
+            actor.is_read_only(),
+            actor.confinement.clone(),
+        )
+        .await?
+        .ok_or_else(not_found)?;
+        if !state
+            .authz
+            .authorize(&facts.on_organization(Action::OrganizationRead, None))
+            .is_allowed()
+        {
+            return Err(not_found());
+        }
+    }
     Ok(())
 }
 
@@ -759,7 +822,7 @@ pub(crate) async fn create(
         },
     )
     .await?;
-    authorize_replay(state, actor, auth_age, &value, replay, None).await?;
+    authorize_replay(state, actor, &value, replay, None).await?;
     Ok((status, Json(serde_json::from_value(value).unwrap())))
 }
 
@@ -1004,7 +1067,7 @@ pub(crate) async fn update(
     .await;
     let (_, value, replay) =
         authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
-    authorize_replay(state, actor, auth_age, &value, replay, None).await?;
+    authorize_replay(state, actor, &value, replay, None).await?;
     Ok(Json(serde_json::from_value(value).unwrap()))
 }
 
@@ -1097,7 +1160,7 @@ macro_rules! archive_handler {
             )
             .await;
             let (status, value, replay) = authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
-            authorize_replay(state, actor, auth_age, &value, replay, None).await?;
+            authorize_replay(state, actor, &value, replay, None).await?;
             Ok((status, Json(serde_json::from_value(value).unwrap())))
         }
     };
@@ -1257,7 +1320,7 @@ pub(crate) async fn delete(
     .await;
     let (status, value, replay) =
         authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
-    authorize_replay(state, actor, auth_age, &value, replay, None).await?;
+    authorize_replay(state, actor, &value, replay, None).await?;
     Ok(status)
 }
 
@@ -1314,7 +1377,7 @@ pub(crate) async fn restore(
             .pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
-        let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+        let org_id: Uuid = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
             .bind(org_slug)
             .fetch_optional(&mut *tx)
             .await?
@@ -1322,13 +1385,17 @@ pub(crate) async fn restore(
         let repo = repositories::get(&mut tx, receipt.id)
             .await?
             .ok_or_else(not_found)?;
-        crate::repository_restore::authorize_result(
+        let unchanged = org_id == receipt.organization_id
+            && repo.organization_id == org_id
+            && receipt.name.eq_ignore_ascii_case(name)
+            && repo.name.eq_ignore_ascii_case(name);
+        authorize_receipt(
             state,
             &mut tx,
             actor,
-            auth_age,
-            (org_id, name),
             &repo,
+            Some(receipt.organization_id),
+            unchanged,
         )
         .await?;
         tx.commit().await?;
@@ -1544,7 +1611,7 @@ pub(crate) async fn grant_access(
     let (status, value, replay) =
         authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
     let grant: AccessGrant = serde_json::from_value(value.clone()).unwrap();
-    authorize_replay(state, actor, auth_age, &value, replay, Some(grant.id)).await?;
+    authorize_replay(state, actor, &value, replay, Some(grant.id)).await?;
     Ok((status, Json(grant)))
 }
 
@@ -1608,7 +1675,7 @@ pub(crate) async fn revoke_access(
     .await;
     let (status, value, replay) =
         authorize_key_refusal(state, actor, auth_age, org_slug, name, result).await?;
-    authorize_replay(state, actor, auth_age, &value, replay, Some(grant_id)).await?;
+    authorize_replay(state, actor, &value, replay, Some(grant_id)).await?;
     Ok(status)
 }
 

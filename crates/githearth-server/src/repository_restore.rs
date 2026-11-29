@@ -82,29 +82,16 @@ pub(crate) fn may_restore(
 }
 
 /// Authorize a completed restore against the repository's current path.
-pub(crate) async fn authorize_result(
+async fn authorize_result(
     state: &AppState,
     conn: &mut PgConnection,
     actor: &crate::Account,
-    auth_age: u64,
     original_path: (Uuid, &str),
     repo: &RepositoryRow,
 ) -> Result<(), ApiError> {
-    if repo.organization_id != original_path.0 || !repo.name.eq_ignore_ascii_case(original_path.1) {
-        return repository_api::require_destination_read(state, conn, actor, auth_age, repo).await;
-    }
-    let facts = facts::account_snapshot(
-        conn,
-        actor.id,
-        repo.organization_id,
-        actor.is_read_only(),
-        actor.confinement.clone(),
-    )
-    .await?
-    .ok_or_else(not_found)?;
-    may_restore(state, &facts, repo, auth_age)
-        .then_some(())
-        .ok_or_else(not_found)
+    let unchanged =
+        repo.organization_id == original_path.0 && repo.name.eq_ignore_ascii_case(original_path.1);
+    repository_api::authorize_receipt(state, conn, actor, repo, None, unchanged).await
 }
 
 /// Restore `name` in `org_slug` as `actor_id`.
@@ -168,18 +155,6 @@ pub(crate) async fn restore_repository_scoped(
         repository_api::require_destination_read(state, &mut conn, actor, auth_age, destination)
             .await?;
     }
-    let Some(facts) = facts::account_snapshot(
-        &mut conn,
-        actor_id,
-        org_id,
-        actor.is_read_only(),
-        actor.confinement.clone(),
-    )
-    .await?
-    else {
-        return Err(not_found());
-    };
-
     let mut repo = match prior_operation {
         Some(operation_id) => repositories::find_by_operation(&mut conn, operation_id)
             .await?
@@ -203,6 +178,22 @@ pub(crate) async fn restore_repository_scoped(
             }
         },
     };
+    // The operation id identifies the completed restore after an interruption
+    // between activating the row and storing the receipt.
+    if repo.status == RepositoryStatus::Active && prior_operation.is_some() {
+        authorize_result(state, &mut conn, actor, (org_id, name), &repo).await?;
+        conn.commit().await?;
+        return Ok(repo);
+    }
+    let facts = facts::account_snapshot(
+        &mut conn,
+        actor_id,
+        org_id,
+        actor.is_read_only(),
+        actor.confinement.clone(),
+    )
+    .await?
+    .ok_or_else(not_found)?;
     conn.commit().await?;
 
     let loaded = repository_api::Loaded {
@@ -212,13 +203,6 @@ pub(crate) async fn restore_repository_scoped(
         facts,
         repo: repo.clone(),
     };
-    // A retry of an already completed restore is success, not "not deleted":
-    // the operation id is the proof that this is the same request.
-    if repo.status == RepositoryStatus::Active && prior_operation.is_some() {
-        return may_restore(state, &loaded.facts, &repo, auth_age)
-            .then_some(repo)
-            .ok_or_else(not_found);
-    }
     repository_api::require(state, &loaded, Action::RepositoryRestore)?;
     if !matches!(
         repo.status,
@@ -262,8 +246,7 @@ pub(crate) async fn restore_repository_scoped(
                 // Another request changed the row first. Resume a restore it
                 // started; anything else is no longer restorable.
                 if current.status == RepositoryStatus::Active && prior_operation.is_some() {
-                    authorize_result(state, &mut tx, actor, auth_age, (org_id, name), &current)
-                        .await?;
+                    authorize_result(state, &mut tx, actor, (org_id, name), &current).await?;
                     tx.commit().await?;
                     return Ok(current);
                 }
@@ -330,7 +313,7 @@ pub(crate) async fn restore_repository_scoped(
     };
     if current.status != RepositoryStatus::Restoring {
         return if current.status == RepositoryStatus::Active {
-            authorize_result(state, &mut conn, actor, auth_age, (org_id, name), &current).await?;
+            authorize_result(state, &mut conn, actor, (org_id, name), &current).await?;
             Ok(current)
         } else {
             repository_api::require_destination_read(state, &mut conn, actor, auth_age, &current)
@@ -368,8 +351,7 @@ pub(crate) async fn restore_repository_scoped(
                     return Err(not_found());
                 };
                 return if row.status == RepositoryStatus::Active {
-                    authorize_result(state, &mut conn, actor, auth_age, (org_id, name), &row)
-                        .await?;
+                    authorize_result(state, &mut conn, actor, (org_id, name), &row).await?;
                     Ok(row)
                 } else {
                     repository_api::require_destination_read(

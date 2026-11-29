@@ -409,21 +409,15 @@ pub(crate) async fn run(
         let repo = repositories::get(&mut tx, result.id)
             .await?
             .ok_or_else(not_found)?;
-        repository_api::require_destination_read(state, &mut tx, account, auth_age, &repo).await?;
-        // The receipt names the original target even after another move.
-        if repository_api::target_access(
-            &mut tx,
+        repository_api::authorize_receipt(
             state,
-            actor,
-            auth_age,
-            result.organization_id,
-            true,
+            &mut tx,
+            account,
+            &repo,
+            Some(result.organization_id),
+            false,
         )
-        .await?
-            != TargetAccess::MayCreate
-        {
-            return Err(not_found());
-        }
+        .await?;
         tx.commit().await?;
     }
     Ok(result)

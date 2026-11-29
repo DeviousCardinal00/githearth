@@ -2737,6 +2737,17 @@ async fn a_transfer_receipt_remains_authorized_after_a_second_transfer() {
     .await
     .unwrap();
 
+    assert_eq!(replay().await, original);
+    sqlx::query(
+        "UPDATE grants SET revoked_at = now(), revoked_by = $2 \
+         WHERE scope_id = $1 AND subject_id = $2 AND role = 'read'",
+    )
+    .bind(f.other_id)
+    .bind(f.owner.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
     let missing = api_response(
         &f.app,
         "POST",
@@ -2749,6 +2760,49 @@ async fn a_transfer_receipt_remains_authorized_after_a_second_transfer() {
     assert_eq!(missing.0, StatusCode::NOT_FOUND);
     assert_eq!(replay().await, missing);
     assert_eq!(repo_row(&f.pool, f.repo_id).await.0, third_id);
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_transfer_receipt_at_its_recorded_destination_only_requires_repository_read() {
+    let f = fixture("receipt-reader").await;
+    let path = f.transfer_path(&f.org_slug, &f.repo_name);
+    let body = json!({"organization": f.other_slug, "fork_pull_requests": "refuse"});
+    let key = tag("transfer");
+    let request = |token| api(&f.app, "POST", &path, Some(token), Some(&key), Some(&body));
+    let receipt = request(&f.owner.token).await;
+    assert_eq!(receipt.0, StatusCode::OK, "{}", receipt.1);
+
+    add_membership(&f.pool, f.other_id, f.outsider.id, "owner").await;
+    add_grant(&f.pool, f.other_id, f.owner.id, "read").await;
+    sqlx::query(
+        "UPDATE grants SET revoked_at = now(), revoked_by = $2 \
+         WHERE scope_id = $1 AND subject_id = $2 AND role = 'owner'",
+    )
+    .bind(f.other_id)
+    .bind(f.owner.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE memberships SET role = 'member' WHERE organization_id = $1 AND account_id = $2",
+    )
+    .bind(f.other_id)
+    .bind(f.owner.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE sessions SET authenticated_at = clock_timestamp() - interval '1 day' \
+         WHERE account_id = $1",
+    )
+    .bind(f.owner.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    assert_eq!(request(&f.owner.token).await, receipt);
     f.finish().await;
 }
 

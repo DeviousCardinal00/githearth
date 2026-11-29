@@ -780,6 +780,50 @@ async fn restore_keeps_id_history_issues_and_pull_requests() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn an_owner_with_a_stale_session_can_replay_a_private_restore_receipt() {
+    let env = setup_with(false).await;
+    let name = tag("stale-restore-replay");
+    let id = create_repo(&env, &name).await;
+    delete_repo(&env, &name).await;
+
+    let cookie = format!("githearth_session={}", env.owner_token);
+    let repository = env.web_path(&name);
+    let (status, html) = page(&env.app, &repository, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::GONE);
+    let csrf = hidden(&html, "csrf_token");
+    let key = hidden(&html, "idempotency_key");
+    let receipt = restore_repo(&env, &name, &env.owner_token, Some(&key)).await;
+    assert_eq!(receipt.0, StatusCode::OK, "{}", receipt.1);
+    assert_eq!(receipt.1["id"], json!(id));
+    assert_eq!(receipt.1["visibility"], "private");
+
+    sqlx::query(
+        "UPDATE sessions SET authenticated_at = clock_timestamp() - interval '1 day' \
+         WHERE token_hash = sha256($1::bytea)",
+    )
+    .bind(&env.owner_token)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        restore_repo(&env, &name, &env.owner_token, Some(&key)).await,
+        receipt
+    );
+    assert_eq!(
+        post_form(
+            &env.app,
+            &format!("{repository}/restore"),
+            &cookie,
+            &[("csrf_token", &csrf), ("idempotency_key", &key)],
+        )
+        .await,
+        (StatusCode::SEE_OTHER, Some(repository))
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_site_admin_can_reclaim_a_restore_already_completed_by_a_peer() {
     let env = setup_with(false).await;
     let name = tag("retry");
@@ -822,9 +866,21 @@ async fn a_site_admin_can_reclaim_a_restore_already_completed_by_a_peer() {
     .await
     .unwrap();
     assert_eq!(released.rows_affected(), 1);
+    sqlx::query(
+        "UPDATE sessions SET authenticated_at = clock_timestamp() - interval '1 day' \
+         WHERE account_id = $1",
+    )
+    .bind(admin)
+    .execute(&env.pool)
+    .await
+    .unwrap();
     let (status, replay) = restore_repo(&env, &name, &admin_token, Some(&key)).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay, completed);
+    assert_eq!(
+        restore_repo(&env, &name, &admin_token, Some(&key)).await,
+        (status, completed)
+    );
     assert_eq!(clone_head(&env, &name).await, expected);
     let events: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_events WHERE organization_id=$1 AND kind='repository.restored'",
