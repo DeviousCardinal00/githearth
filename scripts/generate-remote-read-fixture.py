@@ -23,14 +23,16 @@ def generate(directory, shape):
     files, depth, filler_bytes, large_bytes = SHAPES[shape]
     repo = directory / "repo"
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1",
                GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
                GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid",
                GIT_AUTHOR_DATE="2000-01-01T00:00:00Z",
                GIT_COMMITTER_DATE="2000-01-01T00:00:00Z")
 
     def git(*args):
-        return subprocess.check_output(["git", "-C", str(repo), *args], env=env)
+        return subprocess.check_output(
+            ["git", "-C", str(repo), "-c", f"core.excludesFile={os.devnull}",
+             "-c", f"core.attributesFile={os.devnull}", *args], env=env)
 
     def put(path, data):
         target = repo / path

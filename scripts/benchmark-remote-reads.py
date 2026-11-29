@@ -2,7 +2,9 @@
 """Compare Git clone/fetch with immutable reads through the API and remote CLI."""
 import argparse
 import base64
+from collections import deque
 from contextlib import contextmanager
+from ipaddress import ip_address
 import json
 import math
 import os
@@ -19,6 +21,11 @@ from urllib.parse import urlsplit
 
 CAP = 1024 * 1024
 MISSING_PATH = "benchmark-missing.txt"
+LOOPBACK_OPT_IN = "GITHEARTH_ALLOW_LOOPBACK_HTTP"
+API_SAMPLE_REQUESTS = 2
+# Smart HTTP v2 uses info/refs, ls-refs, then fetch for these fixture histories.
+GIT_DISCOVERY_REQUESTS = 2
+GIT_TRANSFER_REQUESTS = 3
 
 
 def require(condition, message):
@@ -95,10 +102,50 @@ def interface_bytes(interface):
 
 
 def valid_url(url, schemes):
+    require(not any(ord(char) < 33 or ord(char) == 127 or char in "\\?#" for char in url),
+            "use a server or Git URL without whitespace, control characters, backslashes,"
+            " query or fragment")
     parsed = urlsplit(url)
     require(parsed.scheme in schemes and (parsed.hostname or parsed.scheme == "file")
-            and not parsed.username and not parsed.password and not parsed.query
-            and not parsed.fragment, "use a server or Git URL without embedded credentials")
+            and parsed.username is None and parsed.password is None,
+            "use a server or Git URL without embedded credentials")
+    if parsed.scheme == "http":
+        require(re.fullmatch(r"(?:[0-9.]+|\[[0-9a-fA-F:]+\])(?::[0-9]+)?", parsed.netloc),
+                "HTTPS is required for remote servers")
+        try:
+            loopback = ip_address(parsed.hostname).is_loopback
+        except ValueError:
+            loopback = False
+        require(loopback, "HTTPS is required for remote servers")
+        require(os.getenv(LOOPBACK_OPT_IN) == "1",
+                f"loopback HTTP requires {LOOPBACK_OPT_IN}=1")
+    return parsed.scheme
+
+
+class RequestBudget:
+    def __init__(self, per_minute):
+        self.per_minute = per_minute
+        self.recent = deque()
+        self.used = 0
+
+    @contextmanager
+    def reserve(self, count):
+        while self.recent:
+            finished, previous_count = self.recent[0]
+            remaining = finished + 60 - time.monotonic()
+            if remaining <= 0:
+                self.recent.popleft()
+                self.used -= previous_count
+            elif self.used + count <= self.per_minute:
+                break
+            else:
+                time.sleep(remaining)
+        try:
+            yield
+        finally:
+            # Charge until a minute after the last possible request in the workload.
+            self.recent.append((time.monotonic(), count))
+            self.used += count
 
 
 def normalized_patch(patch):
@@ -114,30 +161,45 @@ class Benchmark:
         self.source = args.fixture.resolve().parent / "repo"
         self.methods = ["git", "api", "cli"] if args.method == "all" else [args.method]
         self.env = {key: value for key, value in os.environ.items()
-                    if key not in {"GITHEARTH_TOKEN", "BENCHMARK_GIT_USER", "BENCHMARK_GIT_TOKEN"}
+                    if key not in {"GITHEARTH_TOKEN", "BENCHMARK_GIT_USER", "BENCHMARK_GIT_TOKEN",
+                                   "BENCHMARK_GIT_HEADER"}
                     and not key.startswith(("GIT_TRACE", "GIT_CONFIG"))}
         self.local_git_env = dict(self.env, GIT_TERMINAL_PROMPT="0",
                                   GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_ASKPASS"):
             self.local_git_env.pop(key, None)
-        self.git_env = dict(self.local_git_env)
-        self.git_auth = []
-        user, secret = os.getenv("BENCHMARK_GIT_USER"), os.getenv("BENCHMARK_GIT_TOKEN")
+        self.git_env = dict(self.local_git_env,
+                            GIT_CEILING_DIRECTORIES=str(workspace.resolve().parent))
+        self.git_network_options = []
+        self.git_budget = None
+        self.api_budget = None
         if "git" in self.methods:
             require(args.git_url, "--git-url is required for Git measurements")
-            valid_url(args.git_url, {"file", "http", "https"})
-            require(bool(user) == bool(secret), "set both Git credential variables")
-            if user:
-                credentials = base64.b64encode(f"{user}:{secret}".encode()).decode()
-                self.git_env["BENCHMARK_GIT_HEADER"] = f"Authorization: Basic {credentials}"
-                self.git_auth = ["--config-env=http.extraHeader=BENCHMARK_GIT_HEADER"]
+            scheme = valid_url(args.git_url, {"file", "http", "https"})
+            self.git_env["GIT_ALLOW_PROTOCOL"] = scheme
+            if scheme != "file":
+                require(args.git_requests_per_minute >= GIT_TRANSFER_REQUESTS,
+                        f"--git-requests-per-minute must be at least {GIT_TRANSFER_REQUESTS}")
+                self.git_budget = RequestBudget(args.git_requests_per_minute)
+                self.git_network_options = ["-c", "http.followRedirects=false"]
+                if scheme == "http":
+                    self.git_env.update(no_proxy="*", NO_PROXY="*")
+                user, secret = os.getenv("BENCHMARK_GIT_USER"), os.getenv("BENCHMARK_GIT_TOKEN")
+                require(bool(user) == bool(secret), "set both Git credential variables")
+                if user:
+                    credentials = base64.b64encode(f"{user}:{secret}".encode()).decode()
+                    self.git_env["BENCHMARK_GIT_HEADER"] = f"Authorization: Basic {credentials}"
+                    self.git_network_options += ["--config-env=http.extraHeader=BENCHMARK_GIT_HEADER"]
 
         self.token = os.getenv("GITHEARTH_TOKEN")
         if set(self.methods) & {"api", "cli"}:
             require(args.server and args.repository and self.token,
                     "remote measurements require --server, --repository and GITHEARTH_TOKEN")
-            valid_url(args.server, {"http", "https"})
+            self.api_scheme = valid_url(args.server, {"http", "https"})
+            require(args.api_requests_per_minute >= API_SAMPLE_REQUESTS,
+                    f"--api-requests-per-minute must be at least {API_SAMPLE_REQUESTS}")
+            self.api_budget = RequestBudget(args.api_requests_per_minute)
             require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repository)
                     and not {".", ".."}.intersection(args.repository.split("/")),
                     "--repository must be org/repo")
@@ -155,7 +217,12 @@ class Benchmark:
         self.patch = normalized_patch(self.git(setup, self.diff_args(self.source)))
 
     def git(self, sample, args, *, network=False):
-        command = ["git", *(self.git_auth if network else []), *args]
+        options = []
+        if network:
+            options += self.git_network_options
+            if args[0] != "-C":
+                options += ["-C", str(self.workspace)]
+        command = ["git", *options, *args]
         return sample.run("Git " + (args[0] if args[0] != "-C" else args[2]), command,
                           self.git_env if network else self.local_git_env)
 
@@ -171,7 +238,10 @@ class Benchmark:
         return oid.decode().strip(), data
 
     def request(self, sample, path, payload=None):
-        command = ["curl", "--disable", "--silent", "--fail", "--http1.1", "--header", "@-"]
+        command = ["curl", "--disable", "--silent", "--fail", "--globoff", "--http1.1",
+                   "--proto", f"={self.api_scheme}", "--header", "@-"]
+        if self.api_scheme == "http":
+            command += ["--noproxy", "*"]
         if payload is not None:
             command += ["--header", "Content-Type: application/json", "--data-binary",
                         json.dumps(payload, separators=(",", ":"))]
@@ -243,31 +313,54 @@ class Benchmark:
         return self.git(sample, self.diff_args(checkout))
 
     def prepare(self):
-        sample = Sample(self.args.timeout)
         if "git" in self.methods:
             base_branch = self.fixture["base_branch"]
-            output = self.git(sample, ["ls-remote", self.args.git_url, "refs/heads/main",
-                                       f"refs/heads/{base_branch}"], network=True)
+            with self.pace("git", GIT_DISCOVERY_REQUESTS):
+                output = self.git(Sample(self.args.timeout),
+                                  ["ls-remote", self.args.git_url, "refs/heads/main",
+                                   f"refs/heads/{base_branch}"], network=True)
             refs = {ref: oid for oid, ref in
                     (line.split("\t") for line in output.decode().splitlines())}
             require(refs.get("refs/heads/main") == self.head
                     and refs.get(f"refs/heads/{base_branch}") == self.base,
                     "published main or benchmark-base differs from fixture")
             if "fetch" in self.args.phases:
-                self.git(sample, ["clone", "--no-local", "--no-checkout", "--single-branch",
-                                  "--no-tags", "--branch", base_branch,
-                                  self.args.git_url, str(self.seed)], network=True)
+                with self.pace("git", GIT_TRANSFER_REQUESTS):
+                    self.git(Sample(self.args.timeout),
+                             ["clone", "--no-local", "--no-checkout", "--single-branch",
+                              "--no-tags", "--branch", base_branch,
+                              self.args.git_url, str(self.seed)], network=True)
         if "api" in self.methods:
+            sample = Sample(self.args.timeout)
             paths = [self.paths[0], self.fixture["binary_path"], self.fixture["large_path"]]
             paths = [path for path in paths if path]
             blobs = [self.expected_blob(sample, path) for path in paths]
-            self.batch(sample, [*paths, MISSING_PATH], [*blobs, None])
+            with self.pace("api", 1):
+                self.batch(sample, [*paths, MISSING_PATH], [*blobs, None])
 
-    def measure(self, method, phase):
+    @contextmanager
+    def pace(self, method, requests):
+        budget = self.git_budget if method == "git" else self.api_budget
+        if budget is None:
+            yield
+        else:
+            with budget.reserve(requests):
+                yield
+
+    def measure(self, method, phase, *, reset_cache=False):
         checkout = self.workspace / "checkout"
         if method == "git" and phase == "fetch":
             shutil.copytree(self.seed, checkout)
         try:
+            if reset_cache:
+                try:
+                    subprocess.run(["/bin/sh", "-c", self.args.cache_reset_command],
+                                   env=self.env, stdin=subprocess.DEVNULL, stdout=sys.stderr,
+                                   check=True, timeout=self.args.timeout)
+                except subprocess.CalledProcessError as error:
+                    raise ValueError(f"cache reset command failed (exit {error.returncode})") from None
+                except subprocess.TimeoutExpired:
+                    raise ValueError("cache reset command timed out") from None
             before = interface_bytes(self.args.network_interface)
             sample = Sample(self.args.timeout)
             if method == "git":
@@ -319,7 +412,11 @@ def run(args, workspace):
         for phase in args.phases:
             for method in order:
                 try:
-                    result = bench.measure(method, phase)
+                    requests = GIT_TRANSFER_REQUESTS if method == "git" else API_SAMPLE_REQUESTS
+                    with bench.pace(method, requests):
+                        result = bench.measure(
+                            method, phase,
+                            reset_cache=bool(args.cache_reset_command and index >= args.warmups))
                 except (OSError, ValueError, KeyError) as error:
                     kind = "warmup" if index < args.warmups else "sample"
                     raise ValueError(f"{phase}/{method} {kind} {index + 1}: {error}") from None
@@ -328,10 +425,138 @@ def run(args, workspace):
     return {
         "fixture": bench.fixture,
         "warmups_per_cell": args.warmups,
+        "server_cache_state": "reset-before-sample" if args.cache_reset_command else "uncontrolled",
+        "request_budgets_per_minute": {
+            "api": args.api_requests_per_minute if bench.api_budget else None,
+            "git": args.git_requests_per_minute if bench.git_budget else None,
+        },
         "network_interface": args.network_interface,
         "cells": [{"phase": phase, "method": method, "summary": summarize(rows), "samples": rows}
                   for (phase, method), rows in groups.items()],
     }
+
+
+def self_test(args, workspace):
+    from copy import copy
+    from unittest.mock import patch
+
+    fixture = workspace / "fixture"
+    generator = Path(__file__).resolve().with_name("generate-remote-read-fixture.py")
+    xdg = workspace / "xdg"
+    (xdg / "git").mkdir(parents=True)
+    generate = [sys.executable, str(generator), "small"]
+    env = dict(os.environ, XDG_CONFIG_HOME=str(xdg))
+    subprocess.run([*generate, str(fixture)], env=env, check=True)
+    (xdg / "git" / "ignore").write_text("*.bin\n")
+    (xdg / "git" / "attributes").write_text("*.rs text working-tree-encoding=UTF-16LE\n")
+    hostile = workspace / "hostile-fixture"
+    subprocess.run([*generate, str(hostile)], env=env, check=True)
+    args.fixture = fixture / "fixture.json"
+    require(args.fixture.read_bytes() == (hostile / "fixture.json").read_bytes(),
+            "global ignore or attributes changed the fixture")
+    args.git_url = (fixture / "repo").as_uri()
+    args.method, args.samples, args.warmups = "git", 3, 1
+    args.phases, args.network_interface = ("clone", "fetch"), None
+    args.cache_reset_command = None
+
+    remote = copy(args)
+    remote.method, remote.repository = "all", "bench/read-small"
+    remote.git_url = remote.server = "https://staging.example"
+    credentials = {"BENCHMARK_GIT_USER": "test", "BENCHMARK_GIT_TOKEN": "test",
+                   "GITHEARTH_TOKEN": "test"}
+    with patch.dict(os.environ, credentials):
+        for field in ("git_url", "server"):
+            for host, opt_in, allowed in [
+                ("staging.example", "0", False), ("staging.example", "1", False),
+                ("localhost", "1", False), ("127.0.0.1", "0", False),
+                ("127.0.0.1", "1", True), ("[::1]", "1", True),
+            ]:
+                target = copy(remote)
+                setattr(target, field, f"http://{host}:8080")
+                with patch.dict(os.environ, {LOOPBACK_OPT_IN: opt_in}):
+                    try:
+                        Benchmark(target, workspace)
+                    except ValueError as error:
+                        if allowed or ("HTTPS is required" not in str(error)
+                                       and "loopback HTTP requires" not in str(error)):
+                            raise
+                    else:
+                        require(allowed, f"cleartext URL accepted for {field}: {host}")
+        simulation = workspace / "simulation"
+        simulation.mkdir()
+        check_pacing_and_resets(remote, simulation, args.git_url)
+    return run(args, workspace)
+
+
+def check_pacing_and_resets(args, workspace, fixture_url):
+    from unittest.mock import patch
+
+    args.samples = args.warmups = 1
+    args.api_requests_per_minute, args.git_requests_per_minute = 3, 5
+    args.cache_reset_command = "reset-staging"
+    now = 0
+    events = []
+    charges = {"api": [], "git": []}
+    git = Benchmark.git
+
+    def clock():
+        return now
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def charge(kind, count):
+        charges[kind].append((now, count))
+
+    def local_git(bench, sample, command, *, network=False):
+        if network:
+            charge("git", GIT_DISCOVERY_REQUESTS if command[0] == "ls-remote"
+                   else GIT_TRANSFER_REQUESTS)
+            command = [fixture_url if arg == args.git_url else arg for arg in command]
+        return git(bench, sample, command)
+
+    def preflight(bench, sample, paths, blobs):
+        charge("api", 1)
+        require(paths[-1] == MISSING_PATH and blobs[1][1].startswith(b"\0"),
+                "fixture binary or missing-path preflight differs")
+
+    def workload(bench, sample, method):
+        events.append(method)
+        charge("git" if method == "git" else "api",
+               GIT_TRANSFER_REQUESTS if method == "git" else API_SAMPLE_REQUESTS)
+        sleep(0.25)
+        sample.first_file()
+        sleep(0.25)
+        return bench.patch
+
+    def reset(command, **kwargs):
+        require(command == ["/bin/sh", "-c", args.cache_reset_command],
+                "wrong cache reset command")
+        events.append("reset")
+        sleep(5)
+
+    with patch.object(time, "monotonic", clock), patch.object(time, "perf_counter", clock), \
+         patch.object(time, "sleep", sleep), patch.object(Benchmark, "git", local_git), \
+         patch.object(Benchmark, "batch", preflight), patch.object(subprocess, "run", reset), \
+         patch.object(Benchmark, "api_workload", lambda b, s: workload(b, s, "api")), \
+         patch.object(Benchmark, "cli_workload", lambda b, s: workload(b, s, "cli")), \
+         patch.object(Benchmark, "git_workload", lambda b, s, p, c: workload(b, s, "git")):
+        report = run(args, workspace)
+    require(events[:6] == ["git", "api", "cli"] * 2
+            and events[6:] == ["reset", "api", "reset", "cli", "reset", "git"] * 2,
+            "cache resets must run immediately before each measured workload")
+    require(report["server_cache_state"] == "reset-before-sample", "cache reset state missing")
+    require(report["request_budgets_per_minute"] == {"api": 3, "git": 5},
+            "configured request budgets missing from report")
+    for cell in report["cells"]:
+        sample, = cell["samples"]
+        require((sample["first_file_ms"], sample["elapsed_ms"]) == (250, 500),
+                "pacing or cache reset entered sample timing")
+    for kind, limit in (("api", 3), ("git", 5)):
+        for end, _ in charges[kind]:
+            require(sum(count for start, count in charges[kind] if end - 60 < start <= end)
+                    <= limit, f"{kind} pacing exceeded the configured request budget")
 
 
 def main():
@@ -346,8 +571,14 @@ def main():
     parser.add_argument("--network-interface", help="Linux client interface for RX/TX byte counters")
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument("--warmups", type=int, default=2)
+    parser.add_argument("--api-requests-per-minute", type=int, default=60,
+                        help="shared API and CLI request budget (default: 60)")
+    parser.add_argument("--git-requests-per-minute", type=int, default=120,
+                        help="Smart HTTP(S) request budget (default: 120)")
+    parser.add_argument("--cache-reset-command",
+                        help="shell command run before each measured sample, outside timing")
     parser.add_argument("--timeout", type=float, default=120, help="seconds allowed per command")
-    parser.add_argument("--self-test", action="store_true", help="run Git clone/fetch over file://")
+    parser.add_argument("--self-test", action="store_true", help="run the offline benchmark checks")
     args = parser.parse_args()
     args.phases = ("clone", "fetch") if args.phase == "both" else (args.phase,)
     if not args.self_test and not args.fixture:
@@ -357,15 +588,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="githearth-remote-read-") as directory:
             workspace = Path(directory)
-            if args.self_test:
-                fixture = workspace / "fixture"
-                generator = Path(__file__).with_name("generate-remote-read-fixture.py")
-                subprocess.run([sys.executable, str(generator), "small", str(fixture)], check=True)
-                args.fixture = fixture / "fixture.json"
-                args.git_url = (fixture / "repo").as_uri()
-                args.method, args.samples, args.warmups = "git", 3, 1
-                args.phases, args.network_interface = ("clone", "fetch"), None
-            report = run(args, workspace)
+            report = self_test(args, workspace) if args.self_test else run(args, workspace)
         print(json.dumps({"self_test": args.self_test, **report}, indent=2))
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"remote-read benchmark failed: {error}\n")

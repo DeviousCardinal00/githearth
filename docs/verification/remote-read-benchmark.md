@@ -57,13 +57,16 @@ repository-scoped `repo:read` token for the `api` audience and load it into
 username and load a Git-audience repository read credential into
 `BENCHMARK_GIT_TOKEN` for Smart HTTP Basic auth. Export those values in the
 benchmark shell. The harness passes credentials out of band and omits them from
-its JSON. Export `GITHEARTH_ALLOW_LOOPBACK_HTTP=1` for a CLI pointed at a loopback
-IP over HTTP. [Scoped access tokens](../operations/tokens.md)
+its JSON. The harness validates every selected URL before network preflight.
+Use HTTPS for staging. For local HTTP development, export
+`GITHEARTH_ALLOW_LOOPBACK_HTTP=1` and use a literal loopback address such as
+`127.0.0.1` or `[::1]` for both URLs. [Scoped access tokens](../operations/tokens.md)
 
 ## Run
 
-The self-test works from main and uses a temporary fixture served over Git's
-`file://` transport, with three measured samples per Git phase.
+After this PR merges, run the self-test from main. It checks URL admission,
+request pacing, cache-reset ordering and fixture determinism offline, and takes
+three measured samples per Git phase over Git's `file://` transport.
 
 ```sh
 python3 scripts/benchmark-remote-reads.py --self-test
@@ -84,7 +87,8 @@ python3 scripts/benchmark-remote-reads.py \
   --fixture "$scratch/$shape/fixture.json" --git-url "$git_url" \
   --server "$server" --repository "$repository" --cli "$cli" \
   --network-interface "$iface" --samples 30 --warmups 2 \
-  > "$scratch/$shape-results.json"
+  --api-requests-per-minute 60 --git-requests-per-minute 120 \
+  > "$scratch/$shape-uncontrolled-cache.json"
 ```
 
 Repeat with the corresponding origin, repository and manifest for each shape.
@@ -94,9 +98,9 @@ state. The harness aborts on command failure or a correctness mismatch. Record
 any failed run separately with a sanitized error and rerun the full affected
 cell after resolving the cause.
 
-- **Clone phase (cold Git client).** Begin with no clone. Clone full reachable
+- **Clone phase.** Begin with no clone. Clone full reachable
   history without checking out a worktree, read two blobs at head, then diff.
-- **Fetch phase (warm Git client).** Before timing, copy the seed containing only
+- **Fetch phase.** Before timing, copy the seed containing only
   the branch at base and its history. Fetch the published head, read the same
   two blobs, then diff. Each sample starts from the same seed so fetch transfers
   the same update.
@@ -105,10 +109,71 @@ cell after resolving the cause.
   HTTP/1.1 with curl. The CLI driver calls `remote read` once and `remote diff`
   once. Path selection for the remote diff occurs on the client.
 
-The run is serial and rotates method order. Warmup rounds are discarded. These
-phases describe client checkout state. Server and filesystem caches are left to
-warm normally. Record unusual load, route changes, and any cache resets with
-the run.
+The run is serial and rotates method order. Warmup rounds are discarded.
+
+### Request budgets
+
+API and CLI share an API budget of 60 requests/minute per account and 300 per
+organization by default. Each API or CLI workload uses two requests: one
+batch-read and one compare. The example uses 257 API requests per fixture,
+including the single API preflight and both methods across both phases and
+all 32 rounds.
+
+Authenticated Smart HTTP uses a separate Git budget of 120 requests/minute
+per account and 600 per organization. The harness reserves up to two requests
+for ref discovery and three for each clone or fetch, including the base seed.
+That reserves up to 197 Git requests in the example. Anonymous Git reads
+default to 120/minute per address and 2,000 installation-wide. Git over
+`file://` spends no HTTP budget. [Server limits](../operations/limits.md)
+
+Set the two flags to the available share of the smallest limit that applies
+to each transport. The harness reserves the full workload before starting it
+and holds that reservation for a minute after completion. It paces preflight,
+seed setup, warmups, and measured workloads. All pacing waits occur outside
+sample timing and network counters. Leave headroom for shared traffic and
+allow a minute between runs that share a budget, including after fixture
+publishing if it uses the same Git budget.
+
+### Server cache state
+
+Run both checkout phases with the cache procedure you intend to compare.
+The default result records `server_cache_state: uncontrolled`. Preflight and
+warmups can populate caches in that run. For a cold-cache run, repeat the
+command with `--warmups 0 --cache-reset-command "$scratch/reset-staging.sh"`
+and a distinct output file. The hook runs after preflight and seed setup,
+after pacing and seed copying, and immediately before each measured workload.
+A failing or timed-out hook aborts the run. JSON records
+`server_cache_state: reset-before-sample`.
+
+On the dedicated staging VMs, create an executable reset script on the client.
+Use the actual SSH aliases, service units, and staging HTTPS origin in place
+of the example values. The remote commands use noninteractive sudo. Stopping
+PostgreSQL clears its shared buffers, stopping GitHearth clears its process
+state, and dropping Linux caches on both VMs evicts filesystem caches before
+restarting the services.
+
+```sh
+#!/bin/sh
+set -eu
+ssh -o BatchMode=yes bench-app 'sudo -n systemctl stop githearth-server'
+ssh -o BatchMode=yes bench-db 'sudo -n systemctl stop postgresql'
+for host in bench-app bench-db; do
+  ssh -o BatchMode=yes "$host" "sudo -n sh -c 'sync && echo 3 > /proc/sys/vm/drop_caches'"
+done
+ssh -o BatchMode=yes bench-db 'sudo -n systemctl start postgresql'
+ssh -o BatchMode=yes bench-app 'sudo -n systemctl start githearth-server'
+until curl --disable --fail --silent --max-time 2 --output /dev/null \
+    https://staging.example/health/ready; do
+  sleep 1
+done
+```
+
+Verify the hook by running it once before the first benchmark. Keep fixture
+traffic idle after the reset and use only the readiness check while the
+services start. Service startup and readiness queries can repopulate some
+database pages. This procedure measures the first fixture read after restart.
+Record the reset script, readiness check, client cache conditions, any cache
+layers outside those VMs, and unusual load or route changes with the results.
 
 ## Interpret results
 
@@ -117,9 +182,9 @@ the run.
   batch and decoding its first file. For the CLI this is the first complete
   output frame. Git includes clone or fetch and the first blob read.
 - **Elapsed latency** includes both files and the scoped patch. It includes
-  process startup and excludes seed copying, clone removal, and the common
-  patch check. p95 is the nearest-rank value across measured samples in each
-  cell.
+  process startup and excludes request pacing, cache resets, seed copying,
+  clone removal, and the common patch check. p95 is the nearest-rank value
+  across measured samples in each cell.
 - **Client CPU and peak RSS** are the sum of user and system CPU and the maximum
   OS-reported RSS across the workload commands, respectively. This follows
   `wait4` accounting for each command and its reaped children. RSS is a
@@ -131,8 +196,9 @@ the run.
   packets appear in RX and TX, so use RX alone for combined traffic. A missing
   counter is reported as `null` in JSON.
 
-If also collecting server cost, isolate one method and phase per run. On the
-app VM, bracket that run with the staging service's cgroup v2 `cpu.stat`
+For whole-run server cost, isolate one method and phase per run and keep the
+service cgroup alive throughout. On the app VM, bracket that run with the
+staging service's cgroup v2 `cpu.stat`
 (`usage_usec`) and sample `memory.current` at a fixed interval. Record the
 baseline, interval, and observed peak. That collection includes warmups, setup
 requests, service children and unrelated work in the same cgroup. Keep it
@@ -151,18 +217,18 @@ unavailable where appropriate.
   applicable
 - TLS ingress, client network path, interface, and idle traffic observation
 - Fixture shape, base/head IDs, manifest, tree and pack bytes
-- Samples, warmups, cache conditions, and anomalies
+- Samples, warmups, request budgets, server cache state, and anomalies
 - Correctness verdict and path to raw JSON
 - Server CPU delta and memory observations, if collected
 
-| Fixture | Phase | Method | Samples | RX bytes median | TX bytes median | First file median ms | Elapsed p95 ms | Client CPU median ms | Client RSS max bytes |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| | clone | Git | | | | | | | |
-| | clone | API | | | | | | | |
-| | clone | CLI | | | | | | | |
-| | fetch | Git | | | | | | | |
-| | fetch | API | | | | | | | |
-| | fetch | CLI | | | | | | | |
+| Fixture | Server cache state | Phase | Method | Samples | RX bytes median | TX bytes median | First file median ms | Elapsed p95 ms | Client CPU median ms | Client RSS max bytes |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| | | clone | Git | | | | | | | |
+| | | clone | API | | | | | | | |
+| | | clone | CLI | | | | | | | |
+| | | fetch | Git | | | | | | | |
+| | | fetch | API | | | | | | | |
+| | | fetch | CLI | | | | | | | |
 
 For each fixture, record the absolute and relative changes from Git to the CLI
 in both phases and note any trade-offs in transferred bytes, first-file latency,
