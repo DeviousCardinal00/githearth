@@ -70,7 +70,7 @@ fn immutable_cmd(repo: &Path) -> Command {
 // keep pack windows and cached delta bases small.
 const MAX_GIT_ALLOCATION: usize = 32 << 20;
 
-pub(crate) fn bounded_git() -> Command {
+fn bounded_git() -> Command {
     #[cfg(target_os = "linux")]
     let command = {
         // The script is fixed, and Git arguments are passed as positional

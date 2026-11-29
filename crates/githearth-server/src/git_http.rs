@@ -531,12 +531,11 @@ pub(crate) async fn receive_admitted(
 
     let cmd = state
         .storage
-        .receive_pack_command(
+        .receive_pack(
             repo_id,
             githearth_git::layout::PackMode::Rpc,
             git_protocol.as_deref(),
             &hooks_dir,
-            edit_deadline.is_some(),
         )
         .map_err(|e| {
             tracing::error!(

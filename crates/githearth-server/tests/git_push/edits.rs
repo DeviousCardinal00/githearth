@@ -126,6 +126,53 @@ async fn outbox_count(fx: &Fixture, operation: Uuid) -> i64 {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn edit_and_ordinary_push_hooks_inherit_the_same_resource_limits() {
+    let fx = setup(PUSH_LIMIT).await;
+    let hook = fx.storage_root.join("hooks/reference-transaction");
+    let original = std::fs::read_to_string(&hook).unwrap();
+    let body = original.strip_prefix("#!/bin/sh\n").unwrap();
+    let limits =
+        r#"ulimit -Sa && ulimit -Ha && printf 'GIT_ALLOC_LIMIT=%s\n' "${GIT_ALLOC_LIMIT-}""#;
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = prepared ]; then\n  ({limits}) > hook-limits || exit 1\nfi\n{body}"
+        ),
+    )
+    .unwrap();
+
+    let work = clone_work(&fx).await;
+    let path = work.to_str().unwrap();
+    std::fs::write(work.join("README.md"), "Ordinary push\n").unwrap();
+    git_ok(git_cmd(&["-C", path, "add", "README.md"])).await;
+    git_commit(path, "Ordinary push").await;
+    git_ok(git_cmd(&["-C", path, "push", "origin", "main"])).await;
+    let snapshot = fx.repo_path.join("hook-limits");
+    let ordinary_limits = std::fs::read_to_string(&snapshot).unwrap();
+    std::fs::remove_file(&snapshot).unwrap();
+
+    let credential = session(&fx).await;
+    let input = modify_readme(&tip(&fx).await);
+    let (status, body) = publish(&fx, &credential, Some("hook-limits"), &input).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let edit_limits = std::fs::read_to_string(&snapshot).unwrap();
+
+    let inherited = Command::new("/bin/sh")
+        .env_remove("GIT_ALLOC_LIMIT")
+        .args(["-c", limits])
+        .output()
+        .unwrap();
+    assert!(inherited.status.success(), "{inherited:?}");
+    assert_eq!(
+        ordinary_limits,
+        String::from_utf8(inherited.stdout).unwrap()
+    );
+    assert_eq!(edit_limits, ordinary_limits);
+    cleanup(&fx.storage_root);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn publishes_one_commit_with_base_relative_contents_and_modes() {
     for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
         let fx = setup_with_format(PUSH_LIMIT, 8, format).await;
