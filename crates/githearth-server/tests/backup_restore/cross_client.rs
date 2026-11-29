@@ -261,13 +261,31 @@ fn cross_client_histories_and_candidate_evidence_survive_restore() {
 
     let merge_path = format!("{pull_path}/merge");
     let merge_request = json!({"method": "merge", "expected_head_oid": git_head});
-    admin.post(&merge_path, merge_request.clone(), 403);
     let reviews_path = format!("{pull_path}/reviews");
     reviewer.post(
         &reviews_path,
         json!({"verdict": "approved", "commit_id": git_head, "candidate_id": candidate["id"]}),
         409,
     );
+
+    let status_path = format!("{REPO}/commits/{candidate_oid}/statuses");
+    let report_ci = |state: &str| {
+        let status = admin.post(
+            &status_path,
+            json!({"context": "ci", "state": state, "candidate_id": candidate["id"]}),
+            201,
+        );
+        assert_eq!(status["context"], "ci");
+        assert_eq!(status["candidate_id"], candidate["id"]);
+        assert_eq!(status["commit_id"], candidate_oid);
+        assert_eq!(status["state"], state);
+        status
+    };
+    let passed_before_review = report_ci("success");
+    admin.post(&merge_path, merge_request.clone(), 403);
+
+    // Supersede the passing check so the check gate is exercised with approval present.
+    let pending = report_ci("pending");
     let review = reviewer.post(
         &reviews_path,
         json!({
@@ -282,15 +300,7 @@ fn cross_client_histories_and_candidate_evidence_survive_restore() {
     assert_eq!(review["verdict"], "approved");
     admin.post(&merge_path, merge_request.clone(), 403);
 
-    let status_path = format!("{REPO}/commits/{candidate_oid}/statuses");
-    let status = admin.post(
-        &status_path,
-        json!({"context": "ci", "state": "success", "candidate_id": candidate["id"]}),
-        201,
-    );
-    assert_eq!(status["candidate_id"], candidate["id"]);
-    assert_eq!(status["commit_id"], candidate_oid);
-    assert_eq!(status["state"], "success");
+    let status = report_ci("success");
     let merge_body = merge_request.to_string();
     let merge_receipt = admin.post_keyed(&merge_path, &merge_body, MERGE_KEY);
 
@@ -365,20 +375,23 @@ fn cross_client_histories_and_candidate_evidence_survive_restore() {
 
     let restored_reader = restored.path.join("reader");
     prepare_work(&restored_reader);
-    fetch(&restored_reader, &restored);
-    assert_eq!(resolve(&restored_reader, "origin/main"), candidate_oid);
-    assert_eq!(
-        resolve(&restored_reader, "origin/main^{tree}"),
-        published_tree
-    );
-    assert_eq!(resolve(&restored_reader, "origin/main^1"), edit_oid);
-    assert_eq!(resolve(&restored_reader, "origin/main^2"), git_head);
-    assert_eq!(resolve(&restored_reader, "origin/git-feature"), git_head);
-    assert_eq!(
-        resolve(&restored_reader, "origin/git-feature^{tree}"),
-        git_tree
-    );
-    assert_edit_tree(&restored_reader, edit_oid, &base, &expected_tree);
+    let assert_restored_histories = || {
+        fetch(&restored_reader, &restored);
+        assert_eq!(resolve(&restored_reader, "origin/main"), candidate_oid);
+        assert_eq!(
+            resolve(&restored_reader, "origin/main^{tree}"),
+            published_tree
+        );
+        assert_eq!(resolve(&restored_reader, "origin/main^1"), edit_oid);
+        assert_eq!(resolve(&restored_reader, "origin/main^2"), git_head);
+        assert_eq!(resolve(&restored_reader, "origin/git-feature"), git_head);
+        assert_eq!(
+            resolve(&restored_reader, "origin/git-feature^{tree}"),
+            git_tree
+        );
+        assert_edit_tree(&restored_reader, edit_oid, &base, &expected_tree);
+    };
+    assert_restored_histories();
 
     let admin_token = restored.login();
     let admin = Api {
@@ -390,9 +403,13 @@ fn cross_client_histories_and_candidate_evidence_survive_restore() {
         admin.post_keyed(&merge_path, &merge_body, MERGE_KEY),
         merge_receipt
     );
+    assert_restored_histories();
     assert_eq!(ref_updates(&restored, repository), updates);
     assert_eq!(admin.get(&pull_path)["state"], "merged");
     assert_eq!(admin.get(&reviews_path)["items"], json!([review]));
-    assert_eq!(admin.get(&status_path), json!([status]));
+    assert_eq!(
+        admin.get(&status_path),
+        json!([status, pending, passed_before_review])
+    );
     assert_eq!(admin.get(&merge_path), merged);
 }

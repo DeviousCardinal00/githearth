@@ -9,8 +9,8 @@ runs the server binary against PostgreSQL and drives Git over smart HTTP.
 | Scenario | Verification |
 | --- | --- |
 | API edit fetched by Git | A fresh Git client fetches the commit returned by `POST /edits`. Its parent is the original Git tip, and its tree ID matches a tree built independently with Git. The four edits add a regular file, modify an executable, rename a symlink, and delete a file. The fetched modes are `100644`, `100755`, and `120000`. |
-| Git push reviewed through the API | A Git feature branch diverges from the API-edited target. A separate account reads the prepared merge commit and its tree through the API. Pairing the candidate ID with the pushed head's commit ID is refused. The protected merge requires an approval and a passing check on the candidate. The test reports the check through the status API. A Git fetch confirms that the target moved to that exact commit. |
-| Backup and restore | The test takes an encrypted installation backup under maintenance and restores it into fresh storage and a fresh database. A fresh Git client fetches the original source and target histories with matching commit and tree IDs, including both parents of the merge. Replaying the keyed edit and merge requests returns the original receipts. The API returns the same review, status, and completed merge intent. The recorded ref updates retain their original operation IDs. |
+| Git push reviewed through the API | A Git feature branch diverges from the API-edited target. A separate account reads the prepared merge commit and its tree through the API. Pairing the candidate ID with the pushed head's commit ID is refused. The merge is refused with a passing candidate `ci` check and no approval, and again with candidate approval while `ci` is pending. After `ci` passes again, a Git fetch confirms that the target moved to the approved candidate commit. |
+| Backup and restore | The test takes an encrypted installation backup under maintenance and restores it into fresh storage and a fresh database. A fresh Git client fetches the restored source and target branches and verifies matching tips and tree IDs, both merge parents, and the API edit's parent and file modes. Replaying the keyed edit and merge requests returns the original receipts. After both retries, the client fetches again and repeats the same history assertions. The API returns the original review, all three candidate status entries, and the completed merge intent. The ref update journal matches the original, including operation IDs. |
 
 ## Reproduce
 
@@ -20,8 +20,8 @@ Run from the repository root with Git, compatible PostgreSQL client tools
 
 ```sh
 source "$HOME/.cargo/env"
-mkdir -p /tmp/xb
-export TMPDIR=/tmp/xb
+mkdir -p /tmp/ghcc
+export TMPDIR=/tmp/ghcc
 cargo test --locked -p githearth-server --test backup_restore \
   cross_client_histories_and_candidate_evidence_survive_restore
 ```
@@ -38,3 +38,7 @@ with all targets and warnings denied passed.
 The server suite recorded 1,552 passes and one failure. The SMTP credential
 test exceeded macOS's Unix socket path limit under `/tmp/gh102b`. It passed
 on retry with `TMPDIR=/tmp/xb`.
+
+After the PR #22 review fixes, all 20 backup and restore tests passed against
+Docker PostgreSQL with `TMPDIR=/tmp/ghcc`. Formatting and workspace Clippy
+with all targets and warnings denied passed.
