@@ -145,11 +145,10 @@ impl<'a> BrowseCommands<'a> {
     }
 
     fn run(self, command: Command, cap: usize) -> Result<RunResult, StorageError> {
-        let (deadline, mode) = match self.legacy_timeout {
-            Some(timeout) => (Instant::now() + timeout, OutputMode::Capped),
-            None => (self.deadline, OutputMode::Drain),
-        };
-        run_bounded_impl(command, None, cap, deadline, mode)
+        match self.legacy_timeout {
+            Some(timeout) => run_legacy(command, timeout, cap),
+            None => run_bounded_impl(command, None, cap, self.deadline, false),
+        }
     }
 
     fn checked(self, command: Command) -> Result<Vec<u8>, StorageError> {
@@ -161,7 +160,7 @@ impl<'a> BrowseCommands<'a> {
         if self.legacy_timeout.is_none() {
             return lookup_failed(result);
         }
-        if result.truncated && result.failed() {
+        if result.truncated && result.legacy_failed() {
             return Err(legacy_stderr_error(&result.stderr));
         }
         Ok(!result.success && !result.terminated_by_runner)
@@ -178,14 +177,16 @@ fn remaining(deadline: Instant) -> Result<Duration, StorageError> {
 /// Read a child pipe fully, storing at most `cap + 1` bytes so the caller can
 /// detect truncation while the child never blocks on a full pipe.
 fn read_capped(mut reader: impl Read, cap: usize) -> Vec<u8> {
-    let mut out = Vec::new();
     let mut buf = [0u8; 8192];
+    let mut out = Vec::new();
     while let Ok(n) = reader.read(&mut buf) {
         if n == 0 {
             break;
         }
-        let retained = n.min(cap.saturating_add(1) - out.len());
-        out.extend_from_slice(&buf[..retained]);
+        let remaining = (cap + 1).saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&buf[..n.min(remaining)]);
+        }
     }
     out
 }
@@ -314,16 +315,8 @@ pub(crate) struct RunResult {
 }
 
 impl RunResult {
-    fn failed(&self) -> bool {
-        !self.success
-            && (!self.terminated_by_runner
-                || if self.truncated {
-                    self.fatal_at_cap
-                } else {
-                    self.stderr
-                        .split(|&byte| byte == b'\n')
-                        .any(|line| line.starts_with(FATAL_PREFIX))
-                })
+    fn legacy_failed(&self) -> bool {
+        !self.success && (!self.terminated_by_runner || self.fatal_at_cap)
     }
 
     fn oversize(&self, limit: usize) -> StorageError {
@@ -338,7 +331,7 @@ impl RunResult {
         if !self.truncated {
             return Ok(());
         }
-        Err(if self.failed() {
+        Err(if self.legacy_failed() {
             legacy_stderr_error(&self.stderr)
         } else {
             self.oversize(MAX_OUTPUT_BYTES)
@@ -346,25 +339,12 @@ impl RunResult {
     }
 }
 
-#[derive(Clone, Copy)]
-enum OutputMode {
-    Drain,
-    Capped,
-    Prefix,
-}
-
 pub(crate) fn run_bounded(
     command: Command,
     max_output: usize,
     timeout: Duration,
 ) -> Result<RunResult, StorageError> {
-    run_bounded_impl(
-        command,
-        None,
-        max_output,
-        Instant::now() + timeout,
-        OutputMode::Drain,
-    )
+    run_bounded_impl(command, None, max_output, Instant::now() + timeout, false)
 }
 
 pub(crate) fn run_bounded_input(
@@ -378,7 +358,7 @@ pub(crate) fn run_bounded_input(
         Some(input),
         max_output,
         Instant::now() + timeout,
-        OutputMode::Drain,
+        false,
     )
 }
 
@@ -387,7 +367,7 @@ fn run_bounded_impl(
     input: Option<&[u8]>,
     max_output: usize,
     deadline: Instant,
-    mode: OutputMode,
+    prefix: bool,
 ) -> Result<RunResult, StorageError> {
     remaining(deadline)?;
     command.stdin(if input.is_some() {
@@ -396,6 +376,121 @@ fn run_bounded_impl(
         Stdio::null()
     });
     let mut child = command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| StorageError::Invalid("git stdout unavailable".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| StorageError::Invalid("git stderr unavailable".into()))?;
+    let stdout_thread = std::thread::spawn(move || -> std::io::Result<_> {
+        if prefix {
+            let mut bytes = vec![0; max_output];
+            stdout.read_exact(&mut bytes)?;
+            Ok(bytes)
+        } else {
+            Ok(read_capped(stdout, max_output))
+        }
+    });
+    let stderr_thread = std::thread::spawn(move || read_capped(stderr, 64 * 1024));
+
+    // Write stdin from a thread so a child that stops reading cannot block us
+    // past the deadline; killing the child breaks the pipe and ends the write.
+    // The child's exit status reports a short write, so EPIPE is ignored.
+    let stdin_thread = match (input, child.stdin.take()) {
+        (Some(data), Some(mut stdin)) => {
+            let data = data.to_vec();
+            Some(std::thread::spawn(move || {
+                let _ = stdin.write_all(&data);
+            }))
+        }
+        _ => None,
+    };
+
+    let group = Pid::from_child(&child);
+    let mut exited = None;
+    let status = loop {
+        let Ok(left) = remaining(deadline) else {
+            let _ = kill_process_group(group, Signal::KILL);
+            let _ = child.wait();
+            return Err(StorageError::Timeout);
+        };
+        if exited.is_none() {
+            exited = child.try_wait()?;
+            if exited.is_none() && prefix && stdout_thread.is_finished() {
+                let _ = kill_process_group(group, Signal::KILL);
+                exited = Some(child.wait()?);
+            }
+        }
+        // A Git helper may inherit the pipes and outlive Git itself.
+        if let Some(status) = exited
+            && stdout_thread.is_finished()
+            && stderr_thread.is_finished()
+            && stdin_thread
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished)
+        {
+            break status;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(5)));
+    };
+    if let Some(writer) = stdin_thread {
+        writer
+            .join()
+            .map_err(|_| StorageError::Invalid("git writer panicked".into()))?;
+    }
+    let stdout = stdout_thread
+        .join()
+        .map_err(|_| StorageError::Invalid("git reader panicked".into()))?;
+    let stderr = stderr_thread
+        .join()
+        .map_err(|_| StorageError::Invalid("git reader panicked".into()))?;
+    let stdout = stdout.map_err(|err| {
+        if status.success() || stderr.is_empty() {
+            err.into()
+        } else {
+            stderr_error(&stderr)
+        }
+    })?;
+    remaining(deadline)?;
+    Ok(RunResult {
+        // In prefix mode, reading the exact number of bytes succeeds even
+        // when we stopped Git before it could exit normally.
+        success: prefix || status.success(),
+        terminated_by_runner: false,
+        code: status.code(),
+        truncated: stdout.len() > max_output,
+        stdout,
+        stderr,
+        fatal_at_cap: false,
+    })
+}
+
+fn read_prefix(command: Command, bytes: usize, deadline: Instant) -> Result<Vec<u8>, StorageError> {
+    Ok(run_bounded_impl(command, None, bytes, deadline, true)?.stdout)
+}
+
+#[derive(Clone, Copy)]
+enum LegacyOutput {
+    Capped,
+    Prefix,
+}
+
+// Legacy caps stop the child early and inspect stderr for fatal diagnostics.
+fn run_legacy_bounded(
+    mut command: Command,
+    max_output: usize,
+    deadline: Instant,
+    mode: LegacyOutput,
+) -> Result<RunResult, StorageError> {
+    remaining(deadline)?;
+    let mut child = command
+        .stdin(Stdio::null())
         .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -436,11 +531,11 @@ fn run_bounded_impl(
     };
     let stdout_thread = std::thread::spawn(move || {
         let bytes = match mode {
-            OutputMode::Prefix => {
+            LegacyOutput::Prefix => {
                 let mut bytes = vec![0; max_output];
                 stdout.read_exact(&mut bytes).map(|()| bytes)
             }
-            OutputMode::Capped => {
+            LegacyOutput::Capped => {
                 let mut bytes = Vec::new();
                 stdout
                     .by_ref()
@@ -448,24 +543,11 @@ fn run_bounded_impl(
                     .read_to_end(&mut bytes)
                     .map(|_| bytes)
             }
-            OutputMode::Drain => Ok(read_capped(&mut stdout, max_output)),
         };
         // Keep the pipe open until the cap signal so a writer cannot get
         // SIGPIPE just because the reader reached its limit.
         (stdout, bytes)
     });
-    // Write stdin from a thread so a child that stops reading cannot block us
-    // past the deadline; killing the child breaks the pipe and ends the write.
-    // The child's exit status reports a short write, so EPIPE is ignored.
-    let stdin_thread = match (input, child.stdin.take()) {
-        (Some(data), Some(mut stdin)) => {
-            let data = data.to_vec();
-            Some(std::thread::spawn(move || {
-                let _ = stdin.write_all(&data);
-            }))
-        }
-        _ => None,
-    };
 
     let timeout = |child: &mut std::process::Child| {
         terminate_group()?;
@@ -486,9 +568,9 @@ fn run_bounded_impl(
             return Err(StorageError::Invalid("git reader panicked".into()));
         }
     };
-    let capped = matches!(mode, OutputMode::Capped)
+    let capped = matches!(mode, LegacyOutput::Capped)
         && stdout.as_ref().is_ok_and(|bytes| bytes.len() > max_output);
-    let prefix = matches!(mode, OutputMode::Prefix);
+    let prefix = matches!(mode, LegacyOutput::Prefix);
     let sent_kill_to_running_leader = (capped || prefix) && terminate_group()?;
     drop(stdout_pipe);
 
@@ -497,29 +579,21 @@ fn run_bounded_impl(
     } else {
         deadline
     };
-    let (status, pipes_finished) = loop {
-        // Reap only when every pipe is done and no group signal can follow.
+    let status = loop {
+        // Reap only when stderr is done and no group signal can follow.
         if stderr_reader.is_finished()
-            && stdin_thread
-                .as_ref()
-                .is_none_or(std::thread::JoinHandle::is_finished)
             && let Some(status) = child.try_wait()?
         {
-            break (Some(status), true);
+            break Some(status);
         }
         let Ok(left) = remaining(cleanup_deadline) else {
             if capped {
-                break (child.try_wait()?, false);
+                break child.try_wait()?;
             }
             return timeout(&mut child);
         };
         std::thread::sleep(left.min(PIPE_POLL_INTERVAL));
     };
-    if pipes_finished && let Some(writer) = stdin_thread {
-        writer
-            .join()
-            .map_err(|_| StorageError::Invalid("git writer panicked".into()))?;
-    }
     if status.is_none() {
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -549,16 +623,8 @@ fn run_bounded_impl(
         truncated: stdout.len() > max_output,
         stdout,
         stderr,
-        fatal_at_cap: capped && found_fatal,
+        fatal_at_cap: (capped || prefix) && found_fatal,
     })
-}
-
-fn read_prefix(command: Command, bytes: usize, deadline: Instant) -> Result<Vec<u8>, StorageError> {
-    let result = run_bounded_impl(command, None, bytes, deadline, OutputMode::Prefix)?;
-    if result.failed() {
-        return Err(stderr_error(&result.stderr));
-    }
-    Ok(result.stdout)
 }
 
 fn run_legacy(
@@ -566,12 +632,11 @@ fn run_legacy(
     timeout: Duration,
     max_output: usize,
 ) -> Result<RunResult, StorageError> {
-    run_bounded_impl(
+    run_legacy_bounded(
         command,
-        None,
         max_output,
         Instant::now() + timeout,
-        OutputMode::Capped,
+        LegacyOutput::Capped,
     )
 }
 
@@ -586,7 +651,7 @@ fn run_until(
     max_output: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, StorageError> {
-    let result = run_bounded_impl(command, input, max_output, deadline, OutputMode::Drain)?;
+    let result = run_bounded_impl(command, input, max_output, deadline, false)?;
     checked_output(result, max_output, true)
 }
 
@@ -595,7 +660,12 @@ fn checked_output(
     max_output: usize,
     memory_limited: bool,
 ) -> Result<Vec<u8>, StorageError> {
-    if result.failed() {
+    let failed = if memory_limited {
+        !result.success
+    } else {
+        result.legacy_failed()
+    };
+    if failed {
         return Err(if memory_limited {
             stderr_error(&result.stderr)
         } else {
@@ -656,7 +726,7 @@ fn resolve_commit_until(
     resolve_commit_impl(
         command,
         rev,
-        |command| run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, OutputMode::Drain),
+        |command| run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, false),
         true,
     )
 }
@@ -1074,13 +1144,13 @@ fn read_legacy_blob(
 ) -> Result<RunResult, StorageError> {
     let mode = if size > max_bytes as u64 {
         command.args(["-c", "core.bigFileThreshold=1m"]);
-        OutputMode::Prefix
+        LegacyOutput::Prefix
     } else {
-        OutputMode::Capped
+        LegacyOutput::Capped
     };
     command.args(["cat-file", "blob", id]);
-    let result = run_bounded_impl(command, None, max_bytes, Instant::now() + timeout, mode)?;
-    if result.failed() {
+    let result = run_legacy_bounded(command, max_bytes, Instant::now() + timeout, mode)?;
+    if result.legacy_failed() {
         return Err(legacy_stderr_error(&result.stderr));
     }
     Ok(result)
@@ -1101,7 +1171,7 @@ fn blob_impl(
     command
         .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
         .arg(format!("{commit}:{path}"));
-    let result = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, OutputMode::Drain)?;
+    let result = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, false)?;
     if lookup_failed(&result)? {
         return Ok(None);
     }
@@ -1109,7 +1179,7 @@ fn blob_impl(
 
     let mut command = bounded_immutable_cmd(repo);
     command.args(["cat-file", "-t", &id]);
-    let kind = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, OutputMode::Drain)?;
+    let kind = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, deadline, false)?;
     // A gitlink points at a commit object that need not exist in this
     // repository; a missing or non-blob object is "not found", not an error.
     if lookup_failed(&kind)? || String::from_utf8_lossy(&kind.stdout).trim() != "blob" {
@@ -1518,7 +1588,7 @@ fn run_diff(
     if commands.local.is_some() && !result.success {
         return Err(stderr_error(&result.stderr));
     }
-    if commands.legacy_timeout.is_some() && result.truncated && result.failed() {
+    if commands.legacy_timeout.is_some() && result.truncated && result.legacy_failed() {
         return Err(legacy_stderr_error(&result.stderr));
     }
     // Match the draining reader's retained prefix, including the overflow byte.
@@ -1830,7 +1900,7 @@ fn run_merge_tree(
     // be no exit code yet, but a fatal diagnostic still takes precedence.
     if commands.legacy_timeout.is_some()
         && result.truncated
-        && (result.code == Some(1) || !result.failed())
+        && (result.code == Some(1) || !result.legacy_failed())
     {
         return Err(result.oversize(MAX_OUTPUT_BYTES));
     }
@@ -3297,14 +3367,7 @@ mod tests {
     fn capped_listing_accepts_exact_cap() {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "printf xy"]);
-        let result = run_bounded_impl(
-            command,
-            None,
-            2,
-            Instant::now() + Duration::from_secs(5),
-            OutputMode::Capped,
-        )
-        .unwrap();
+        let result = run_legacy(command, Duration::from_secs(5), 2).unwrap();
         assert!(result.success);
         assert!(!result.terminated_by_runner);
         assert_eq!(checked_output(result, 2, false).unwrap(), b"xy");
@@ -3875,6 +3938,31 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_prefix_accepts_complete_output_with_fatal_stderr() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"echo "fatal: Out of memory" >&2; printf x; exec sleep 30"#,
+        ]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(read_prefix(command, 1, deadline).unwrap(), b"x");
+    }
+
+    #[test]
+    fn legacy_blob_prefix_preserves_fatal_stderr_after_retention_limit() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf '%-65536s\\n' 'warning: test warning' >&2; \
+             echo 'fatal: Out of memory' >&2; printf x; exec sleep 30",
+        ]);
+        assert!(matches!(
+            read_legacy_blob(command, "unused", 2, 1, Duration::from_secs(5)),
+            Err(StorageError::Git(message)) if message == "warning: test warning"
+        ));
     }
 
     #[test]

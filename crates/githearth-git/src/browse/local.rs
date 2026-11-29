@@ -4,9 +4,9 @@
 use super::local_pack::PackIndex;
 use super::{
     Blob, BrowseCommands, CommitDetail, CommitSummary, Comparison, MAX_GIT_ALLOCATION,
-    MAX_LOG_LIMIT, MAX_OUTPUT_BYTES, OutputMode, TreeEntry, blob_impl, bounded_immutable_cmd,
-    commit_impl, compare_impl, log_impl, lookup_failed, nul_fields, remaining,
-    resolve_commit_until, run_bounded_impl, run_until, tree_impl, utf8, valid_path, valid_rev,
+    MAX_LOG_LIMIT, MAX_OUTPUT_BYTES, TreeEntry, blob_impl, bounded_immutable_cmd, commit_impl,
+    compare_impl, log_impl, lookup_failed, nul_fields, remaining, resolve_commit_until,
+    run_bounded_impl, run_until, tree_impl, utf8, valid_path, valid_rev,
 };
 use crate::{StorageError, layout::ScratchDir};
 use flate2::read::ZlibDecoder;
@@ -535,7 +535,7 @@ impl<'a> LocalRepository<'a> {
             Some(input.as_bytes()),
             MAX_OUTPUT_BYTES,
             self.deadline,
-            OutputMode::Drain,
+            false,
         )?;
         if lookup_failed(&result)? {
             return Ok(None);
@@ -683,13 +683,7 @@ impl<'a> LocalRepository<'a> {
         }
         let mut command = bounded_immutable_cmd(self.path());
         command.args(["rev-parse", "--verify", "--quiet", "--end-of-options", base]);
-        let result = run_bounded_impl(
-            command,
-            None,
-            MAX_OUTPUT_BYTES,
-            self.deadline,
-            OutputMode::Drain,
-        )?;
+        let result = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, self.deadline, false)?;
         if lookup_failed(&result)? {
             return Ok(None);
         }
@@ -823,7 +817,7 @@ impl<'a> LocalRepository<'a> {
             Some(input.as_bytes()),
             MAX_OUTPUT_BYTES,
             self.deadline,
-            OutputMode::Drain,
+            false,
         )?;
         if !lookup_failed(&result)? && result.stderr.is_empty() {
             match result.stdout.as_slice() {
@@ -849,13 +843,7 @@ impl<'a> LocalRepository<'a> {
         command
             .args(["rev-list", "--quiet"])
             .args(tips.iter().map(|id| id.as_str()));
-        let result = run_bounded_impl(
-            command,
-            None,
-            MAX_OUTPUT_BYTES,
-            self.deadline,
-            OutputMode::Drain,
-        )?;
+        let result = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, self.deadline, false)?;
         Ok(!lookup_failed(&result)? && result.stderr.is_empty())
     }
 
@@ -911,13 +899,7 @@ impl<'a> LocalRepository<'a> {
                     "--",
                 ])
                 .args(names);
-            let result = run_bounded_impl(
-                command,
-                None,
-                MAX_OUTPUT_BYTES,
-                self.deadline,
-                OutputMode::Drain,
-            )?;
+            let result = run_bounded_impl(command, None, MAX_OUTPUT_BYTES, self.deadline, false)?;
             if lookup_failed(&result)? {
                 return Ok(None);
             }
