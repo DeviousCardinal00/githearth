@@ -458,6 +458,7 @@ async fn verified_email(
 async fn offers_for(
     conn: &mut PgConnection,
     email: &str,
+    account_id: Uuid,
     token: &str,
 ) -> Result<Vec<OfferItem>, sqlx::Error> {
     sqlx::query_as::<_, OfferRow>(
@@ -467,10 +468,12 @@ async fn offers_for(
          LEFT JOIN teams t ON t.id = i.team_id \
          WHERE i.token_hash = $1 AND i.email = $2 AND i.used_at IS NULL AND i.revoked_at IS NULL \
          AND i.expires_at > clock_timestamp() AND NOT o.suspended \
+         AND (i.recipient_account_id IS NULL OR i.recipient_account_id = $3) \
          ORDER BY i.created_at",
     )
     .bind(token_hash(token))
     .bind(email)
+    .bind(account_id)
     .fetch_all(&mut *conn)
     .await
     .map(|rows| {
@@ -519,7 +522,7 @@ pub(crate) async fn offer(
     let Some(email) = verified_email(&mut conn, account_id).await? else {
         return Err(refused());
     };
-    let invitations = offers_for(&mut conn, &email, token)
+    let invitations = offers_for(&mut conn, &email, account_id, token)
         .await
         .map_err(ApiError::from)?;
     if invitations.is_empty() {
@@ -574,10 +577,12 @@ async fn accept_in(
     let Some(org_id) = sqlx::query_scalar::<_, Uuid>(
         "SELECT organization_id FROM invitations \
          WHERE token_hash = $1 AND email = $2 AND used_at IS NULL AND revoked_at IS NULL \
+         AND (recipient_account_id IS NULL OR recipient_account_id = $3) \
          AND expires_at > clock_timestamp()",
     )
     .bind(hash)
     .bind(&email)
+    .bind(account_id)
     .fetch_optional(&mut **tx)
     .await?
     else {
@@ -590,10 +595,12 @@ async fn accept_in(
     let locked: Option<(Uuid, Option<Uuid>, String, Uuid)> = sqlx::query_as(
         "SELECT id, team_id, role, invited_by FROM invitations WHERE token_hash = $1 \
          AND email = $2 AND used_at IS NULL AND revoked_at IS NULL \
+         AND (recipient_account_id IS NULL OR recipient_account_id = $3) \
          AND expires_at > clock_timestamp() FOR UPDATE",
     )
     .bind(hash)
     .bind(&email)
+    .bind(account_id)
     .fetch_optional(&mut **tx)
     .await?;
     let Some((id, team_id, role, invited_by)) = locked else {

@@ -799,11 +799,12 @@ async fn fixture(label: &str) -> Fixture {
         .unwrap()
         .to_owned();
     let owner_id = owner.id;
+    let key_id = Uuid::new_v4();
     let authenticate: ssh::Authenticate = Arc::new(move |f: String| {
-        let found = (f == fp).then(|| ssh::SshIdentity {
+        let found = (f == fp).then_some(ssh::SshIdentity {
             account: owner_id,
             service_account: None,
-            key_id: Uuid::new_v4(),
+            key_id,
             read_only: false,
         });
         Box::pin(async move { Ok(found) })

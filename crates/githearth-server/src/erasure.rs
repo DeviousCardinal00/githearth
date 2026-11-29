@@ -33,13 +33,13 @@ async fn delete_account(
     let mut tx = state.pool.begin().await?;
     account_admin::lock_enabled_admins(&mut tx).await?;
     require_current_administrator(&mut tx, &credential).await?;
-    let target: Option<(bool, bool)> = sqlx::query_as(
-        "SELECT is_admin, deleted_at IS NOT NULL FROM accounts WHERE id = $1 FOR UPDATE",
+    let target: Option<(bool, bool, Option<String>)> = sqlx::query_as(
+        "SELECT is_admin, deleted_at IS NOT NULL, username FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let (is_admin, deleted) = target.ok_or_else(not_found)?;
+    let (is_admin, deleted, username) = target.ok_or_else(not_found)?;
     if !deleted {
         if is_admin && !account_admin::another_enabled_admin(&mut tx, id).await? {
             return Err(ApiError(
@@ -122,33 +122,70 @@ async fn delete_account(
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        // Remove redeemable tokens and addresses together. The append-only
-        // audit rows and their outbox IDs survive invitation removal.
-        sqlx::query(
-            "WITH addresses AS (
-                 SELECT h.email FROM verified_email_history h WHERE h.account_id = $1
-                 AND NOT EXISTS (
-                     SELECT 1 FROM accounts a WHERE a.id <> $1 AND a.email_verified_at IS NOT NULL
-                     AND lower(a.email) = h.email
-                 )
-             ), erased AS (
-                 DELETE FROM invitations WHERE used_by = $1 OR email IN (SELECT email FROM addresses)
-                 RETURNING id
-             ), scrubbed AS (
-                 UPDATE outbox_events e SET payload = e.payload - 'email'
-                 WHERE e.kind = 'organization.invitation_created'
-                   AND (e.payload->>'invitation_id' IN (SELECT id::text FROM erased)
-                        OR lower(btrim(e.payload->>'email')) IN (SELECT email FROM addresses))
-                 RETURNING e.id
-             )
-             UPDATE jobs j SET payload = j.payload #- '{event,email}'
-             WHERE (j.payload->'event') ? 'email'
-               AND (j.payload->>'event_id' IN (SELECT id::text FROM scrubbed)
-                    OR (j.payload->>'event_kind' = 'organization.invitation_created'
-                        AND (j.payload#>>'{event,invitation_id}' IN (SELECT id::text FROM erased)
-                             OR lower(btrim(j.payload#>>'{event,email}')) IN (SELECT email FROM addresses))))",
+        // Bound offers follow their recipient across address changes. An
+        // unbound offer to a historical address has ambiguous ownership.
+        let invitations: Vec<Uuid> = sqlx::query_scalar(
+            "DELETE FROM invitations WHERE used_by = $1 OR recipient_account_id = $1
+             OR (recipient_account_id IS NULL AND email IN (
+                 SELECT email FROM verified_email_history WHERE account_id = $1
+             )) RETURNING id",
         )
         .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let unclaimed_addresses: Vec<String> = sqlx::query_scalar(
+            "SELECT h.email FROM verified_email_history h WHERE h.account_id = $1
+             AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.email_verified_at IS NOT NULL
+                             AND lower(a.email) = h.email)",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let invitations: Vec<String> = invitations.into_iter().map(|id| id.to_string()).collect();
+        sqlx::query(
+            "DELETE FROM operations WHERE response_body->>'account_id' = $1
+             OR jsonb_path_exists(response_body, '$.**.username ? (@ == $name)',
+                                  jsonb_build_object('name', $2::text))",
+        )
+        .bind(id.to_string())
+        .bind(&username)
+        .execute(&mut *tx)
+        .await?;
+        // Scrub queued copies in a separate statement so that copies made
+        // while the relay held a lock on the original event are visible here.
+        sqlx::query(
+            "UPDATE outbox_events SET payload = payload - 'username'
+             WHERE payload ? 'username' AND (payload->>'account_id' = $1 OR payload->>'username' = $2)",
+        )
+        .bind(id.to_string())
+        .bind(&username)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE jobs SET payload = payload #- '{event,username}'
+             WHERE (payload->'event') ? 'username'
+               AND (payload#>>'{event,account_id}' = $1 OR payload#>>'{event,username}' = $2)",
+        )
+        .bind(id.to_string())
+        .bind(&username)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "WITH scrubbed AS (
+                 UPDATE outbox_events SET payload = payload - 'email'
+                 WHERE kind = 'organization.invitation_created' AND payload ? 'email'
+                   AND (payload->>'invitation_id' = ANY($1) OR lower(btrim(payload->>'email')) = ANY($2))
+                 RETURNING id
+             )
+             UPDATE jobs SET payload = payload #- '{event,email}'
+             WHERE (payload->'event') ? 'email'
+               AND (payload->>'event_id' IN (SELECT id::text FROM scrubbed)
+                    OR (payload->>'event_kind' = 'organization.invitation_created'
+                        AND (payload#>>'{event,invitation_id}' = ANY($1)
+                             OR lower(btrim(payload#>>'{event,email}')) = ANY($2))))",
+        )
+        .bind(&invitations)
+        .bind(&unclaimed_addresses)
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM verified_email_history WHERE account_id = $1")

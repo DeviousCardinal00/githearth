@@ -741,19 +741,21 @@ async fn git_transports_agree_on_force_push_and_delete() {
     let outsider_key = generate_client_key(&key_dir, "outsider_ed25519");
     let writer_fp = sha256_fingerprint(&writer_key);
     let outsider_fp = sha256_fingerprint(&outsider_key);
+    let writer_key_id = Uuid::new_v4();
+    let outsider_key_id = Uuid::new_v4();
     let authenticate: ssh::Authenticate = Arc::new(move |fp: String| {
         let result = if fp == writer_fp {
             Ok(Some(ssh::SshIdentity {
                 account: writer_id,
                 service_account: None,
-                key_id: Uuid::new_v4(),
+                key_id: writer_key_id,
                 read_only: false,
             }))
         } else if fp == outsider_fp {
             Ok(Some(ssh::SshIdentity {
                 account: outsider_id,
                 service_account: None,
-                key_id: Uuid::new_v4(),
+                key_id: outsider_key_id,
                 read_only: false,
             }))
         } else {

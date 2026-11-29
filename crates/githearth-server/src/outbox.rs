@@ -182,7 +182,6 @@ struct Pair {
     seq: i64,
     kind: String,
     organization_id: Option<Uuid>,
-    event_payload: Value,
     consumer_id: Uuid,
     job_kind: Option<String>,
     max_attempts: i32,
@@ -190,7 +189,7 @@ struct Pair {
 }
 
 const PAIRS: &str = "SELECT e.id AS event_id, e.chain, e.seq, e.kind, e.organization_id, \
-            e.payload AS event_payload, c.id AS consumer_id, c.job_kind, c.max_attempts, \
+            c.id AS consumer_id, c.job_kind, c.max_attempts, \
             c.backoff_cap_seconds \
      FROM outbox_events e \
      CROSS JOIN outbox_consumers c \
@@ -210,7 +209,7 @@ pub async fn fan_out_batch(state: &AppState, limit: i64) -> Result<u64, sqlx::Er
         .fetch_all(&state.pool)
         .await?;
     let mut created = 0u64;
-    for mut pair in pairs {
+    for pair in pairs {
         let job_key = fanout_key(pair.event_id, pair.consumer_id);
         let mut tx = state.pool.begin().await?;
         let inserted = sqlx::query(
@@ -236,10 +235,15 @@ pub async fn fan_out_batch(state: &AppState, limit: i64) -> Result<u64, sqlx::Er
             continue;
         }
         if let Some(job_kind) = &pair.job_kind {
-            // Legacy invitation events carried email. A relay that read the
-            // event before account erasure must never make a new copy of it.
+            // Serialize this payload copy with account erasure.
+            let mut payload: Value =
+                sqlx::query_scalar("SELECT payload FROM outbox_events WHERE id = $1 FOR SHARE")
+                    .bind(pair.event_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            // Legacy invitation events carried email.
             if pair.kind == "organization.invitation_created"
-                && let Some(payload) = pair.event_payload.as_object_mut()
+                && let Some(payload) = payload.as_object_mut()
             {
                 payload.remove("email");
             }
@@ -251,7 +255,7 @@ pub async fn fan_out_batch(state: &AppState, limit: i64) -> Result<u64, sqlx::Er
                     "event_id": pair.event_id,
                     "consumer_id": pair.consumer_id,
                     "event_kind": pair.kind,
-                    "event": pair.event_payload,
+                    "event": payload,
                 }),
                 &job_key,
                 None,

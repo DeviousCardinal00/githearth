@@ -1249,7 +1249,9 @@ pub(crate) async fn verify_password(
     password: &str,
 ) -> ApiResult<Option<Uuid>> {
     let permit = acquire_auth_slot(state).await?;
-    verify_password_with(state, username, password, permit).await
+    Ok(verify_password_with(state, username, password, permit)
+        .await?
+        .map(|(id, _)| id))
 }
 
 /// Verifies a password while holding a caller-supplied authentication slot.
@@ -1260,7 +1262,7 @@ async fn verify_password_with(
     username: &str,
     password: &str,
     permit: OwnedSemaphorePermit,
-) -> ApiResult<Option<Uuid>> {
+) -> ApiResult<Option<(Uuid, [u8; 32])>> {
     if !valid_username(username) || password.len() > 1024 {
         return Ok(None);
     }
@@ -1281,6 +1283,7 @@ async fn verify_password_with(
         .as_ref()
         .map(|r| r.get::<String, _>("password_hash"))
         .unwrap_or_else(|| state.dummy_hash.to_string());
+    let fingerprint = Sha256::digest(hash.as_bytes()).into();
     let password_owned = password.to_owned();
     let valid = password_work(permit, move || {
         PasswordHash::new(&hash).is_ok_and(|parsed| {
@@ -1291,7 +1294,7 @@ async fn verify_password_with(
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "authentication failed"))?;
-    Ok(id.filter(|_| valid))
+    Ok(id.filter(|_| valid).map(|id| (id, fingerprint)))
 }
 
 /// The throttled sign-in decision (M4.1 U03): shared by the JSON login, the
@@ -1304,6 +1307,19 @@ pub(crate) async fn sign_in(
     password: &str,
     request: login_throttle::Request,
 ) -> ApiResult<Option<Uuid>> {
+    Ok(
+        sign_in_with_password_fingerprint(state, username, password, request)
+            .await?
+            .map(|(id, _)| id),
+    )
+}
+
+async fn sign_in_with_password_fingerprint(
+    state: &AppState,
+    username: &str,
+    password: &str,
+    request: login_throttle::Request,
+) -> ApiResult<Option<(Uuid, [u8; 32])>> {
     // The anonymous login ceiling (ADR 0014 §5): before the failure throttle
     // and before Argon2. It is per client address, so a public login form
     // cannot be used to saturate the hashing pool. Sign-in is the only routed
@@ -1593,7 +1609,7 @@ pub async fn authenticate_access_token_actor(
     token_hash: Vec<u8>,
     transport: Transport,
 ) -> ApiResult<(Actor, Uuid)> {
-    let result = lookup_access_token_actor(pool, &token_hash, transport).await?;
+    let result = lookup_access_token_actor(pool, Some(&token_hash), None, transport).await?;
     touch_token(pool, &token_hash).await;
     Ok(result)
 }
@@ -1613,7 +1629,7 @@ pub(crate) async fn revalidate_api_credential(
             })
         }
         Credential::AccessToken { token_hash } => {
-            lookup_access_token_actor(conn, token_hash, Transport::Api)
+            lookup_access_token_actor(conn, Some(token_hash), None, Transport::Api)
                 .await
                 .map(|(actor, _)| actor)
         }
@@ -1622,7 +1638,8 @@ pub(crate) async fn revalidate_api_credential(
 
 async fn lookup_access_token_actor<'e>(
     executor: impl sqlx::PgExecutor<'e>,
-    token_hash: &[u8],
+    token_hash: Option<&[u8]>,
+    token_id: Option<Uuid>,
     transport: Transport,
 ) -> ApiResult<(Actor, Uuid)> {
     let row = sqlx::query(
@@ -1643,9 +1660,11 @@ async fn lookup_access_token_actor<'e>(
          LEFT JOIN ci_runs r ON r.id = t.run_id \
          LEFT JOIN organizations ro ON ro.id = r.organization_id \
          LEFT JOIN accounts ar ON ar.id = r.triggered_by \
-         WHERE t.token_hash = $1 AND t.revoked_at IS NULL",
+         WHERE t.token_hash = COALESCE($1, (SELECT token_hash FROM access_tokens WHERE id = $2))
+           AND t.revoked_at IS NULL",
     )
     .bind(token_hash)
+    .bind(token_id)
     .fetch_optional(executor)
     .await?
     .ok_or_else(unauthorized)?;

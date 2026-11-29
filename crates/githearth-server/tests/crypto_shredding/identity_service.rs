@@ -1022,6 +1022,89 @@ async fn service_lifecycle_denies_all_protocols_after_restart_and_restore() {
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn account_erasure_clears_member_add_receipts_and_event_copies() {
+    let installation = Installation::new("identity-member").await;
+    let pool = installation.pool().await;
+    let (state, admin, admin_id) = admin(&installation, &pool).await;
+    let app = router(state.clone());
+    let erased = insert_account(&pool, "erased-member", "erased@example.com").await;
+    let retained = insert_account(&pool, "retained-member", "retained@example.com").await;
+    let org_id = org(&app, &admin, "member-erasure").await;
+    outbox::register(
+        &pool,
+        &outbox::Consumer::new("member-erasure-test", "test.member")
+            .with_kinds(&["organization.member_added"]),
+    )
+    .await
+    .unwrap();
+
+    let add = |key: &'static str, username: &'static str| {
+        let request = Request::post(format!("{ORGANIZATIONS}/member-erasure/members"))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {admin}"))
+            .header("idempotency-key", key)
+            .body(Body::from(
+                json!({"username": username, "role": "member"}).to_string(),
+            ))
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    for (key, username) in [("erased", "erased-member"), ("retained", "retained-member")] {
+        let response = add(key, username).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert!(
+            String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())
+                .contains(username)
+        );
+    }
+    assert_eq!(outbox::fan_out_batch(&state, 10).await.unwrap(), 2);
+
+    api(
+        &app,
+        "DELETE",
+        &format!("/api/v1/admin/accounts/{erased}"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let receipt_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM operations WHERE actor_id = $1 AND key = 'erased')",
+    )
+    .bind(admin_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!receipt_exists);
+    let response = add("erased", "erased-member").await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        add("retained", "retained-member").await.unwrap().status(),
+        StatusCode::CREATED
+    );
+
+    for (account, username) in [(erased, None), (retained, Some("retained-member"))] {
+        let (event, job): (Value, Value) = sqlx::query_as(
+            "SELECT e.payload, j.payload FROM audit_events a JOIN outbox_events e ON e.id = a.id
+             JOIN jobs j ON j.payload->>'event_id' = e.id::text
+             WHERE a.organization_id = $1 AND a.kind = 'organization.member_added'
+               AND e.payload->>'account_id' = $2",
+        )
+        .bind(org_id)
+        .bind(account.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(event["account_id"], json!(account));
+        assert_eq!(event.get("username").and_then(Value::as_str), username);
+        assert_eq!(job["event"], event);
+    }
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(audit::verify(&mut conn, Some(org_id)).await.unwrap().ok);
+}
+
+#[tokio::test]
 #[ignore = "requires Docker PostgreSQL, git, ssh and backup programs"]
 async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backup() {
     let installation = Installation::new("identity-account").await;
@@ -1298,20 +1381,67 @@ async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backu
     // The original address is now unclaimed. Another former address has
     // since been verified by a different account.
     let reassigned = "reassigned@example.com";
-    for address in [reassigned, "current@example.com"] {
-        sqlx::query("UPDATE accounts SET email = $2, email_verified_at = now() WHERE id = $1")
-            .bind(account)
-            .bind(address)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
+    sqlx::query("UPDATE accounts SET email = $2, email_verified_at = now() WHERE id = $1")
+        .bind(account)
+        .bind(reassigned)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let former_owner_invitation = api(
+        &app,
+        "POST",
+        &invitations,
+        Some(&admin),
+        json!({"email": reassigned, "role": "owner"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    sqlx::query("UPDATE accounts SET email = 'current@example.com', email_verified_at = now() WHERE id = $1")
+        .bind(account)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ambiguous_invitation = api(
+        &app,
+        "POST",
+        &invitations,
+        Some(&admin),
+        json!({"email": reassigned, "role": "owner"}),
+        StatusCode::CREATED,
+    )
+    .await;
     let holder = insert_account(&pool, "reassigned-holder", reassigned).await;
     sqlx::query("UPDATE accounts SET email_verified_at = now() WHERE id = $1")
         .bind(holder)
         .execute(&pool)
         .await
         .unwrap();
+    let holder_session = login(&app, "reassigned-holder", PASSWORD).await;
+    for invitation in [&former_owner_invitation, &ambiguous_invitation] {
+        let invitation_path = format!(
+            "/api/v1/invitations/{}",
+            invitation["token"].as_str().unwrap()
+        );
+        for method in ["GET", "POST"] {
+            api(
+                &app,
+                method,
+                &invitation_path,
+                Some(&holder_session),
+                Value::Null,
+                StatusCode::NOT_FOUND,
+            )
+            .await;
+        }
+        let expired: bool = sqlx::query_scalar(
+            "SELECT expires_at <= clock_timestamp() FROM invitations WHERE id = $1",
+        )
+        .bind(id(invitation))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(expired);
+    }
     let reassigned_invitation = api(
         &app,
         "POST",
@@ -1395,7 +1525,6 @@ async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backu
             .await
             .unwrap();
     assert_eq!(history, 0);
-    let holder_session = login(&app, "reassigned-holder", PASSWORD).await;
     let reassigned_token = reassigned_invitation["token"].as_str().unwrap();
     api(
         &app,

@@ -19,6 +19,7 @@ pub enum Want {
 #[derive(Clone)]
 pub enum CredentialRef {
     Password,
+    VerifiedPassword([u8; 32]),
     Session,
     Token(Uuid),
     SshKey(Uuid),
@@ -162,7 +163,7 @@ pub async fn admit(
     // The same throttled sign-in as the API and the browser form (M4.1
     // U03); the resolved client address comes from the client-IP
     // middleware, which wraps this route too.
-    let Some(account_id) = crate::sign_in(
+    let Some((account_id, fingerprint)) = crate::sign_in_with_password_fingerprint(
         state,
         &username,
         &password,
@@ -188,7 +189,7 @@ pub async fn admit(
         state,
         account_id,
         false,
-        CredentialRef::Password,
+        CredentialRef::VerifiedPassword(fingerprint),
         org_slug,
         repo_name,
         want,
@@ -240,6 +241,7 @@ async fn admit_actor(
 pub struct FetchAdmission {
     pub repository: RepositoryRow,
     pub account: Option<Uuid>,
+    pub(crate) credential: Option<(crate::Actor, CredentialRef)>,
 }
 
 pub async fn admit_fetch(
@@ -254,6 +256,7 @@ pub async fn admit_fetch(
             .map(|a| FetchAdmission {
                 repository: a.repository,
                 account: Some(a.account),
+                credential: Some((a.actor, a.credential)),
             })
     } else {
         admit_anonymous(state, org_slug, repo_name)
@@ -261,8 +264,97 @@ pub async fn admit_fetch(
             .map(|repository| FetchAdmission {
                 repository,
                 account: None,
+                credential: None,
             })
     }
+}
+
+/// Counts one Git admission decision, labelling a refusal by its reason
+/// category (never by its message).
+pub(crate) fn record_admission(state: &AppState, outcome: Result<(), &'static str>) {
+    if let Some(recorder) = &state.recorder {
+        match outcome {
+            Ok(()) => recorder.admission(true, "none"),
+            Err(message) => recorder.admission(false, crate::metrics::admission_reason(message)),
+        }
+    }
+}
+
+/// Refresh the credential and repository decision after the scheduler wait.
+pub(crate) async fn recheck_fetch(
+    state: &AppState,
+    repository: Uuid,
+    organization: Uuid,
+    org_slug: &str,
+    repo_name: &str,
+    identity: Option<(&crate::Actor, &CredentialRef)>,
+) -> Result<(), AuthError> {
+    let Some((actor, credential)) = identity else {
+        let fresh = admit_anonymous(state, org_slug, repo_name).await?;
+        return if fresh.id == repository && fresh.organization_id == organization {
+            Ok(())
+        } else {
+            Err(AuthError(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired credentials",
+            ))
+        };
+    };
+    let unavailable = |_| AuthError(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
+    let unauthorized = || AuthError(StatusCode::UNAUTHORIZED, "invalid or expired credentials");
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(unavailable)?;
+    let actor = match credential {
+        CredentialRef::Token(id) => {
+            let (current, _) = crate::lookup_access_token_actor(
+                &mut *conn,
+                None,
+                Some(*id),
+                crate::Transport::Git,
+            )
+            .await
+            .map_err(|e| match e.0 {
+                StatusCode::UNAUTHORIZED => unauthorized(),
+                _ => AuthError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authentication unavailable",
+                ),
+            })?;
+            current
+        }
+        CredentialRef::VerifiedPassword(fingerprint) => {
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = $1 AND NOT suspended
+                 AND NOT must_change_password AND sha256(convert_to(password_hash, 'UTF8')) = $2)",
+            )
+            .bind(actor.account_id())
+            .bind(fingerprint.as_slice())
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(unavailable)?;
+            if !valid {
+                return Err(unauthorized());
+            }
+            actor.clone()
+        }
+        CredentialRef::Password | CredentialRef::Session | CredentialRef::SshKey(_) => {
+            return Err(unauthorized());
+        }
+    };
+    let missing = || AuthError(StatusCode::NOT_FOUND, "not found");
+    let facts = crate::facts::load_actor_in_transaction(&mut conn, &actor, organization)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(missing)?;
+    let current =
+        authorize_account_fetch(state, &mut conn, &facts, org_slug, repo_name, true).await?;
+    if current.id != repository {
+        return Err(missing());
+    }
+    conn.commit().await.map_err(unavailable)
 }
 
 /// The requester of a fetch: a signed-in account (whose facts were already

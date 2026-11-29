@@ -186,23 +186,80 @@ UNION
 -- Requests can only be made from an already verified previous address.
 SELECT account_id, lower(btrim(previous_email)) FROM email_changes;
 
--- Erasure uses the same lock before checking whether an address was
--- reassigned, so concurrent verification cannot race invitation scrubbing.
+CREATE INDEX verified_email_history_email ON verified_email_history (email);
+
+ALTER TABLE invitations
+    ADD COLUMN recipient_account_id uuid REFERENCES accounts(id);
+CREATE INDEX invitations_recipient_account_id ON invitations (recipient_account_id)
+    WHERE recipient_account_id IS NOT NULL;
+
+-- Older invitations lack issuance-time identity. If the address has verified
+-- history, an unused offer could belong to a previous holder.
+UPDATE invitations i SET expires_at = statement_timestamp()
+WHERE i.used_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > statement_timestamp()
+  AND EXISTS (SELECT 1 FROM verified_email_history h WHERE h.email = i.email);
+
+-- Serialize release, verification, issuance and erasure for an address.
 CREATE FUNCTION lock_verified_email(address text) RETURNS void LANGUAGE sql AS $$
     SELECT pg_advisory_xact_lock(hashtextextended(address, 762658517))
 $$;
 
 CREATE FUNCTION remember_verified_email() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    previous_address text;
+    address text;
+    locked_address text;
 BEGIN
-    IF NEW.email_verified_at IS NOT NULL AND NEW.email IS NOT NULL THEN
-        PERFORM lock_verified_email(lower(btrim(NEW.email)));
+    IF TG_OP = 'UPDATE' AND OLD.email_verified_at IS NOT NULL THEN
+        previous_address := lower(btrim(OLD.email));
+    END IF;
+    IF NEW.email_verified_at IS NOT NULL THEN
+        address := lower(btrim(NEW.email));
+    END IF;
+    IF address IS NOT DISTINCT FROM previous_address THEN
+        RETURN NEW;
+    END IF;
+
+    FOR locked_address IN
+        SELECT DISTINCT value FROM unnest(ARRAY[previous_address, address]) AS value
+        WHERE value IS NOT NULL ORDER BY value
+    LOOP
+        PERFORM lock_verified_email(locked_address);
+    END LOOP;
+
+    IF address IS NOT NULL THEN
+        IF EXISTS (
+            SELECT 1 FROM verified_email_history WHERE email = address AND account_id <> NEW.id
+        ) THEN
+            UPDATE invitations SET expires_at = statement_timestamp()
+            WHERE email = address AND used_at IS NULL AND revoked_at IS NULL
+              AND expires_at > statement_timestamp()
+              AND recipient_account_id IS DISTINCT FROM NEW.id;
+        END IF;
         INSERT INTO verified_email_history (account_id, email)
-        VALUES (NEW.id, lower(btrim(NEW.email))) ON CONFLICT DO NOTHING;
+        VALUES (NEW.id, address) ON CONFLICT DO NOTHING;
     END IF;
     RETURN NEW;
 END
 $$;
 CREATE TRIGGER remember_verified_email AFTER INSERT OR UPDATE OF email, email_verified_at ON accounts
     FOR EACH ROW EXECUTE FUNCTION remember_verified_email();
+
+CREATE FUNCTION bind_invitation_recipient() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF NEW.recipient_account_id IS DISTINCT FROM OLD.recipient_account_id THEN
+            RAISE EXCEPTION USING ERRCODE = 'check_violation', MESSAGE = 'invitation recipient is fixed at issuance';
+        END IF;
+        RETURN NEW;
+    END IF;
+    PERFORM lock_verified_email(NEW.email);
+    SELECT id INTO NEW.recipient_account_id FROM accounts
+    WHERE lower(email) = NEW.email AND email_verified_at IS NOT NULL AND deleted_at IS NULL;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER bind_invitation_recipient BEFORE INSERT OR UPDATE OF recipient_account_id ON invitations
+    FOR EACH ROW EXECUTE FUNCTION bind_invitation_recipient();
 
 CREATE INDEX pull_request_review_requests_reviewer ON pull_request_review_requests (reviewer_id);

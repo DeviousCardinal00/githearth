@@ -2438,12 +2438,13 @@ async fn ssh_old_path_is_gone_then_resolves_after_restore() {
     let fingerprint = ssh_fingerprint(&client_key);
 
     let account = env.owner;
+    let key_id = Uuid::new_v4();
     let authenticate: ssh::Authenticate = Arc::new(move |supplied: String| {
         let result = if supplied == fingerprint {
             Ok(Some(ssh::SshIdentity {
                 account,
                 service_account: None,
-                key_id: Uuid::new_v4(),
+                key_id,
                 read_only: false,
             }))
         } else {

@@ -288,13 +288,14 @@ async fn ssh_clone_works() {
 
     let state = AppState::new(pool.clone(), config.clone()).await.unwrap();
 
+    let key_id = Uuid::new_v4();
     let authenticate: ssh::Authenticate = Arc::new({
         move |f: String| {
             let result = if f == fp {
                 Ok(Some(ssh::SshIdentity {
                     account: account_id,
                     service_account: None,
-                    key_id: Uuid::new_v4(),
+                    key_id,
                     read_only: false,
                 }))
             } else {
@@ -396,13 +397,14 @@ async fn ssh_push_works() {
 
     let state = AppState::new(pool.clone(), config.clone()).await.unwrap();
 
+    let key_id = Uuid::new_v4();
     let authenticate: ssh::Authenticate = Arc::new({
         move |f: String| {
             let result = if f == fp {
                 Ok(Some(ssh::SshIdentity {
                     account: account_id,
                     service_account: None,
-                    key_id: Uuid::new_v4(),
+                    key_id,
                     read_only: false,
                 }))
             } else {
@@ -630,20 +632,22 @@ async fn ssh_protected_tag_create_move_delete_refused() {
     seed_bare(&repo_path.to_string_lossy(), &work_dir.to_string_lossy()).await;
 
     let state = AppState::new(pool.clone(), config.clone()).await.unwrap();
+    let owner_key_id = Uuid::new_v4();
+    let writer_key_id = Uuid::new_v4();
     let authenticate: ssh::Authenticate = Arc::new({
         move |f: String| {
             let identity = if f == owner_fp {
                 Some(ssh::SshIdentity {
                     account: owner,
                     service_account: None,
-                    key_id: Uuid::new_v4(),
+                    key_id: owner_key_id,
                     read_only: false,
                 })
             } else if f == writer_fp {
                 Some(ssh::SshIdentity {
                     account: writer,
                     service_account: None,
-                    key_id: Uuid::new_v4(),
+                    key_id: writer_key_id,
                     read_only: false,
                 })
             } else {
@@ -778,13 +782,14 @@ async fn ssh_non_member_receives_not_found() {
 
     let state = AppState::new(pool.clone(), config.clone()).await.unwrap();
 
+    let key_id = Uuid::new_v4();
     let authenticate: ssh::Authenticate = Arc::new({
         move |f: String| {
             let result = if f == fp {
                 Ok(Some(ssh::SshIdentity {
                     account: outsider_id,
                     service_account: None,
-                    key_id: Uuid::new_v4(),
+                    key_id,
                     read_only: false,
                 }))
             } else {
@@ -915,11 +920,12 @@ async fn serve_with_repo_deadline(label: &str, auth_deadline: std::time::Duratio
     git_ok(git_cmd(&["-C", &w, "commit", "-m", "init"])).await;
     seed_bare(&repo_path.to_string_lossy(), &w).await;
     let state = AppState::new(pool, config).await.unwrap();
+    let key_id = Uuid::new_v4();
     let authenticate: ssh::Authenticate = Arc::new(move |f: String| {
-        let found = (f == fp).then(|| ssh::SshIdentity {
+        let found = (f == fp).then_some(ssh::SshIdentity {
             account: account_id,
             service_account: None,
-            key_id: Uuid::new_v4(),
+            key_id,
             read_only: false,
         });
         Box::pin(async move { Ok(found) })
@@ -1250,6 +1256,8 @@ async fn ssh_key_registered_via_api_then_revoked_stops_authentication() {
         ssh_bind: "127.0.0.1:0".parse().unwrap(),
         ssh_host_key_path: host_key,
         git_timeout_seconds: 120,
+        git_concurrency: 1,
+        git_wait_millis: 10_000,
         ..Config::default()
     };
 
@@ -1316,7 +1324,27 @@ async fn ssh_key_registered_via_api_then_revoked_stops_authentication() {
     git_ok(cmd).await;
     assert!(clone_dir.join("README.md").exists());
 
-    // Revoke through the API, then a fresh clone must fail authentication.
+    // Hold the only Git slot until the second fetch has passed admission.
+    let permit = state.git_scheduler.acquire(org_id).await;
+    let mut queued = git_cmd(&["ls-remote", &ssh_url]);
+    queued.env("GIT_SSH_COMMAND", &ssh_cmd_env);
+    let queued = tokio::spawn(git_run(queued));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut metrics = String::new();
+            githearth_server::metrics::render(&state, &[], &mut metrics, &mut 0).await;
+            if metrics.contains(
+                "githearth_git_admissions_total{outcome=\"succeeded\",reason=\"none\"} 2\n",
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fetch must reach admission while the slot is held");
+
+    // Revoke through the API before the queued fetch gets its slot.
     use axum::body::Body;
     use tower::ServiceExt;
     let response = app
@@ -1330,6 +1358,12 @@ async fn ssh_key_registered_via_api_then_revoked_stops_authentication() {
         .await
         .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
+
+    drop(permit);
+    let output = queued.await.unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("repository not found"));
 
     let clone2_dir = temp_dir("ssh-e2e-clone2");
     let _ = std::fs::remove_dir_all(&clone2_dir);

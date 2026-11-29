@@ -497,11 +497,12 @@ async fn ssh_client(f: &Fixture, account: Uuid) -> SshClient {
     .unwrap()
     .to_owned();
 
+    let key_id = Uuid::new_v4();
     let authenticate: ssh::Authenticate = Arc::new(move |fp: String| {
         let identity = (fp == fingerprint).then_some(ssh::SshIdentity {
             account,
             service_account: None,
-            key_id: Uuid::new_v4(),
+            key_id,
             read_only: false,
         });
         Box::pin(async move { Ok(identity) })
@@ -1370,11 +1371,12 @@ async fn removed_member_is_denied_over_ssh() {
     .to_owned();
 
     let member_id = f.member.id;
+    let key_id = Uuid::new_v4();
     let authenticate: ssh::Authenticate = Arc::new(move |fp: String| {
         let identity = (fp == fingerprint).then_some(ssh::SshIdentity {
             account: member_id,
             service_account: None,
-            key_id: Uuid::new_v4(),
+            key_id,
             read_only: false,
         });
         Box::pin(async move { Ok(identity) })
