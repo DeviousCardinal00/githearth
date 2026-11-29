@@ -1,0 +1,172 @@
+# Phase 9 remote-read benchmark
+
+[Delivery backlog 9.2.b](../plan/08-delivery-backlog.md#task-9-2) compares remote
+reads with the existing Git workflow on the private two-VM topology. Each sample
+reads two files at one immutable commit and produces the diff for those paths
+from the fixture base to that commit. The harness checks file bytes and patches
+against the generated Git repository. It also checks API revision and blob IDs,
+binary decoding, missing paths, and 1 MiB truncation when the fixture has a
+large blob. These API checks run before timed samples.
+
+## Generate and publish fixtures
+
+Use Python 3.9+, Git 2.40+, and curl for the API measurements. Generate in a
+scratch directory on the client. Each fixture holds a source repository and a
+manifest with the base and head commits, file count, history depth, tree bytes
+and local pack bytes.
+
+| Shape | Files at head | Commits | Filler bytes per file | Large blob |
+| --- | ---: | ---: | ---: | ---: |
+| small | 32 | 8 | 1 KiB | |
+| wide | 1,024 | 12 | 4 KiB | |
+| deep | 128 | 128 | 4 KiB | |
+| large | 64 | 16 | 4 KiB | 8 MiB |
+
+The generated content and commit IDs are deterministic. History includes a
+distinct 32 KiB binary per commit so depth adds real Git transfer cost. Each
+sample reads `README.md` and `src/lib.rs`. The large blob adds to clone cost and
+exercises the API cap during preflight. The harness keeps one base seed and one
+sample clone at a time and deletes both on exit.
+
+```sh
+scratch=$(mktemp -d)
+for shape in small wide deep large; do
+  python3 scripts/generate-remote-read-fixture.py "$shape" "$scratch/$shape"
+done
+```
+
+Create a disposable private repository for each shape in your dev installation or
+in the dedicated staging service on the private ARM app VM with its separate
+PostgreSQL VM. Follow the staging identity procedure for recording the server
+artifact and configuration. Use an authorized fixture publisher with your usual
+Git credentials. Push both branches to the empty repository and keep the refs
+fixed during the run. [Private staging candidate verification](staging-candidate.md)
+
+```sh
+shape=small
+server=http://127.0.0.1:8080
+repository=bench/read-small
+git_url="$server/$repository.git"
+git -C "$scratch/$shape/repo" push "$git_url" \
+  refs/heads/main:refs/heads/main refs/heads/benchmark-base:refs/heads/benchmark-base
+```
+
+Use the staging HTTPS origin for the private run. In both environments, obtain a
+repository-scoped `repo:read` token for the `api` audience and load it into
+`GITHEARTH_TOKEN` from your secret store. Set `BENCHMARK_GIT_USER` to the Git
+username and load a Git-audience repository read credential into
+`BENCHMARK_GIT_TOKEN` for Smart HTTP Basic auth. Export those values in the
+benchmark shell. The harness passes credentials out of band and omits them from
+its JSON. Export `GITHEARTH_ALLOW_LOOPBACK_HTTP=1` for a CLI pointed at a loopback
+IP over HTTP. [Scoped access tokens](../operations/tokens.md)
+
+## Run
+
+The self-test works from main and uses a temporary fixture served over Git's
+`file://` transport, with three measured samples per Git phase.
+
+```sh
+python3 scripts/benchmark-remote-reads.py --self-test
+```
+
+After PRs #9 and #10 merge, run from a fixed client on the same network path to
+staging for all three methods. Use Smart HTTP(S) for the Git baseline and the
+built release CLI from the merged revision. Use a quiet Linux client and the
+interface that routes traffic to the server. For a private run with a dedicated
+client, aggregate its RX and TX during each sample to capture request and response
+traffic at the same boundary for all methods. Select `lo` for Linux loopback dev
+runs or omit the option for latency and resource measurements alone.
+
+```sh
+cli=/path/to/release/githearth
+iface=eth0
+python3 scripts/benchmark-remote-reads.py \
+  --fixture "$scratch/$shape/fixture.json" --git-url "$git_url" \
+  --server "$server" --repository "$repository" --cli "$cli" \
+  --network-interface "$iface" --samples 30 --warmups 2 \
+  > "$scratch/$shape-results.json"
+```
+
+Repeat with the corresponding origin, repository and manifest for each shape.
+Use `--method git` for a Git-only smoke on main or `--method api` for a direct
+HTTP smoke after #9. Use `--phase clone` or `--phase fetch` to isolate one client
+state. The harness aborts on command failure or a correctness mismatch. Record
+any failed run separately with a sanitized error and rerun the full affected
+cell after resolving the cause.
+
+- **Clone phase (cold Git client).** Begin with no clone. Clone full reachable
+  history without checking out a worktree, read two blobs at head, then diff.
+- **Fetch phase (warm Git client).** Before timing, copy the seed containing only
+  the branch at base and its history. Fetch the published head, read the same
+  two blobs, then diff. Each sample starts from the same seed so fetch transfers
+  the same update.
+- **API and CLI.** Each sample starts with no checkout and uses the same workload
+  in both phases. The API driver makes one batch POST and one compare GET over
+  HTTP/1.1 with curl. The CLI driver calls `remote read` once and `remote diff`
+  once. Path selection for the remote diff occurs on the client.
+
+The run is serial and rotates method order. Warmup rounds are discarded. These
+phases describe client checkout state. Server and filesystem caches are left to
+warm normally. Record unusual load, route changes, and any cache resets with
+the run.
+
+## Interpret results
+
+- **First file** runs from workload start until the complete first file is
+  available to the harness. For the API this includes receiving and parsing the
+  batch and decoding its first file. For the CLI this is the first complete
+  output frame. Git includes clone or fetch and the first blob read.
+- **Elapsed latency** includes both files and the scoped patch. It includes
+  process startup and excludes seed copying, clone removal, and the common
+  patch check. p95 is the nearest-rank value across measured samples in each
+  cell.
+- **Client CPU and peak RSS** are the sum of user and system CPU and the maximum
+  OS-reported RSS across the workload commands, respectively. This follows
+  `wait4` accounting for each command and its reaped children. RSS is a
+  per-process high-water mark.
+- **Transferred bytes** are the client interface RX and TX deltas, including
+  protocol overhead and any other traffic on that interface during the sample.
+  Keep the selected interface quiet and record the idle counters over a
+  comparable interval to check for background traffic. On loopback the same
+  packets appear in RX and TX, so use RX alone for combined traffic. A missing
+  counter is reported as `null` in JSON.
+
+If also collecting server cost, isolate one method and phase per run. On the
+app VM, bracket that run with the staging service's cgroup v2 `cpu.stat`
+(`usage_usec`) and sample `memory.current` at a fixed interval. Record the
+baseline, interval, and observed peak. That collection includes warmups, setup
+requests, service children and unrelated work in the same cgroup. Keep it
+separate from per-sample client metrics.
+
+## Result template
+
+Copy the metadata and table into the staging evidence for the run. Use
+milliseconds and bytes as recorded in JSON. Report optional counters as
+unavailable where appropriate.
+
+- Run date, operator, and evidence location
+- Merged source revision, running server and client artifact identities, and
+  staging configuration revision
+- Client, app VM, and DB VM CPU, memory, OS, Git and PostgreSQL versions as
+  applicable
+- TLS ingress, client network path, interface, and idle traffic observation
+- Fixture shape, base/head IDs, manifest, tree and pack bytes
+- Samples, warmups, cache conditions, and anomalies
+- Correctness verdict and path to raw JSON
+- Server CPU delta and memory observations, if collected
+
+| Fixture | Phase | Method | Samples | RX bytes median | TX bytes median | First file median ms | Elapsed p95 ms | Client CPU median ms | Client RSS max bytes |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| | clone | Git | | | | | | | |
+| | clone | API | | | | | | | |
+| | clone | CLI | | | | | | | |
+| | fetch | Git | | | | | | | |
+| | fetch | API | | | | | | | |
+| | fetch | CLI | | | | | | | |
+
+For each fixture, record the absolute and relative changes from Git to the CLI
+in both phases and note any trade-offs in transferred bytes, first-file latency,
+p95, CPU, and RSS. Use the median of per-sample RX plus TX for the total on the
+dedicated staging client. Retain the raw results through review. Remove the
+disposable staging repositories, revoke the benchmark credentials, and delete
+the local scratch fixtures after retaining the evidence.
