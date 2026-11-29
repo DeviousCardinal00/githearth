@@ -2,13 +2,20 @@
 //! and compare contracts. The stub records every request, so the tests can
 //! show that no Git transport endpoint (clone or fetch) is ever touched.
 
+use rustls::{
+    ServerConfig, ServerConnection, StreamOwned,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+};
 use serde_json::{Value, json};
 use std::{
+    fs,
     io::{BufRead, BufReader, Write},
     net::TcpListener,
+    path::Path,
     process::{Command, Output},
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
 
 const TOKEN: &str = "gth_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -138,6 +145,7 @@ fn remote_command(args: &[&str]) -> Command {
     command
         .arg("remote")
         .args(args)
+        .env_remove("GITHEARTH_CA_FILE")
         .env("GITHEARTH_TOKEN", TOKEN);
     command
 }
@@ -280,6 +288,29 @@ fn reads_two_files_and_their_diff_without_a_clone() {
     );
     assert_eq!(requests[1].json()["commit"], HEAD);
     assert_eq!(requests[0].header("content-type"), Some("application/json"));
+}
+
+#[test]
+fn truncated_blob_prints_full_size_and_exact_returned_bytes() {
+    let stub = Stub::start(|_| {
+        (
+            200,
+            json!({"commit": BASE, "revision": format!("git:sha1:{BASE}"), "files": [{
+                "path": "large.bin", "status": "ok", "id": "c".repeat(40),
+                "size": 1_048_576, "binary": true, "truncated": true,
+                "encoding": "base64", "content": "iVAAAQ=="
+            }], "total_bytes": 4}),
+        )
+    });
+    let output = remote(&["read", &stub.url, "acme/w", BASE, "large.bin"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let mut expected = format!(
+        "### \"large.bin\" ok id={} size=1048576 returned=4 binary=true truncated=true revision=git:sha1:{BASE}\n",
+        "c".repeat(40)
+    )
+    .into_bytes();
+    expected.extend_from_slice(b"\x89P\0\x01\n");
+    assert_eq!(output.stdout, expected);
 }
 
 #[test]
@@ -710,6 +741,144 @@ fn server_errors_are_reported_without_echoing_credentials() {
     let output = remote(&["diff", &stub.url, "acme/w", BASE, HEAD]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(stderr(&output), "githearth: server answered HTTP 401\n");
+}
+
+#[test]
+fn https_uses_the_custom_ca_bundle_and_still_verifies_the_server_name() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/remote-tls");
+    let certificate = CertificateDer::from_pem_file(fixtures.join("server.pem")).unwrap();
+    let key = PrivateKeyDer::from_pem_file(fixtures.join("server-key.pem")).unwrap();
+    let config = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for stream in listener.incoming().take(3) {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut connection = ServerConnection::new(Arc::clone(&config)).unwrap();
+            if connection.complete_io(&mut stream).is_err() {
+                continue;
+            }
+            let mut stream = StreamOwned::new(connection, stream);
+            let request = read_request(&mut BufReader::new(&mut stream));
+            let (status, body) = batch(&request);
+            let response = response_with_length(status, "application/json", &body.to_string());
+            stream.write_all(response.as_bytes()).unwrap();
+            requests.push(request);
+        }
+        requests
+    });
+    let run = |url: &str, custom_ca| {
+        let mut command = remote_command(&["read", url, "acme/w", BASE, "a"]);
+        if custom_ca {
+            command.env("GITHEARTH_CA_FILE", fixtures.join("ca-bundle.pem"));
+        }
+        command.output().unwrap()
+    };
+
+    let url = format!("https://{address}");
+    let untrusted = run(&url, false);
+    let wrong_name = run(&format!("https://localhost:{}", address.port()), true);
+    let trusted = run(&url, true);
+    for output in [untrusted, wrong_name] {
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(stderr(&output), "githearth: TLS connection failed\n");
+        assert!(output.stdout.is_empty());
+    }
+    assert!(trusted.status.success(), "{}", stderr(&trusted));
+    assert!(stdout(&trusted).ends_with("content of a\n\n"));
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+}
+
+#[test]
+fn custom_ca_file_errors_do_not_echo_the_path_or_credential() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/remote-tls");
+    let output = remote_command(&["read", "https://127.0.0.1:1", "acme/w", BASE, "a"])
+        .env("GITHEARTH_CA_FILE", fixtures.join("missing").join(TOKEN))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "githearth: cannot open GITHEARTH_CA_FILE\n"
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn https_rejects_an_entire_invalid_ca_bundle() {
+    let ca = include_str!("fixtures/remote-tls/ca-bundle.pem");
+    let leaf = include_str!("fixtures/remote-tls/server.pem");
+    let (_, issuer) = ca.split_once("-----END CERTIFICATE-----\n").unwrap();
+    let private_key = include_str!("fixtures/remote-tls/server-key.pem");
+    let invalid_pem = "invalid PEM in GITHEARTH_CA_FILE; expected only CERTIFICATE blocks";
+    let cases = [
+        (
+            "empty",
+            "\r\n\n".to_owned(),
+            "GITHEARTH_CA_FILE contains no PEM certificates",
+        ),
+        (
+            "corrupted footer",
+            ca.replacen(
+                "-----END CERTIFICATE-----",
+                &format!("-----END CERTIFICATE-----{TOKEN}"),
+                1,
+            ),
+            invalid_pem,
+        ),
+        ("trailing text", format!("{ca}{TOKEN}\n"), invalid_pem),
+        (
+            "non-certificate block",
+            format!("{ca}{private_key}"),
+            invalid_pem,
+        ),
+        (
+            "unclosed block",
+            format!("{ca}-----BEGIN CERTIFICATE-----\nAA==\n"),
+            invalid_pem,
+        ),
+        (
+            "invalid base64",
+            format!("{ca}-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n"),
+            invalid_pem,
+        ),
+        (
+            "invalid DER",
+            format!("{ca}-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"),
+            "invalid certificate in GITHEARTH_CA_FILE",
+        ),
+        (
+            "full chain",
+            format!("{leaf}{issuer}"),
+            "GITHEARTH_CA_FILE certificate requires basicConstraints CA:TRUE",
+        ),
+    ];
+    let path = std::env::temp_dir().join(format!("githearth-ca-{}.pem", uuid::Uuid::new_v4()));
+    for (case, bundle, message) in cases {
+        fs::write(&path, bundle).unwrap();
+        let output = remote_command(&["read", "https://127.0.0.1:1", "acme/w", BASE, "a"])
+            .env("GITHEARTH_CA_FILE", &path)
+            .output();
+        fs::remove_file(&path).unwrap();
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(1), "{case}");
+        assert_eq!(stderr(&output), format!("githearth: {message}\n"), "{case}");
+        assert!(output.stdout.is_empty(), "{case}");
+    }
 }
 
 #[test]

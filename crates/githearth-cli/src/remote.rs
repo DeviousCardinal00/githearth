@@ -19,7 +19,7 @@ use hyper::{
 };
 // outbound-exempt: HTTP adapter for the CLI's explicitly selected server
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use serde::Deserialize;
 use std::{
     convert::Infallible,
@@ -37,6 +37,11 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
+use x509_cert::{
+    Certificate,
+    der::Decode,
+    ext::pkix::{BasicConstraints, KeyUsage},
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -49,6 +54,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const EXPECT_CONTINUE_THRESHOLD: usize = 64 * 1024;
 const EXPECT_CONTINUE_TIMEOUT: Duration = Duration::from_secs(1);
 const TOKEN_VAR: &str = "GITHEARTH_TOKEN";
+const CA_FILE_VAR: &str = "GITHEARTH_CA_FILE";
 const LOOPBACK_HTTP_VAR: &str = "GITHEARTH_ALLOW_LOOPBACK_HTTP";
 const INVALID_URL: &str = "invalid server URL; expected http(s)://host[:port]";
 type RequestBody = UnsyncBoxBody<Bytes, Infallible>;
@@ -57,6 +63,7 @@ pub fn usage() -> &'static str {
     "       githearth remote read <server-url> <org>/<repo> <commit> <path>...\n       \
      githearth remote diff <server-url> <org>/<repo> <base-commit> <head-commit> [path...]\n       \
      (remote commands read the credential from GITHEARTH_TOKEN)\n       \
+     (GITHEARTH_CA_FILE adds PEM CA certificates to the public HTTPS roots)\n       \
      (HTTPS required; set GITHEARTH_ALLOW_LOOPBACK_HTTP=1 for loopback IP addresses)"
 }
 
@@ -80,6 +87,11 @@ pub fn run(args: &[String]) -> Result<()> {
         .filter(|t| !t.is_empty())
         .ok_or("GITHEARTH_TOKEN is not set")?;
     let client = Client {
+        tls: if server.tls {
+            Some(TlsConnector::from(tls_config()?))
+        } else {
+            None
+        },
         server,
         repository,
         token,
@@ -263,6 +275,7 @@ fn diff(
 }
 
 struct Client {
+    tls: Option<TlsConnector>,
     server: Server,
     repository: String,
     token: String,
@@ -330,13 +343,15 @@ impl Client {
         };
         let request = build_request(true)?;
         let sent_expect = request.headers().contains_key(header::EXPECT);
+        let server = &self.server;
+        let tls = self.tls.as_ref();
         self.runtime.block_on(async {
             timeout(TIMEOUT, async {
                 // outbound-exempt: CLI request to the server explicitly selected on the command line
-                match self.server.round_trip(request).await {
+                match server.round_trip(request, tls).await {
                     Err(RequestError::Status(417)) if sent_expect => {
                         // outbound-exempt: retry to the same user-selected server without Expect
-                        self.server.round_trip(build_request(false)?).await
+                        server.round_trip(build_request(false)?, tls).await
                     }
                     result => result,
                 }
@@ -438,15 +453,16 @@ impl Server {
     async fn round_trip(
         &self,
         request: Request<RequestBody>,
+        tls: Option<&TlsConnector>,
     ) -> std::result::Result<Bytes, RequestError> {
         // outbound-exempt: CLI connects to the user-selected server using TLS or explicitly enabled loopback HTTP
         let tcp = TcpStream::connect((self.host.as_str(), self.port))
             .await
             .map_err(|_| RequestError::Transport("cannot connect to the server"))?;
-        if self.tls {
+        if let Some(tls) = tls {
             let name = ServerName::try_from(self.host.clone())
                 .map_err(|_| RequestError::Transport(INVALID_URL))?;
-            let stream = TlsConnector::from(tls_config())
+            let stream = tls
                 .connect(name, tcp)
                 .await
                 .map_err(|_| RequestError::Transport("TLS connection failed"))?;
@@ -549,19 +565,128 @@ async fn send_request(
     result
 }
 
-fn tls_config() -> Arc<rustls::ClientConfig> {
+fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Arc::new(
+    if let Some(path) = std::env::var_os(CA_FILE_VAR) {
+        let bundle = std::fs::read(path).map_err(|_| "cannot open GITHEARTH_CA_FILE")?;
+        for certificate in parse_ca_bundle(&bundle)? {
+            roots
+                .add(certificate)
+                .map_err(|_| "invalid certificate in GITHEARTH_CA_FILE")?;
+        }
+    }
+    Ok(Arc::new(
         rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth(),
-    )
+    ))
+}
+
+fn parse_ca_bundle(bundle: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    const INVALID_PEM: &str = "invalid PEM in GITHEARTH_CA_FILE; expected only CERTIFICATE blocks";
+    let mut lines = std::str::from_utf8(bundle)
+        .map_err(|_| INVALID_PEM)?
+        .lines();
+    let mut certificates = Vec::new();
+    while let Some(line) = lines.find(|line| !line.trim_ascii().is_empty()) {
+        if line != BEGIN {
+            return Err(INVALID_PEM.into());
+        }
+        let mut base64 = String::new();
+        loop {
+            let line = lines.next().ok_or(INVALID_PEM)?;
+            if line == END {
+                break;
+            }
+            base64.push_str(line);
+        }
+        if base64.is_empty() {
+            return Err(INVALID_PEM.into());
+        }
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(base64)
+            .map_err(|_| INVALID_PEM)?;
+        validate_ca_certificate(&der)?;
+        certificates.push(CertificateDer::from(der));
+    }
+    if certificates.is_empty() {
+        return Err("GITHEARTH_CA_FILE contains no PEM certificates".into());
+    }
+    Ok(certificates)
+}
+
+fn validate_ca_certificate(der: &[u8]) -> Result<()> {
+    let invalid = |_| "invalid certificate in GITHEARTH_CA_FILE";
+    let certificate = Certificate::from_der(der).map_err(invalid)?;
+    let tbs = certificate.tbs_certificate;
+    if !tbs
+        .get::<BasicConstraints>()
+        .map_err(invalid)?
+        .is_some_and(|(_, constraints)| constraints.ca)
+    {
+        return Err("GITHEARTH_CA_FILE certificate requires basicConstraints CA:TRUE".into());
+    }
+    if tbs
+        .get::<KeyUsage>()
+        .map_err(invalid)?
+        .is_some_and(|(_, usage)| !usage.key_cert_sign())
+    {
+        return Err("GITHEARTH_CA_FILE certificate Key Usage requires keyCertSign".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ca_certificate_requires_basic_constraints_and_honors_optional_key_usage() {
+        use x509_cert::{
+            der::{Encode, asn1::OctetString, oid::AssociatedOid},
+            ext::pkix::KeyUsages,
+        };
+
+        let bundle = include_str!("../tests/fixtures/remote-tls/ca-bundle.pem");
+        let bundle = bundle.trim_end().replace('\n', "\r\n");
+        let certificates = parse_ca_bundle(bundle.as_bytes()).unwrap();
+        assert_eq!(certificates.len(), 2);
+        let mut certificate = Certificate::from_der(certificates[0].as_ref()).unwrap();
+        let extensions = certificate.tbs_certificate.extensions.as_mut().unwrap();
+        let key_usage = extensions
+            .iter_mut()
+            .find(|extension| extension.extn_id == KeyUsage::OID)
+            .unwrap();
+        // Trust anchor loading does not use the certificate's signature.
+        key_usage.extn_value = OctetString::new(
+            KeyUsage(KeyUsages::DigitalSignature.into())
+                .to_der()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_ca_certificate(&certificate.to_der().unwrap())
+                .unwrap_err()
+                .to_string(),
+            "GITHEARTH_CA_FILE certificate Key Usage requires keyCertSign"
+        );
+
+        let extensions = certificate.tbs_certificate.extensions.as_mut().unwrap();
+        extensions.retain(|extension| extension.extn_id != KeyUsage::OID);
+        validate_ca_certificate(&certificate.to_der().unwrap()).unwrap();
+
+        let extensions = certificate.tbs_certificate.extensions.as_mut().unwrap();
+        extensions.retain(|extension| extension.extn_id != BasicConstraints::OID);
+        assert_eq!(
+            validate_ca_certificate(&certificate.to_der().unwrap())
+                .unwrap_err()
+                .to_string(),
+            "GITHEARTH_CA_FILE certificate requires basicConstraints CA:TRUE"
+        );
+    }
 
     #[test]
     fn server_urls_parse() {
