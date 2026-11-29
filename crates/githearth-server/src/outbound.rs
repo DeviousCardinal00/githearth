@@ -977,7 +977,7 @@ impl OutboundClient {
                 max_request_bytes: config.outbound_max_request_bytes,
                 max_redirects: config.outbound_max_redirects,
             },
-            Arc::new(TcpTransport),
+            Arc::new(TcpTransport::default()),
             Arc::new(SystemResolver),
         ))
     }
@@ -1432,11 +1432,23 @@ fn sanitize_headers(headers: &[(String, String)]) -> Result<Vec<(String, String)
     Ok(sanitized)
 }
 
+type SocketConnect = fn(&SocketAddr, Duration) -> std::io::Result<TcpStream>;
+
 /// The production transport: a blocking HTTP/1.1 exchange on the blocking pool,
 /// with TLS verified against the public roots. It only ever receives a
 /// [`SocketAddr`], so it cannot re-resolve a name and defeat the pin. It is
 /// crate-private; [`OutboundClient::send`] is the only way to make one.
-pub(crate) struct TcpTransport;
+pub(crate) struct TcpTransport {
+    connect: SocketConnect,
+}
+
+impl Default for TcpTransport {
+    fn default() -> Self {
+        Self {
+            connect: TcpStream::connect_timeout,
+        }
+    }
+}
 
 impl HttpTransport for TcpTransport {
     fn round_trip<'a>(
@@ -1448,9 +1460,10 @@ impl HttpTransport for TcpTransport {
     ) -> TransportFuture<'a> {
         let connection = connection.clone();
         let request = request.clone();
+        let connect = self.connect;
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                round_trip_blocking(&connection, &request, deadline, max_response_bytes)
+                round_trip_blocking(&connection, &request, deadline, max_response_bytes, connect)
             })
             .await
             .map_err(|_| TransportError::Protocol)?
@@ -1504,15 +1517,14 @@ fn round_trip_blocking(
     request: &WireRequest,
     deadline: Instant,
     max_response_bytes: usize,
+    connect: SocketConnect,
 ) -> Result<WireResponse, TransportError> {
     let tcp =
-        TcpStream::connect_timeout(&connection.address, remaining(deadline)?).map_err(|error| {
-            match error.kind() {
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-                    TransportError::Timeout
-                }
-                _ => TransportError::Connect,
+        connect(&connection.address, remaining(deadline)?).map_err(|error| match error.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                TransportError::Timeout
             }
+            _ => TransportError::Connect,
         })?;
     let socket = tcp.try_clone().map_err(|_| TransportError::Connect)?;
     let mut stream: Box<dyn ReadWrite> = if connection.tls {
@@ -1879,20 +1891,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_pinned_service_that_is_not_listening_reports_a_connect_failure() {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        const PORT: u16 = 8080;
         let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        socket.bind(SocketAddr::new(address, 0)).unwrap();
-        let port = socket.local_addr().unwrap().port();
         let resolver = Arc::new(SequenceResolver::new(vec![vec![address]]));
         let client = OutboundClient::new(
-            EgressPolicy::new(&[format!("relay.example.test:{port}")], true, false).unwrap(),
+            EgressPolicy::new(&[format!("relay.example.test:{PORT}")], true, false).unwrap(),
             Limits::default(),
-            Arc::new(TcpTransport),
+            Arc::new(TcpTransport {
+                connect: |address, _| {
+                    assert_eq!(*address, SocketAddr::from((Ipv4Addr::LOCALHOST, PORT)));
+                    Err(std::io::ErrorKind::ConnectionRefused.into())
+                },
+            }),
             resolver.clone(),
         );
         let outcome = client
             .send(OutboundRequest::get(format!(
-                "http://relay.example.test:{port}/"
+                "http://relay.example.test:{PORT}/"
             )))
             .await;
         assert_eq!(outcome.unwrap_err(), OutboundError::Transport);
@@ -2664,7 +2679,7 @@ mod tests {
                 timeout: Duration::from_secs(3),
                 ..Limits::default()
             },
-            Arc::new(TcpTransport),
+            Arc::new(TcpTransport::default()),
             resolver.clone(),
         );
         let serve = async {
@@ -3415,7 +3430,7 @@ mod tests {
                 max_request_bytes: 1024,
                 max_redirects: 2,
             },
-            Arc::new(TcpTransport),
+            Arc::new(TcpTransport::default()),
             resolver.clone(),
         );
         let response = client
@@ -3479,7 +3494,7 @@ mod tests {
                 timeout: Duration::from_secs(5),
                 ..Limits::default()
             },
-            Arc::new(TcpTransport),
+            Arc::new(TcpTransport::default()),
             resolver.clone(),
         );
         let request = || OutboundRequest::get(format!("http://{host}:{port}/status"));
@@ -3596,7 +3611,7 @@ mod tests {
                 max_request_bytes: 1024,
                 max_redirects: 2,
             },
-            Arc::new(TcpTransport),
+            Arc::new(TcpTransport::default()),
             resolver.clone(),
         );
         let response = client
@@ -3640,7 +3655,7 @@ mod tests {
                 max_request_bytes: 1024,
                 max_redirects: 2,
             },
-            Arc::new(TcpTransport),
+            Arc::new(TcpTransport::default()),
             resolver,
         );
         let started = Instant::now();
@@ -3700,7 +3715,7 @@ mod tests {
                 max_request_bytes: 1024,
                 max_redirects: 2,
             },
-            Arc::new(TcpTransport),
+            Arc::new(TcpTransport::default()),
             resolver,
         );
         let started = Instant::now();

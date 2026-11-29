@@ -1331,6 +1331,109 @@ async fn private_fork_is_hidden_from_unrelated_users_over_api_ui_and_git_http() 
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn target_browse_cannot_read_mirrored_private_fork_history() {
+    let f = build_fixture().await;
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        "/api/v1/user/tokens",
+        Some(&f.owner_token),
+        json!({
+            "name": tag("target-reader"),
+            "scopes": ["repo:read"],
+            "audience": ["api"],
+            "resource_set": [{"type": "repository", "id": f.parent_repo_id}],
+            "expires_in_seconds": 600,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let token = body["token"].as_str().unwrap();
+    let target = format!(
+        "/api/v1/organizations/{}/repositories/{}",
+        f.parent_org_slug, f.parent_repo_name
+    );
+    let fork = format!(
+        "/api/v1/organizations/{}/repositories/{}",
+        f.contrib_org_slug, f.fork_name
+    );
+    let id = &f.fork_feature_head;
+    let git_dir = f.parent_repo_path.to_str().unwrap();
+    assert_eq!(
+        git_output(git_cmd(&[
+            "--git-dir",
+            git_dir,
+            "show",
+            &format!("{id}:contribution.txt"),
+        ]))
+        .await,
+        "contributed",
+        "the pull request must have mirrored the private blob into the target"
+    );
+
+    let payload = json!({"commit": id, "paths": ["contribution.txt"]});
+    let (status, _) = request(
+        &f.app,
+        "POST",
+        &format!("{fork}/batch-read"),
+        Some(token),
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!("{target}/batch-read"),
+        Some(token),
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "revision not found");
+    for suffix in [
+        format!("tree/{id}"),
+        format!("blob/{id}?path=contribution.txt"),
+        format!("blob/git:sha1:{id}?path=contribution.txt"),
+        format!("commits/{id}"),
+        format!("commit/{id}"),
+        format!("compare/{}...{id}", f.main_head),
+    ] {
+        let (status, body) = request(
+            &f.app,
+            "GET",
+            &format!("{target}/{suffix}"),
+            Some(token),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{suffix}: {body}");
+    }
+
+    // Publication through a target tag makes the same commit readable.
+    git_ok(git_cmd(&[
+        "--git-dir",
+        git_dir,
+        "update-ref",
+        "refs/tags/published",
+        id,
+    ]))
+    .await;
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!("{target}/batch-read"),
+        Some(token),
+        payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"][0]["content"], "contributed\n");
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn deleting_the_fork_closes_its_open_pull_requests() {
     let f = build_fixture().await;
 

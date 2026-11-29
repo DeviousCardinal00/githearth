@@ -402,10 +402,9 @@ fn scratch_dir_is_removed_on_drop_and_when_leaked() {
     drop(scratch);
     assert!(!path.exists());
 
-    // A leaked scratch (never dropped) is listed and cleaned as dead tmp.
-    let leaked = storage.scratch_dir().unwrap();
-    let leaked_path = leaked.path().to_path_buf();
-    std::mem::forget(leaked);
+    // After a process exits, the directory can remain without its lease.
+    let leaked_path = path;
+    fs::create_dir(&leaked_path).unwrap();
     let candidates = storage.list_tmp().unwrap();
     let dead: Vec<_> = candidates
         .iter()

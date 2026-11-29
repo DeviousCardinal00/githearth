@@ -13,6 +13,7 @@ use githearth_server::{AppState, MIGRATOR, config::Config, connect, router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tower::ServiceExt;
@@ -154,6 +155,7 @@ struct Fixture {
     pool: PgPool,
     storage_root: PathBuf,
     repo_path: PathBuf,
+    owner: Uuid,
     org_slug: String,
     token: String,
     repo_name: String,
@@ -214,6 +216,7 @@ async fn build_fixture() -> Fixture {
     std::fs::write(work.join("файл.txt"), "unicode\n").unwrap();
     std::fs::write(work.join("<script>alert(1).txt"), "xss\n").unwrap();
     std::fs::write(work.join("latin1.txt"), [0xFF, 0xFE]).unwrap();
+    std::fs::write(work.join("utf8.txt"), "é").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("README.md", work.join("link")).unwrap();
 
@@ -345,6 +348,7 @@ async fn build_fixture() -> Fixture {
         pool,
         storage_root,
         repo_path,
+        owner,
         org_slug,
         token,
         repo_name,
@@ -421,6 +425,93 @@ async fn tree_lists_directories_first_with_kind_and_size() {
     assert_eq!(bin["size"], 6);
     let link = entries.iter().find(|e| e["name"] == "link").unwrap();
     assert_eq!(link["kind"], "symlink");
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn oversized_tree_listing_returns_413_loose_and_packed() {
+    let f = build_fixture().await;
+    let repo = f.repo_path.to_str().unwrap();
+    let blob = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "rev-parse",
+        &format!("{}:README.md", f.root_commit),
+    ]))
+    .await;
+    let raw_id = hex::decode(blob).unwrap();
+    let input = f.storage_root.join("large-tree");
+    {
+        let mut data = std::io::BufWriter::new(std::fs::File::create(&input).unwrap());
+        let padding = "x".repeat(94);
+        for index in 0..340_000 {
+            write!(data, "100644 {index:06}{padding}\0").unwrap();
+            data.write_all(&raw_id).unwrap();
+        }
+        data.flush().unwrap();
+    }
+    assert!(std::fs::metadata(&input).unwrap().len() > 40 << 20);
+    let mut hash = git_cmd(&[
+        "--git-dir",
+        repo,
+        "hash-object",
+        "-t",
+        "tree",
+        "-w",
+        "--stdin",
+    ]);
+    hash.stdin(std::fs::File::open(input).unwrap());
+    let tree = git_output(hash).await;
+    let commit = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit-tree",
+        &tree,
+        "-m",
+        "wide tree",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/wide",
+        &commit,
+    ]))
+    .await;
+    let (fanout, name) = tree.split_at(2);
+    let loose_tree = f.repo_path.join("objects").join(fanout).join(name);
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    for packed in [false, true] {
+        if packed {
+            git_ok(git_cmd(&["--git-dir", repo, "repack", "-ad", "--window=0"])).await;
+        }
+        assert_eq!(loose_tree.exists(), !packed);
+        for token in [&f.token, &scoped] {
+            let (status, body) = request(
+                &f.app,
+                "GET",
+                &format!("{}/tree/wide", f.base()),
+                Some(token),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "packed={packed}: {body}"
+            );
+            assert_eq!(body, json!({"error": "response too large"}));
+        }
+    }
     finish(f).await;
 }
 
@@ -561,6 +652,183 @@ async fn legacy_tree_and_blob_honor_replacements_and_tagged_blob_uses_original_c
         )
         .await;
         assert_eq!(status, expected);
+    }
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn legacy_revision_suffix_follows_replacement_parent() {
+    let f = build_fixture().await;
+    let repo = f.repo_path.to_str().unwrap();
+    assert_eq!(
+        git_output(git_cmd(&["--git-dir", repo, "rev-parse", "main^"])).await,
+        f.rename_commit
+    );
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/original-parent",
+        &f.rename_commit,
+    ]))
+    .await;
+    let replacement = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        &f.root_commit,
+        "-m",
+        "replacement head",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "replace",
+        &f.head,
+        &replacement,
+    ]))
+    .await;
+
+    let (_, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    let url = format!("{}/tree/main%5E", f.base());
+    for token in [&f.token, &legacy, &scoped] {
+        let expected = if token == &scoped {
+            &f.rename_commit
+        } else {
+            &f.root_commit
+        };
+        let direct = request(
+            &f.app,
+            "GET",
+            &format!("{}/tree/{expected}", f.base()),
+            Some(token),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(direct.0, StatusCode::OK, "{}", direct.1);
+        assert_eq!(direct.1["id"], expected.as_str());
+        assert_eq!(
+            request(&f.app, "GET", &url, Some(token), Value::Null).await,
+            direct
+        );
+    }
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn legacy_commit_and_compare_diff_large_delta_packed_rename() {
+    let f = build_fixture().await;
+    let repo = f.repo_path.to_str().unwrap();
+    let work = f.storage_root.join("large-rename");
+    let tw = work.to_str().unwrap();
+    git_ok(git_cmd(&["clone", "-q", "-b", "main", repo, tw])).await;
+
+    // Matching, varied blocks make the two 33 MiB versions delta-packable.
+    let mut content = vec![b'x'; 33 << 20];
+    for (index, chunk) in content.chunks_mut(4096).enumerate() {
+        chunk[..8].copy_from_slice(&(index as u64).to_le_bytes());
+    }
+    let mut versions = Vec::new();
+    for (path, marker) in [("large.dat", b'1'), ("moved.dat", b'2')] {
+        if marker == b'2' {
+            git_ok(git_cmd(&["-C", tw, "rm", "large.dat"])).await;
+        }
+        content[1234] = marker;
+        std::fs::write(work.join(path), &content).unwrap();
+        git_ok(git_cmd(&["-C", tw, "add", path])).await;
+        git_ok(git_cmd(&[
+            "-C",
+            tw,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            path,
+        ]))
+        .await;
+        versions.push(git_output(git_cmd(&["-C", tw, "rev-parse", &format!("HEAD:{path}")])).await);
+    }
+    drop(content);
+    git_ok(git_cmd(&[
+        "-C",
+        tw,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "push",
+        repo,
+        "main:refs/heads/large-rename",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "pack.threads=1",
+        "repack",
+        "-adf",
+    ]))
+    .await;
+    let index = std::fs::read_dir(f.repo_path.join("objects/pack"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "idx"))
+        .unwrap();
+    let listing = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "verify-pack",
+        "-v",
+        index.to_str().unwrap(),
+    ]))
+    .await;
+    assert!(
+        listing.lines().any(|line| {
+            versions.iter().any(|id| line.starts_with(id)) && line.split_whitespace().count() == 7
+        }),
+        "the fixture must contain a delta-packed version"
+    );
+    let head = git_output(git_cmd(&["--git-dir", repo, "rev-parse", "large-rename"])).await;
+
+    let (_, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    for suffix in [
+        format!("commit/{head}"),
+        "compare/large-rename%5E...large-rename".into(),
+    ] {
+        let url = format!("{}/{suffix}", f.base());
+        for token in [&f.token, &legacy] {
+            let (status, body) = request(&f.app, "GET", &url, Some(token), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{suffix}: {body}");
+            let files = body["files"].as_array().unwrap();
+            assert_eq!(files.len(), 1, "{suffix}: {body}");
+            assert!(files[0]["status"].as_str().unwrap().starts_with('R'));
+            assert_eq!(files[0]["old_path"], "large.dat");
+            assert_eq!(files[0]["new_path"], "moved.dat");
+            assert!(
+                files[0]["patch"].as_str().unwrap().len() <= githearth_git::browse::MAX_PATCH_BYTES
+            );
+        }
+        let (status, body) = request(&f.app, "GET", &url, Some(&scoped), Value::Null).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{suffix}: {body}");
+        assert_eq!(body["error"], "git memory limit exceeded");
     }
     finish(f).await;
 }
@@ -1404,6 +1672,752 @@ impl CompareFixture {
     }
 }
 
+// ---- Batch read (roadmap 9.1.a, 9.1.c) ----
+
+async fn repository_id(f: &Fixture, name: &str) -> Uuid {
+    let (status, body) = request(
+        &f.app,
+        "GET",
+        &format!("/api/v1/organizations/{}/repositories/{name}", f.org_slug),
+        Some(&f.token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["id"].as_str().unwrap().parse().unwrap()
+}
+
+/// Issue an access token from the fixture owner's session. `resource` absent
+/// issues a legacy two-scope token.
+async fn issue_token(
+    f: &Fixture,
+    scopes: &[&str],
+    resource: Option<Uuid>,
+    audience: &[&str],
+) -> (Uuid, String) {
+    let mut body = json!({"name": tag("token"), "scopes": scopes});
+    if let Some(resource) = resource {
+        body["resource_set"] = json!([{"type": "repository", "id": resource}]);
+        body["audience"] = json!(audience);
+        body["expires_in_seconds"] = json!(600);
+    }
+    let (status, value) =
+        request(&f.app, "POST", "/api/v1/user/tokens", Some(&f.token), body).await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    (
+        value["id"].as_str().unwrap().parse().unwrap(),
+        value["token"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn batch(f: &Fixture, repo: &str, token: &str, body: Value) -> (StatusCode, Value) {
+    request(
+        &f.app,
+        "POST",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{repo}/batch-read",
+            f.org_slug
+        ),
+        Some(token),
+        body,
+    )
+    .await
+}
+
+/// A repository whose only commit holds `secret.txt`; returns its name and commit ID.
+async fn secret_repository(f: &Fixture, org: &str) -> (String, String) {
+    let name = tag("other");
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!("/api/v1/organizations/{org}/repositories"),
+        Some(&f.token),
+        json!({"name": name}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let work = std::env::temp_dir().join(format!("git-browse-other-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&work).unwrap();
+    let tw = work.to_str().unwrap();
+    git_ok(git_cmd(&["-C", tw, "init", "-b", "main"])).await;
+    std::fs::write(work.join("secret.txt"), "only in the other repository\n").unwrap();
+    std::fs::write(work.join("README.md"), "other readme\n").unwrap();
+    git_ok(git_cmd(&["-C", tw, "add", "-A"])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        tw,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-m",
+        "secret",
+    ]))
+    .await;
+    let commit = git_output(git_cmd(&["-C", tw, "rev-parse", "HEAD"])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        tw,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "push",
+        "--",
+        state_repo_path(&f.storage_root, id).to_str().unwrap(),
+        "main",
+    ]))
+    .await;
+    std::fs::remove_dir_all(&work).unwrap();
+    (name, commit)
+}
+
+fn assert_no_secret(body: &Value) {
+    let text = body.to_string();
+    assert!(!text.contains("only in the other repository"), "{text}");
+    assert!(!text.contains("other readme"), "{text}");
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn scoped_browse_ignores_replacements_with_private_fork_content() {
+    let f = build_fixture().await;
+    let target_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(target_id), &["api"]).await;
+    let (status, fork) = request(
+        &f.app,
+        "POST",
+        &format!("{}/forks", f.base()),
+        Some(&f.token),
+        json!({"organization": f.org_slug, "name": tag("fork")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{fork}");
+    assert_eq!(fork["visibility"], "private");
+    let fork_path = state_repo_path(
+        &f.storage_root,
+        fork["id"].as_str().unwrap().parse().unwrap(),
+    );
+    let fork_path = fork_path.to_str().unwrap();
+    let work = std::env::temp_dir().join(tag("git-browse-fork"));
+    let work_path = work.to_str().unwrap();
+    git_ok(git_cmd(&["clone", "--", fork_path, work_path])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        work_path,
+        "reset",
+        "--hard",
+        &f.root_commit,
+    ]))
+    .await;
+    std::fs::write(work.join("README.md"), "other readme\n").unwrap();
+    std::fs::write(work.join("secret.txt"), "only in the other repository\n").unwrap();
+    git_ok(git_cmd(&["-C", work_path, "add", "-A"])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        work_path,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-m",
+        "private fork change",
+    ]))
+    .await;
+    let private_commit = git_output(git_cmd(&["-C", work_path, "rev-parse", "HEAD"])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        work_path,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "push",
+        "--",
+        fork_path,
+        "HEAD:refs/heads/private-change",
+    ]))
+    .await;
+    std::fs::remove_dir_all(work).unwrap();
+
+    let repo = f.repo_path.to_str().unwrap();
+    // Mirror the fork commit under an internal ref, as for pull requests.
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--",
+        fork_path,
+        "refs/heads/private-change:refs/pulls/1/head",
+    ]))
+    .await;
+
+    let urls = [
+        format!("{}/tree/{}", f.base(), f.head),
+        format!("{}/blob/{}?path=renamed.md", f.base(), f.head),
+        format!("{}/blob/{}?path=secret.txt", f.base(), f.head),
+        format!("{}/commits/{}", f.base(), f.head),
+        format!("{}/commit/{}", f.base(), f.head),
+        format!("{}/compare/{}...{}", f.base(), f.root_commit, f.head),
+    ];
+    let mut before = Vec::new();
+    for url in &urls {
+        before.push(request(&f.app, "GET", url, Some(&scoped), Value::Null).await);
+    }
+    assert_eq!(before[2].0, StatusCode::NOT_FOUND);
+    assert_eq!(before[1].1["text"], "hello\n");
+    assert!(
+        before
+            .iter()
+            .enumerate()
+            .all(|(index, (status, _))| index == 2 || *status == StatusCode::OK)
+    );
+
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "replace",
+        &f.head,
+        &private_commit,
+    ]))
+    .await;
+    for (url, expected) in urls.iter().zip(before) {
+        let actual = request(&f.app, "GET", url, Some(&scoped), Value::Null).await;
+        assert_eq!(actual, expected, "{url}");
+    }
+    let (status, body) = request(
+        &f.app,
+        "GET",
+        &format!("{}/blob/{private_commit}?path=secret.txt", f.base()),
+        Some(&scoped),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_no_secret(&body);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn scoped_refs_lists_raw_targets_without_an_object_view() {
+    let f = build_fixture().await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+
+    // Git can list these refs with an empty object directory. The content
+    // view would refuse the symlinked object store before running any Git.
+    let objects = f.repo_path.join("objects");
+    let moved = f.repo_path.join("objects-original");
+    std::fs::rename(&objects, &moved).unwrap();
+    let empty = f.repo_path.join("objects-empty");
+    std::fs::create_dir(&empty).unwrap();
+    std::os::unix::fs::symlink(&empty, &objects).unwrap();
+    let (status, body) = request(
+        &f.app,
+        "GET",
+        &format!("{}/refs", f.base()),
+        Some(&scoped),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["default_branch"], "main");
+    assert!(
+        body["branches"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name": "main", "target": f.head}))
+    );
+    assert_eq!(
+        std::fs::read_dir(f.storage_root.join("tmp"))
+            .unwrap()
+            .count(),
+        0
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn scoped_token_reads_paths_at_a_full_commit_id() {
+    let f = build_fixture().await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+
+    // The existing tree, blob and compare reads accept the scoped token.
+    let (status, body) = request(
+        &f.app,
+        "GET",
+        &format!("{}/blob/{}?path=README.md", f.base(), f.root_commit),
+        Some(&scoped),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["text"], "hello\n");
+    let (status, _) = request(
+        &f.app,
+        "GET",
+        &format!("{}/tree/{}", f.base(), f.root_commit),
+        Some(&scoped),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = request(
+        &f.app,
+        "GET",
+        &format!("{}/compare/{}...{}", f.base(), f.root_commit, f.head),
+        Some(&scoped),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &scoped,
+        json!({
+            "commit": f.root_commit.to_uppercase(),
+            "paths": ["README.md", "docs/guide.md", "bin.dat", "big.bin", "nope.txt",
+                      "docs", "latin1.txt", "sp ace.txt", "README.md"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["commit"], f.root_commit);
+    assert_eq!(body["revision"], format!("git:sha1:{}", f.root_commit));
+    let files = body["files"].as_array().unwrap();
+    assert_eq!(files.len(), 9);
+    assert_eq!(files[0]["path"], "README.md");
+    assert_eq!(files[0]["status"], "ok");
+    assert_eq!(files[0]["encoding"], "utf-8");
+    assert_eq!(files[0]["content"], "hello\n");
+    assert_eq!(files[0]["binary"], false);
+    assert_eq!(files[1]["content"], "guide\n");
+    assert_eq!(files[2]["binary"], true);
+    assert_eq!(files[2]["encoding"], "base64");
+    assert_eq!(files[2]["content"], "AAECAwD/");
+    assert_eq!(files[3]["truncated"], true);
+    assert_eq!(files[3]["size"], 1_100_000);
+    assert_eq!(files[3]["content"].as_str().unwrap().len(), 1 << 20);
+    assert_eq!(files[4], json!({"path": "nope.txt", "status": "missing"}));
+    assert_eq!(files[5]["status"], "missing");
+    assert_eq!(files[6]["binary"], false);
+    assert_eq!(files[6]["encoding"], "base64");
+    assert_eq!(files[6]["content"], "//4=");
+    assert_eq!(files[7]["content"], "space\n");
+    assert_eq!(files[8], files[0]);
+    assert_eq!(body["total_bytes"], 6 + 6 + 6 + (1 << 20) + 2 + 6 + 6);
+    // The blob IDs are Git's own.
+    let readme = git_output(git_cmd(&[
+        "--git-dir",
+        f.repo_path.to_str().unwrap(),
+        "rev-parse",
+        &format!("{}:README.md", f.root_commit),
+    ]))
+    .await;
+    assert_eq!(files[0]["id"], readme);
+
+    // A smaller per-file cap truncates text.
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &scoped,
+        json!({"commit": f.root_commit, "paths": ["docs/guide.md"], "max_bytes_per_file": 3}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"][0]["content"], "gui");
+    assert_eq!(body["files"][0]["truncated"], true);
+    assert_eq!(body["files"][0]["size"], 6);
+
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &scoped,
+        json!({"commit": f.root_commit, "paths": ["utf8.txt"], "max_bytes_per_file": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"][0]["encoding"], "base64");
+    assert_eq!(body["files"][0]["content"], "ww==");
+    assert_eq!(body["files"][0]["binary"], false);
+    assert_eq!(body["files"][0]["truncated"], true);
+    assert_eq!(body["total_bytes"], 1);
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn batch_read_rejects_bad_and_over_budget_requests() {
+    let f = build_fixture().await;
+    let base = json!({"commit": f.root_commit, "paths": ["README.md"]});
+    let (status, _) = batch(&f, &f.repo_name, &f.token, base).await;
+    assert_eq!(status, StatusCode::OK);
+
+    for body in [
+        json!([f.root_commit, ["README.md"], 1]),
+        json!({"commit": f.root_commit, "paths": ["README.md"], "max_bytes_per_file": null}),
+        json!({"commit": "main", "paths": ["README.md"]}),
+        json!({"commit": &f.root_commit[..12], "paths": ["README.md"]}),
+        json!({"commit": f.root_commit, "paths": []}),
+        json!({"commit": f.root_commit, "paths": ["../etc/passwd"]}),
+        json!({"commit": f.root_commit, "paths": ["/README.md"]}),
+        json!({"commit": f.root_commit, "paths": ["README.md"], "max_bytes_per_file": 0}),
+        json!({"commit": f.root_commit, "paths": ["README.md"], "max_bytes_per_file": -1}),
+        json!({"commit": f.root_commit, "paths": ["README.md"], "max_bytes_per_file": (1 << 20) + 1}),
+        json!({"commit": f.root_commit, "paths": ["README.md"], "extra": true}),
+    ] {
+        let (status, value) = batch(&f, &f.repo_name, &f.token, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {value}");
+        assert_eq!(value, json!({"error": "invalid input"}));
+    }
+
+    let many: Vec<String> = (0..101).map(|i| format!("f{i}.txt")).collect();
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &f.token,
+        json!({"commit": f.root_commit, "paths": many}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"], "too many paths");
+
+    // Nine truncated 1 MiB reads exceed the 8 MiB budget: refused whole.
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &f.token,
+        json!({"commit": f.root_commit, "paths": vec!["big.bin"; 9]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body, json!({"error": "batch over budget"}));
+    // Eight fit exactly.
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &f.token,
+        json!({"commit": f.root_commit, "paths": vec!["big.bin"; 8]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total_bytes"], 8 << 20);
+
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &f.token,
+        json!({"commit": "0".repeat(40), "paths": ["README.md"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "revision not found");
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn batch_read_never_returns_bytes_from_another_repository() {
+    let f = build_fixture().await;
+    let (other, other_commit) = secret_repository(&f, &f.org_slug).await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    let paths = json!(["secret.txt", "README.md"]);
+    let other_id = repository_id(&f, &other).await;
+    let other_path = state_repo_path(&f.storage_root, other_id);
+    std::fs::write(
+        f.repo_path.join("objects/info/alternates"),
+        format!("{}\n", other_path.join("objects").display()),
+    )
+    .unwrap();
+
+    // The other repository's commit is not resolved through this repository,
+    // for the scoped token and for the owner who may read both.
+    for token in [&scoped, &f.token] {
+        let (status, body) = batch(
+            &f,
+            &f.repo_name,
+            token,
+            json!({"commit": other_commit, "paths": paths}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "revision not found");
+        assert_no_secret(&body);
+    }
+    // All revision-based browse endpoints share the local object boundary.
+    for suffix in [
+        format!("tree/{other_commit}"),
+        format!("blob/{other_commit}?path=secret.txt"),
+        format!("blob/git:sha1:{other_commit}?path=secret.txt"),
+        format!("commits/{other_commit}"),
+        format!("commit/{other_commit}"),
+        format!("compare/{}...{other_commit}", f.root_commit),
+    ] {
+        let (status, body) = request(
+            &f.app,
+            "GET",
+            &format!("{}/{suffix}", f.base()),
+            Some(&scoped),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{suffix}: {body}");
+        assert_no_secret(&body);
+    }
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &scoped,
+        json!({"commit": f.root_commit, "paths": ["README.md"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"][0]["content"], "hello\n");
+
+    // A token for this repository cannot name the other one.
+    let (status, body) = batch(
+        &f,
+        &other,
+        &scoped,
+        json!({"commit": other_commit, "paths": paths}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_no_secret(&body);
+    // The owner reads the other repository itself.
+    let (status, body) = batch(
+        &f,
+        &other,
+        &f.token,
+        json!({"commit": other_commit, "paths": paths}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["files"][0]["content"],
+        "only in the other repository\n"
+    );
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn batch_read_rejects_published_snapshots_with_alternate_only_objects() {
+    let f = build_fixture().await;
+    let alternate = f.storage_root.join("alternate");
+    let work = alternate.to_str().unwrap();
+    git_ok(git_cmd(&["init", "-q", "-b", "main", work])).await;
+    std::fs::create_dir(alternate.join("nested")).unwrap();
+    std::fs::write(alternate.join("outside.txt"), "alternate-only blob\n").unwrap();
+    std::fs::write(
+        alternate.join("nested/child.txt"),
+        "alternate-only subtree\n",
+    )
+    .unwrap();
+    git_ok(git_cmd(&["-C", work, "add", "."])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        work,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "incomplete local snapshot",
+    ]))
+    .await;
+    let commit = git_output(git_cmd(&["-C", work, "rev-parse", "HEAD"])).await;
+    let tree = git_output(git_cmd(&["-C", work, "rev-parse", "HEAD^{tree}"])).await;
+    let objects = alternate.join(".git/objects");
+    for id in [&commit, &tree] {
+        let (fanout, name) = id.split_at(2);
+        let dest = f.repo_path.join("objects").join(fanout);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::copy(objects.join(fanout).join(name), dest.join(name)).unwrap();
+    }
+    std::fs::write(
+        f.repo_path.join("objects/info/alternates"),
+        format!("{}\n", objects.display()),
+    )
+    .unwrap();
+    let repo = f.repo_path.to_str().unwrap();
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/incomplete",
+        &commit,
+    ]))
+    .await;
+
+    for path in ["outside.txt", "nested/child.txt"] {
+        let object = format!("{commit}:{path}");
+        git_ok(git_cmd(&["--git-dir", repo, "cat-file", "-e", &object])).await;
+        let (status, body) = batch(
+            &f,
+            &f.repo_name,
+            &f.token,
+            json!({"commit": commit, "paths": ["absent.txt", path]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert_eq!(body, json!({"error": "revision not found"}));
+    }
+    let (status, body) = batch(
+        &f,
+        &f.repo_name,
+        &f.token,
+        json!({"commit": commit, "paths": ["absent.txt", ":(glob)*.txt"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["files"],
+        json!([
+            {"path": "absent.txt", "status": "missing"},
+            {"path": ":(glob)*.txt", "status": "missing"},
+        ])
+    );
+    // The branch now relies on the alternate even for its commit. Legacy
+    // GETs support that published snapshot, including abbreviated IDs.
+    let (fanout, name) = commit.split_at(2);
+    std::fs::remove_file(f.repo_path.join("objects").join(fanout).join(name)).unwrap();
+    let (_, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    for (suffix, field, value) in [
+        ("tree/incomplete".into(), "id", commit.as_str()),
+        (
+            format!("blob/{}?path=outside.txt", &commit[..12]),
+            "text",
+            "alternate-only blob\n",
+        ),
+        (
+            format!("blob/git:sha1:{commit}?path=nested/child.txt"),
+            "text",
+            "alternate-only subtree\n",
+        ),
+        ("commits/incomplete".into(), "id", commit.as_str()),
+        (format!("commit/{commit}"), "id", commit.as_str()),
+        (
+            "compare/main...incomplete".into(),
+            "head_id",
+            commit.as_str(),
+        ),
+    ] {
+        let url = format!("{}/{suffix}", f.base());
+        for token in [&f.token, &legacy] {
+            let (status, body) = request(&f.app, "GET", &url, Some(token), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{suffix}: {body}");
+            assert_eq!(body[field], value, "{suffix}");
+        }
+        let (status, body) = request(&f.app, "GET", &url, Some(&scoped), Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{suffix}: {body}");
+    }
+    for token in [&f.token, &legacy, &scoped] {
+        let (status, body) = batch(
+            &f,
+            &f.repo_name,
+            token,
+            json!({"commit": commit, "paths": ["outside.txt"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body, json!({"error": "revision not found"}));
+    }
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn batch_read_enforces_the_credential_boundary() {
+    let f = build_fixture().await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let body = json!({"commit": f.root_commit, "paths": ["README.md"]});
+
+    // A legacy read-only token is not refused as a write: the POST only reads.
+    let (legacy_id, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
+    let (status, value) = batch(&f, &f.repo_name, &legacy, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (status, value) = request(
+        &f.app,
+        "POST",
+        &format!("/api/v1/organizations/{}/repositories", f.org_slug),
+        Some(&legacy),
+        json!({"name": tag("denied")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(value, json!({"error": "read-only token"}));
+
+    let (expired_id, expired) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    sqlx::query(
+        "UPDATE access_tokens SET expires_at = clock_timestamp() - interval '1 second' \
+         WHERE id IN ($1, $2)",
+    )
+    .bind(legacy_id)
+    .bind(expired_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    for token in [&legacy, &expired] {
+        let (status, value) = batch(&f, &f.repo_name, token, body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(value.get("files").is_none());
+    }
+
+    // A Git-only audience is not an API credential.
+    let (_, git_only) = issue_token(&f, &["repo:read"], Some(repo_id), &["git"]).await;
+    let (status, value) = batch(&f, &f.repo_name, &git_only, body.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(value.get("files").is_none());
+
+    let (id, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    let (status, _) = batch(&f, &f.repo_name, &scoped, body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The owner can read in both organizations, but the token is confined.
+    let (_, other_org) = fixture_organization(&f.pool, f.owner).await;
+    let (other_repo, other_commit) = secret_repository(&f, &other_org).await;
+    let endpoint =
+        format!("/api/v1/organizations/{other_org}/repositories/{other_repo}/batch-read");
+    let payload = json!({"commit": other_commit, "paths": ["secret.txt"]});
+    let (status, value) = request(&f.app, "POST", &endpoint, Some(&f.token), payload.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (status, value) = request(&f.app, "POST", &endpoint, Some(&scoped), payload).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(value.get("files").is_none());
+
+    // A revoked token reads nothing.
+    let (status, _) = request(
+        &f.app,
+        "DELETE",
+        &format!("/api/v1/user/tokens/{id}"),
+        Some(&f.token),
+        Value::Null,
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    let (status, value) = batch(&f, &f.repo_name, &scoped, body).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(value.get("files").is_none());
+    finish(f).await;
+}
+
 async fn finish_cmp(f: CompareFixture) {
     let _ = std::fs::remove_dir_all(&f.storage_root);
     f.pool.close().await;
@@ -1635,6 +2649,152 @@ async fn compare_bad_spec_and_rev_400_unknown_rev_404() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn revision_reads_resolve_live_pins_after_branch_deletion() {
+    let f = build_fixture().await;
+    let repo = f.repo_path.to_str().unwrap();
+    let pinned = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-m",
+        "pinned head",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/pinned",
+        &pinned,
+    ]))
+    .await;
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!("{}/pulls", f.base()),
+        Some(&f.token),
+        json!({"title": "pin", "source_branch": "pinned", "target_branch": "main"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "-d",
+        "refs/heads/pinned",
+    ]))
+    .await;
+
+    let (_, legacy) = issue_token(&f, &["repo:read"], None, &[]).await;
+    let repo_id = repository_id(&f, &f.repo_name).await;
+    let (_, scoped) = issue_token(&f, &["repo:read"], Some(repo_id), &["api"]).await;
+    let mut reads = vec![
+        (format!("commit/{pinned}"), "id", pinned.as_str()),
+        (
+            format!("blob/git:sha1:{pinned}?path=renamed.md"),
+            "text",
+            "hello\n",
+        ),
+    ];
+    for rev in [&pinned, &pinned[..12]] {
+        reads.extend([
+            (format!("tree/{rev}"), "id", pinned.as_str()),
+            (format!("blob/{rev}?path=renamed.md"), "text", "hello\n"),
+            (format!("commits/{rev}"), "id", pinned.as_str()),
+            (format!("compare/main...{rev}"), "head_id", pinned.as_str()),
+        ]);
+    }
+    for (suffix, field, value) in reads {
+        let url = format!("{}/{suffix}", f.base());
+        for token in [&f.token, &legacy] {
+            let (status, body) = request(&f.app, "GET", &url, Some(token), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{suffix}: {body}");
+            assert_eq!(body[field], value, "{suffix}");
+        }
+        let (status, body) = request(&f.app, "GET", &url, Some(&scoped), Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{suffix}: {body}");
+    }
+    // Move just the new main tip into an alternate. Its parent and the pinned
+    // head stay local, so compare must use both stores in one Git view.
+    let base = git_output(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-m",
+        "alternate base",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "update-ref",
+        "refs/heads/main",
+        &base,
+    ]))
+    .await;
+    let (fanout, name) = base.split_at(2);
+    let alternate = f.storage_root.join("alternate-objects");
+    std::fs::create_dir_all(alternate.join(fanout)).unwrap();
+    let object = f.repo_path.join("objects").join(fanout).join(name);
+    std::fs::rename(&object, alternate.join(fanout).join(name)).unwrap();
+    std::fs::write(
+        f.repo_path.join("objects/info/alternates"),
+        format!("{}\n", alternate.display()),
+    )
+    .unwrap();
+    assert!(!object.exists());
+    let url = format!("{}/compare/main...{}", f.base(), &pinned[..12]);
+    for token in [&f.token, &legacy] {
+        let (status, body) = request(&f.app, "GET", &url, Some(token), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["base_id"], base);
+        assert_eq!(body["head_id"], pinned);
+        assert_eq!(body["merge_base"], f.head);
+        assert_eq!(body["mergeable"]["status"], "clean");
+    }
+    let (status, body) = request(&f.app, "GET", &url, Some(&scoped), Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    sqlx::query(
+        "UPDATE pinned_commits SET retain_until = now() - interval '1 day' \
+         WHERE repository_id = $1 AND commit_oid = $2",
+    )
+    .bind(repo_id)
+    .bind(&pinned)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    // Expiration denies the unpublished pin even before pruning its objects.
+    for token in [&f.token, &legacy] {
+        let (status, body) = request(&f.app, "GET", &url, Some(token), Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn compare_denies_unrelated_user_and_unauthenticated() {
     let f = build_compare_fixture().await;
     let stranger = fixture_account(&f.pool, &tag("cmp-stranger")).await;
@@ -1678,7 +2838,12 @@ async fn compare_leaves_repository_untouched_and_removes_scratch() {
         "a conflicting compare must not add objects to the repository"
     );
     let tmp = f.storage_root.join("tmp");
-    let leftovers = std::fs::read_dir(&tmp).unwrap().count();
+    let leftovers = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter(|entry| {
+            Uuid::parse_str(&entry.as_ref().unwrap().file_name().to_string_lossy()).is_ok()
+        })
+        .count();
     assert_eq!(
         leftovers, 0,
         "the compare scratch directory must be removed"

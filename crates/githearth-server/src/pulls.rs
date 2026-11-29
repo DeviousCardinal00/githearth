@@ -451,33 +451,54 @@ pub(crate) async fn may_merge_permission(
         .is_allowed()
 }
 
+fn pull_allowed(
+    state: &AppState,
+    loaded: &Loaded,
+    id: Uuid,
+    author: Uuid,
+    target_branch: &str,
+    action: Action,
+) -> bool {
+    let authz_repo = repositories::authz_repository(&loaded.repo);
+    let entity = PullRequest {
+        id,
+        repository: loaded.repo.id,
+        author,
+        // shortcut: no protection rules yet; they arrive with branch protection.
+        target: Ref {
+            repository: loaded.repo.id,
+            name: format!("refs/heads/{target_branch}"),
+            protection: None,
+            exists: true,
+        },
+    };
+    state
+        .authz
+        .authorize(&loaded.facts.request(
+            action,
+            Resource::PullRequest(&authz_repo, &entity),
+            Some(Duration::from_secs(loaded.auth_age)),
+        ))
+        .is_allowed()
+}
+
 pub(crate) fn require_pull(
     state: &AppState,
     loaded: &Loaded,
     pull: &PullJson,
     action: Action,
 ) -> Result<(), ApiError> {
-    let authz_repo = repositories::authz_repository(&loaded.repo);
-    let entity = PullRequest {
-        id: pull.id,
-        repository: loaded.repo.id,
-        author: pull.author_id,
-        // shortcut: no protection rules yet; they arrive with branch protection.
-        target: Ref {
-            repository: loaded.repo.id,
-            name: format!("refs/heads/{}", pull.target_branch),
-            protection: None,
-            exists: true,
-        },
-    };
-    let decision = state.authz.authorize(&loaded.facts.request(
+    if pull_allowed(
+        state,
+        loaded,
+        pull.id,
+        pull.author_id,
+        &pull.target_branch,
         action,
-        Resource::PullRequest(&authz_repo, &entity),
-        Some(Duration::from_secs(loaded.auth_age)),
-    ));
-    if decision.is_allowed() {
+    ) {
         return Ok(());
     }
+    let authz_repo = repositories::authz_repository(&loaded.repo);
     let read_ok = state
         .authz
         .authorize(&loaded.facts.request(
@@ -491,6 +512,41 @@ pub(crate) fn require_pull(
     } else {
         Err(not_found())
     }
+}
+
+/// Find PR-tracked revisions for which the reader has no live pin. A revision
+/// can have several pins, and access through any one live pin is sufficient.
+pub(crate) async fn restricted_revision_pins(
+    state: &AppState,
+    loaded: &Loaded,
+    candidates: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let pins: Vec<(String, Uuid, Uuid, String, bool, bool)> = sqlx::query_as(
+        "SELECT p.commit_oid, pr.id, pr.author_id, pr.target_branch, \
+           pr.repository_id <> $1 AS own_fork_head, \
+           (p.retain_until IS NULL OR p.retain_until > now()) AS live \
+         FROM pinned_commits p \
+         JOIN pull_requests pr ON pr.id = COALESCE(p.pull_request_id, p.base_of_pull_request_id) \
+         WHERE p.repository_id = $1 \
+           AND (pr.repository_id = $1 \
+                OR (p.pull_request_id IS NOT NULL AND pr.source_repository_id = $1)) \
+           AND p.commit_oid = ANY($2)",
+    )
+    .bind(loaded.repo.id)
+    .bind(candidates)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut access = std::collections::HashMap::new();
+    for (oid, id, author, target, own_fork_head, live) in pins {
+        let allowed = access.entry(oid).or_insert(false);
+        *allowed |= live
+            && (own_fork_head
+                || pull_allowed(state, loaded, id, author, &target, Action::PullRequestRead));
+    }
+    Ok(access
+        .into_iter()
+        .filter_map(|(oid, allowed)| (!allowed).then_some(oid))
+        .collect())
 }
 
 /// Whether `actor_id` may close this pull request right now. The browser page

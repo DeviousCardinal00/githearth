@@ -6,10 +6,15 @@ use std::{
 };
 use uuid::Uuid;
 
+mod remote;
+
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         return Err(usage());
+    }
+    if args[0] == "remote" {
+        return remote::run(&args[1..]);
     }
     if args[0] == "check" {
         if args.len() != 2 {
@@ -70,7 +75,11 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn usage() -> Box<dyn Error> {
-    "usage: githearth check <storage-root>\n       githearth <init|refs|blob> <storage-root> <repository-id> [object-id]".into()
+    format!(
+        "usage: githearth check <storage-root>\n       githearth <init|refs|blob> <storage-root> <repository-id> [object-id]\n{}",
+        remote::usage()
+    )
+    .into()
 }
 
 fn main() {

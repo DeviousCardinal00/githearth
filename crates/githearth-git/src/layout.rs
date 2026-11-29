@@ -327,13 +327,17 @@ impl Storage {
         #[cfg(unix)]
         {
             let root = self.root.clone();
-            let file = tokio::task::spawn_blocking(move || lock_file(&root, repository))
-                .await
-                .map_err(|_| StorageError::Invalid("repository lock task panicked".to_owned()))??;
-            Ok(RepositoryGuard {
-                _mutex: mutex,
-                _file: file,
+            tokio::task::spawn_blocking(move || {
+                // Keep ownership in the worker if a deadline cancels the
+                // caller while the file lock is held by another process.
+                let file = lock_file(&root, repository)?;
+                Ok(RepositoryGuard {
+                    _mutex: mutex,
+                    _file: file,
+                })
             })
+            .await
+            .map_err(|_| StorageError::Invalid("repository lock task panicked".to_owned()))?
         }
         #[cfg(not(unix))]
         {
@@ -364,6 +368,26 @@ impl Storage {
     /// map; no detail about the filesystem layout is exposed here.
     pub fn read_path(&self, repository: Uuid) -> Result<PathBuf, StorageError> {
         self.verified_dir(&self.repository_path(repository))
+    }
+
+    /// Open request-local object access without acquiring the writer lock.
+    pub fn local_repository<'a>(
+        &self,
+        repository: Uuid,
+        scratch: &'a ScratchDir,
+        deadline: std::time::Instant,
+    ) -> Result<crate::browse::LocalRepository<'a>, StorageError> {
+        crate::browse::LocalRepository::open(&self.read_path(repository)?, scratch, deadline)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_repository_at<'a>(
+        &self,
+        repo: &Path,
+        scratch: &'a ScratchDir,
+        deadline: std::time::Instant,
+    ) -> Result<crate::browse::LocalRepository<'a>, StorageError> {
+        crate::browse::LocalRepository::open(repo, scratch, deadline)
     }
 
     /// Whether the repository's Git directory currently exists on disk. A
@@ -919,8 +943,8 @@ impl Storage {
     /// row that the live-set query will observe — because the API commits the
     /// row *before* it creates `tmp/<operation>`.
     ///
-    /// Entries whose file name is not a valid UUID are always removable (they
-    /// cannot correspond to an in-flight create).  An entry that no longer
+    /// Scratch directories with a shared lease are skipped. Other entries
+    /// whose name is not a UUID cannot belong to a create. An entry that no longer
     /// exists (e.g. the create finished and renamed it) is silently skipped
     /// (`NotFound` is not an error).  Returns the number of entries actually
     /// removed.
@@ -938,6 +962,19 @@ impl Storage {
                 continue;
             }
             let path = self.root.join("tmp").join(&candidate.name);
+            // Keep the exclusive lease through removal, including for old object views.
+            let _lease = if candidate.name.starts_with(SCRATCH_PREFIX)
+                || candidate.name.starts_with("githearth-objects-")
+            {
+                let Some(lease) =
+                    tmp_lease(&path, rustix::fs::FlockOperation::NonBlockingLockExclusive)?
+                else {
+                    continue;
+                };
+                Some(lease)
+            } else {
+                None
+            };
             match fs::remove_dir_all(&path) {
                 Ok(()) => removed += 1,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -951,23 +988,53 @@ impl Storage {
         Ok(removed)
     }
 
-    /// Create a fresh scratch directory under `tmp/` for read-only commands
-    /// that must write objects without touching any repository (e.g. compare's
-    /// merge-tree). Its UUID name is removed on drop and, if leaked, by the
-    /// existing two-phase [`clean_tmp`] (which removes UUID-named entries that
-    /// are not live `creating` operations). If `clean_tmp` removes it while
-    /// still in use, any Git command writing through it fails instead of
-    /// producing a wrong answer.
+    /// Create leased scratch for read-only commands (e.g. compare's merge-tree).
     pub fn scratch_dir(&self) -> Result<ScratchDir, StorageError> {
-        let path = self.tmp_path(Uuid::new_v4());
-        fs::create_dir(&path)?;
-        Ok(ScratchDir { path })
+        let (path, lease) = leased_tmp_dir(&self.root.join("tmp"), SCRATCH_PREFIX)?;
+        Ok(ScratchDir {
+            path,
+            _lease: lease,
+        })
     }
+}
+
+const SCRATCH_PREFIX: &str = "githearth-scratch-";
+
+fn tmp_lease(
+    path: &Path,
+    operation: rustix::fs::FlockOperation,
+) -> Result<Option<fs::File>, StorageError> {
+    use rustix::fs::{CWD, Mode, OFlags, flock, openat};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = match openat(CWD, path, flags, Mode::empty()) {
+        Ok(file) => file,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(io::Error::from(error).into()),
+    };
+    match flock(&file, operation) {
+        Ok(()) if path.is_dir() => Ok(Some(file.into())),
+        Ok(()) | Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(error) => Err(io::Error::from(error).into()),
+    }
+}
+
+fn leased_tmp_dir(root: &Path, prefix: &str) -> Result<(PathBuf, fs::File), StorageError> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let path = root.join(format!("{prefix}{}", Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&path)?;
+    // Reconciliation can win the race between mkdir and flock.
+    let lease = tmp_lease(&path, rustix::fs::FlockOperation::NonBlockingLockShared)?
+        .ok_or(StorageError::Timeout)?;
+    Ok((path, lease))
 }
 
 /// A fresh scratch directory under `<root>/tmp/`; removed on drop.
 pub struct ScratchDir {
     path: PathBuf,
+    _lease: fs::File,
 }
 
 impl ScratchDir {
