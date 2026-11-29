@@ -8,7 +8,7 @@ use githearth_server::{AppState, MIGRATOR, config::Config, connect, router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::{
-    Connection, PgPool,
+    ConnectOptions, Connection, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::path::PathBuf;
@@ -303,6 +303,7 @@ async fn update_delete_truncate_are_refused() {
         .unwrap_err();
     assert!(violation(&err), "TRUNCATE is refused: {err:?}");
     pool.close().await;
+    db.pool.close().await;
 }
 
 #[tokio::test]
@@ -686,6 +687,8 @@ async fn disposable_database_overrides_dbname_query_parameter() {
     .await
     .unwrap();
     assert!(shared_untouched);
+    db.pool.close().await;
+    shared_pool.close().await;
 }
 
 #[tokio::test]
@@ -718,6 +721,8 @@ async fn disposable_database_reuses_scoped_pgpass_credentials() {
             .await
             .unwrap();
         assert_eq!(current, name);
+        pool.close().await;
+        db.pool.close().await;
         return;
     }
 
@@ -783,6 +788,8 @@ async fn disposable_database_is_dropped_during_unwinding() {
     let db = DisposableDatabase::fresh("githearth_panic_cleanup").await;
     assert!(db.exists().await);
     let name = db.name().to_owned();
+    // Leave a live session for FORCE to terminate during unwinding.
+    let mut connection = db.options().connect().await.unwrap();
 
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _db = db;
@@ -792,6 +799,12 @@ async fn disposable_database_is_dropped_during_unwinding() {
     assert_eq!(
         panic.downcast_ref::<&str>(),
         Some(&"intentional test panic")
+    );
+    assert!(
+        sqlx::query("SELECT 1")
+            .execute(&mut connection)
+            .await
+            .is_err()
     );
 
     let base = std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap();
@@ -806,6 +819,7 @@ async fn disposable_database_is_dropped_during_unwinding() {
         !exists,
         "the database should be gone before unwinding finishes"
     );
+    admin.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -873,4 +887,5 @@ async fn disposable_database_is_dropped_when_creation_is_cancelled() {
         !database.exists().await,
         "cancelled CREATE left a database behind"
     );
+    admin.close().await;
 }

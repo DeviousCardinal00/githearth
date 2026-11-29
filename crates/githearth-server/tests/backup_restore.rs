@@ -242,13 +242,12 @@ impl Installation {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err));
-        let mut child = command.spawn().unwrap();
+        let child = self.child.insert(command.spawn().unwrap());
         assert!(
-            wait_ready(&mut child, self.http_port),
+            wait_ready(child, self.http_port),
             "serve never became ready: {}",
             fs::read_to_string(&self.log).unwrap_or_default()
         );
-        self.child = Some(child);
     }
 
     fn stop(&mut self) {
@@ -394,6 +393,7 @@ impl Installation {
 
 impl Drop for Installation {
     fn drop(&mut self) {
+        // Reap the server and its pools before the database guard runs.
         if let Some(mut child) = self.child.take() {
             let _ = shutdown::terminate(&mut child);
         }

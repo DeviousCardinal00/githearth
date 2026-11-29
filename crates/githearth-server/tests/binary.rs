@@ -893,7 +893,7 @@ fn maintenance_cli_waits_for_admitted_writes_and_reports_timeout() {
             ..Config::default()
         };
         let pool = githearth_server::connect(&config).await.unwrap();
-        let state = AppState::new(pool, config.clone()).await.unwrap();
+        let state = AppState::new(pool.clone(), config.clone()).await.unwrap();
         let fence = state.maintenance.clone();
         let app = githearth_server::router(state);
         let token = maintenance::control_token(&config).unwrap();
@@ -1007,6 +1007,8 @@ fn maintenance_cli_waits_for_admitted_writes_and_reports_timeout() {
         assert_eq!(fence.phase(), Phase::Drained);
 
         serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
+        pool.close().await;
     });
 }
 

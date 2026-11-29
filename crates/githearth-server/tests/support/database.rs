@@ -1,10 +1,13 @@
 // Each integration test binary uses a subset of these fixtures.
 #![allow(dead_code)]
 
+use anyhow::Context;
 use sqlx::{ConnectOptions, postgres::PgConnectOptions};
 use std::{io::Write, thread::JoinHandle, time::Duration};
 use url::{Url, form_urlencoded};
 use uuid::Uuid;
+
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Owns a database name on the test server and drops it before the fixture exits.
 pub struct DisposableDatabase {
@@ -150,7 +153,11 @@ impl Drop for DisposableDatabase {
 
         // Drop can run inside a current-thread Tokio test, including on panic.
         // Join a separate runtime so cleanup finishes before unwinding continues.
-        let admin = self.admin.clone();
+        // Allow time for PostgreSQL to finish DROP (including checkpoint work)
+        // under parallel CI load. Bound the server statement as well as the
+        // total time spent connecting and waiting for its response.
+        let admin = self.admin.clone().options([("statement_timeout", "90s")]);
+        // PostgreSQL 13+ terminates any remaining backends as part of FORCE.
         let statement = format!(
             "DROP DATABASE IF EXISTS {} WITH (FORCE)",
             quote_ident(&self.name)
@@ -160,12 +167,15 @@ impl Drop for DisposableDatabase {
                 .enable_all()
                 .build()?;
             runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::time::timeout(CLEANUP_TIMEOUT, async {
                     let mut connection = admin.connect().await?;
                     sqlx::query(&statement).execute(&mut connection).await?;
                     Ok::<_, sqlx::Error>(())
                 })
-                .await??;
+                .await
+                .with_context(|| {
+                    format!("cleanup timed out after {}s", CLEANUP_TIMEOUT.as_secs())
+                })??;
                 Ok(())
             })
         });
