@@ -2,6 +2,7 @@
 
 mod contents;
 mod index;
+pub mod operations;
 pub(crate) mod source;
 
 use std::{
@@ -32,6 +33,8 @@ pub struct ChangesetStore {
     authz: Engine,
     root: Arc<File>,
     observations: Arc<Mutex<HashMap<Uuid, Observations>>>,
+    repository_quota: u64,
+    organization_quota: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -175,12 +178,21 @@ impl ChangesetStore {
             "Scion-only storage requires an installation marker"
         );
         contents::init(&directory)?;
+        let config = crate::config::Config::default();
         Ok(Self {
             pool,
             authz: Engine::new()?,
             root: Arc::new(directory),
             observations: Arc::default(),
+            repository_quota: config.repository_quota_bytes,
+            organization_quota: config.organization_quota_bytes,
         })
+    }
+
+    pub fn with_quotas(mut self, repository: u64, organization: u64) -> Self {
+        self.repository_quota = repository;
+        self.organization_quota = organization;
+        self
     }
 
     /// Publish a new revision and its optional ref update, or replay the
@@ -509,7 +521,27 @@ impl ChangesetStore {
         };
         apply_changes(&mut files, edits)?;
 
-        tokio::task::spawn_blocking({
+        let organization_quota = self.organization_quota;
+        let repository_quota = self.repository_quota;
+        let writes_payload = !objects.is_empty() || rename_uploads.is_some();
+        let peers: Vec<Uuid> = if organization_quota != 0 && writes_payload {
+            // Serialize tenant accounting through the disk write and commit. Holding
+            // the transaction in the blocking worker also covers cancellation.
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 12741))")
+                .bind(repo.organization_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query_scalar(
+                "SELECT id FROM repositories WHERE organization_id = $1 AND id <> $2 AND status <> 'deleted'",
+            )
+            .bind(repo.organization_id)
+            .bind(repository)
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            Vec::new()
+        };
+        tx = tokio::task::spawn_blocking({
             let guard = guard.clone();
             let root = self.root.clone();
             move || {
@@ -525,7 +557,33 @@ impl ChangesetStore {
                         objects.insert(entry.sha256, bytes);
                     }
                 }
-                guard.publish(&root, objects).map_err(storage_error)
+                if writes_payload && (repository_quota != 0 || organization_quota != 0) {
+                    let own = contents::measure(&root, repository, Some(&objects))
+                        .map_err(storage_error)?;
+                    if repository_quota != 0 && own > repository_quota {
+                        return Err(ApiError(
+                            StatusCode::INSUFFICIENT_STORAGE,
+                            "repository storage quota exceeded",
+                        ));
+                    }
+                    if organization_quota != 0 {
+                        let total = peers
+                            .into_iter()
+                            .try_fold(own, |total, id| {
+                                contents::measure(&root, id, None)
+                                    .map(|bytes| total.saturating_add(bytes))
+                            })
+                            .map_err(storage_error)?;
+                        if total > organization_quota {
+                            return Err(ApiError(
+                                StatusCode::INSUFFICIENT_STORAGE,
+                                "organization storage quota exceeded",
+                            ));
+                        }
+                    }
+                }
+                guard.publish(&root, objects).map_err(storage_error)?;
+                Ok(tx)
             }
         })
         .await
@@ -658,7 +716,7 @@ impl ChangesetStore {
     /// Keep this store open across sweeps to accumulate the observation interval.
     pub async fn sweep(&self, repository: Uuid, grace: Duration) -> ApiResult<Sweep> {
         let guard = match self.try_lock(repository, LockMode::Sweep).await? {
-            Lock::Acquired(guard) => guard,
+            Lock::Acquired(guard) => Arc::new(guard),
             Lock::Missing => return Ok(Sweep::Removed(0)),
             Lock::Busy => return Ok(Sweep::Busy),
         };
@@ -666,16 +724,59 @@ impl ChangesetStore {
             .pool
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
-        repositories::lock_row(&mut tx, repository, true)
+        let repo = repositories::lock_row(&mut tx, repository, true)
             .await?
             .ok_or(NOT_FOUND)?;
-        Self::require_index(&mut tx, repository).await?;
-        let live: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT digest FROM scion_changeset_files WHERE repository_id = $1",
-        )
-        .bind(repository)
-        .fetch_all(&mut *tx)
-        .await?;
+        let (live, grace) = if repo.status == RepositoryStatus::Deleted {
+            let expired: bool = sqlx::query_scalar(
+                "SELECT coalesce(deleted_at <= clock_timestamp() - make_interval(secs => $2), false)
+                 FROM repositories WHERE id = $1",
+            )
+            .bind(repository)
+            .bind(grace.as_secs_f64())
+            .fetch_one(&mut *tx)
+            .await?;
+            if !expired {
+                return Ok(Sweep::Removed(0));
+            }
+            for statement in [
+                "DELETE FROM scion_edit_bindings WHERE repository_id = $1",
+                "DELETE FROM scion_operations WHERE repository_id = $1",
+                "DELETE FROM scion_refs WHERE repository_id = $1",
+                "DELETE FROM scion_changeset_parents WHERE repository_id = $1",
+                "DELETE FROM scion_changeset_files WHERE repository_id = $1",
+                "DELETE FROM scion_index_rebuilds WHERE repository_id = $1",
+                "DELETE FROM scion_changesets WHERE repository_id = $1",
+            ] {
+                sqlx::query(statement)
+                    .bind(repository)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // A crash after this transaction can leave only unreferenced files.
+            sqlx::query("SET LOCAL synchronous_commit = on")
+                .execute(&mut *tx)
+                .await?;
+            (Vec::new(), Duration::ZERO)
+        } else if repo.status == RepositoryStatus::Active {
+            Self::require_index(&mut tx, repository).await?;
+            let live: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT digest FROM scion_changeset_files WHERE repository_id = $1",
+            )
+            .bind(repository)
+            .fetch_all(&mut *tx)
+            .await?;
+            (live, grace)
+        } else {
+            return Ok(Sweep::Removed(0));
+        };
+        // Both paths retain the directory flock across commit and removal.
+        let tx = if repo.status == RepositoryStatus::Deleted {
+            repositories::commit_with_repository_lock(tx, guard.clone()).await?;
+            None
+        } else {
+            Some(tx)
+        };
         let observations = self.observations.clone();
         let (guard, removed) = tokio::task::spawn_blocking(move || {
             let previous = observations
@@ -693,7 +794,9 @@ impl ChangesetStore {
         .await
         .map_err(storage_error)?
         .map_err(storage_error)?;
-        tx.commit().await?;
+        if let Some(tx) = tx {
+            tx.commit().await?;
+        }
         drop(guard);
         Ok(Sweep::Removed(removed))
     }

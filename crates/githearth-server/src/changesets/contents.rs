@@ -17,7 +17,7 @@ use rustix::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-const STORE: &str = "scion-v1";
+pub(super) const STORE: &str = "scion-v1";
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -103,6 +103,59 @@ pub(super) fn lock(root: &File, repository: Uuid, mode: LockMode) -> io::Result<
     }
 }
 
+fn is_payload(name: &str) -> bool {
+    name.parse::<githearth_core::ChangesetId>().is_ok()
+        || name
+            .strip_prefix(".tmp-")
+            .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok())
+}
+
+pub(super) fn measure(
+    root: &File,
+    repository: Uuid,
+    uploads: Option<&BTreeMap<String, Vec<u8>>>,
+) -> io::Result<u64> {
+    let dir = match directory(root, STORE, false)
+        .and_then(|store| directory(store, &repository.simple().to_string(), false))
+    {
+        Ok(dir) => dir,
+        Err(Errno::NOENT) if uploads.is_none() => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = 0u64;
+    let mut existing = HashSet::new();
+    for entry in Dir::read_from(&dir)? {
+        let entry = entry?;
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .ok()
+            .filter(|name| is_payload(name))
+        else {
+            continue;
+        };
+        let stat = match statat(&dir, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
+            bytes = bytes.saturating_add(stat.st_size as u64);
+            if uploads.is_some_and(|uploads| uploads.contains_key(name)) {
+                existing.insert(name.to_owned());
+            }
+        }
+    }
+    if let Some(uploads) = uploads {
+        for (id, payload) in uploads {
+            if !existing.contains(id) {
+                bytes = bytes.saturating_add(payload.len() as u64);
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 impl RepositoryDir {
     fn open_object(&self, id: &str) -> io::Result<File> {
         if id.parse::<githearth_core::ChangesetId>().is_err() {
@@ -118,6 +171,30 @@ impl RepositoryDir {
             return Err(io::Error::other("Scion object is not a regular file"));
         }
         Ok(file)
+    }
+
+    pub(super) fn verify(&self, id: &str, destination: Option<&mut File>) -> io::Result<()> {
+        let mut file = self.open_object(id)?;
+        let mut hasher = Sha256::new();
+        if let Some(destination) = destination {
+            let mut buffer = [0; 32 * 1024];
+            loop {
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                let chunk = &buffer[..count];
+                hasher.update(chunk);
+                destination.write_all(chunk)?;
+            }
+            destination.sync_all()?;
+        } else {
+            io::copy(&mut file, &mut hasher)?;
+        }
+        if hex::encode(hasher.finalize()) != id {
+            return Err(io::Error::other("Scion file digest mismatch"));
+        }
+        Ok(())
     }
 
     fn read_object(&self, id: &str) -> io::Result<(File, Vec<u8>)> {
@@ -217,11 +294,7 @@ impl RepositoryDir {
             let Ok(name) = entry.file_name().to_str() else {
                 continue;
             };
-            let is_content = name.parse::<githearth_core::ChangesetId>().is_ok();
-            let is_temporary = name
-                .strip_prefix(".tmp-")
-                .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok());
-            if !(is_content || is_temporary) || reachable.contains(name) {
+            if !is_payload(name) || reachable.contains(name) {
                 continue;
             }
             let stat = match statat(&self.dir, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {

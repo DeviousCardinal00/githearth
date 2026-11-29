@@ -253,3 +253,28 @@ it. Re-enable it by removing the setting or setting it to `true`.
 - [Backup and restore](backup-restore.md): housekeeping does not change what a
   backup must contain, but run a backup before the first maintenance of a large
   installation if you want the pruned objects preserved.
+
+## Scion-only preview
+
+The preview server schedules the native Scion sweep using the existing
+housekeeping interval, concurrency and grace settings. The same
+`housekeeping --repository <uuid>` command runs one explicit pass.
+Scheduled sweeps participate in the backup maintenance gate. The explicit
+command coordinates with backup through a filesystem lock and shares the
+same per-repository directory lock as the server.
+
+Every accepted Scion revision is a root while its repository is active.
+That includes a detached revision referenced by a review, historical files
+removed from newer revisions, and revisions with no ref or review. The
+sweep collects only unpublished content or temporary files observed in two
+passes at least one grace period apart by the same running store instance.
+A single explicit pass can collect these files with zero grace. If the
+source index is fenced for rebuild, collection defers until it is rebuilt.
+
+Deleting a repository makes it unreadable and closes open fork pull
+requests that use it as their source. The tombstone and link metadata stay
+in PostgreSQL. Once the deletion grace period expires, housekeeping commits
+removal of its native history, refs and receipts, then removes its payloads.
+An interrupted pass can finish removing unreferenced bytes on retry. To
+recover a deleted Scion repository, restore a pre-deletion backup to a fresh
+installation.

@@ -2,6 +2,8 @@
 mod database;
 #[path = "support/migrated_database.rs"]
 mod migrated_database;
+#[path = "changesets/operations.rs"]
+mod operations;
 
 use std::{
     fs::{self, File, FileTimes},
@@ -29,6 +31,7 @@ const MAIN: &str = "refs/heads/main";
 struct Fixture {
     db: TestDb,
     root: tempfile::TempDir,
+    keys: tempfile::TempDir,
     actor: Actor,
     organization: Uuid,
     repository: Uuid,
@@ -84,9 +87,12 @@ impl Fixture {
         .await
         .unwrap();
         let repository = create_repo(&db.pool, organization, owner, "first").await;
+        let keys = tempfile::tempdir().unwrap();
+        githearth_server::secrets::generate_raw_key_file(&keys.path().join("key")).unwrap();
         Self {
             db,
             root,
+            keys,
             actor: actor(owner, "owner"),
             organization,
             repository,
@@ -138,6 +144,7 @@ impl Fixture {
             database_url: self.db.url.clone(),
             storage_root: self.root.path().to_owned(),
             installation_mode: InstallationMode::ScionOnly,
+            installation_key_file: self.keys.path().join("key"),
             ..Default::default()
         };
         let path = directory.join("preview.toml");
@@ -859,7 +866,10 @@ impl Http {
         Self::start_with_config(config, f).await
     }
 
-    async fn start_with_config(config: githearth_server::config::Config, f: &Fixture) -> Self {
+    async fn start_with_config(mut config: githearth_server::config::Config, f: &Fixture) -> Self {
+        if config.installation_key_file.as_os_str().is_empty() {
+            config.installation_key_file = f.keys.path().join("key");
+        }
         let state = githearth_server::AppState::for_scion_preview(f.db.pool.clone(), config)
             .await
             .unwrap();
@@ -867,9 +877,13 @@ impl Http {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            axum::serve(listener, githearth_server::router(state))
-                .await
-                .unwrap();
+            axum::serve(
+                listener,
+                githearth_server::router(state)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
         });
         Self {
             addr,
@@ -913,10 +927,13 @@ impl Http {
             let headers = std::str::from_utf8(&wire[..end]).unwrap();
             let status: u16 = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
             let bytes = &wire[end + 4..];
-            let value = if status == 408 && bytes.is_empty() {
+            let value = if (status == 204 || status == 408) && bytes.is_empty() {
                 serde_json::Value::Null
             } else {
                 serde_json::from_slice(bytes).unwrap_or_else(|_| {
+                    if status == 503 {
+                        return serde_json::Value::Null;
+                    }
                     panic!("HTTP {status} {headers} {}", String::from_utf8_lossy(bytes))
                 })
             };

@@ -100,7 +100,6 @@ impl InstallationMode {
 
     /// Publish a marker without replacing one installed by a concurrent process.
     pub(crate) fn record_in_storage(self, root: &Path) -> Result<()> {
-        self.require_supported()?;
         if self.check_storage(root)? {
             return Ok(());
         }
@@ -870,6 +869,19 @@ impl Config {
         let config = Self::read(path)?;
         config.validate()?;
         Ok(config)
+    }
+
+    pub fn load_operations(path: Option<&Path>) -> Result<Self> {
+        let config = Self::read(path)?;
+        config.validate_operations()?;
+        Ok(config)
+    }
+
+    pub(crate) fn validate_operations(&self) -> Result<()> {
+        match self.installation_mode {
+            InstallationMode::Hybrid => self.validate(),
+            InstallationMode::ScionOnly => self.validate_scion_preview(),
+        }
     }
 
     pub fn load_scion_preview(path: Option<&Path>) -> Result<Self> {
