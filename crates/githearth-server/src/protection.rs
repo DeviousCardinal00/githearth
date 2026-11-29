@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashSet};
+
 use axum::{
     Json, Router,
     body::Bytes,
@@ -36,6 +38,22 @@ fn duplicate() -> ApiError {
     ApiError(StatusCode::CONFLICT, "protection rule already exists")
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProducerKind {
+    Account,
+    ServiceAccount,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckProducer {
+    pub kind: ProducerKind,
+    pub id: Uuid,
+}
+
+pub type CheckProducers = BTreeMap<String, Vec<CheckProducer>>;
+
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct ProtectionRule {
     pub id: Uuid,
@@ -46,6 +64,9 @@ pub struct ProtectionRule {
     pub require_pull_request: bool,
     pub required_approvals: i32,
     pub required_status_checks: Vec<String>,
+    #[serde(default)]
+    #[sqlx(json)]
+    pub required_check_producers: CheckProducers,
     pub dismiss_stale_approvals: bool,
     pub require_signed_commits: bool,
     pub require_merge_queue: bool,
@@ -55,7 +76,7 @@ pub struct ProtectionRule {
 }
 
 const RULE_COLUMNS: &str = "id, repository_id, pattern, allow_force_push, allow_deletion, \
- require_pull_request, required_approvals, required_status_checks, \
+ require_pull_request, required_approvals, required_status_checks, required_check_producers, \
  dismiss_stale_approvals, require_signed_commits, require_merge_queue, require_code_owner_review, \
  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
  to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS updated_at";
@@ -132,14 +153,6 @@ pub(crate) fn matching_rule<'a>(
         }
     }
     best_glob.map(|(_, rule)| rule)
-}
-
-/// The required status check contexts of the rule matching `ref_name`, or the
-/// empty list when no rule matches.
-pub(crate) fn required_status_checks(rules: &[ProtectionRule], ref_name: &str) -> Vec<String> {
-    matching_rule(rules, ref_name)
-        .map(|rule| rule.required_status_checks.clone())
-        .unwrap_or_default()
 }
 
 /// Whether the branch named by `ref_name` is behind a merge queue: the
@@ -287,6 +300,8 @@ struct NewRule {
     required_approvals: i32,
     #[serde(default)]
     required_status_checks: Vec<String>,
+    #[serde(default)]
+    required_check_producers: CheckProducers,
     /// Defaults ON for new rules: stale approvals are dismissed unless the
     /// rule explicitly opts out, matching the pre-flag semantics.
     #[serde(default = "default_true")]
@@ -313,7 +328,7 @@ fn validate_required_status_checks(checks: &[String]) -> Result<(), ApiError> {
     if checks.len() > 100 {
         return Err(invalid());
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for context in checks {
         if context.as_str() == crate::statuses::LEGACY_REQUIRE_CHECKS_CONTEXT {
             return Err(ApiError(
@@ -340,6 +355,24 @@ fn validate_required_status_checks(checks: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn validate_check_producers(checks: &[String], producers: &CheckProducers) -> Result<(), ApiError> {
+    for (context, allowed) in producers {
+        if !checks.contains(context) || context == crate::statuses::LEGACY_REQUIRE_CHECKS_CONTEXT {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "producer bindings must name required status check contexts",
+            ));
+        }
+        if allowed.len() > 100 || allowed.iter().collect::<HashSet<_>>().len() != allowed.len() {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "a producer binding allows at most 100 distinct producers",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_rule(input: &NewRule) -> Result<(), ApiError> {
     if parse_pattern(&input.pattern).is_none() {
         return Err(invalid());
@@ -347,7 +380,11 @@ fn validate_rule(input: &NewRule) -> Result<(), ApiError> {
     if !(0..=10).contains(&input.required_approvals) {
         return Err(invalid());
     }
-    validate_required_status_checks(&input.required_status_checks)
+    validate_required_status_checks(&input.required_status_checks)?;
+    validate_check_producers(
+        &input.required_status_checks,
+        &input.required_check_producers,
+    )
 }
 
 async fn create(
@@ -421,8 +458,8 @@ pub(crate) async fn create_rule(
                  (id, repository_id, pattern, allow_force_push, allow_deletion, \
                   require_pull_request, required_approvals, required_status_checks, \
                   dismiss_stale_approvals, require_signed_commits, require_merge_queue, \
-                  require_code_owner_review, created_by) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                  require_code_owner_review, created_by, required_check_producers) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             )
             .bind(id)
             .bind(loaded.repo.id)
@@ -437,6 +474,7 @@ pub(crate) async fn create_rule(
             .bind(input.require_merge_queue)
             .bind(input.require_code_owner_review)
             .bind(actor_id)
+            .bind(sqlx::types::Json(&input.required_check_producers))
             .execute(&mut *tx)
             .await;
             if let Err(e) = inserted {
@@ -490,6 +528,7 @@ struct PatchRule {
     required_approvals: Option<i32>,
     #[serde(default)]
     required_status_checks: Option<Vec<String>>,
+    required_check_producers: Option<CheckProducers>,
     #[serde(default)]
     dismiss_stale_approvals: Option<bool>,
     #[serde(default)]
@@ -530,6 +569,7 @@ async fn update(
                 && input.require_pull_request.is_none()
                 && input.required_approvals.is_none()
                 && input.required_status_checks.is_none()
+                && input.required_check_producers.is_none()
                 && input.dismiss_stale_approvals.is_none()
                 && input.require_signed_commits.is_none()
                 && input.require_merge_queue.is_none()
@@ -588,19 +628,26 @@ async fn update(
                 return Err(not_found());
             };
 
-            let mut updated_pattern = locked.pattern.clone();
-            if let Some(ref p) = input.pattern {
-                updated_pattern = p.clone();
-            }
+            let checks = input
+                .required_status_checks
+                .unwrap_or(locked.required_status_checks);
+            let producers = if let Some(producers) = input.required_check_producers {
+                validate_check_producers(&checks, &producers)?;
+                producers
+            } else {
+                let mut producers = locked.required_check_producers;
+                producers.retain(|context, _| checks.contains(context));
+                producers
+            };
             let res = sqlx::query(
                 "UPDATE branch_protection_rules SET pattern = $1, \
                  allow_force_push = $2, allow_deletion = $3, require_pull_request = $4, \
                  required_approvals = $5, required_status_checks = $6, \
                  dismiss_stale_approvals = $7, require_signed_commits = $8, \
                  require_merge_queue = $9, require_code_owner_review = $10, \
-                 updated_at = now() WHERE id = $11",
+                 required_check_producers = $11, updated_at = now() WHERE id = $12",
             )
-            .bind(updated_pattern)
+            .bind(input.pattern.unwrap_or(locked.pattern))
             .bind(input.allow_force_push.unwrap_or(locked.allow_force_push))
             .bind(input.allow_deletion.unwrap_or(locked.allow_deletion))
             .bind(
@@ -613,11 +660,7 @@ async fn update(
                     .required_approvals
                     .unwrap_or(locked.required_approvals),
             )
-            .bind(
-                input
-                    .required_status_checks
-                    .unwrap_or(locked.required_status_checks),
-            )
+            .bind(checks)
             .bind(
                 input
                     .dismiss_stale_approvals
@@ -638,6 +681,7 @@ async fn update(
                     .require_code_owner_review
                     .unwrap_or(locked.require_code_owner_review),
             )
+            .bind(sqlx::types::Json(&producers))
             .bind(id)
             .execute(&mut *tx)
             .await;
@@ -780,6 +824,7 @@ mod tests {
             require_pull_request: false,
             required_approvals: 0,
             required_status_checks: Vec::new(),
+            required_check_producers: CheckProducers::new(),
             dismiss_stale_approvals: true,
             require_signed_commits: false,
             require_merge_queue: false,
@@ -1016,9 +1061,11 @@ mod tests {
         assert!(p.require_checks);
         assert!(p.require_code_owner_review);
         assert_eq!(
-            required_status_checks(&rules2, "refs/heads/force/x"),
+            matching_rule(&rules2, "refs/heads/force/x")
+                .unwrap()
+                .required_status_checks,
             vec!["ci".to_owned()]
         );
-        assert!(required_status_checks(&rules2, "refs/heads/other").is_empty());
+        assert!(matching_rule(&rules2, "refs/heads/other").is_none());
     }
 }

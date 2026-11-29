@@ -614,6 +614,72 @@ async fn invalid_required_status_checks_422_on_create_and_patch() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn creates_validated_producer_bindings_and_displays_them_in_settings() {
+    let (app, pool, storage, owner, org_id, slug) = setup().await;
+    fixture_repository(&pool, org_id, "r", owner).await;
+    let token = fixture_session(&pool, owner).await;
+    let path = protection_path(&slug, "r");
+    let producer = json!({"kind": "account", "id": owner});
+    for bindings in [
+        json!({"other": [producer]}),
+        json!({"ci": [producer, producer]}),
+    ] {
+        let (status, _) = request(
+            &app,
+            "POST",
+            &path,
+            Some(&token),
+            None,
+            json!({"pattern": "main", "required_status_checks": ["ci"],
+                   "required_check_producers": bindings}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    let bindings = json!({"ci": [producer], "lint": []});
+    let (status, rule) = request(
+        &app,
+        "POST",
+        &path,
+        Some(&token),
+        None,
+        json!({"pattern": "main", "required_status_checks": ["ci", "lint"],
+               "required_check_producers": bindings}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+    assert_eq!(rule["required_check_producers"], bindings);
+
+    let (status, html) = get_html(
+        &app,
+        &branch_settings_path(&slug, "r"),
+        Some(&format!("githearth_session={token}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(&format!("Account {owner}")), "{html}");
+    assert!(html.contains("No authorized producers"), "{html}");
+
+    let (status, updated) = request(
+        &app,
+        "PATCH",
+        &format!("{path}/{}", rule["id"].as_str().unwrap()),
+        Some(&token),
+        None,
+        json!({"required_status_checks": ["ci"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(
+        updated["required_check_producers"],
+        json!({"ci": [producer]})
+    );
+    cleanup(&storage);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn conflicting_protection_edits_preserve_rules_and_allow_correction() {
     let (app, pool, storage, owner, org_id, slug) = setup().await;
     let token = fixture_session(&pool, owner).await;
@@ -837,7 +903,9 @@ async fn branch_settings_page_lists_creates_and_deletes_rules() {
 
     let (_, html) = get_html(&app, &path, Some(&cookie)).await;
     assert!(html.contains("main"), "{html}");
-    assert!(html.contains("ci, lint"), "{html}");
+    assert!(html.contains("<code>ci</code>"), "{html}");
+    assert!(html.contains("<code>lint</code>"), "{html}");
+    assert_eq!(html.matches("Unbound · any repository writer").count(), 2);
     assert!(html.contains(">2</td>"), "{html}");
     assert!(html.contains("Dismiss stale"), "{html}");
     assert!(html.contains("id=\"required_status_checks\""), "{html}");

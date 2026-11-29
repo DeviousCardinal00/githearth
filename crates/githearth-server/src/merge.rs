@@ -464,14 +464,13 @@ pub async fn execute_intent(
                 });
             }
         }
-        let required_checks = crate::protection::required_status_checks(&rules, &target_ref);
         let evidence = crate::merge_intents::evidence(
             &mut conn,
             repository_id,
             intent.pull_request_id,
             &intent.source_oid,
             dismiss,
-            &required_checks,
+            crate::protection::matching_rule(&rules, &target_ref),
             binding,
         )
         .await?;
@@ -736,7 +735,7 @@ pub async fn execute_intent(
         intent.pull_request_id,
         &intent.source_oid,
         crate::protection::matching(&rules, &target_ref).is_none_or(|p| p.dismiss_stale_approvals),
-        &crate::protection::required_status_checks(&rules, &target_ref),
+        crate::protection::matching_rule(&rules, &target_ref),
         binding,
     )
     .await?;

@@ -1653,7 +1653,7 @@ async fn update(
                 crate::auto_merge::cancel_in_tx(
                     &mut tx,
                     loaded.org_id,
-                    actor.id,
+                    crate::AuditActor::account(actor.id),
                     locked.id,
                     Some("pull request closed"),
                     None,
@@ -1848,7 +1848,7 @@ pub(crate) async fn set_draft(
                     crate::auto_merge::cancel_in_tx(
                         &mut tx,
                         loaded.org_id,
-                        actor_id,
+                        crate::AuditActor::account(actor_id),
                         pull.id,
                         Some("converted to draft"),
                         None,

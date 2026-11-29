@@ -27,8 +27,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::{
-    ApiError, AppState, authenticate, idempotency, invalid, issues, merge_intents, pulls,
-    repositories, repository_api,
+    ApiError, AppState, AuditActor, authenticate, idempotency, invalid, issues, merge_intents,
+    pulls, repositories, repository_api,
 };
 
 pub fn router() -> Router<AppState> {
@@ -411,7 +411,15 @@ pub(crate) async fn cancel_auto_merge(
             let Some(row) = row else {
                 return Err(not_found());
             };
-            cancel_in_tx(&mut tx, loaded.org_id, actor_id, pull.id, None, None).await?;
+            cancel_in_tx(
+                &mut tx,
+                loaded.org_id,
+                AuditActor::account(actor_id),
+                pull.id,
+                None,
+                None,
+            )
+            .await?;
 
             let status = StatusCode::OK;
             let body = serde_json::to_value(&row).unwrap();
@@ -435,7 +443,7 @@ pub(crate) async fn cancel_auto_merge(
 pub(crate) async fn cancel_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
-    actor: Uuid,
+    actor: AuditActor,
     pull_request_id: Uuid,
     reason: Option<&str>,
     generation: Option<Uuid>,
@@ -455,7 +463,7 @@ pub(crate) async fn cancel_in_tx(
         if let Some(reason) = reason {
             extra["reason"] = serde_json::json!(reason);
         }
-        crate::event_with(
+        crate::event_with_actor(
             tx,
             Some(org_id),
             actor,
@@ -478,7 +486,7 @@ pub(crate) enum Recheck {
 /// changes, so a ref ahead of its metadata simply leaves the trigger pending.
 pub(crate) async fn maybe_auto_merge(
     state: &AppState,
-    actor: Uuid,
+    actor: AuditActor,
     pull_request_id: Uuid,
     trigger_version: Uuid,
 ) -> Result<Recheck, ApiError> {
@@ -611,7 +619,7 @@ pub(crate) async fn maybe_auto_merge(
 async fn cancel_generation(
     state: &AppState,
     org_id: Uuid,
-    actor: Uuid,
+    actor: AuditActor,
     pull_request_id: Uuid,
     generation: Uuid,
     reason: &str,
@@ -648,7 +656,7 @@ pub(crate) async fn enqueue_recheck(
          FROM pull_requests p JOIN auto_merges am ON am.pull_request_id = p.id
          WHERE p.id = $1 AND p.state = 'open' AND NOT p.draft
          ON CONFLICT (pull_request_id) DO UPDATE
-         SET actor_id = EXCLUDED.actor_id, version = EXCLUDED.version, run_after = LEAST(auto_merge_triggers.run_after, EXCLUDED.run_after)",
+         SET actor_id = EXCLUDED.actor_id, actor_kind = EXCLUDED.actor_kind, version = EXCLUDED.version, run_after = LEAST(auto_merge_triggers.run_after, EXCLUDED.run_after)",
     )
     .bind(pull_request_id)
     .bind(actor)
@@ -666,11 +674,11 @@ pub(crate) async fn enqueue_status_trigger(
     repository_id: Uuid,
     oid: &str,
     candidate_pull: Option<Uuid>,
-    actor: Uuid,
+    actor: AuditActor,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO auto_merge_triggers (pull_request_id, actor_id, version)
-         SELECT p.id, $4, gen_random_uuid()
+        "INSERT INTO auto_merge_triggers (pull_request_id, actor_id, actor_kind, version)
+         SELECT p.id, $4, $5, gen_random_uuid()
          FROM pull_requests p
          WHERE p.repository_id = $1 AND p.state = 'open' AND NOT p.draft
            AND (p.id = $3 OR ($3 IS NULL AND EXISTS (
@@ -678,12 +686,13 @@ pub(crate) async fn enqueue_status_trigger(
            )))
          ORDER BY p.id
          ON CONFLICT (pull_request_id) DO UPDATE
-         SET actor_id = EXCLUDED.actor_id, version = EXCLUDED.version, run_after = now()",
+         SET actor_id = EXCLUDED.actor_id, actor_kind = EXCLUDED.actor_kind, version = EXCLUDED.version, run_after = now()",
     )
     .bind(repository_id)
     .bind(oid)
     .bind(candidate_pull)
-    .bind(actor)
+    .bind(actor.id)
+    .bind(actor.kind)
     .execute(&mut **tx)
     .await?;
     Ok(())

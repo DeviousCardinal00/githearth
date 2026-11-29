@@ -174,6 +174,7 @@ fn state_repo_path(storage_root: &Path, repo_id: Uuid) -> PathBuf {
 
 struct Fixture {
     app: Router,
+    state: AppState,
     pool: PgPool,
     storage_root: PathBuf,
     org_slug: String,
@@ -217,7 +218,7 @@ async fn build_fixture() -> Fixture {
     let (org_id, org_slug) = fixture_organization(&pool, owner).await;
 
     let state = AppState::new(pool.clone(), config).await.unwrap();
-    let app = router(state);
+    let app = router(state.clone());
 
     let repo_name = tag("repo");
     let (status, body) = request(
@@ -297,6 +298,7 @@ async fn build_fixture() -> Fixture {
 
     Fixture {
         app,
+        state,
         pool,
         storage_root,
         org_slug,
@@ -1023,6 +1025,236 @@ async fn a_status_for_a_different_sha_never_authorizes_the_merge() {
     let (status, _) = create_merge_intent(&f, "merge", &f.feature_head).await;
     assert_eq!(status, StatusCode::CREATED);
 
+    finish(f).await;
+}
+
+async fn service_status_token(f: &Fixture, service: Uuid, repo: Uuid, scope: &str) -> String {
+    let token = format!("gth_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO access_tokens
+         (id, service_account_id, subject_kind, name, token_hash, scopes, resource_set,
+          audience, legacy, expires_at)
+         VALUES ($1,$2,'service_account','CI',sha256($3::bytea),$4,$5,
+                 ARRAY['api'],false,now() + interval '1 hour')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(service)
+    .bind(&token)
+    .bind([scope])
+    .bind(json!([{"type": "repository", "id": repo}]))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    token
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn required_check_producers_control_candidate_evidence_and_revocation() {
+    let f = build_fixture().await;
+    let writer = add_member(&f.pool, f.org_id, "write").await;
+    let writer_token = fixture_session(&f.pool, writer).await;
+    let service = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO service_accounts (id, organization_id, name, created_by)
+         VALUES ($1,$2,'CI',$3)",
+    )
+    .bind(service)
+    .bind(f.org_id)
+    .bind(f.owner_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO grants (id,role,subject_kind,subject_id,scope_kind,scope_id,repository_id,granted_by)
+         VALUES ($1,'write','service_account',$2,'repository',$3,$4,$5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(service)
+    .bind(f.org_id)
+    .bind(f.repo_id)
+    .bind(f.owner_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let service_token = service_status_token(&f, service, f.repo_id, "repo:write").await;
+    let readonly_token = service_status_token(&f, service, f.repo_id, "repo:read").await;
+    let outside_token = service_status_token(&f, service, Uuid::new_v4(), "repo:write").await;
+
+    // This simulates an existing rule and uses the migration's default.
+    let rules_url = format!(
+        "/api/v1/organizations/{}/repositories/{}/protection",
+        f.org_slug, f.repo_name
+    );
+    let rule_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO branch_protection_rules
+         (id,repository_id,pattern,required_status_checks,created_by)
+         VALUES ($1,$2,'main',ARRAY['ci'],$3)",
+    )
+    .bind(rule_id)
+    .bind(f.repo_id)
+    .bind(f.owner_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (code, rules) = request(&f.app, "GET", &rules_url, Some(&f.token), None, Value::Null).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(rules["items"][0]["required_check_producers"], json!({}));
+    let patch = |payload| {
+        let path = format!("{rules_url}/{rule_id}");
+        let f = &f;
+        async move { request(&f.app, "PATCH", &path, Some(&f.token), None, payload).await }
+    };
+
+    let candidate = prepare_test_candidate(&f, &f.feature_head).await;
+    let statuses_url = format!(
+        "/api/v1/organizations/{}/repositories/{}/commits/{}/statuses",
+        f.org_slug,
+        f.repo_name,
+        candidate["candidate_oid"].as_str().unwrap()
+    );
+    let post = |token, state, key: Option<&'static str>| {
+        request(
+            &f.app,
+            "POST",
+            &statuses_url,
+            Some(token),
+            key.map(|key| ("idempotency-key", key)),
+            json!({"context": "ci", "state": state, "candidate_id": candidate["id"]}),
+        )
+    };
+    assert_eq!(
+        post(&service_token, "failure", None::<&str>).await.0,
+        StatusCode::CREATED
+    );
+    let (code, historical) = post(&writer_token, "success", Some("legacy-ci")).await;
+    assert_eq!(code, StatusCode::CREATED);
+    assert_eq!(historical["creator_kind"], "account");
+    let (code, old_intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
+    assert_eq!(code, StatusCode::CREATED, "{old_intent}");
+
+    let bound = json!({"ci": [{"kind": "service_account", "id": service}]});
+    let (code, rule) = patch(json!({"required_check_producers": bound})).await;
+    assert_eq!(code, StatusCode::OK, "{rule}");
+    let (code, rule) = patch(json!({"required_status_checks": ["ci"]})).await;
+    assert_eq!(code, StatusCode::OK, "{rule}");
+    assert_eq!(rule["required_check_producers"], bound);
+    let (code, _) = patch(json!({"required_check_producers": {"other": []}})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // The old receipt is still readable but does not write fresh evidence.
+    assert_eq!(
+        post(&writer_token, "success", Some("legacy-ci")).await,
+        (StatusCode::CREATED, historical)
+    );
+    let (code, rejected) = post(&writer_token, "success", None).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert_eq!(
+        rejected["error"],
+        "producer is not authorized for this required check"
+    );
+    assert_eq!(
+        post(&readonly_token, "success", None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&outside_token, "success", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    githearth_server::merge_worker::run_once(&f.state, Some(f.repo_id))
+        .await
+        .unwrap();
+    let (code, error) = create_merge_intent(&f, "merge", &f.feature_head).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{error}");
+
+    // An authorized success without a candidate ID remains informational.
+    let (code, _) = request(
+        &f.app,
+        "POST",
+        &statuses_url,
+        Some(&service_token),
+        None,
+        json!({"context": "ci", "state": "success"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED);
+    assert_eq!(
+        create_merge_intent(&f, "merge", &f.feature_head).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (code, authorized) = post(&service_token, "success", Some("ci-success")).await;
+    assert_eq!(code, StatusCode::CREATED, "{authorized}");
+    assert_eq!(authorized["creator_id"], service.to_string());
+    assert_eq!(authorized["creator_kind"], "service_account");
+    assert_eq!(
+        post(&service_token, "success", Some("ci-success")).await,
+        (StatusCode::CREATED, authorized.clone())
+    );
+    assert_eq!(
+        post(&writer_token, "failure", None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (code, intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
+    assert_eq!(code, StatusCode::CREATED, "{intent}");
+
+    let (code, _) = patch(json!({"required_check_producers": {"ci": []}})).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        post(&service_token, "success", None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    githearth_server::merge_worker::run_once(&f.state, Some(f.repo_id))
+        .await
+        .unwrap();
+    let target = git_output(git_cmd(&[
+        "--git-dir",
+        state_repo_path(&f.storage_root, f.repo_id)
+            .to_str()
+            .unwrap(),
+        "rev-parse",
+        "refs/heads/main",
+    ]))
+    .await;
+    assert_eq!(target, f.head);
+    assert_eq!(
+        create_merge_intent(&f, "merge", &f.feature_head).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (code, history) = request(
+        &f.app,
+        "GET",
+        &statuses_url,
+        Some(&service_token),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{history}");
+    assert_eq!(history.as_array().unwrap().len(), 4);
+    assert_eq!(history[0], authorized);
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE organization_id = $1 AND kind = 'commit_status.created'
+         AND actor_id = $2 AND actor_kind = 'service_account'",
+    )
+    .bind(f.org_id)
+    .bind(service)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 3);
+
+    // The older account success counts when only that account is allowed.
+    // Selecting the newest row before applying the binding would miss it.
+    let (code, rule) = patch(json!({
+        "required_check_producers": {"ci": [{"kind": "account", "id": writer}]}
+    }))
+    .await;
+    assert_eq!(code, StatusCode::OK, "{rule}");
+    let (code, intent) = create_merge_intent(&f, "merge", &f.feature_head).await;
+    assert_eq!(code, StatusCode::CREATED, "{intent}");
     finish(f).await;
 }
 
