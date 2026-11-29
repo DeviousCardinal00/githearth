@@ -736,10 +736,15 @@ async fn request_change(f: &Fixture, session: &str, email: &str) -> (StatusCode,
 /// Requests a change, drains the mail, and returns the token from the link sent
 /// to the new address.
 async fn request_change_token(f: &Fixture, user: &User, new_email: &str) -> String {
+    let previous_mail_count = mails_to(&f.mail, new_email).len();
     let (status, body, text) = request_change(f, &user.session, new_email).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body} {text}");
     drain(&f.state).await;
-    let delivered = mails_to(&f.mail, new_email);
+    let delivered: Vec<_> = mails_to(&f.mail, new_email)
+        .into_iter()
+        .skip(previous_mail_count)
+        .filter(|message| message.body.contains("/change-email/"))
+        .collect();
     assert_eq!(delivered.len(), 1, "one change link to the new address");
     token_from(&delivered[0], "/change-email/")
 }
@@ -819,6 +824,214 @@ async fn confirm_recovery_from(
         })),
     )
     .await
+}
+
+/// Pause audit writes after the real chain trigger takes its lock but before
+/// the audit row's foreign key takes KEY SHARE on the account.
+async fn install_audit_gate(pool: &PgPool) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION wait_for_test_audit_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(41632);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER test_audit_gate BEFORE INSERT ON audit_events FOR EACH ROW
+         WHEN (NEW.kind IN ('session.revoked', 'account.password_recovered'))
+         EXECUTE FUNCTION wait_for_test_audit_gate();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn audit_gate(pool: &PgPool) -> (sqlx::Transaction<'_, sqlx::Postgres>, i32) {
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(41632)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    (gate, pid)
+}
+
+async fn wait_for_blocked_backend(pool: &PgPool, blocker: i32) -> i32 {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let blocked = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                 AND wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some(pid) = blocked {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the request reached the expected PostgreSQL lock wait")
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn logout_completes_alongside_verification_recovery_and_reset() {
+    let db = DisposableDatabase::fresh("githearth_identity").await;
+    let f = fixture(&db.url).await;
+    install_audit_gate(&f.pool).await;
+
+    let verifying = user_with_verified(&f.pool, "logout-verify", false).await;
+    let verification_token = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO email_verifications (id, account_id, email, requested_by, token_hash, expires_at)
+         VALUES ($1, $2, $3, $2, $4, clock_timestamp() + interval '1 hour')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(verifying.id)
+    .bind(&verifying.email)
+    .bind(sha256(&verification_token))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let requesting = user(&f.pool, "logout-request").await;
+    let recovering = user(&f.pool, "logout-recover").await;
+    let recovery_token = request_recovery_token(&f, &recovering.email).await;
+
+    let resetting = user(&f.pool, "logout-reset").await;
+    let mut tx = f.pool.begin().await.unwrap();
+    let (reset_code, _) =
+        githearth_server::account_admin::issue_password_reset_code(&mut tx, resetting.id)
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+
+    for (owner, path, body, expected) in [
+        (
+            &verifying,
+            "/api/v1/email-verification/redeem",
+            json!({"token": verification_token}),
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            &requesting,
+            "/api/v1/password-recovery/request",
+            json!({"email": requesting.email}),
+            StatusCode::ACCEPTED,
+        ),
+        (
+            &recovering,
+            "/api/v1/password-recovery/confirm",
+            json!({
+                "email": recovering.email,
+                "token": recovery_token,
+                "new_password": "self-service-reset-password",
+            }),
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            &resetting,
+            "/api/v1/password-reset/redeem",
+            json!({
+                "username": resetting.username,
+                "code": reset_code,
+                "new_password": "administrator-reset-password",
+            }),
+            StatusCode::NO_CONTENT,
+        ),
+    ] {
+        let (gate, gate_pid) = audit_gate(&f.pool).await;
+        let logout = raw(&f.app, "POST", "/api/v1/logout", Some(&owner.session), None);
+        let operation = async {
+            let logout_pid = wait_for_blocked_backend(&f.pool, gate_pid).await;
+            let request = raw(&f.app, "POST", path, None, Some(&body));
+            let release = async {
+                // Logout holds both its deleted session and the chain head.
+                // The other request now holds the account and waits for one
+                // of those locks. FOR UPDATE would close the cycle when
+                // logout resumes and checks the audit foreign key.
+                wait_for_blocked_backend(&f.pool, logout_pid).await;
+                gate.commit().await.unwrap();
+            };
+            tokio::join!(request, release).0
+        };
+        let (logout, response) = tokio::time::timeout(Duration::from_secs(40), async {
+            tokio::join!(logout, operation)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (logout.status, response.status),
+            (StatusCode::NO_CONTENT, expected),
+            "{path}; logout: {}; operation: {}",
+            logout.text(),
+            response.text()
+        );
+    }
+
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn sign_in_cannot_create_a_session_with_a_password_recovery_replaced() {
+    let db = DisposableDatabase::fresh("githearth_identity").await;
+    let f = fixture(&db.url).await;
+    let owner = user(&f.pool, "login-reset").await;
+    let token = request_recovery_token(&f, &owner.email).await;
+    install_audit_gate(&f.pool).await;
+    let (gate, gate_pid) = audit_gate(&f.pool).await;
+
+    let new_password = "new-recovery-password";
+    let recovery = confirm_recovery(&f, &owner.email, &token, new_password);
+    let login = async {
+        // The new hash and revocation are written but uncommitted. Sign-in
+        // can still read and verify the old hash while recovery is paused.
+        let recovery_pid = wait_for_blocked_backend(&f.pool, gate_pid).await;
+        let input = json!({"username": owner.username, "password": "correct-horse-battery"});
+        let request = raw(&f.app, "POST", "/api/v1/login", None, Some(&input));
+        let release = async {
+            wait_for_blocked_backend(&f.pool, recovery_pid).await;
+            gate.commit().await.unwrap();
+        };
+        tokio::join!(request, release).0
+    };
+    let (recovery, login) = tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::join!(recovery, login)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        recovery.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        recovery.text()
+    );
+    assert_eq!(login.status, StatusCode::UNAUTHORIZED);
+
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE account_id = $1")
+        .bind(owner.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+
+    let login = raw(
+        &f.app,
+        "POST",
+        "/api/v1/login",
+        None,
+        Some(&json!({"username": owner.username, "password": new_password})),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+
+    finish(f).await;
 }
 
 async fn confirm_change(f: &Fixture, session: &str, token: &str) -> Raw {
@@ -926,6 +1139,70 @@ async fn a_change_of_address_waits_for_the_new_address_and_the_old_address_keeps
         "the new address does"
     );
 
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn returning_to_a_previous_address_does_not_revive_its_old_recovery_link() {
+    let db = DisposableDatabase::fresh("githearth_identity").await;
+    let f = fixture(&db.url).await;
+    let u = user(&f.pool, "roundtrip").await;
+    let old_link = request_recovery_token(&f, &u.email).await;
+    let new_email = format!("new-{}@example.com", Uuid::new_v4().simple());
+
+    for address in [&new_email, &u.email] {
+        let change = request_change_token(&f, &u, address).await;
+        let result = confirm_change(&f, &u.session, &change).await;
+        assert_eq!(result.status, StatusCode::NO_CONTENT, "{}", result.text());
+    }
+
+    let result = confirm_recovery(&f, &u.email, &old_link, "stale-recovery-password").await;
+    assert_eq!(result.status, StatusCode::UNAUTHORIZED, "{}", result.text());
+    let fresh_link = request_recovery_token(&f, &u.email).await;
+    let result = confirm_recovery(&f, &u.email, &fresh_link, "fresh-recovery-password").await;
+    assert_eq!(result.status, StatusCode::NO_CONTENT, "{}", result.text());
+    finish(f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn recovery_rejects_the_other_reset_purpose_and_retires_outstanding_codes() {
+    let db = DisposableDatabase::fresh("githearth_identity").await;
+    let f = fixture(&db.url).await;
+    let u = user(&f.pool, "reset-purpose").await;
+    let admin_code = githearth_server::reset_admin(&f.pool, &u.username)
+        .await
+        .unwrap()
+        .code;
+    let mail_token = request_recovery_token(&f, &u.email).await;
+    let redeem_admin = |code: &str| {
+        let input = json!({
+            "username": u.username,
+            "code": code,
+            "new_password": "administrator-reset-password",
+        });
+        let app = &f.app;
+        async move {
+            raw(
+                app,
+                "POST",
+                "/api/v1/password-reset/redeem",
+                None,
+                Some(&input),
+            )
+            .await
+        }
+    };
+
+    let result = redeem_admin(&mail_token).await;
+    assert_eq!(result.status, StatusCode::UNAUTHORIZED, "{}", result.text());
+    let result = confirm_recovery(&f, &u.email, &admin_code, "self-service-password").await;
+    assert_eq!(result.status, StatusCode::UNAUTHORIZED, "{}", result.text());
+    let result = confirm_recovery(&f, &u.email, &mail_token, "self-service-password").await;
+    assert_eq!(result.status, StatusCode::NO_CONTENT, "{}", result.text());
+    let result = redeem_admin(&admin_code).await;
+    assert_eq!(result.status, StatusCode::UNAUTHORIZED, "{}", result.text());
     finish(f).await;
 }
 
@@ -1566,6 +1843,45 @@ async fn linking_an_external_identity_requires_a_verified_matching_address() {
             .await
             .unwrap();
     assert_eq!(rows, 1, "only the verified matching link was written");
+
+    // Later claims for an already-linked subject cannot transfer ownership,
+    // even if the new claim names another locally verified address.
+    sqlx::query("UPDATE accounts SET email_verified_at = clock_timestamp() WHERE id = $1")
+        .bind(b.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let changed_claim = ExternalIdentity {
+        email: Some(b.email),
+        ..matching
+    };
+    assert_eq!(
+        link_external_identity(&f.pool, &changed_claim)
+            .await
+            .unwrap(),
+        Some(a.id)
+    );
+    sqlx::query("UPDATE accounts SET suspended = true WHERE id = $1")
+        .bind(a.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        link_external_identity(&f.pool, &changed_claim)
+            .await
+            .unwrap(),
+        None,
+        "a suspended link must neither resolve nor rebind to another owner"
+    );
+    let owner: Uuid = sqlx::query_scalar(
+        "SELECT account_id FROM external_identities WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(issuer)
+    .bind(changed_claim.subject)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(owner, a.id);
 
     finish(f).await;
 }

@@ -162,7 +162,7 @@ pub async fn admit(
     // The same throttled sign-in as the API and the browser form (M4.1
     // U03); the resolved client address comes from the client-IP
     // middleware, which wraps this route too.
-    let Some(account_id) = crate::sign_in(
+    let Some(verified) = crate::sign_in(
         state,
         &username,
         &password,
@@ -186,7 +186,7 @@ pub async fn admit(
 
     admit_account(
         state,
-        account_id,
+        verified.id,
         false,
         CredentialRef::Password,
         org_slug,
