@@ -544,6 +544,8 @@ def self_test(args, workspace):
     args.prime_before_sample = False
     reset_tests = Path(__file__).resolve().with_name("test_remote_read_benchmark.py")
     subprocess.run([sys.executable, "-B", str(reset_tests),
+                    "StagingResetTests.test_success_restarts_services_before_readiness",
+                    "StagingResetTests.test_readiness_rejects_a_redirect",
                     "StagingResetTests.test_stalled_db_recovery_still_attempts_app_restart"],
                    check=True)
 

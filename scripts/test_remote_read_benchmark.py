@@ -45,7 +45,19 @@ case "$2" in
     [ "$RESET_TEST_FAILURE" != stalled-recovery ] || exit 255 ;;
 esac
 """)
-        self.executable("curl", 'echo ready >> "$RESET_TEST_LOG"\n')
+        self.executable("curl", r"""
+[ "$1" = --disable ] || exit 2
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --location|-L) exit 2 ;;
+    --write-out) [ "$2" = '%{http_code}' ] || exit 2; write_status=1 ;;
+  esac
+  shift
+done
+[ "${write_status:-0}" = 1 ] || exit 2
+echo ready >> "$RESET_TEST_LOG"
+printf '%s' "${RESET_TEST_STATUS:-200}"
+""")
         self.stop = ["bench-app sudo -n systemctl stop githearth-server",
                      "bench-db sudo -n systemctl stop postgresql"]
         self.start = ["bench-db sudo -n systemctl start postgresql",
@@ -71,6 +83,15 @@ esac
         self.assertEqual(result.returncode, 255)
         self.assertIn("Failed to restore PostgreSQL", result.stderr)
         self.assertEqual(self.log.read_text().splitlines(), self.stop + self.start)
+
+    def test_readiness_rejects_a_redirect(self):
+        self.executable("sleep", "exit 0\n")
+        result = subprocess.run([self.hook], env=dict(self.env, RESET_TEST_FAILURE="",
+                                                     RESET_TEST_STATUS="302"),
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("GitHearth readiness check failed", result.stderr)
+        self.assertEqual(self.log.read_text().splitlines().count("ready"), 30)
 
     def test_benchmark_timeout_allows_cleanup(self):
         with self.assertRaisesRegex(ValueError, "cache reset command timed out"):

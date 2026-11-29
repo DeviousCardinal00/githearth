@@ -19,7 +19,7 @@ use hyper::{
 };
 // outbound-exempt: HTTP adapter for the CLI's explicitly selected server
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use serde::Deserialize;
 use std::{
     convert::Infallible,
@@ -49,6 +49,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const EXPECT_CONTINUE_THRESHOLD: usize = 64 * 1024;
 const EXPECT_CONTINUE_TIMEOUT: Duration = Duration::from_secs(1);
 const TOKEN_VAR: &str = "GITHEARTH_TOKEN";
+const CA_FILE_VAR: &str = "GITHEARTH_CA_FILE";
 const LOOPBACK_HTTP_VAR: &str = "GITHEARTH_ALLOW_LOOPBACK_HTTP";
 const INVALID_URL: &str = "invalid server URL; expected http(s)://host[:port]";
 type RequestBody = UnsyncBoxBody<Bytes, Infallible>;
@@ -57,6 +58,7 @@ pub fn usage() -> &'static str {
     "       githearth remote read <server-url> <org>/<repo> <commit> <path>...\n       \
      githearth remote diff <server-url> <org>/<repo> <base-commit> <head-commit> [path...]\n       \
      (remote commands read the credential from GITHEARTH_TOKEN)\n       \
+     (GITHEARTH_CA_FILE adds PEM CA certificates to the public HTTPS roots)\n       \
      (HTTPS required; set GITHEARTH_ALLOW_LOOPBACK_HTTP=1 for loopback IP addresses)"
 }
 
@@ -80,6 +82,11 @@ pub fn run(args: &[String]) -> Result<()> {
         .filter(|t| !t.is_empty())
         .ok_or("GITHEARTH_TOKEN is not set")?;
     let client = Client {
+        tls: if server.tls {
+            Some(TlsConnector::from(tls_config()?))
+        } else {
+            None
+        },
         server,
         repository,
         token,
@@ -263,6 +270,7 @@ fn diff(
 }
 
 struct Client {
+    tls: Option<TlsConnector>,
     server: Server,
     repository: String,
     token: String,
@@ -330,13 +338,15 @@ impl Client {
         };
         let request = build_request(true)?;
         let sent_expect = request.headers().contains_key(header::EXPECT);
+        let server = &self.server;
+        let tls = self.tls.as_ref();
         self.runtime.block_on(async {
             timeout(TIMEOUT, async {
                 // outbound-exempt: CLI request to the server explicitly selected on the command line
-                match self.server.round_trip(request).await {
+                match server.round_trip(request, tls).await {
                     Err(RequestError::Status(417)) if sent_expect => {
                         // outbound-exempt: retry to the same user-selected server without Expect
-                        self.server.round_trip(build_request(false)?).await
+                        server.round_trip(build_request(false)?, tls).await
                     }
                     result => result,
                 }
@@ -438,15 +448,16 @@ impl Server {
     async fn round_trip(
         &self,
         request: Request<RequestBody>,
+        tls: Option<&TlsConnector>,
     ) -> std::result::Result<Bytes, RequestError> {
         // outbound-exempt: CLI connects to the user-selected server using TLS or explicitly enabled loopback HTTP
         let tcp = TcpStream::connect((self.host.as_str(), self.port))
             .await
             .map_err(|_| RequestError::Transport("cannot connect to the server"))?;
-        if self.tls {
+        if let Some(tls) = tls {
             let name = ServerName::try_from(self.host.clone())
                 .map_err(|_| RequestError::Transport(INVALID_URL))?;
-            let stream = TlsConnector::from(tls_config())
+            let stream = tls
                 .connect(name, tcp)
                 .await
                 .map_err(|_| RequestError::Transport("TLS connection failed"))?;
@@ -549,14 +560,28 @@ async fn send_request(
     result
 }
 
-fn tls_config() -> Arc<rustls::ClientConfig> {
+fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Arc::new(
+    if let Some(path) = std::env::var_os(CA_FILE_VAR) {
+        let certificates =
+            CertificateDer::pem_file_iter(path).map_err(|_| "cannot open GITHEARTH_CA_FILE")?;
+        let public_roots = roots.len();
+        for certificate in certificates {
+            let certificate = certificate.map_err(|_| "invalid PEM in GITHEARTH_CA_FILE")?;
+            roots
+                .add(certificate)
+                .map_err(|_| "invalid certificate in GITHEARTH_CA_FILE")?;
+        }
+        if roots.len() == public_roots {
+            return Err("GITHEARTH_CA_FILE contains no PEM certificates".into());
+        }
+    }
+    Ok(Arc::new(
         rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth(),
-    )
+    ))
 }
 
 #[cfg(test)]

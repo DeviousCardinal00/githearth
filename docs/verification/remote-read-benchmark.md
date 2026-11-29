@@ -66,8 +66,8 @@ Use HTTPS for staging. For local HTTP development, export
 
 After this PR merges, run the self-test from main with OpenSSL installed. It
 checks URL admission, certificate rejection on loopback, request pacing,
-cache procedure ordering and stalled recovery, worker resource accounting, and
-fixture determinism.
+cache reset ordering, stalled recovery, readiness status, worker resource
+accounting, and fixture determinism.
 It takes three measured samples per Git phase over Git's `file://` transport.
 
 ```sh
@@ -239,8 +239,9 @@ done
 restore
 attempt=0
 while [ "$attempt" -lt 30 ]; do
-  if curl --disable --noproxy '*' --fail --silent --max-time 2 --output /dev/null \
-      https://staging.example/health/ready; then
+  if status=$(curl --disable --noproxy '*' --fail --silent --max-time 2 --output /dev/null \
+      --write-out '%{http_code}' https://staging.example/health/ready) &&
+      [ "$status" = 200 ]; then
     exit 0
   fi
   attempt=$((attempt + 1))
@@ -256,10 +257,11 @@ while the remote command stalls. Cleanup attempts PostgreSQL startup before
 GitHearth startup and reports each failed recovery command. An SSH failure
 during a stop can leave the remote command's outcome unknown, so cleanup also
 attempts to start that service.
-Verify the hook by running it once before the first benchmark. Keep fixture
-traffic idle after the reset and use only the readiness check while the
-services start. Service startup and readiness queries can repopulate some
-database pages. This procedure measures the first fixture read after restart.
+The hook waits for an HTTP 200 from `/health/ready`. Verify the hook by running
+it once before the first benchmark. Keep fixture traffic idle after the reset
+and use only the readiness check while the services start. Service startup
+and readiness queries can repopulate some database pages. This procedure
+measures the first fixture read after restart.
 Record the reset script, readiness check, client cache conditions, any cache
 layers outside those VMs, and unusual load or route changes with the results.
 

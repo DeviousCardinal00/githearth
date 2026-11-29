@@ -732,7 +732,7 @@ fn tar_create_command(
     command
 }
 
-fn detect_tar_exclusion(tar: &OsStr) -> Result<TarExclusion> {
+fn detect_tar_exclusion(tar: &OsStr, temp_dir: &Path) -> Result<TarExclusion> {
     let version = tar_probe(tar, "--version")?;
     if version.status.success() {
         if version.stdout.starts_with(b"bsdtar ") {
@@ -750,11 +750,11 @@ fn detect_tar_exclusion(tar: &OsStr) -> Result<TarExclusion> {
     if help.stdout.starts_with(b"BusyBox ") || help.stderr.starts_with(b"BusyBox ") {
         return Ok(TarExclusion::BusyBox);
     }
-    probe_tar_exclusion(tar)
+    probe_tar_exclusion(tar, temp_dir)
 }
 
-fn probe_tar_exclusion(tar: &OsStr) -> Result<TarExclusion> {
-    let staging = Staging::new(&std::env::temp_dir(), "githearth-tar-probe")
+fn probe_tar_exclusion(tar: &OsStr, temp_dir: &Path) -> Result<TarExclusion> {
+    let staging = Staging::new(temp_dir, "githearth-tar-probe")
         .context("cannot stage the tar exclusion probe")?;
     let root = staging.path.join("root");
     fs::create_dir_all(root.join("run"))?;
@@ -792,18 +792,29 @@ fn probe_tar_exclusion(tar: &OsStr) -> Result<TarExclusion> {
     bail!("tar in {TAR_PATH} cannot exclude root scratch paths while preserving nested refs")
 }
 
+fn cached_tar_exclusion(
+    cache: &OnceLock<TarExclusion>,
+    tar: &OsStr,
+    temp_dir: &Path,
+) -> Result<TarExclusion> {
+    if let Some(&exclusion) = cache.get() {
+        return Ok(exclusion);
+    }
+    let exclusion = detect_tar_exclusion(tar, temp_dir)?;
+    Ok(*cache.get_or_init(|| exclusion))
+}
+
 fn create_tar(output: &Path, root: &Path, excludes: &[&str]) -> Result<()> {
-    static EXCLUSION: OnceLock<Result<TarExclusion>> = OnceLock::new();
+    static EXCLUSION: OnceLock<TarExclusion> = OnceLock::new();
     let tar = OsStr::new("tar");
     let exclusion = if excludes.is_empty() {
         None
     } else {
-        Some(
-            *EXCLUSION
-                .get_or_init(|| detect_tar_exclusion(tar))
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("{error:#}"))?,
-        )
+        Some(cached_tar_exclusion(
+            &EXCLUSION,
+            tar,
+            &std::env::temp_dir(),
+        )?)
     };
     let result = tar_create_command(tar, output, root, excludes, exclusion)
         .output()
@@ -2881,7 +2892,7 @@ esac > "$archive"
             )
             .unwrap();
             fs::set_permissions(&tar, fs::Permissions::from_mode(0o700)).unwrap();
-            let result = detect_tar_exclusion(tar.as_os_str());
+            let result = detect_tar_exclusion(tar.as_os_str(), directory.path());
             match expected {
                 Some(exclusion) => assert_eq!(result.unwrap(), exclusion, "{name}"),
                 None => assert!(
@@ -2890,6 +2901,32 @@ esac > "$archive"
                 ),
             }
         }
+    }
+
+    #[test]
+    fn tar_exclusion_retries_after_staging_failure_and_caches_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let tar = directory.path().join("unbannered-tar");
+        fs::write(
+            &tar,
+            "#!/bin/sh\ncase \"$1\" in\n  -cf) exit 0 ;;\n  -tf) echo ./refs/heads/run ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&tar, fs::Permissions::from_mode(0o700)).unwrap();
+        let staging = directory.path().join("staging");
+        fs::write(&staging, b"not a directory").unwrap();
+        let cache = OnceLock::new();
+        let detect = || cached_tar_exclusion(&cache, tar.as_os_str(), &staging);
+
+        assert_eq!(
+            detect().unwrap_err().to_string(),
+            "cannot stage the tar exclusion probe"
+        );
+        assert!(cache.get().is_none());
+        fs::remove_file(&staging).unwrap();
+        assert_eq!(detect().unwrap(), TarExclusion::BusyBox);
+        fs::remove_file(&tar).unwrap();
+        assert_eq!(detect().unwrap(), TarExclusion::BusyBox);
     }
 
     #[test]

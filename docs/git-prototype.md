@@ -30,6 +30,16 @@ The `init` command creates a bare repository at `repositories/01/0123456789abcde
 
 The `blob` command takes the storage root, repository ID and full object ID. It writes raw bytes to standard output. Object lookup accepts full SHA-1 or SHA-256 IDs. The local `init` command creates a SHA-1 repository.
 
+## Remote reads and diffs
+
+`githearth remote read` and `githearth remote diff` use the server API
+with full commit IDs. Set `GITHEARTH_TOKEN` to the bearer credential.
+For a server using a private CA, set `GITHEARTH_CA_FILE` to a file containing one
+or more PEM-encoded CA certificates. The CLI adds these certificates to its
+built-in public roots and verifies the server certificate and hostname over
+HTTPS. Plain HTTP requires a literal loopback IP address and explicit opt-in
+with `GITHEARTH_ALLOW_LOOPBACK_HTTP=1`.
+
 ## Direct storage access limits
 
 Local commands operate on files without the server's authentication and PostgreSQL metadata. `init` is for standalone repositories. Use the server's repository creation workflow for repositories you intend to host.
