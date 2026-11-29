@@ -1299,6 +1299,22 @@ pub(crate) async fn delete(
                     "repository.deleted",
                 )
                 .await?;
+                if state.scion.is_some() {
+                    // A Scion deletion is a database tombstone. Housekeeping
+                    // expires the history and then removes its content.
+                    repositories::finish_delete(&mut tx, loaded.repo.id, loaded.actor_id).await?;
+                    let status = StatusCode::NO_CONTENT;
+                    let body = serde_json::Value::Null;
+                    if !idem.store(&mut tx, status, &body).await? {
+                        return Err(idempotency::claim_lost());
+                    }
+                    sqlx::query("SET LOCAL synchronous_commit = on")
+                        .execute(&mut *tx)
+                        .await?;
+                    repositories::commit_with_repository_lock(tx, state.maintenance.track_write())
+                        .await?;
+                    return Ok((status, body));
+                }
                 tx.commit().await?;
             } else {
                 if !matches!(

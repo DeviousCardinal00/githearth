@@ -29,6 +29,8 @@
 //! The contract is versioned with [`EXPORT_FORMAT_VERSION`]. Version 1 exports
 //! predate installation modes and are read as Hybrid.
 
+mod scion;
+
 use crate::config::{Config, InstallationMode};
 use anyhow::{Context, Result, bail};
 use githearth_git::layout::{ObjectFormat, Storage, StorageOptions};
@@ -51,10 +53,11 @@ use std::{
 use uuid::Uuid;
 
 pub const EXPORT_FORMAT: &str = "githearth-export";
-/// The version this binary writes. A bump is required whenever a
-/// reader of the previous version would accept the new bytes and then misread
-/// or skip a part (ADR 0014 open item 7).
+/// The exported Hybrid format. Scion uses its own history part in format 3.
+/// Bump the format when an old reader would accept new bytes and misread or
+/// skip a part (ADR 0014 open item 7).
 pub const EXPORT_FORMAT_VERSION: u32 = 2;
+const SCION_EXPORT_VERSION: u32 = 3;
 const MIN_EXPORT_FORMAT_VERSION: u32 = 1;
 const METADATA_FILE: &str = "metadata.jsonl";
 const OBJECTS_FILE: &str = "objects.jsonl";
@@ -79,6 +82,8 @@ pub struct ExportManifest {
     pub metadata: Part,
     pub objects: ObjectPart,
     pub git: Vec<GitPart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scion: Option<Part>,
     /// What is deliberately not in the contract. This is data, not prose in a
     /// document: an exporter must record its own omissions.
     pub excluded: Vec<String>,
@@ -435,10 +440,13 @@ pub async fn run_export(options: &ExportOptions) -> Result<ExportReport> {
     if options.database_url.trim().is_empty() {
         bail!("no database URL; set GITHEARTH_DATABASE_URL or the configuration file");
     }
-    options.installation_mode.require_supported()?;
-    options
+    let marked = options
         .installation_mode
         .check_storage(&options.storage_root)?;
+    anyhow::ensure!(
+        marked || options.installation_mode == InstallationMode::Hybrid,
+        "Scion-only storage requires an installation marker"
+    );
 
     let target = &options.archive;
     if target.exists() {
@@ -487,7 +495,11 @@ fn export_into_report(target: &Path) -> Result<ExportReport> {
     Ok(ExportReport {
         archive: target.to_path_buf(),
         metadata_records: manifest.counts.values().sum(),
-        repositories: manifest.git.len(),
+        repositories: manifest
+            .counts
+            .get("repository")
+            .copied()
+            .unwrap_or_default() as usize,
         objects: manifest.objects.records as usize,
         payload_bytes: manifest.objects.payload_bytes,
         format_version: manifest.format_version,
@@ -495,12 +507,23 @@ fn export_into_report(target: &Path) -> Result<ExportReport> {
 }
 
 async fn export_into(staging: &Path, options: &ExportOptions) -> Result<()> {
+    let scion_mode = options.installation_mode == InstallationMode::ScionOnly;
     let config = Config {
         database_url: options.database_url.clone(),
         storage_root: options.storage_root.clone(),
+        installation_mode: options.installation_mode,
         ..Config::default()
     };
-    let pool = crate::connect(&config).await?;
+    let pool = if scion_mode {
+        crate::connect_scion_preview(&config).await?
+    } else {
+        crate::connect(&config).await?
+    };
+    let format_version = if scion_mode {
+        SCION_EXPORT_VERSION
+    } else {
+        EXPORT_FORMAT_VERSION
+    };
     // One snapshot for every metadata row. The export is not an online backup
     // and proves no write fence (M12 and backup own those); a snapshot plus the
     // store's before/after inventory is the consistency this contract claims.
@@ -509,6 +532,12 @@ async fn export_into(staging: &Path, options: &ExportOptions) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     let mut records = load_metadata(&mut tx).await?;
+    let repositories = scion::repositories(&records);
+    let history = if scion_mode {
+        Some(scion::History::load(&mut tx, &repositories).await?)
+    } else {
+        None
+    };
     tx.rollback().await?;
     pool.close().await;
 
@@ -522,7 +551,7 @@ async fn export_into(staging: &Path, options: &ExportOptions) -> Result<()> {
         let header = MetadataHeader {
             kind: EXPORT_FORMAT.into(),
             format: EXPORT_FORMAT.into(),
-            format_version: EXPORT_FORMAT_VERSION,
+            format_version,
             created_unix_seconds: created,
         };
         write_json_line(&mut file, &header)?;
@@ -589,7 +618,7 @@ async fn export_into(staging: &Path, options: &ExportOptions) -> Result<()> {
         let header = ObjectsHeader {
             kind: EXPORT_FORMAT.into(),
             format: EXPORT_FORMAT.into(),
-            format_version: EXPORT_FORMAT_VERSION,
+            format_version,
             created_unix_seconds: created,
         };
         write_json_line(&mut file, &header)?;
@@ -599,20 +628,42 @@ async fn export_into(staging: &Path, options: &ExportOptions) -> Result<()> {
         file.sync_all()?;
     }
 
-    let git_parts = export_git(staging, &options.storage_root, &records).await?;
+    let (git, scion) = match history {
+        Some(history) => (
+            Vec::new(),
+            Some(history.export(&options.storage_root, staging, &repositories)?),
+        ),
+        None => (
+            export_git(staging, &options.storage_root, &records).await?,
+            None,
+        ),
+    };
+    let mut excluded = excluded_parts();
+    let source_note = if scion_mode {
+        for entry in &mut excluded {
+            if entry.contains("reachable Git history") {
+                *entry = "deleted, deleting, failed and creating repositories and their history are excluded".into();
+            }
+        }
+        excluded.push("Git interchange, Git signatures and Git object IDs are outside the Scion export contract".into());
+        "scion.json contains native manifests, refs and edit receipts; scion-v1/ carries their verified file payloads"
+    } else {
+        "git/ contains native bare repositories, one per exported repository; a plain git clone of one is the history"
+    };
 
     let metadata_part = part_for(staging, METADATA_FILE)?;
     let objects_part = object_part_for(staging, OBJECTS_FILE, objects.len(), &objects)?;
     let manifest = ExportManifest {
         format: EXPORT_FORMAT.into(),
-        format_version: EXPORT_FORMAT_VERSION,
+        format_version,
         installation_mode: Some(options.installation_mode),
         created_unix_seconds: created,
         counts,
         metadata: metadata_part,
         objects: objects_part,
-        git: git_parts,
-        excluded: excluded_parts(),
+        git,
+        scion,
+        excluded,
         notes: vec![
             "metadata.jsonl is a stable-ordered JSON Lines stream; the first line is the \
              format header and every other line is one record with a `kind` field"
@@ -621,9 +672,7 @@ async fn export_into(staging: &Path, options: &ExportOptions) -> Result<()> {
              and its verification, and administrator/suspension state; no password hash or \
              token/key is present"
                 .into(),
-            "git/ contains native bare repositories, one per exported repository; a plain \
-             `git clone` of one is the history"
-                .into(),
+            source_note.into(),
             "objects.jsonl is the object manifest; every payload is checked against its \
              SHA-256 on import before any destination is written"
                 .into(),
@@ -962,6 +1011,13 @@ async fn export_git(
 // ---------------------------------------------------------------------------
 
 pub async fn run_import(options: &ImportOptions) -> Result<ImportReport> {
+    run_import_for_mode(options, None).await
+}
+
+pub async fn run_import_for_mode(
+    options: &ImportOptions,
+    mode: Option<InstallationMode>,
+) -> Result<ImportReport> {
     if options.storage_root.as_os_str().is_empty() {
         bail!("storage root is empty; pass --storage-root");
     }
@@ -974,7 +1030,7 @@ pub async fn run_import(options: &ImportOptions) -> Result<ImportReport> {
     };
     // Everything is validated before a database is created or a byte is
     // written to the destination.
-    let inspected = inspect_export(&options.archive)?;
+    let inspected = inspect_export(&options.archive, mode)?;
     let manifest = &inspected.manifest;
     let database = database_name(&options.database_url)?;
     if crate::backup::destination_database_exists(&options.database_url, &database).await? {
@@ -1059,25 +1115,54 @@ pub async fn run_import(options: &ImportOptions) -> Result<ImportReport> {
         database,
         storage_root,
         metadata_records: manifest.counts.values().sum(),
-        repositories: manifest.git.len(),
+        repositories: manifest
+            .counts
+            .get("repository")
+            .copied()
+            .unwrap_or_default() as usize,
         objects: manifest.objects.records as usize,
         format_version: manifest.format_version,
     })
+}
+
+pub fn check_interchange(source: InstallationMode, target: InstallationMode) -> Result<()> {
+    match (source, target) {
+        (InstallationMode::ScionOnly, InstallationMode::Hybrid) => bail!(
+            "Scion-to-Git conversion is unsupported: Git cannot retain native Scion revision IDs, edit receipts or forge links; use a Scion export or encrypted backup"
+        ),
+        (InstallationMode::Hybrid, InstallationMode::ScionOnly) => bail!(
+            "Git-to-Scion conversion is unsupported: Scion cannot retain Git object IDs, commit and tag signatures, symlinks or submodule entries; use native Git interchange"
+        ),
+        _ => Ok(()),
+    }
 }
 
 struct InspectedExport {
     manifest: ExportManifest,
     records: Vec<MetadataRecord>,
     objects: Vec<ExportedObject>,
+    scion: Option<scion::History>,
 }
 
-fn inspect_export(archive: &Path) -> Result<InspectedExport> {
+fn inspect_export(archive: &Path, mode: Option<InstallationMode>) -> Result<InspectedExport> {
     let manifest = read_manifest(archive)?;
+    if let Some(mode) = mode {
+        check_interchange(manifest.installation_mode.unwrap_or_default(), mode)?;
+    }
     let (records, metadata_bytes) = read_metadata(archive, &manifest)?;
     let (objects, object_bytes) = read_object_manifest(archive, &manifest)?;
     check_counts(&manifest, &records)?;
     validate_records(&records)?;
-    check_git_parts(archive, &manifest, &records)?;
+    let scion = if let Some(part) = &manifest.scion {
+        Some(scion::History::inspect(
+            archive,
+            part,
+            &scion::repositories(&records),
+        )?)
+    } else {
+        check_git_parts(archive, &manifest, &records)?;
+        None
+    };
 
     for object in &objects {
         let expected_path = format!(
@@ -1166,6 +1251,7 @@ fn inspect_export(archive: &Path) -> Result<InspectedExport> {
         manifest,
         records,
         objects,
+        scion,
     })
 }
 
@@ -1197,10 +1283,20 @@ async fn import_into(
     )?;
 
     let result = async {
+        let repositories = scion::repositories(&inspected.records);
+        if let Some(history) = &inspected.scion {
+            history.stage(archive, staging, &repositories)?;
+        }
         let mut tx = pool.begin().await?;
         insert_metadata(&mut tx, &inspected.records).await?;
+        if let Some(history) = &inspected.scion {
+            history.insert(&mut tx).await?;
+        }
         verify_imported(&mut tx, &inspected.records).await?;
         tx.commit().await?;
+        if inspected.scion.is_some() {
+            scion::History::rebuild(pool.clone(), staging, &repositories).await?;
+        }
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -1679,10 +1775,16 @@ pub fn read_manifest(archive: &Path) -> Result<ExportManifest> {
     if manifest.format_version >= 2 && manifest.installation_mode.is_none() {
         bail!("the export manifest is missing its installation mode");
     }
-    manifest
-        .installation_mode
-        .unwrap_or_default()
-        .require_supported()?;
+    match (
+        manifest.installation_mode.unwrap_or_default(),
+        manifest.format_version,
+        &manifest.scion,
+    ) {
+        (InstallationMode::Hybrid, 1 | 2, None) => {}
+        (InstallationMode::ScionOnly, SCION_EXPORT_VERSION, Some(_)) if manifest.git.is_empty() => {
+        }
+        _ => bail!("the export manifest has an incompatible installation mode or history part"),
+    }
     if manifest.metadata.name != METADATA_FILE || manifest.objects.name != OBJECTS_FILE {
         bail!(
             "the export manifest names parts {:?} and {:?}; expected {METADATA_FILE} and \
@@ -1698,7 +1800,7 @@ fn check_header(format: &str, version: u32) -> Result<()> {
     if format != EXPORT_FORMAT {
         bail!("unrecognized export format {format:?}; expected {EXPORT_FORMAT:?}");
     }
-    if !(MIN_EXPORT_FORMAT_VERSION..=EXPORT_FORMAT_VERSION).contains(&version) {
+    if !(MIN_EXPORT_FORMAT_VERSION..=SCION_EXPORT_VERSION).contains(&version) {
         bail!(
             "unsupported export format version {version}; this binary reads \
              {MIN_EXPORT_FORMAT_VERSION}..={EXPORT_FORMAT_VERSION}"
@@ -2466,6 +2568,7 @@ mod tests {
                 payload_bytes: 0,
             },
             git: Vec::new(),
+            scion: None,
             excluded: Vec::new(),
             notes: Vec::new(),
         };
@@ -2523,23 +2626,23 @@ mod tests {
         ];
         for (part, metadata_error, objects_error) in cases {
             stage_empty_export(archive, part, &header);
-            let error = inspect_export(archive)
+            let error = inspect_export(archive, None)
                 .err()
                 .expect("malformed metadata was accepted");
             assert!(error.to_string().contains(metadata_error), "{error}");
             stage_empty_export(archive, &header, part);
-            let error = inspect_export(archive)
+            let error = inspect_export(archive, None)
                 .err()
                 .expect("malformed object manifest was accepted");
             assert!(error.to_string().contains(objects_error), "{error}");
         }
 
         stage_empty_export(archive, &header, &header);
-        let valid = inspect_export(archive).unwrap();
+        let valid = inspect_export(archive, None).unwrap();
         assert!(valid.records.is_empty());
         assert!(valid.objects.is_empty());
         fs::remove_file(archive.join(OBJECTS_FILE)).unwrap();
-        let error = inspect_export(archive)
+        let error = inspect_export(archive, None)
             .err()
             .expect("a missing part was accepted");
         assert!(
@@ -2593,7 +2696,7 @@ mod tests {
                 serde_json::to_vec(&wrong).unwrap(),
             )
             .unwrap();
-            let error = inspect_export(archive)
+            let error = inspect_export(archive, None)
                 .err()
                 .expect("an inconsistent manifest was accepted");
             assert!(error.to_string().contains(expected), "{error}");
@@ -2602,7 +2705,7 @@ mod tests {
 
     #[test]
     fn a_newer_export_version_is_refused_instead_of_guessed() {
-        let error = check_header(EXPORT_FORMAT, EXPORT_FORMAT_VERSION + 1).unwrap_err();
+        let error = check_header(EXPORT_FORMAT, SCION_EXPORT_VERSION + 1).unwrap_err();
         assert!(
             error
                 .to_string()

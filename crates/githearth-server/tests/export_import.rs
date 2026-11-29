@@ -1814,7 +1814,7 @@ fn unknown_versions_and_non_empty_destinations_are_refused() {
     // Unknown version: bump the manifest only. The reader must refuse it
     // before the metadata header could disagree.
     let mut changed = manifest(&archive);
-    changed["format_version"] = Value::from(3);
+    changed["format_version"] = Value::from(4);
     fs::write(
         archive.join("manifest.json"),
         serde_json::to_vec_pretty(&changed).unwrap(),
@@ -1825,7 +1825,7 @@ fn unknown_versions_and_non_empty_destinations_are_refused() {
     let output = import_export(&archive, &destination.database.url, &storage);
     assert!(!output.status.success(), "{}", both(&output));
     assert!(
-        both(&output).contains("unsupported export format version 3"),
+        both(&output).contains("unsupported export format version 4"),
         "{}",
         both(&output)
     );
@@ -1841,7 +1841,7 @@ fn unknown_versions_and_non_empty_destinations_are_refused() {
     .unwrap();
     let output = import_export(&archive, &destination.database.url, &storage);
     assert!(!output.status.success(), "{}", both(&output));
-    assert!(both(&output).contains("installation_mode = \"scion_only\" is unavailable"));
+    assert!(both(&output).contains("incompatible installation mode or history part"));
     assert!(!destination.database.exists_on_server());
     assert!(!storage.exists());
 
@@ -1890,5 +1890,191 @@ impl Installation {
             ssh_port: 1,
             child: None,
         }
+    }
+}
+
+#[test]
+#[ignore = "requires PostgreSQL, Git and ssh-keygen"]
+fn native_git_interchange_preserves_signed_objects_and_tree_modes() {
+    let mut source = Installation::new("git-fidelity");
+    seed_installation(&mut source);
+    let work = source.path.join("work");
+    let key = source.path.join("signing-key");
+    let output = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", both(&output));
+    let signers = source.path.join("allowed-signers");
+    fs::write(
+        &signers,
+        format!(
+            "admin@example.test {}",
+            fs::read_to_string(key.with_extension("pub")).unwrap()
+        ),
+    )
+    .unwrap();
+    git(&["config", "gpg.format", "ssh"], &work);
+    git(&["config", "user.signingkey", key.to_str().unwrap()], &work);
+
+    let second_parent = git(&["rev-parse", "feature"], &work);
+    git(&["checkout", "main"], &work);
+    fs::write(work.join("payload.bin"), b"\0\xff\r\n\x80").unwrap();
+    fs::set_permissions(work.join("payload.bin"), fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("payload.bin", work.join("pointer")).unwrap();
+    fs::write(
+        work.join(".gitmodules"),
+        "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = https://example.test/lib.git\n",
+    )
+    .unwrap();
+    git(&["add", "payload.bin", "pointer", ".gitmodules"], &work);
+    git(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{second_parent},vendor/lib"),
+        ],
+        &work,
+    );
+    git(
+        &["commit", "-q", "-m", "add binary, symlink and gitlink"],
+        &work,
+    );
+    let first_parent = git(&["rev-parse", "HEAD"], &work);
+    git(
+        &["merge", "--no-ff", "-S", "-m", "signed merge", "feature"],
+        &work,
+    );
+    git(&["tag", "-s", "-m", "signed release", "v1"], &work);
+    let merge = git(&["rev-parse", "HEAD"], &work);
+    let tag = git(&["rev-parse", "refs/tags/v1"], &work);
+    // Seed the native Git refs directly. This fixture qualifies the portable
+    // mirror and fetch path independently of push admission and journaling.
+    let storage = githearth_git::layout::Storage::open_existing(source.storage()).unwrap();
+    let repositories = storage.scan().unwrap().repositories;
+    assert_eq!(repositories.len(), 1);
+    let bare = storage.repository_path(repositories[0]);
+    git(
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "fetch",
+            "--update-head-ok",
+            "--no-tags",
+            work.to_str().unwrap(),
+            "+refs/heads/main:refs/heads/main",
+            "+refs/tags/v1:refs/tags/v1",
+        ],
+        &work,
+    );
+
+    let archive = source.path.join("git-fidelity-export");
+    source.export(&archive);
+    let destination = Installation::reserve_destination("git-fidelity-dest");
+    let storage = destination.path.join("imported-storage");
+    let output = run({
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", &destination.database.url)
+            .arg("import")
+            .arg("--installation-mode")
+            .arg("scion_only")
+            .arg("--archive")
+            .arg(&archive)
+            .arg("--storage-root")
+            .arg(&storage);
+        command
+    });
+    assert!(!output.status.success());
+    for reason in [
+        "Git object IDs",
+        "commit and tag signatures",
+        "symlinks",
+        "submodule entries",
+    ] {
+        assert!(both(&output).contains(reason), "{}", both(&output));
+    }
+    assert!(!destination.database.exists_on_server());
+    assert!(!storage.exists());
+
+    let output = import_export(&archive, &destination.database.url, &storage);
+    assert!(output.status.success(), "{}", both(&output));
+    let part = &manifest(&archive)["git"][0];
+    let repository: Uuid = part["repository"].as_str().unwrap().parse().unwrap();
+    let exported = archive.join(part["path"].as_str().unwrap());
+    let imported = githearth_git::layout::Storage::open_existing(&storage)
+        .unwrap()
+        .repository_path(repository);
+    let object = |directory: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .arg("--git-dir")
+            .arg(directory)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", both(&output));
+        output.stdout
+    };
+    let signers = format!("gpg.ssh.allowedSignersFile={}", signers.display());
+    for repo in [&exported, &imported] {
+        assert_eq!(
+            object(repo, &["rev-parse", "refs/heads/main"]),
+            format!("{merge}\n").as_bytes()
+        );
+        assert_eq!(
+            object(repo, &["rev-parse", "refs/tags/v1"]),
+            format!("{tag}\n").as_bytes()
+        );
+        assert_eq!(
+            object(repo, &["show", "-s", "--format=%P", &merge]),
+            format!("{first_parent} {second_parent}\n").as_bytes()
+        );
+        assert_eq!(
+            object(repo, &["cat-file", "blob", "refs/heads/main:payload.bin"]),
+            b"\0\xff\r\n\x80"
+        );
+        assert_eq!(
+            object(repo, &["cat-file", "blob", "refs/heads/main:pointer"]),
+            b"payload.bin"
+        );
+        let entries = String::from_utf8(object(repo, &["ls-tree", "-r", &merge])).unwrap();
+        assert!(
+            entries
+                .lines()
+                .any(|line| line.starts_with("100755 blob ") && line.ends_with("\tpayload.bin")),
+            "{entries}"
+        );
+        assert!(
+            entries
+                .lines()
+                .any(|line| line.starts_with("120000 blob ") && line.ends_with("\tpointer")),
+            "{entries}"
+        );
+        assert!(
+            entries
+                .lines()
+                .any(|line| line == format!("160000 commit {second_parent}\tvendor/lib")),
+            "{entries}"
+        );
+        assert_eq!(
+            object(repo, &["cat-file", "blob", "refs/heads/main:.gitmodules"]),
+            fs::read(work.join(".gitmodules")).unwrap()
+        );
+        object(repo, &["-c", &signers, "verify-commit", &merge]);
+        object(repo, &["-c", &signers, "verify-tag", &tag]);
+    }
+    for (kind, oid) in [("commit", &merge), ("tag", &tag)] {
+        let original = Command::new("git")
+            .current_dir(&work)
+            .args(["cat-file", kind, oid])
+            .output()
+            .unwrap();
+        assert!(original.status.success(), "{}", both(&original));
+        assert_eq!(object(&exported, &["cat-file", kind, oid]), original.stdout);
+        assert_eq!(object(&imported, &["cat-file", kind, oid]), original.stdout);
     }
 }

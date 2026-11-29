@@ -248,7 +248,11 @@ impl AppState {
             pool.clone(),
             config.installation_mode,
             &config.storage_root,
-        )?;
+        )?
+        .with_quotas(
+            config.repository_quota_bytes,
+            config.organization_quota_bytes,
+        );
         Self::build_with_store(pool, config, true, Some(Arc::new(store))).await
     }
 
@@ -547,10 +551,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/me", get(me))
+        .route(
+            "/api/v1/password-reset/redeem",
+            post(account_admin::redeem_password_reset),
+        )
         .merge(browse::router())
         .merge(tokens::router());
     let json = if preview {
-        base
+        base.route(
+            "/api/v1/organizations/{org}/repositories/{name}",
+            delete(repository_api::delete),
+        )
     } else {
         base.route("/health/live", get(|| async { StatusCode::OK }))
             .route("/health/ready", get(ready))

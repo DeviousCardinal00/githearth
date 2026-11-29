@@ -86,3 +86,31 @@ they are part of the target's measured `objects/`, and
 cost it. One copy may add at most `housekeeping_fork_fetch_limit_bytes`
 (64 MiB by default) to the target; a larger head is refused before it is
 copied, and the pull request renders from the fork's own pinned copy instead.
+
+## Scion-only preview
+
+Scion publication enforces `repository_quota_bytes` and
+`organization_quota_bytes` before writing file payloads. It charges each
+regular payload or publication temporary file in a repository by its size.
+Identical file bytes reused within the same repository consume one object.
+The same bytes in two repositories occupy and count in both namespaces.
+Historical and detached revisions keep their file objects, so those bytes
+continue to count while the repository is active. Deleted repositories
+stop counting toward the organization total when their tombstone commits,
+and housekeeping reclaims unpinned history after the configured grace period.
+
+An organization filesystem lock serializes concurrent publications through
+object durability and metadata commit. The lock stays held through the disk
+write if PostgreSQL times out the publication transaction. Publishers use a
+permanent, writable lock file at `locks/scion-quota/<organization-uuid-without-hyphens>.lock`
+under the storage root. Leave these files in place and stop all Scion writers
+before upgrading from a build that locks directories.
+
+Run Scion writers on a single host. Multiple writer hosts sharing a storage
+mount are unsupported until qualified in [Phase 14](../plan/08-delivery-backlog.md#phase-14--single-region-distributed-operation).
+Shared mounts must propagate locks across clients. NFS options such as
+`local_lock=flock` keep those locks local to each client. On Linux, `doctor`
+warns when it detects NFS at the Scion storage root. See [Linux flock(2)](https://man7.org/linux/man-pages/man2/flock.2.html).
+
+A fresh edit that would exceed either limit receives HTTP 507. An accepted
+operation can replay its original receipt after the limit is lowered.

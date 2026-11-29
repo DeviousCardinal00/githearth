@@ -379,3 +379,33 @@ on Btrfs.
 The manual `pg_dump` / `tar` / `SHA256SUMS` / `rsync` procedure in older
 releases did not fence writers. Do not combine it with these commands; use
 `backup` and `restore`.
+
+## Scion-only preview
+
+Use the same `backup`, `maintenance` and `restore` commands against an
+explicitly marked preview installation. Configure a loopback `bind` and
+`ssh_enabled = false` for the sparse preview. Resume service with
+`serve-scion-preview` and the restored configuration.
+
+The online gate drains sparse writes and scheduled sweeps before exporting
+the PostgreSQL snapshot and cloning storage. The archive checks the
+repository-bound manifest hashes and each SHA-256 file payload named by
+canonical Scion manifests. `scion` in the backup manifest records this
+inventory and the digest of the ordered revision IDs. Branch tips, operation
+receipts, permissions, protection rules, fork relationships, review rows and
+pins come from the same database snapshot. Restore checks the inventory
+against the restored database and staged files before publishing the
+destination. This works even when a committed rebuild marker fences a
+derived index. Resume that rebuild with `rebuild-scion-index`.
+
+The offline rebuild and housekeeping commands share a filesystem lock with
+backup. If one is running when backup tries to capture the position, retry
+after it finishes. Later edits, deletions and reclamation on the running
+installation do not change the cloned snapshot. The
+[online integration drill](../../crates/githearth-server/tests/changesets/operations.rs)
+holds the gate open to test refusal, then applies an edit and reclaims a fork
+before the dump. Restore recovers the earlier fork, its detached reviewed
+bytes and the original permissions and protection rules.
+
+Use [portable export and import](interchange-fidelity.md) when the recipient
+needs the portable data contract.
