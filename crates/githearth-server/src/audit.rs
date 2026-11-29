@@ -124,7 +124,7 @@ pub async fn verify(
     let sql = format!(
         "SELECT seq, id, organization_id, actor_id, actor_kind, actor_account_id, kind, \
          (EXTRACT(EPOCH FROM created_at) * 1000000)::bigint AS micros, prev_hash, hash, \
-         host(client_ip) AS client_ip, client_ip_key_id, client_ip_digest \
+         host(client_ip) AS client_ip, client_ip_key_id, client_ip_digest, metadata::text AS metadata \
          FROM audit_events WHERE {chain_filter} AND seq IS NOT NULL AND seq <= $2 ORDER BY seq"
     );
     let mut rows = sqlx::query(&sql)
@@ -180,7 +180,7 @@ pub async fn verify(
     })
 }
 
-/// The canonical encoding from migration 0055, mirrored byte-for-byte:
+/// The canonical encoding from migrations 0055 and 0068, mirrored byte-for-byte:
 /// id || organization_id (nil when NULL) || actor_id
 /// || len(actor_kind) || actor_kind || actor_account_id (nil when NULL)
 /// || len(kind) || kind || seq || created_at microseconds, all big-endian,
@@ -189,6 +189,7 @@ pub async fn verify(
 ///   (the raw IP is NOT part of the hash, so it can be pruned later);
 ///   V2 — len(host(client_ip)) || host(client_ip) when the IP is present;
 ///   V1 — nothing extra when both are absent.
+/// Metadata, when present, appends its byte length and PostgreSQL JSONB text.
 fn hash_row(row: &sqlx::postgres::PgRow, seq: i64, prev: &[u8; 32]) -> Vec<u8> {
     let id: Uuid = row.get("id");
     let org: Option<Uuid> = row.get("organization_id");
@@ -219,6 +220,10 @@ fn hash_row(row: &sqlx::postgres::PgRow, seq: i64, prev: &[u8; 32]) -> Vec<u8> {
         hasher.update((ip.len() as i64).to_be_bytes());
         hasher.update(ip.as_bytes());
     }
+    if let Some(metadata) = row.get::<Option<String>, _>("metadata") {
+        hasher.update((metadata.len() as i64).to_be_bytes());
+        hasher.update(metadata.as_bytes());
+    }
     hasher.finalize().to_vec()
 }
 
@@ -239,12 +244,14 @@ struct AuditItem {
     created_at: String,
     hash: String,
     client_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<serde_json::Value>,
 }
 
 const AUDIT_ITEM_COLUMNS: &str = "seq, kind, actor_id, \
  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
  encode(hash, 'hex') AS hash, \
- host(client_ip) AS client_ip";
+ host(client_ip) AS client_ip, metadata";
 
 #[derive(Serialize)]
 struct AuditPage {
