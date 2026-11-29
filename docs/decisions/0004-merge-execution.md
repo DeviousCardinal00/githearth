@@ -119,7 +119,7 @@ review or check requirement retain the existing merge behavior.
    the candidate. Head approvals remain in the review history.
 3. The check producer evaluates that commit and posts each result to
    `/commits/{candidate_oid}/statuses` with `candidate_id`, `context`
-   and `state`. The latest status in each required context must be
+   and `state`. The latest eligible status in each required context must be
    `success` for that candidate. Ordinary commit statuses remain available
    for head checks. The reserved `githearth/legacy-require-checks` context
    stays unsatisfiable until the owner reconfigures the rule.
@@ -142,9 +142,25 @@ the worker revalidates. A candidate-bound queue entry goes stale on a
 target move. Older queued intents with only head-based evidence also
 fail closed under a candidate gate.
 
-Authorization, evidence and policy use the existing worker admission
-boundary. A revocation after revalidation applies to later admissions.
-The journal remains authoritative after the ref transaction commits.
+### Required check producer policy
+
+Bind each context to stable account or service-account identities with
+`required_check_producers`. The server derives the identity from the same
+authenticated principal used for repository authorization and audit.
+Authorizing a service account keeps the binding stable as its API tokens
+rotate. Candidate posts from producers outside the target rule's binding
+return 403. Historical statuses are filtered by the current binding before
+selecting the latest result. An empty list blocks the context.
+Existing contexts migrate unbound and retain writer-based reporting until
+a maintainer configures producers. [Protection and status API](../api/status-checks.md)
+
+Rule writes bump the protection generation under the repository row lock and
+the publication fence. Required candidate statuses use the same short fence
+for their evidence, audit, receipt and auto-merge trigger transaction. Merge
+admission and worker publication both apply the same producer filter.
+Completed receipts are authorized against current repository read access and
+replay without writing evidence. The journal remains authoritative after the
+ref transaction commits.
 
 ## Duplicate delivery and concurrent workers
 

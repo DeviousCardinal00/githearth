@@ -277,7 +277,7 @@ pub(crate) async fn evidence(
     pull_id: Uuid,
     head: &str,
     dismiss: bool,
-    required_checks: &[String],
+    rule: Option<&crate::protection::ProtectionRule>,
     candidate: Option<(Uuid, &str)>,
 ) -> Result<Evidence, sqlx::Error> {
     let (candidate_id, checked_oid) = candidate.map_or((None, head), |(id, oid)| (Some(id), oid));
@@ -318,13 +318,13 @@ pub(crate) async fn evidence(
         }
     }
     let checks =
-        statuses::latest_required_states(conn, repo_id, checked_oid, required_checks, candidate_id)
-            .await?;
+        statuses::latest_required_states(conn, repo_id, checked_oid, rule, candidate_id).await?;
     let digest = checks_approvals_digest(checked_oid, &review_ids, &checks);
     Ok(Evidence {
         approvals,
         outstanding,
-        checks_passed: statuses::all_success(required_checks, &checks),
+        checks_passed: rule
+            .is_none_or(|rule| statuses::all_success(&rule.required_status_checks, &checks)),
         digest,
         candidate_approvers,
     })
@@ -441,7 +441,6 @@ pub(crate) async fn merge_methods(
     drop(conn);
     let target_ref = format!("refs/heads/{}", pull.target_branch);
     let protection = crate::protection::matching(&rules, &target_ref);
-    let required_checks = crate::protection::required_status_checks(&rules, &target_ref);
     let (head, target) =
         merge_candidates::tips(state, loaded.org_id, loaded.repo.id, &pull).await?;
     let (Some(head), Some(target)) = (head, target) else {
@@ -470,7 +469,7 @@ pub(crate) async fn merge_methods(
             protection
                 .as_ref()
                 .is_none_or(|p| p.dismiss_stale_approvals),
-            &required_checks,
+            crate::protection::matching_rule(&rules, &target_ref),
             binding,
         )
         .await?;
@@ -633,7 +632,6 @@ pub(crate) async fn create_intent(
             }
             let target_ref = format!("refs/heads/{}", pull.target_branch);
             let protection = crate::protection::matching(&rules, &target_ref);
-            let required_checks = crate::protection::required_status_checks(&rules, &target_ref);
             let mut conn = state.pool.acquire().await?;
             let candidate = if merge_candidates::required(protection.as_ref()) {
                 require_merge(state, &loaded, &pull, None, u32::MAX, true, true)?;
@@ -656,7 +654,7 @@ pub(crate) async fn create_intent(
                 protection
                     .as_ref()
                     .is_none_or(|p| p.dismiss_stale_approvals),
-                &required_checks,
+                crate::protection::matching_rule(&rules, &target_ref),
                 binding,
             )
             .await?;
