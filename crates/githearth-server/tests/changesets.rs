@@ -1657,7 +1657,7 @@ async fn scion_listings_enforce_metadata_byte_budgets() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn scion_edit_replays_receipt_through_renamed_url_but_rejects_fresh_edit() {
+async fn scion_edit_replays_receipt_when_the_original_name_is_reused() {
     use serde_json::json;
 
     let f = Fixture::new().await;
@@ -1701,7 +1701,13 @@ async fn scion_edit_replays_receipt_through_renamed_url_but_rejects_fresh_edit()
     );
     drop(conn);
     let (status, replay, _, _) = http
-        .request("POST", &old_url, &session, Some(edit), Some(operation))
+        .request(
+            "POST",
+            &old_url,
+            &session,
+            Some(edit.clone()),
+            Some(operation),
+        )
         .await;
     assert_eq!((status, replay), (201, receipt.clone()));
 
@@ -1712,14 +1718,14 @@ async fn scion_edit_replays_receipt_through_renamed_url_but_rejects_fresh_edit()
         "message": "fresh edit",
         "edits": [{"op": "modify", "path": "file", "content": "bmV3"}],
     });
-    let operation = Uuid::new_v4();
+    let fresh_operation = Uuid::new_v4();
     let (status, refusal, _, _) = http
         .request(
             "POST",
             &old_url,
             &session,
             Some(fresh.clone()),
-            Some(operation),
+            Some(fresh_operation),
         )
         .await;
     assert_eq!((status, refusal), (404, json!({"error": "not found"})));
@@ -1729,10 +1735,35 @@ async fn scion_edit_replays_receipt_through_renamed_url_but_rejects_fresh_edit()
             "/api/v1/organizations/preview/repositories/RENAMED/edits",
             &session,
             Some(fresh),
-            Some(operation),
+            Some(fresh_operation),
         )
         .await;
     assert_eq!(status, 201, "{second}");
+
+    let replacement = create_repo(
+        &f.db.pool,
+        f.organization,
+        f.actor.account_id().unwrap(),
+        "first",
+    )
+    .await;
+    let (status, replay, _, _) = http
+        .request(
+            "POST",
+            "/api/v1/organizations/preview/repositories/FIRST/edits",
+            &session,
+            Some(edit.clone()),
+            Some(operation),
+        )
+        .await;
+    assert_eq!((status, replay), (201, receipt));
+    let token = http
+        .token(&session, replacement, &["repo:read", "repo:write"])
+        .await;
+    let (status, refusal, _, _) = http
+        .request("POST", &old_url, &token, Some(edit), Some(operation))
+        .await;
+    assert_eq!((status, refusal), (404, json!({"error": "not found"})));
     assert_eq!(f.counts().await, (2, 1, 2, 1, 2, 2, 2));
 }
 

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::changesets::{EDIT_TOO_LARGE, EditAdmission, FileChange, Publication, RefUpdate};
+use crate::changesets::{
+    ChangesetStore, EDIT_TOO_LARGE, EditAdmission, FileChange, Publication, RefUpdate,
+};
 
 use super::*;
 
@@ -38,6 +40,25 @@ fn put(content: String, executable: bool) -> ApiResult<FileChange> {
     Ok(FileChange::Put { bytes, executable })
 }
 
+async fn load_repository(
+    state: &AppState,
+    actor: &Actor,
+    auth_age: u64,
+    (org, name): (&str, &str),
+    bound: Option<Uuid>,
+) -> ApiResult<crate::repositories::RepositoryRow> {
+    if let Some(repository) = bound {
+        return crate::repositories::get(&mut *state.pool.acquire().await?, repository)
+            .await?
+            .ok_or_else(not_found);
+    }
+    Ok(
+        crate::repository_api::load_repo_actor(state, actor, auth_age, org, name)
+            .await?
+            .repo,
+    )
+}
+
 pub(super) async fn publish(
     state: AppState,
     org: String,
@@ -67,13 +88,28 @@ pub(super) async fn publish(
         })?;
     let credential = bearer_credential(&headers)?;
     let store = state.scion.as_ref().expect("Scion preview");
-    let load_repo =
-        || crate::repository_api::load_repo_actor(&state, &actor, auth_age, &org, &repo);
+    if !crate::valid_path_param(&org) || !crate::valid_path_param(&repo) {
+        return Err(if body_over_limit {
+            EDIT_TOO_LARGE
+        } else {
+            invalid()
+        });
+    }
+    let author = actor.audit_actor();
+    let requested_path = (org.as_str(), repo.as_str());
+    let bound = ChangesetStore::edit_repository(
+        &mut *state.pool.acquire().await?,
+        author,
+        requested_path,
+        operation_id,
+    )
+    .await?;
+    let load_repo = || load_repository(&state, &actor, auth_age, requested_path, bound);
     let oversized_repo = if body_over_limit {
         let preflight = async {
             let loaded = load_repo().await?;
             if !store
-                .has_authorized_edit_receipt(&actor, &credential, loaded.repo.id, operation_id)
+                .has_authorized_edit_receipt(&actor, &credential, loaded.id, operation_id)
                 .await?
             {
                 return Err(EDIT_TOO_LARGE);
@@ -109,7 +145,7 @@ pub(super) async fn publish(
         Some(loaded) => loaded,
         None => load_repo().await?,
     };
-    let repository = loaded.repo.id;
+    let repository = loaded.id;
     let mut paths = BTreeSet::new();
     for change in &request.edits {
         let unique = match change {
@@ -170,23 +206,26 @@ pub(super) async fn publish(
     }
 
     let (fresh, auth_age, _) = authenticate(&state, &headers).await?;
-    let fresh_repo =
-        crate::repository_api::load_repo_actor(&state, &fresh, auth_age, &org, &repo).await?;
-    if fresh.audit_actor().id != actor.audit_actor().id || fresh_repo.repo.id != repository {
+    let fresh_author = fresh.audit_actor();
+    if fresh_author.kind != author.kind || fresh_author.id != author.id {
+        return Err(not_found());
+    }
+    let fresh_repo = load_repository(&state, &fresh, auth_age, requested_path, bound).await?;
+    if fresh_repo.id != repository {
         return Err(not_found());
     }
     store
         .authorize_edit(
             &fresh,
             &credential,
-            &fresh_repo.repo,
+            &fresh_repo,
             &request.target_ref,
             expected.is_some(),
         )
         .await?;
     let permit = tokio::time::timeout_at(
         deadline.into(),
-        git_http::acquire_git_permit(&state, fresh_repo.repo.organization_id),
+        git_http::acquire_git_permit(&state, fresh_repo.organization_id),
     )
     .await
     .map_err(|_| crate::changesets::PUBLICATION_TIMEOUT)?
@@ -215,7 +254,7 @@ pub(super) async fn publish(
                 EditAdmission {
                     credential: &credential,
                     deadline,
-                    requested_name: &repo,
+                    requested_path: (&org, &repo),
                     renamed,
                     byte_limit,
                     body_over_limit,

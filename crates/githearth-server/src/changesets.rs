@@ -21,8 +21,8 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
-    Actor, ApiError, ApiResult, Credential, config::InstallationMode, facts, protection,
-    repositories,
+    Actor, ApiError, ApiResult, AuditActor, Credential, config::InstallationMode, facts,
+    protection, repositories,
 };
 use contents::{Lock, LockMode, Observations, RepositoryDir};
 
@@ -74,7 +74,7 @@ pub struct FileEntry {
 pub(crate) struct EditAdmission<'a> {
     pub credential: &'a Credential,
     pub deadline: Instant,
-    pub requested_name: &'a str,
+    pub requested_path: (&'a str, &'a str),
     pub renamed: BTreeMap<String, FileEntry>,
     pub byte_limit: usize,
     pub body_over_limit: bool,
@@ -108,6 +108,10 @@ struct Manifest<'a> {
 const NOT_FOUND: ApiError = ApiError(StatusCode::NOT_FOUND, "not found");
 const DENIED: ApiError = ApiError(StatusCode::FORBIDDEN, "not permitted");
 const STALE: ApiError = ApiError(StatusCode::CONFLICT, "stale expected tip");
+const EDIT_BINDING_CONFLICT: ApiError = ApiError(
+    StatusCode::CONFLICT,
+    "idempotency key is bound to another repository",
+);
 pub(crate) const EDIT_TOO_LARGE: ApiError =
     ApiError(StatusCode::PAYLOAD_TOO_LARGE, "edit request exceeds limit");
 pub(crate) const PUBLICATION_TIMEOUT: ApiError = ApiError(
@@ -252,6 +256,26 @@ impl ChangesetStore {
         Ok(exists)
     }
 
+    pub(crate) async fn edit_repository(
+        conn: &mut PgConnection,
+        author: AuditActor,
+        (org, name): (&str, &str),
+        operation: Uuid,
+    ) -> ApiResult<Option<Uuid>> {
+        Ok(sqlx::query_scalar(
+            "SELECT repository_id FROM scion_edit_bindings
+             WHERE actor_kind = $1 AND actor_id = $2 AND organization_slug = $3
+               AND repository_name = lower($4) AND operation_id = $5",
+        )
+        .bind(author.kind)
+        .bind(author.id)
+        .bind(org)
+        .bind(name)
+        .bind(operation)
+        .fetch_optional(conn)
+        .await?)
+    }
+
     async fn publish_inner(
         &self,
         actor: &Actor,
@@ -384,6 +408,13 @@ impl ChangesetStore {
             .await?;
         Self::require_index(&mut tx, repository).await?;
 
+        if let Some(admission) = &admission
+            && Self::edit_repository(&mut tx, author, admission.requested_path, operation_id)
+                .await?
+                .is_some_and(|bound| bound != repository)
+        {
+            return Err(EDIT_BINDING_CONFLICT);
+        }
         let prior: Option<(String, Uuid, String, Option<String>)> = sqlx::query_as(
             "SELECT actor_kind, actor_id, revision, ref_name FROM scion_operations WHERE repository_id = $1 AND operation_id = $2",
         ).bind(repository).bind(operation_id).fetch_optional(&mut *tx).await?;
@@ -409,13 +440,32 @@ impl ChangesetStore {
                 if admission.body_over_limit {
                     return Err(EDIT_TOO_LARGE);
                 }
-                if !repo.name.eq_ignore_ascii_case(admission.requested_name) {
+                let (org, name) = admission.requested_path;
+                if !repo.name.eq_ignore_ascii_case(name) {
                     return Err(NOT_FOUND);
                 }
                 let budget = admission
                     .byte_limit
                     .checked_sub(inline_bytes)
                     .ok_or(EDIT_TOO_LARGE)?;
+                // The unique key also fences concurrent attempts that resolved different repos.
+                let bound = sqlx::query(
+                    "INSERT INTO scion_edit_bindings
+                         (actor_kind, actor_id, organization_slug, repository_name, operation_id, repository_id)
+                     VALUES ($1, $2, $3, lower($4), $5, $6)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(author.kind)
+                .bind(author.id)
+                .bind(org)
+                .bind(name)
+                .bind(operation_id)
+                .bind(repository)
+                .execute(&mut *tx)
+                .await?;
+                if bound.rows_affected() == 0 {
+                    return Err(EDIT_BINDING_CONFLICT);
+                }
                 Some((admission.renamed, budget, admission.deadline))
             }
             None => None,
