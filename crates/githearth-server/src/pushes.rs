@@ -364,8 +364,8 @@ fn journal_markers(
 type JournalOutcomes = HashMap<usize, (Outcome, Option<usize>)>;
 
 /// Resolve preparations and verify the retained history of any ref with a
-/// late outcome, starting at its first retained old value and ending at the
-/// live ref. Aborts leave the current value in place.
+/// sequence-bound, late, or inferred outcome, starting at its first retained
+/// old value and ending at the live ref. Aborts leave the current value in place.
 pub(crate) fn journal_outcomes(
     records: &[Record],
     refs_now: &HashMap<String, ObjectId>,
@@ -373,7 +373,7 @@ pub(crate) fn journal_outcomes(
 ) -> Result<JournalOutcomes, ReplayError> {
     let markers = journal_markers(records).map_err(ReplayError::Journal)?;
     let mut outcomes = HashMap::new();
-    let mut late_refs = HashMap::new();
+    let mut history_refs = HashMap::new();
     for (index, record) in records.iter().enumerate() {
         if record.kind != Kind::Prepared {
             continue;
@@ -385,15 +385,14 @@ pub(crate) fn journal_outcomes(
             marker.map(|position| records[position].kind),
             refs_now,
         );
-        if adjacent.is_none()
-            && (marker.is_some()
-                || matches!(
-                    outcome,
-                    Outcome::CommittedMarkerLost | Outcome::AbortedMarkerLost
-                ))
-        {
+        if marker.is_some_and(|position| {
+            position != index + 1 || records[position].prepared_sequence.is_some()
+        }) || matches!(
+            outcome,
+            Outcome::CommittedMarkerLost | Outcome::AbortedMarkerLost
+        ) {
             for update in &record.updates {
-                late_refs
+                history_refs
                     .entry(update.reference.as_str())
                     .or_insert((record.sequence, None));
             }
@@ -401,7 +400,7 @@ pub(crate) fn journal_outcomes(
         outcomes.insert(index, (outcome, adjacent));
     }
 
-    if late_refs.is_empty() {
+    if history_refs.is_empty() {
         return Ok(outcomes);
     }
     for (index, record) in records.iter().enumerate() {
@@ -409,7 +408,7 @@ pub(crate) fn journal_outcomes(
             continue;
         };
         for update in &record.updates {
-            let Some((sequence, tip)) = late_refs.get_mut(update.reference.as_str()) else {
+            let Some((sequence, tip)) = history_refs.get_mut(update.reference.as_str()) else {
                 continue;
             };
             if *tip.get_or_insert(update.old.as_str()) != update.old || outcome == Outcome::Diverged
@@ -424,10 +423,10 @@ pub(crate) fn journal_outcomes(
             }
         }
     }
-    let divergent = late_refs
+    let divergent = history_refs
         .into_iter()
         .filter_map(|(reference, (sequence, tip))| {
-            let tip = tip.expect("a late preparation names the ref");
+            let tip = tip.expect("a retained preparation names the ref");
             let matches = match refs_now.get(reference) {
                 Some(oid) => oid.to_string() == tip,
                 None => tip.bytes().all(|byte| byte == b'0'),

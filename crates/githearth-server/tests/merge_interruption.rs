@@ -662,9 +662,19 @@ async fn published_candidate_is_reconciled_on_source_and_after_restore() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and pg_dump/pg_restore"]
-async fn replay_and_backup_reject_a_late_abort_with_a_gap_before_or_after_it() {
+async fn replay_and_backup_reject_contradictory_recovery_markers() {
+    enum Case {
+        GapBeforeAbort,
+        GapAfterAbort,
+        AdjacentFalseCommit,
+    }
+
     const REF: &str = "refs/heads/history";
-    for gap_before_abort in [true, false] {
+    for case in [
+        Case::AdjacentFalseCommit,
+        Case::GapBeforeAbort,
+        Case::GapAfterAbort,
+    ] {
         let f = Fixture::new(false).await;
         let bare = f.bare();
         let tree = git(&bare, &["rev-parse", "refs/heads/main^{tree}"]);
@@ -697,25 +707,39 @@ async fn replay_and_backup_reject_a_late_abort_with_a_gap_before_or_after_it() {
         );
 
         let mut journal = Journal::open(&bare).unwrap();
-        let abort_old = if gap_before_abort { &f.head } else { &f.target };
-        let (aborted, sequence) = prepare(&mut journal, REF, abort_old, &"1".repeat(40));
-        let (other, _) = prepare(&mut journal, "refs/heads/other", &"0".repeat(40), &f.head);
-        git(&bare, &["update-ref", "refs/heads/other", &f.head]);
-        journal.append_marker(other, Kind::Committed).unwrap();
-        journal.append_marker(aborted, Kind::Aborted).unwrap();
-        let follow_up_tip = if gap_before_abort {
-            &final_tip
-        } else {
-            &f.head
+        let sequence = match case {
+            Case::AdjacentFalseCommit => {
+                let (aborted, sequence) = prepare(&mut journal, REF, &f.target, &f.head);
+                journal
+                    .append_recovered_marker(aborted, Kind::Committed, sequence)
+                    .unwrap();
+                let (follow_up, _) = prepare(&mut journal, REF, &f.target, &final_tip);
+                git(&bare, &["update-ref", REF, &final_tip, &f.target]);
+                journal.append_marker(follow_up, Kind::Committed).unwrap();
+                sequence
+            }
+            Case::GapBeforeAbort | Case::GapAfterAbort => {
+                let (abort_old, follow_up_tip) = match case {
+                    Case::GapBeforeAbort => (&f.head, &final_tip),
+                    _ => (&f.target, &f.head),
+                };
+                let (aborted, sequence) = prepare(&mut journal, REF, abort_old, &"1".repeat(40));
+                let (other, _) =
+                    prepare(&mut journal, "refs/heads/other", &"0".repeat(40), &f.head);
+                git(&bare, &["update-ref", "refs/heads/other", &f.head]);
+                journal.append_marker(other, Kind::Committed).unwrap();
+                journal.append_marker(aborted, Kind::Aborted).unwrap();
+                let (follow_up, _) = prepare(&mut journal, REF, abort_old, follow_up_tip);
+                journal.append_marker(follow_up, Kind::Committed).unwrap();
+                if matches!(case, Case::GapAfterAbort) {
+                    // A later committed update skips the preceding value.
+                    let (later, _) = prepare(&mut journal, REF, &f.target, &final_tip);
+                    journal.append_marker(later, Kind::Committed).unwrap();
+                }
+                git(&bare, &["update-ref", REF, &final_tip]);
+                sequence
+            }
         };
-        let (follow_up, _) = prepare(&mut journal, REF, abort_old, follow_up_tip);
-        journal.append_marker(follow_up, Kind::Committed).unwrap();
-        if !gap_before_abort {
-            // A later committed update skips the preceding value.
-            let (later, _) = prepare(&mut journal, REF, &f.target, &final_tip);
-            journal.append_marker(later, Kind::Committed).unwrap();
-        }
-        git(&bare, &["update-ref", REF, &final_tip]);
         drop(journal);
 
         let guard = f.state.storage.repository_lock(f.repo).lock_owned().await;
@@ -729,6 +753,7 @@ async fn replay_and_backup_reject_a_late_abort_with_a_gap_before_or_after_it() {
             f.count("SELECT journal_applied FROM repositories").await as u64,
             applied
         );
+        assert_eq!(f.count("SELECT count(*) FROM ref_updates").await, 1);
 
         let archive = f.temp.path().join("gap.backup");
         let Err(error) = run_backup(&f.config, None, b"test passphrase", &archive).await else {
