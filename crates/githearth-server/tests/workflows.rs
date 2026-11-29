@@ -595,6 +595,50 @@ async fn fork_approval_is_owned_and_revoked_by_real_push_including_aba() {
     assert_eq!(claim.organization_id, target.organization);
     assert_eq!(claim.repository_id, target.repo);
     assert_eq!(claim.source_repository_id, fork.repo);
+    assert!(
+        ci::finish(&pool, &credential, &claim, ExecutionOutcome::Failed)
+            .await
+            .unwrap()
+    );
+    // Even with a matching PR, head and generation, neither entry point
+    // accepts an approval with a different target repository or organization.
+    for (repository, organization) in [
+        (fork.repo, target.organization),
+        (target.repo, fork.organization),
+    ] {
+        sqlx::query(
+            "UPDATE ci_fork_approvals SET target_repository_id = $2, target_organization_id = $3
+             WHERE pull_request_id = $1",
+        )
+        .bind(pull_id)
+        .bind(repository)
+        .bind(organization)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            reason(
+                ci::dispatch(&pool, input(HEAD), &workflow)
+                    .await
+                    .unwrap_err()
+            ),
+            "fork_approval_required"
+        );
+        assert!(
+            !ci::retry_failed(&pool, target.organization, run, &claim.name)
+                .await
+                .unwrap()
+        );
+    }
+    ci::approve_fork(&pool, target.repo, pull_id, target.owner, HEAD)
+        .await
+        .unwrap();
+    assert!(
+        ci::retry_failed(&pool, target.organization, run, &claim.name)
+            .await
+            .unwrap()
+    );
+    let claim = ci::claim(&pool, &credential).await.unwrap().unwrap();
 
     for (sequence, old, new) in [(1, HEAD, OTHER), (2, OTHER, HEAD)] {
         let record = Record {

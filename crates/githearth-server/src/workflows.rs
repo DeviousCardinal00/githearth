@@ -153,12 +153,17 @@ pub async fn approve_fork(
         return Err(refuse("not_a_fork", pull_id.to_string()).into());
     }
     sqlx::query(
-        "INSERT INTO ci_fork_approvals (pull_request_id, generation, head_oid, approved_by)
-         VALUES ($1, $2, $3, $4) ON CONFLICT (pull_request_id) DO UPDATE
-         SET generation = EXCLUDED.generation, head_oid = EXCLUDED.head_oid,
+        "INSERT INTO ci_fork_approvals
+         (pull_request_id, target_repository_id, target_organization_id, generation, head_oid, approved_by)
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (pull_request_id) DO UPDATE
+         SET target_repository_id = EXCLUDED.target_repository_id,
+             target_organization_id = EXCLUDED.target_organization_id,
+             generation = EXCLUDED.generation, head_oid = EXCLUDED.head_oid,
              approved_by = EXCLUDED.approved_by",
     )
     .bind(pull_id)
+    .bind(repository)
+    .bind(organization)
     .bind(generation)
     .bind(commit)
     .bind(actor)
@@ -203,11 +208,14 @@ pub async fn dispatch(
     if let Some(generation) = fork_generation {
         let approved: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM ci_fork_approvals
-             WHERE pull_request_id = $1 AND generation = $2 AND head_oid = $3)",
+             WHERE pull_request_id = $1 AND generation = $2 AND head_oid = $3
+               AND target_repository_id = $4 AND target_organization_id = $5)",
         )
         .bind(input.pull_request_id)
         .bind(generation)
         .bind(input.commit)
+        .bind(input.repository_id)
+        .bind(organization)
         .fetch_one(&mut *tx)
         .await?;
         if !approved {
@@ -311,12 +319,16 @@ async fn cancel_locked(conn: &mut PgConnection, run: Uuid) -> Result<(), sqlx::E
     Ok(())
 }
 
-/// Transfer already holds the repository write lock, which excludes dispatch
-/// and retry. The run locks serialize cancellation with runner writes.
+/// Transfer holds the repository write lock, which excludes approvals,
+/// dispatch and retry. The run locks serialize cancellation with runner writes.
 pub(crate) async fn repository_transferred(
     conn: &mut PgConnection,
     repository: Uuid,
 ) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM ci_fork_approvals WHERE target_repository_id = $1")
+        .bind(repository)
+        .execute(&mut *conn)
+        .await?;
     let runs: Vec<Uuid> = sqlx::query_scalar(
         "SELECT r.id FROM ci_workflow_runs w JOIN ci_runs r ON r.id = w.run_id
          WHERE w.repository_id = $1 AND (r.status = 'running' OR (
@@ -348,6 +360,7 @@ pub async fn cancel(pool: &PgPool, organization: Uuid, run: Uuid) -> Result<bool
 
 /// Called within the push transaction after the durable ref update has been
 /// recorded. Lock even pulls with no current approval to serialize dispatch.
+/// Match the UUID lock order used when a target repository is transferred.
 pub(crate) async fn source_pushed(
     conn: &mut PgConnection,
     repository: Uuid,
@@ -421,7 +434,7 @@ pub async fn retry_failed(
     if !matches!(status.as_deref(), Some("running" | "failed")) {
         return Ok(false);
     }
-    // A source move invalidates the original approval, including after an ABA.
+    // Require the approval to match both the current target and source generation.
     let job: Option<Uuid> = sqlx::query_scalar(
         "UPDATE jobs j SET state = 'pending', max_attempts = attempt + 3,
          last_error = NULL, not_before = clock_timestamp(), updated_at = clock_timestamp()
@@ -431,13 +444,16 @@ pub async fn retry_failed(
                SELECT 1 FROM pull_requests p
                JOIN ci_fork_approvals a ON a.pull_request_id = p.id
                JOIN pull_request_ref_generations g ON g.pull_request_id = p.id
-               WHERE p.id = r.pull_request_id AND p.state = 'open'
+               WHERE p.id = r.pull_request_id AND p.repository_id = r.repository_id
+                 AND p.state = 'open'
+                 AND a.target_repository_id = r.repository_id AND a.target_organization_id = $3
                  AND g.source_generation = r.fork_generation
                  AND a.generation = r.fork_generation AND a.head_oid = r.commit_oid
            )) RETURNING j.id",
     )
     .bind(run)
     .bind(name)
+    .bind(organization)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(job) = job else {

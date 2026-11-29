@@ -22,10 +22,11 @@ Repository transfer cancels outstanding runs and clears their job leases in the
 transfer transaction. Dispatch and runner writes serialize with that change.
 
 Fork approval is a deliberate action by an owner of the target organization.
-It binds to an exact head and the current source-branch generation. A committed
-source update revokes approval and cancels outstanding fork runs of that pull
-request, including on a force-push back to a previously approved SHA. The ref
-journal supplies the generation.
+It binds to the target repository and organization, an exact head, and the
+current source-branch generation. Transferring the target revokes its approvals.
+A committed source update revokes approval and cancels outstanding fork runs of
+that pull request, including on a force-push back to a previously approved SHA.
+The ref journal supplies the generation.
 Fork jobs carry an untrusted classification. The execution request contains
 no credentials, secrets, shared workspace or trusted cache handles.
 

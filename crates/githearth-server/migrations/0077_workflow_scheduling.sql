@@ -11,10 +11,13 @@ CREATE INDEX ci_fork_source ON pull_requests (source_repository_id, source_branc
     WHERE source_repository_id <> repository_id;
 CREATE TABLE ci_fork_approvals (
     pull_request_id uuid PRIMARY KEY REFERENCES pull_requests(id) ON DELETE CASCADE,
+    target_repository_id uuid NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    target_organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     generation bigint NOT NULL,
     head_oid text NOT NULL CHECK (head_oid ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'),
     approved_by uuid NOT NULL REFERENCES accounts(id)
 );
+CREATE INDEX ci_fork_approvals_target ON ci_fork_approvals (target_repository_id);
 
 CREATE TABLE ci_workflow_runs (
     run_id uuid PRIMARY KEY REFERENCES ci_runs(id) ON DELETE CASCADE,

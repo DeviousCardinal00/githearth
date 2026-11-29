@@ -120,6 +120,17 @@ pub async fn apply_committed(
             .execute(&mut *tx)
             .await?;
         }
+        // Lock all affected fork pulls in UUID order before auto-merge can
+        // acquire individual pull locks in the journal's branch order.
+        let branches: Vec<&str> = prepared
+            .updates
+            .iter()
+            .filter_map(|u| u.reference.strip_prefix("refs/heads/"))
+            .collect();
+        if !branches.is_empty() {
+            crate::workflows::source_pushed(&mut tx, repository_id, &branches).await?;
+        }
+
         // A push to a pull request's source branch re-targets or cancels any
         // auto-merge on it (see `auto_merge::apply_source_update`). The re-targeted ids are
         // returned so the caller can re-drive their auto-merge afterward.
@@ -139,13 +150,7 @@ pub async fn apply_committed(
 
         // A branch push may move the source branch of open pull requests, so
         // re-request reviews from the changed files' code owners.
-        let branches: Vec<&str> = prepared
-            .updates
-            .iter()
-            .filter_map(|u| u.reference.strip_prefix("refs/heads/"))
-            .collect();
         if !branches.is_empty() {
-            crate::workflows::source_pushed(&mut tx, repository_id, &branches).await?;
             // The source branch lives in `source_repository_id` (the repository
             // itself for a same-repository pull, the fork for a cross-repository
             // one), so a push there is what can move an open pull's head. Each

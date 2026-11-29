@@ -284,11 +284,7 @@ pub(crate) async fn run(
 
             // Fork pull requests: closed under the chosen policy, or refused.
             // Same-repository pulls are not touched either way.
-            let pulls = repositories::open_pulls(&mut tx, repo_id).await?;
-            let fork_pulls: Vec<_> = pulls
-                .iter()
-                .filter(|p| p.source_repository_id != repo_id)
-                .collect();
+            let fork_pulls = repositories::lock_open_fork_pulls(&mut tx, repo_id).await?;
             let mut closed = 0_i64;
             if !fork_pulls.is_empty() {
                 match fork_policy {

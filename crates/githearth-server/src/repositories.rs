@@ -871,20 +871,21 @@ impl TransferRows {
 pub struct OpenPull {
     pub id: Uuid,
     pub number: i32,
-    pub source_repository_id: Uuid,
     pub organization_id: Uuid,
 }
 
-/// Every open pull request on the repository: same-repository ones (their head
-/// is the repository's own branch) and cross-repository ones from a fork.
-pub async fn open_pulls(
+/// Lock the incoming fork pulls before closing any of them. Match the UUID
+/// order used by workflow approval invalidation on a multi-branch push.
+pub(crate) async fn lock_open_fork_pulls(
     conn: &mut PgConnection,
     repository_id: Uuid,
 ) -> Result<Vec<OpenPull>, sqlx::Error> {
     sqlx::query_as::<_, OpenPull>(
-        "SELECT pr.id, pr.number, pr.source_repository_id, r.organization_id \
+        "SELECT pr.id, pr.number, r.organization_id \
          FROM pull_requests pr JOIN repositories r ON r.id = pr.repository_id \
-         WHERE pr.repository_id = $1 AND pr.state = 'open' ORDER BY pr.number",
+         WHERE pr.repository_id = $1 AND pr.state = 'open'
+           AND pr.source_repository_id <> pr.repository_id
+         ORDER BY pr.id FOR NO KEY UPDATE OF pr",
     )
     .bind(repository_id)
     .fetch_all(conn)
