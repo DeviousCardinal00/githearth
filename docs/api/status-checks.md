@@ -8,6 +8,10 @@ A branch rule's `required_status_checks` lists the contexts that must pass on
 the prepared merge candidate. The most specific rule for the target branch
 supplies both the required contexts and their producer bindings.
 
+Producer bindings gate pull-request merges. To prevent direct pushes to the
+existing target branch and require changes to go through a pull request,
+enable `require_pull_request`.
+
 Use `POST /protection` to create a rule and `PATCH /protection/{id}` to update
 it. Both require `repository.update`. This example trusts one service
 account for `ci/build` and leaves `ci/lint` unbound.

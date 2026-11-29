@@ -1915,6 +1915,35 @@ pub(crate) async fn event_with_actor(
     kind: &str,
     extra: serde_json::Value,
 ) -> Result<(), sqlx::Error> {
+    write_event(tx, organization, actor, kind, extra, None).await
+}
+
+pub(crate) async fn event_with_audit_metadata(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization: Option<Uuid>,
+    actor: Uuid,
+    kind: &str,
+    metadata: serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    write_event(
+        tx,
+        organization,
+        AuditActor::account(actor),
+        kind,
+        serde_json::json!({}),
+        Some(metadata),
+    )
+    .await
+}
+
+async fn write_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization: Option<Uuid>,
+    actor: AuditActor,
+    kind: &str,
+    extra: serde_json::Value,
+    metadata: Option<serde_json::Value>,
+) -> Result<(), sqlx::Error> {
     // At most one audit chain per transaction, or the site chain last (lock order).
     let id = Uuid::new_v4();
     let client_ip = CLIENT_IP.try_with(|ip| ip.to_string()).ok();
@@ -1934,8 +1963,8 @@ pub(crate) async fn event_with_actor(
         None => (None, None, None),
     };
     sqlx::query(
-        "INSERT INTO audit_events (id,organization_id,actor_id,actor_kind,actor_account_id,kind,client_ip,client_ip_key_id,client_ip_digest) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7::inet,$8,$9)",
+        "INSERT INTO audit_events (id,organization_id,actor_id,actor_kind,actor_account_id,kind,client_ip,client_ip_key_id,client_ip_digest,metadata) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7::inet,$8,$9,$10)",
     )
     .bind(id)
     .bind(organization)
@@ -1946,6 +1975,7 @@ pub(crate) async fn event_with_actor(
     .bind(client_ip)
     .bind(client_ip_key_id)
     .bind(client_ip_digest)
+    .bind(metadata)
     .execute(&mut **tx)
     .await?;
     sqlx::query("INSERT INTO outbox_events (id,organization_id,kind,payload) VALUES ($1,$2,$3,$4)")
