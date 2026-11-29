@@ -127,7 +127,7 @@ pub(crate) async fn require_open(conn: &mut PgConnection, id: Uuid) -> Result<()
 /// an earlier check and a review-request insert must not notify a reviewer.
 pub(crate) async fn require_ready(conn: &mut PgConnection, id: Uuid) -> Result<(), ApiError> {
     let row: Option<(String, bool)> =
-        sqlx::query_as("SELECT state, draft FROM pull_requests WHERE id = $1 FOR UPDATE")
+        sqlx::query_as("SELECT state, draft FROM pull_requests WHERE id = $1 FOR NO KEY UPDATE")
             .bind(id)
             .fetch_optional(conn)
             .await?;
@@ -688,7 +688,7 @@ const FETCH_CAP_MESSAGE: &str = "the fork's head would add more bytes than this 
      fork pull request fetch cap (housekeeping_fork_fetch_limit_bytes); the pull request \
      still renders from the fork's own pin";
 
-fn storage_error() -> ApiError {
+pub(crate) fn storage_error() -> ApiError {
     ApiError(
         StatusCode::INTERNAL_SERVER_ERROR,
         "storage operation failed",
@@ -1656,6 +1656,7 @@ async fn update(
                     actor.id,
                     locked.id,
                     Some("pull request closed"),
+                    None,
                 )
                 .await?;
                 // The retention window starts at the close. A request that
@@ -1850,6 +1851,7 @@ pub(crate) async fn set_draft(
                         actor_id,
                         pull.id,
                         Some("converted to draft"),
+                        None,
                     )
                     .await?;
                 } else {
@@ -3338,6 +3340,15 @@ pub(crate) async fn apply_suggestion_record(
         .bind(&update.old)
         .bind(&update.new)
         .execute(&mut *tx)
+        .await?;
+        crate::auto_merge::apply_source_update(
+            &mut tx,
+            repository,
+            &update.reference,
+            &update.old,
+            &update.new,
+            crate::AuditActor::account(actor),
+        )
         .await?;
         let organization_id: Option<Uuid> =
             sqlx::query_scalar("SELECT organization_id FROM repositories WHERE id = $1")

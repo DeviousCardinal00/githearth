@@ -255,6 +255,18 @@ pub(crate) async fn enable_auto_merge(
             let protection = crate::protection::matching(&rules, &target_ref);
             require_enable_permission(state, &loaded, &pull, protection)?;
 
+            // Bind the enable to a source tip whose journal is already applied.
+            let _source_guard = state
+                .storage
+                .lock_repository(pull.source_repository_id)
+                .await
+                .map_err(|_| pulls::storage_error())?;
+            if !state.storage.has_repository(pull.source_repository_id) {
+                return Err(branch_missing());
+            }
+            crate::pushes::replay_with_deferred_auto_merge(state, pull.source_repository_id)
+                .await
+                .map_err(|_| pulls::storage_error())?;
             let head = pulls::branch_tip(
                 state,
                 loaded.org_id,
@@ -270,12 +282,13 @@ pub(crate) async fn enable_auto_merge(
             if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
                 return Err(issues::not_active());
             }
-            pulls::require_open(&mut tx, pull.id).await?;
+            pulls::require_ready(&mut tx, pull.id).await?;
             sqlx::query(
                 "INSERT INTO auto_merges (pull_request_id, method, source_oid, enabled_by) \
                  VALUES ($1, $2, $3, $4) \
                  ON CONFLICT (pull_request_id) DO UPDATE \
-                 SET method = $2, source_oid = $3, enabled_by = $4, updated_at = now()",
+                 SET method = $2, source_oid = $3, enabled_by = $4, \
+                     generation = gen_random_uuid(), updated_at = now()",
             )
             .bind(pull.id)
             .bind(&input.method)
@@ -290,6 +303,8 @@ pub(crate) async fn enable_auto_merge(
                 "pull_request.auto_merge_enabled",
             )
             .await?;
+
+            enqueue_recheck(&mut tx, pull.id, actor_id, 0).await?;
 
             let row: AutoMergeJson = sqlx::query_as(&format!(
                 "SELECT {AUTO_MERGE_COLUMNS} FROM auto_merges WHERE pull_request_id = $1"
@@ -396,7 +411,7 @@ pub(crate) async fn cancel_auto_merge(
             let Some(row) = row else {
                 return Err(not_found());
             };
-            cancel_in_tx(&mut tx, loaded.org_id, actor_id, pull.id, None).await?;
+            cancel_in_tx(&mut tx, loaded.org_id, actor_id, pull.id, None, None).await?;
 
             let status = StatusCode::OK;
             let body = serde_json::to_value(&row).unwrap();
@@ -415,18 +430,25 @@ pub(crate) async fn cancel_auto_merge(
 /// the caller's transaction. Returns whether a row was actually deleted.
 /// `reason`, when set, names why the auto-merge was cancelled; an
 /// auto-cancellation passes it, while a user's manual cancel passes `None`.
+/// An asynchronous recheck supplies its observed generation. Callers that
+/// already serialized the pull or auto-merge row can use the current one.
 pub(crate) async fn cancel_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     actor: Uuid,
     pull_request_id: Uuid,
     reason: Option<&str>,
+    generation: Option<Uuid>,
 ) -> Result<bool, sqlx::Error> {
-    let deleted = sqlx::query("DELETE FROM auto_merges WHERE pull_request_id = $1")
-        .bind(pull_request_id)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected()
+    let deleted = sqlx::query(
+        "DELETE FROM auto_merges WHERE pull_request_id = $1
+           AND generation = COALESCE($2, (SELECT generation FROM auto_merges WHERE pull_request_id = $1))",
+    )
+    .bind(pull_request_id)
+    .bind(generation)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
         > 0;
     if deleted {
         let mut extra = serde_json::json!({ "pull_request_id": pull_request_id });
@@ -445,92 +467,64 @@ pub(crate) async fn cancel_in_tx(
     Ok(deleted)
 }
 
-/// The state-change trigger for auto-merge: called after enabling, after a
-/// review lands, and after the enabler's own push re-targets the recorded head.
-/// `actor` is the account whose action triggered the re-check; it is named in
-/// any auto-cancellation audit event. It raises the intent when the pull
-/// request is now mergeable, and cancels the auto-merge when it is no longer
-/// eligible. Best-effort on purpose: every side effect here is also re-checked
-/// by the merge worker, so a failure just leaves the work to the next trigger.
+pub(crate) enum Recheck {
+    Done,
+    Waiting(Uuid),
+    Retry,
+}
+
+/// Evaluate the current auto-merge generation. Journal replay owns source
+/// changes, so a ref ahead of its metadata simply leaves the trigger pending.
 pub(crate) async fn maybe_auto_merge(
     state: &AppState,
     actor: Uuid,
     pull_request_id: Uuid,
-) -> Result<(), ApiError> {
+) -> Result<Recheck, ApiError> {
     let mut conn = state.pool.acquire().await?;
-    let am: Option<(String, String, Uuid)> = sqlx::query_as(
-        "SELECT method, source_oid, enabled_by FROM auto_merges WHERE pull_request_id = $1",
+    let am: Option<(String, String, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT method, source_oid, enabled_by, generation FROM auto_merges WHERE pull_request_id = $1",
     )
     .bind(pull_request_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((method, source_oid, enabled_by)) = am else {
-        return Ok(());
+    let Some((method, source_oid, enabled_by, generation)) = am else {
+        return Ok(Recheck::Done);
     };
-    let repository_id: Option<Uuid> =
+    let waiting = Recheck::Waiting(generation);
+    let Some(pull) = pulls::fetch_pull(&mut conn, pull_request_id).await? else {
+        return Ok(waiting);
+    };
+    let repository_id: Uuid =
         sqlx::query_scalar("SELECT repository_id FROM pull_requests WHERE id = $1")
             .bind(pull_request_id)
-            .fetch_optional(&mut *conn)
+            .fetch_one(&mut *conn)
             .await?;
-    let Some(repository_id) = repository_id else {
-        return Ok(());
-    };
     let Some(repo) = repositories::get(&mut conn, repository_id).await? else {
-        return Ok(());
+        return Ok(waiting);
     };
-    let org_slug: Option<String> =
-        sqlx::query_scalar("SELECT slug FROM organizations WHERE id = $1")
-            .bind(repo.organization_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    drop(conn);
-    let Some(org_slug) = org_slug else {
-        return Ok(());
-    };
-
-    let mut conn = state.pool.acquire().await?;
-    let Some(pull) = pulls::fetch_pull(&mut conn, pull_request_id).await? else {
-        return Ok(());
-    };
-    let number = pull.number;
+    let org_slug: String = sqlx::query_scalar("SELECT slug FROM organizations WHERE id = $1")
+        .bind(repo.organization_id)
+        .fetch_one(&mut *conn)
+        .await?;
     drop(conn);
 
-    // A closed or merged pull request no longer has a pending auto-merge.
-    if pull.state != "open" {
-        let mut tx = state.pool.begin().await?;
-        cancel_in_tx(
-            &mut tx,
+    if pull.state != "open" || pull.draft {
+        let reason = if pull.draft {
+            "pull request is a draft"
+        } else {
+            "pull request closed"
+        };
+        return cancel_generation(
+            state,
             repo.organization_id,
             actor,
             pull_request_id,
-            Some("pull request closed"),
+            generation,
+            reason,
         )
-        .await?;
-        tx.commit().await?;
-        return Ok(());
+        .await;
     }
 
-    // A draft is not ready to merge; cancel any pending auto-merge, like a
-    // close (ADR 0009). `set_draft` also cancels it, so this is a backstop for
-    // a ready-to-draft toggle that raced a trigger.
-    if pull.draft {
-        let mut tx = state.pool.begin().await?;
-        cancel_in_tx(
-            &mut tx,
-            repo.organization_id,
-            actor,
-            pull_request_id,
-            Some("pull request is a draft"),
-        )
-        .await?;
-        tx.commit().await?;
-        return Ok(());
-    }
-
-    // A head that moved away from the recorded source oid (source deleted, or
-    // a push by someone other than the enabler) cancels the auto-merge. The
-    // enabler's own push re-targets the row in `on_push`, so it never lands
-    // here as a mismatch.
     let head = pulls::branch_tip(
         state,
         repo.organization_id,
@@ -539,98 +533,123 @@ pub(crate) async fn maybe_auto_merge(
     )
     .await?;
     if head.as_deref() != Some(source_oid.as_str()) {
-        let mut tx = state.pool.begin().await?;
-        cancel_in_tx(
-            &mut tx,
-            repo.organization_id,
-            actor,
-            pull_request_id,
-            Some("head changed"),
-        )
-        .await?;
-        tx.commit().await?;
-        return Ok(());
+        return Ok(Recheck::Retry);
     }
 
     let mut conn = state.pool.acquire().await?;
     let (rules, _generation) =
         crate::protection::load_rules_with_generation(&mut conn, repository_id).await?;
+    let facts = crate::facts::load(&mut conn, enabled_by, repo.organization_id).await?;
     drop(conn);
     let target_ref = format!("refs/heads/{}", pull.target_branch);
     let protection = crate::protection::matching(&rules, &target_ref);
     let required = protection.as_ref().map_or(0, |p| p.required_approvals);
 
-    let mut conn = state.pool.acquire().await?;
-    let Some(facts) = crate::facts::load(&mut conn, enabled_by, repo.organization_id).await? else {
-        // The enabler no longer resolves in this organization.
-        drop(conn);
-        let mut tx = state.pool.begin().await?;
-        cancel_in_tx(
-            &mut tx,
-            repo.organization_id,
-            actor,
-            pull_request_id,
-            Some("enabler removed"),
-        )
-        .await?;
-        tx.commit().await?;
-        return Ok(());
+    let reason = match facts {
+        None => Some("enabler removed"),
+        Some(facts)
+            if !merge_intents::merge_allowed(
+                state, &facts, &repo, &pull, protection, required, true, true, None,
+            ) =>
+        {
+            Some("permission lost")
+        }
+        Some(_) => None,
     };
-    drop(conn);
-
-    // Lost permission (independent of approvals/checks): cancel.
-    if !merge_intents::merge_allowed(
-        state, &facts, &repo, &pull, protection, required, true, true, None,
-    ) {
-        let mut tx = state.pool.begin().await?;
-        cancel_in_tx(
-            &mut tx,
+    if let Some(reason) = reason {
+        return cancel_generation(
+            state,
             repo.organization_id,
             actor,
             pull_request_id,
-            Some("permission lost"),
+            generation,
+            reason,
         )
-        .await?;
-        tx.commit().await?;
-        return Ok(());
+        .await;
     }
 
-    // Approvals/checks may still be unsatisfied; `create_intent` raises the
-    // intent exactly when they are, and every other refusal (already queued,
-    // head raced, branch missing) just means "not now".
-    let Some(head) = head else {
-        return Ok(());
-    };
     let input = merge_intents::NewMerge {
         method,
-        expected_head_oid: head.clone(),
+        expected_head_oid: source_oid,
     };
     let body = serde_json::json!({
         "method": &input.method,
         "expected_head_oid": &input.expected_head_oid,
     })
     .to_string();
-    // A conflicting merge is recorded once as a `conflicted` intent and later
-    // triggers reuse it (see `create_intent`); the auto-merge row stays
-    // enabled so a push that resolves the conflict raises a fresh intent.
-    let result = merge_intents::create_intent(
+    match merge_intents::create_intent(
         state,
         enabled_by,
         0,
         &org_slug,
         &repo.name,
-        number,
+        pull.number,
         body.as_bytes(),
         None,
         &input,
+        Some(generation),
     )
-    .await;
-    if let Err(error) = result
-        && (error.status_code().is_server_error()
-            || error.status_code() == StatusCode::TOO_MANY_REQUESTS)
+    .await
     {
-        return Err(error);
+        Ok((StatusCode::CREATED, _)) => Ok(Recheck::Retry),
+        Err(error) if merge_intents::retry_auto_merge(&error) => Ok(Recheck::Retry),
+        Err(error)
+            if error.status_code().is_server_error()
+                || error.status_code() == StatusCode::TOO_MANY_REQUESTS =>
+        {
+            Err(error)
+        }
+        _ => Ok(waiting),
     }
+}
+
+async fn cancel_generation(
+    state: &AppState,
+    org_id: Uuid,
+    actor: Uuid,
+    pull_request_id: Uuid,
+    generation: Uuid,
+    reason: &str,
+) -> Result<Recheck, ApiError> {
+    let mut tx = state.pool.begin().await?;
+    let deleted = cancel_in_tx(
+        &mut tx,
+        org_id,
+        actor,
+        pull_request_id,
+        Some(reason),
+        Some(generation),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(if deleted {
+        Recheck::Done
+    } else {
+        Recheck::Retry
+    })
+}
+
+/// Schedule a recheck in the transaction that changes auto-merge or frees an
+/// intent slot. A new version supersedes any in-flight evaluation.
+pub(crate) async fn enqueue_recheck(
+    tx: &mut Transaction<'_, Postgres>,
+    pull_request_id: Uuid,
+    actor: Uuid,
+    delay_seconds: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO auto_merge_triggers (pull_request_id, actor_id, version, run_after)
+         SELECT p.id, $2, gen_random_uuid(), now() + $3 * interval '1 second'
+         FROM pull_requests p JOIN auto_merges am ON am.pull_request_id = p.id
+         WHERE p.id = $1 AND p.state = 'open' AND NOT p.draft
+         ON CONFLICT (pull_request_id) DO UPDATE
+         SET actor_id = EXCLUDED.actor_id, version = EXCLUDED.version, run_after = LEAST(auto_merge_triggers.run_after, EXCLUDED.run_after)",
+    )
+    .bind(pull_request_id)
+    .bind(actor)
+    .bind(delay_seconds)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -665,71 +684,84 @@ pub(crate) async fn enqueue_status_trigger(
     Ok(())
 }
 
-/// A push landed on `ref_name`. For every open pull request in this repository
-/// whose source branch is that ref with a pending auto-merge: the enabler's own
-/// push re-targets the recorded head; anyone else's push cancels the auto-merge.
-/// Returns the pull request ids whose auto-merge was re-targeted (the enabler's
-/// own push), so the caller can re-drive [`maybe_auto_merge`] afterward.
-pub(crate) async fn on_push(
+/// Apply a committed journal ref update to auto-merges at its expected old
+/// tip. An enabler's update retargets and schedules a recheck. Any other
+/// change, including a ref deletion, cancels. Return the retargeted pulls for
+/// callers that also recheck immediately.
+pub(crate) async fn apply_source_update(
     tx: &mut Transaction<'_, Postgres>,
     repository_id: Uuid,
     ref_name: &str,
+    old_oid: &str,
     new_oid: &str,
     actor: crate::AuditActor,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     let Some(branch) = ref_name.strip_prefix("refs/heads/") else {
         return Ok(Vec::new());
     };
+    if old_oid == new_oid {
+        return Ok(Vec::new());
+    }
+    // Match the pull-row lock order used by enable, close and intent creation.
+    let pulls: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM pull_requests p
+         WHERE source_repository_id = $1 AND source_branch = $2 AND state = 'open' AND NOT draft
+           AND EXISTS (SELECT 1 FROM auto_merges WHERE pull_request_id = p.id AND source_oid = $3)
+         ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(repository_id)
+    .bind(branch)
+    .bind(old_oid)
+    .fetch_all(&mut **tx)
+    .await?;
+    let deleted_ref = new_oid.bytes().all(|byte| byte == b'0');
     let retargeted: Vec<Uuid> = sqlx::query_scalar(
-        "UPDATE auto_merges SET source_oid = $1, updated_at = now() \
-         WHERE pull_request_id IN (SELECT id FROM pull_requests pr \
-             WHERE pr.source_repository_id = $2 AND pr.source_branch = $3 \
-               AND pr.state = 'open' AND NOT pr.draft) \
-           AND enabled_by = $4 \
+        "UPDATE auto_merges SET source_oid = $1, generation = gen_random_uuid(), updated_at = now()
+         WHERE pull_request_id = ANY($2) AND source_oid = $3 AND enabled_by = $4 AND NOT $5
          RETURNING pull_request_id",
     )
     .bind(new_oid)
-    .bind(repository_id)
-    .bind(branch)
+    .bind(&pulls)
+    .bind(old_oid)
     .bind(actor.id)
+    .bind(deleted_ref)
     .fetch_all(&mut **tx)
     .await?;
 
     let cancelled: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM auto_merges \
-         WHERE pull_request_id IN (SELECT id FROM pull_requests pr \
-             WHERE pr.source_repository_id = $1 AND pr.source_branch = $2 \
-               AND pr.state = 'open' AND NOT pr.draft) \
-           AND enabled_by <> $3 \
+        "DELETE FROM auto_merges
+         WHERE pull_request_id = ANY($1) AND source_oid = $2 AND (enabled_by <> $3 OR $4)
          RETURNING pull_request_id",
     )
-    .bind(repository_id)
-    .bind(branch)
+    .bind(&pulls)
+    .bind(old_oid)
     .bind(actor.id)
+    .bind(deleted_ref)
     .fetch_all(&mut **tx)
     .await?;
 
-    if !cancelled.is_empty() {
-        for pull_request_id in cancelled {
-            // Audit under the pull request's own (target) repository's
-            // organization: for a cross-repository pull the push lands on the
-            // fork, a different organization than the pull belongs to.
-            let org_id: Uuid = sqlx::query_scalar(
-                "SELECT r.organization_id FROM pull_requests pr \
+    for &pull_id in &retargeted {
+        enqueue_recheck(tx, pull_id, actor.id, 0).await?;
+    }
+    for pull_request_id in cancelled {
+        // Audit under the pull request's own (target) repository's
+        // organization: for a cross-repository pull the push lands on the
+        // fork, a different organization than the pull belongs to.
+        let org_id: Uuid = sqlx::query_scalar(
+            "SELECT r.organization_id FROM pull_requests pr \
                  JOIN repositories r ON r.id = pr.repository_id WHERE pr.id = $1",
-            )
-            .bind(pull_request_id)
-            .fetch_one(&mut **tx)
-            .await?;
-            crate::event_with_actor(
-                tx,
-                Some(org_id),
-                actor,
-                "pull_request.auto_merge_cancelled",
-                serde_json::json!({ "pull_request_id": pull_request_id, "reason": "head changed" }),
-            )
-            .await?;
-        }
+        )
+        .bind(pull_request_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        crate::event_with_actor(
+            tx,
+            Some(org_id),
+            actor,
+            "pull_request.auto_merge_cancelled",
+            serde_json::json!({ "pull_request_id": pull_request_id, "reason": "head changed" }),
+        )
+        .await?;
     }
     Ok(retargeted)
 }

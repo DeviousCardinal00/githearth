@@ -2096,6 +2096,7 @@ async fn merge_submit(
         payload.as_bytes(),
         Some(key),
         &input,
+        None,
     )
     .await;
     match result {

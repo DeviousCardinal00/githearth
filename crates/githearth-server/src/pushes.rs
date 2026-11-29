@@ -119,12 +119,19 @@ pub async fn apply_committed(
             .await?;
         }
         // A push to a pull request's source branch re-targets or cancels any
-        // auto-merge on it (see `auto_merge::on_push`). The re-targeted ids are
+        // auto-merge on it (see `auto_merge::apply_source_update`). The re-targeted ids are
         // returned so the caller can re-drive their auto-merge afterward.
         for u in &prepared.updates {
             retargeted.extend(
-                crate::auto_merge::on_push(&mut tx, repository_id, &u.reference, &u.new, actor)
-                    .await?,
+                crate::auto_merge::apply_source_update(
+                    &mut tx,
+                    repository_id,
+                    &u.reference,
+                    &u.old,
+                    &u.new,
+                    actor,
+                )
+                .await?,
             );
         }
 

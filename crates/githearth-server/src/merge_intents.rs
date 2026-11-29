@@ -53,6 +53,43 @@ fn already_queued() -> ApiError {
         "an open merge intent already exists for this pull request",
     )
 }
+fn auto_merge_changed() -> ApiError {
+    ApiError(StatusCode::CONFLICT, "auto-merge changed")
+}
+
+pub(crate) fn retry_auto_merge(error: &ApiError) -> bool {
+    [
+        already_queued(),
+        head_moved(),
+        branch_missing(),
+        auto_merge_changed(),
+    ]
+    .iter()
+    .any(|reason| {
+        error.status_code() == reason.status_code() && error.message() == reason.message()
+    })
+}
+
+async fn check_auto_merge_generation(
+    conn: &mut PgConnection,
+    pull_id: Uuid,
+    generation: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if let Some(generation) = generation {
+        let current: Option<Uuid> = sqlx::query_scalar(
+            "SELECT generation FROM auto_merges WHERE pull_request_id = $1 AND generation = $2 FOR UPDATE",
+        )
+        .bind(pull_id)
+        .bind(generation)
+        .fetch_optional(conn)
+        .await?;
+        if current.is_none() {
+            return Err(auto_merge_changed());
+        }
+    }
+    Ok(())
+}
+
 fn changes_requested() -> ApiError {
     ApiError(
         StatusCode::CONFLICT,
@@ -515,7 +552,7 @@ async fn create(
     let key = idempotency::extract_key(&headers).transpose()?;
     let input = new_merge(&body)?;
     let (status, intent) = create_intent(
-        &state, actor.id, auth_age, &org_slug, &repo_name, number, &body, key, &input,
+        &state, actor.id, auth_age, &org_slug, &repo_name, number, &body, key, &input, None,
     )
     .await?;
     Ok((status, Json(intent)))
@@ -535,6 +572,7 @@ pub(crate) async fn create_intent(
     body: &[u8],
     key: Option<&str>,
     input: &NewMerge,
+    auto_merge_generation: Option<Uuid>,
 ) -> Result<(StatusCode, MergeIntentJson), ApiError> {
     let path_str =
         format!("/api/v1/organizations/{org_slug}/repositories/{repo_name}/pulls/{number}/merge");
@@ -709,6 +747,7 @@ pub(crate) async fn create_intent(
                         return Err(issues::not_active());
                     }
                     pulls::require_open(&mut tx, pull.id).await?;
+                    check_auto_merge_generation(&mut tx, pull.id, auto_merge_generation).await?;
                     // A repeated trigger on a permanently conflicting pull
                     // request reuses the recorded conflict instead of piling up
                     // duplicate rows and audit events (issue #141).
@@ -795,6 +834,7 @@ pub(crate) async fn create_intent(
             // Re-check under the pull request row lock that a concurrent close
             // could not slip in between the earlier read and this insert.
             pulls::require_ready(&mut tx, pull.id).await?;
+            check_auto_merge_generation(&mut tx, pull.id, auto_merge_generation).await?;
             // A push by the enabler re-targets the auto-merge row and re-drives
             // the intent; a queued intent recorded for the previous head is
             // obsolete, so cancel it instead of refusing "already queued"
@@ -1067,17 +1107,6 @@ pub async fn record_merge_result(
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(
-            "UPDATE merge_intents SET state = 'merged', result_oid = $1, journal_sequence = $2, \
-             updated_at = now() WHERE operation_id = $3 AND repository_id = $4",
-        )
-        .bind(new_oid)
-        .bind(sequence)
-        .bind(operation_id)
-        .bind(repository_id)
-        .execute(&mut *tx)
-        .await?;
-
         // The ref has moved, so Git won: a close that committed after
         // execute_intent revalidated still ends with the pull request merged.
         // Capture the pull request id and whether it actually transitioned to
@@ -1092,6 +1121,17 @@ pub async fn record_merge_result(
         .bind(operation_id)
         .fetch_optional(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE merge_intents SET state = 'merged', result_oid = $1, journal_sequence = $2, \
+             updated_at = now() WHERE operation_id = $3 AND repository_id = $4",
+        )
+        .bind(new_oid)
+        .bind(sequence)
+        .bind(operation_id)
+        .bind(repository_id)
+        .execute(&mut *tx)
+        .await?;
+
         if let Some(pull_id) = merged_pr {
             // Merging is the point the retention window starts from: the
             // head may be about to become unreachable behind a deleted branch.
@@ -1128,6 +1168,16 @@ pub async fn record_merge_result(
             )
             .await?;
         }
+
+        crate::auto_merge::apply_source_update(
+            &mut tx,
+            repository_id,
+            ref_name,
+            old_oid,
+            new_oid,
+            crate::AuditActor::account(actor),
+        )
+        .await?;
 
         let audit_id = Uuid::new_v4();
         sqlx::query(
