@@ -12,7 +12,7 @@
 //! ```
 //!
 //! The metadata schema is deliberately a subset of the installation: it
-//! carries what a later milestone must round-trip and omits every secret and
+//! carries what a later milestone must round-trip and omits credentials and
 //! every piece of runtime bookkeeping. `manifest.excluded` states the omissions
 //! in the export itself, so a reader does not have to infer them.
 //!
@@ -54,7 +54,7 @@ pub const EXPORT_FORMAT: &str = "githearth-export";
 /// The version this binary writes. A bump is required whenever a
 /// reader of the previous version would accept the new bytes and then misread
 /// or skip a part (ADR 0014 open item 7).
-pub const EXPORT_FORMAT_VERSION: u32 = 2;
+pub const EXPORT_FORMAT_VERSION: u32 = 3;
 const MIN_EXPORT_FORMAT_VERSION: u32 = 1;
 const METADATA_FILE: &str = "metadata.jsonl";
 const OBJECTS_FILE: &str = "objects.jsonl";
@@ -173,6 +173,20 @@ pub struct AccountRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct UsernameReservationsRecord {
+    pub key: String,
+    pub reservations: Vec<UsernameReservation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UsernameReservation {
+    pub fingerprint: String,
+    pub account_id: Uuid,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct OrganizationRecord {
     pub id: Uuid,
     pub slug: String,
@@ -181,6 +195,17 @@ pub struct OrganizationRecord {
     pub deleted_at: Option<String>,
     pub suspended: bool,
     pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceAccountRecord {
+    pub id: Uuid,
+    pub organization_id: Uuid,
+    pub name: String,
+    pub created_by: Uuid,
+    pub created_at: String,
+    pub disabled_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -296,7 +321,9 @@ pub struct ReviewRecord {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MetadataRecord {
     Account(AccountRecord),
+    UsernameReservations(UsernameReservationsRecord),
     Organization(OrganizationRecord),
+    ServiceAccount(ServiceAccountRecord),
     Membership(MembershipRecord),
     Team(TeamRecord),
     TeamMember(TeamMemberRecord),
@@ -311,7 +338,9 @@ impl MetadataRecord {
     fn kind(&self) -> &'static str {
         match self {
             Self::Account(_) => "account",
+            Self::UsernameReservations(_) => "username_reservations",
             Self::Organization(_) => "organization",
+            Self::ServiceAccount(_) => "service_account",
             Self::Membership(_) => "membership",
             Self::Team(_) => "team",
             Self::TeamMember(_) => "team_member",
@@ -335,10 +364,14 @@ impl MetadataRecord {
             Self::Issue(_) => 7,
             Self::PullRequest(_) => 8,
             Self::PullRequestReview(_) => 9,
+            Self::UsernameReservations(_) => 10,
+            Self::ServiceAccount(_) => 11,
         };
         let key = match self {
             Self::Account(r) => r.id.to_string(),
+            Self::UsernameReservations(_) => String::new(),
             Self::Organization(r) => r.id.to_string(),
+            Self::ServiceAccount(r) => r.id.to_string(),
             Self::Membership(r) => format!("{}/{}", r.organization_id, r.account_id),
             Self::Team(r) => r.id.to_string(),
             Self::TeamMember(r) => format!("{}/{}", r.team_id, r.account_id),
@@ -357,7 +390,7 @@ impl MetadataRecord {
 /// this contract.
 fn excluded_parts() -> Vec<String> {
     vec![
-        "secrets: password hashes, session and access-token hashes, SSH private keys, \
+        "credentials and other secrets: password hashes, session and access-token hashes, SSH keys, \
          push credentials, password-reset and email-verification tokens, the audit IP \
          HMAC key, SMTP credentials and the database URL/configuration"
             .into(),
@@ -625,6 +658,11 @@ async fn export_into(staging: &Path, options: &ExportOptions) -> Result<()> {
              and its verification, and administrator/suspension state; no password hash or \
              token/key is present"
                 .into(),
+            "service accounts retain their grants; re-issue their access tokens and SSH keys after import"
+                .into(),
+            "historical username reservations include their fingerprint key so reserved names \
+             stay unavailable after import; protect the export from disclosure"
+                .into(),
             "git/ contains native bare repositories, one per exported repository; a plain \
              `git clone` of one is the history"
                 .into(),
@@ -669,6 +707,33 @@ async fn load_metadata(conn: &mut sqlx::PgConnection) -> Result<Vec<MetadataReco
         }));
     }
 
+    // Current names are reserved by the account insert trigger on import.
+    let historical: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT encode(r.fingerprint, 'hex'), r.account_id FROM reserved_usernames r
+         JOIN accounts a ON a.id = r.account_id
+         WHERE r.fingerprint IS DISTINCT FROM username_fingerprint(a.username)
+         ORDER BY r.fingerprint",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    if !historical.is_empty() {
+        let key = sqlx::query_scalar("SELECT encode(secret, 'hex') FROM username_reservation_key")
+            .fetch_one(&mut *conn)
+            .await?;
+        records.push(MetadataRecord::UsernameReservations(
+            UsernameReservationsRecord {
+                key,
+                reservations: historical
+                    .into_iter()
+                    .map(|(fingerprint, account_id)| UsernameReservation {
+                        fingerprint,
+                        account_id,
+                    })
+                    .collect(),
+            },
+        ));
+    }
+
     let organizations = sqlx::query(
         "SELECT id, slug, name, suspended, deleted_at::text AS deleted_at, \
          to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at \
@@ -685,6 +750,25 @@ async fn load_metadata(conn: &mut sqlx::PgConnection) -> Result<Vec<MetadataReco
             deleted_at: row.try_get("deleted_at")?,
             suspended: row.try_get("suspended")?,
             created_at: row.try_get("created_at")?,
+        }));
+    }
+
+    let service_accounts = sqlx::query(
+        "SELECT id, organization_id, name, created_by,
+         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at,
+         to_char(disabled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS disabled_at
+         FROM service_accounts ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for row in service_accounts {
+        records.push(MetadataRecord::ServiceAccount(ServiceAccountRecord {
+            id: row.try_get("id")?,
+            organization_id: row.try_get("organization_id")?,
+            name: row.try_get("name")?,
+            created_by: row.try_get("created_by")?,
+            created_at: row.try_get("created_at")?,
+            disabled_at: row.try_get("disabled_at")?,
         }));
     }
 
@@ -1382,8 +1466,18 @@ fn list_refs(repository: &Path) -> Result<Vec<String>> {
 }
 
 async fn insert_metadata(conn: &mut sqlx::PgConnection, records: &[MetadataRecord]) -> Result<()> {
-    // Fixed kind order, the same order the exporter writes. Foreign keys and
-    // the membership/team/grant triggers require it.
+    let reservations = records.iter().find_map(|record| match record {
+        MetadataRecord::UsernameReservations(reservations) => Some(reservations),
+        _ => None,
+    });
+    // The account insert trigger hashes current names with this same key.
+    if let Some(reservations) = reservations {
+        sqlx::query("UPDATE username_reservation_key SET secret = decode($1, 'hex')")
+            .bind(&reservations.key)
+            .execute(&mut *conn)
+            .await?;
+    }
+    // Insert referenced rows before their dependents.
     for record in records {
         if let MetadataRecord::Account(account) = record {
             sqlx::query(
@@ -1405,6 +1499,18 @@ async fn insert_metadata(conn: &mut sqlx::PgConnection, records: &[MetadataRecor
             .await?;
         }
     }
+    if let Some(reservations) = reservations {
+        for reservation in &reservations.reservations {
+            sqlx::query(
+                "INSERT INTO reserved_usernames (fingerprint, account_id)
+                 VALUES (decode($1, 'hex'), $2)",
+            )
+            .bind(&reservation.fingerprint)
+            .bind(reservation.account_id)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
     for record in records {
         if let MetadataRecord::Organization(organization) = record {
             sqlx::query(
@@ -1417,6 +1523,22 @@ async fn insert_metadata(conn: &mut sqlx::PgConnection, records: &[MetadataRecor
             .bind(organization.suspended)
             .bind(&organization.created_at)
             .bind(&organization.deleted_at)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    for record in records {
+        if let MetadataRecord::ServiceAccount(service) = record {
+            sqlx::query(
+                "INSERT INTO service_accounts (id, organization_id, name, created_by, created_at, disabled_at)
+                 VALUES ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz)",
+            )
+            .bind(service.id)
+            .bind(service.organization_id)
+            .bind(&service.name)
+            .bind(service.created_by)
+            .bind(&service.created_at)
+            .bind(&service.disabled_at)
             .execute(&mut *conn)
             .await?;
         }
@@ -1650,6 +1772,7 @@ async fn verify_imported(conn: &mut sqlx::PgConnection, records: &[MetadataRecor
     for (kind, table) in [
         ("account", "accounts"),
         ("organization", "organizations"),
+        ("service_account", "service_accounts"),
         ("membership", "memberships"),
         ("team", "teams"),
         ("team_member", "team_members"),
@@ -1751,6 +1874,17 @@ fn read_metadata(
         let record: MetadataRecord = serde_json::from_str(line).map_err(|error| {
             anyhow::anyhow!("metadata line {} is not a valid record: {error}", index + 2)
         })?;
+        if header.format_version < 3
+            && matches!(
+                record,
+                MetadataRecord::UsernameReservations(_) | MetadataRecord::ServiceAccount(_)
+            )
+        {
+            bail!(
+                "metadata line {} requires export format version 3",
+                index + 2
+            );
+        }
         records.push(record);
     }
     Ok((records, bytes))
@@ -1833,7 +1967,9 @@ fn count_records(records: &[MetadataRecord]) -> BTreeMap<String, u64> {
 
 fn validate_records(records: &[MetadataRecord]) -> Result<()> {
     let mut accounts = HashSet::new();
+    let mut has_username_reservations = false;
     let mut organizations = HashSet::new();
+    let mut service_orgs = HashMap::new();
     let mut teams = HashSet::new();
     let mut team_orgs = HashMap::new();
     let mut repositories = HashSet::new();
@@ -1862,6 +1998,15 @@ fn validate_records(records: &[MetadataRecord]) -> Result<()> {
                     return Err(error(format!("duplicate record id {}", account.id)));
                 }
             }
+            MetadataRecord::UsernameReservations(reservations) => {
+                if has_username_reservations {
+                    return Err(error("duplicate username reservations record".into()));
+                }
+                has_username_reservations = true;
+                if !hex::decode(&reservations.key).is_ok_and(|key| key.len() == 32) {
+                    return Err(error("invalid username reservation key".into()));
+                }
+            }
             MetadataRecord::Organization(organization) => {
                 if !organizations.insert(organization.id) {
                     return Err(error(format!("duplicate organization {}", organization.id)));
@@ -1869,6 +2014,12 @@ fn validate_records(records: &[MetadataRecord]) -> Result<()> {
                 if !ids.insert(organization.id) {
                     return Err(error(format!("duplicate record id {}", organization.id)));
                 }
+            }
+            MetadataRecord::ServiceAccount(service) => {
+                if !ids.insert(service.id) {
+                    return Err(error(format!("duplicate record id {}", service.id)));
+                }
+                service_orgs.insert(service.id, service.organization_id);
             }
             MetadataRecord::Membership(membership) => {
                 if !memberships.insert((membership.organization_id, membership.account_id)) {
@@ -1932,6 +2083,34 @@ fn validate_records(records: &[MetadataRecord]) -> Result<()> {
     for record in records {
         let error = |message: String| anyhow::anyhow!("export metadata is invalid: {message}");
         match record {
+            MetadataRecord::UsernameReservations(reservations) => {
+                let mut fingerprints = HashSet::new();
+                for reservation in &reservations.reservations {
+                    let fingerprint = hex::decode(&reservation.fingerprint)
+                        .ok()
+                        .filter(|fingerprint| fingerprint.len() == 32)
+                        .ok_or_else(|| error("invalid username reservation fingerprint".into()))?;
+                    if !fingerprints.insert(fingerprint) {
+                        return Err(error("duplicate username reservation fingerprint".into()));
+                    }
+                    if !accounts.contains(&reservation.account_id) {
+                        return Err(error(format!(
+                            "username reservation names account {} which is not exported",
+                            reservation.account_id
+                        )));
+                    }
+                }
+            }
+            MetadataRecord::ServiceAccount(service) => {
+                if !organizations.contains(&service.organization_id)
+                    || !accounts.contains(&service.created_by)
+                {
+                    return Err(error(format!(
+                        "service account {} names an organization or creator which is not exported",
+                        service.id
+                    )));
+                }
+            }
             MetadataRecord::Membership(membership) => {
                 if !organizations.contains(&membership.organization_id) {
                     return Err(error(format!(
@@ -2044,6 +2223,14 @@ fn validate_records(records: &[MetadataRecord]) -> Result<()> {
                         {
                             return Err(error(format!(
                                 "grant {} names a team outside the scope organization",
+                                grant.id
+                            )));
+                        }
+                    }
+                    "service_account" => {
+                        if service_orgs.get(&grant.subject_id) != Some(&grant.scope_id) {
+                            return Err(error(format!(
+                                "grant {} names a service account outside the scope organization",
                                 grant.id
                             )));
                         }

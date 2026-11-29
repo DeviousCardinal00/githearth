@@ -770,6 +770,16 @@ policy, revoked grants and the journal position. Audit retention rules are
 absent because no rule row exists in M4.2; the prune commands take
 `--older-than` per invocation.
 
+Export version 3 adds service accounts, including their disabled status, and
+historical username reservations. Service account grants travel under the
+existing grant rules. Re-issue service access tokens and enroll SSH keys after
+import. Historical reservations carry keyed fingerprints and the installation's
+fingerprint key so an erased username cannot regain authority through a retained
+`CODEOWNERS` file. Keep the export private because possession of the key and
+fingerprints permits testing guesses for reserved names. Versions 1 and 2
+remain readable, but cannot recover reservations or service identities missing
+from the archive.
+
 **Import.** Validation is complete before the first write: format version,
 both part checksums and counts, strict record parsing (unknown fields and
 unknown kinds are refused), referential integrity, the Git parts' refs

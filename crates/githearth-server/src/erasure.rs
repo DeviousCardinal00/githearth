@@ -33,13 +33,15 @@ async fn delete_account(
     let mut tx = state.pool.begin().await?;
     account_admin::lock_enabled_admins(&mut tx).await?;
     require_current_administrator(&mut tx, &credential).await?;
-    let target: Option<(bool, bool)> = sqlx::query_as(
-        "SELECT is_admin, deleted_at IS NOT NULL FROM accounts WHERE id = $1 FOR UPDATE",
+    let target: Option<(bool, bool, Option<String>)> = sqlx::query_as(
+        "SELECT is_admin, deleted_at IS NOT NULL,
+                CASE WHEN email_verified_at IS NOT NULL THEN lower(btrim(email)) END
+         FROM accounts WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let (is_admin, deleted) = target.ok_or_else(not_found)?;
+    let (is_admin, deleted, verified_email) = target.ok_or_else(not_found)?;
     if !deleted {
         if is_admin && !account_admin::another_enabled_admin(&mut tx, id).await? {
             return Err(ApiError(
@@ -111,20 +113,27 @@ async fn delete_account(
                 .execute(&mut *tx)
                 .await?;
         }
+        // Remove redeemable tokens and addresses together. The append-only
+        // audit rows and their outbox IDs survive invitation removal.
         sqlx::query(
             "WITH erased AS (
-                 DELETE FROM invitations WHERE used_by = $1 RETURNING id
+                 DELETE FROM invitations WHERE used_by = $1 OR email = $2 RETURNING id
              ), scrubbed AS (
                  UPDATE outbox_events e SET payload = e.payload - 'email'
-                 FROM erased WHERE e.kind = 'organization.invitation_created'
-                   AND e.payload->>'invitation_id' = erased.id::text
+                 WHERE e.kind = 'organization.invitation_created'
+                   AND (e.payload->>'invitation_id' IN (SELECT id::text FROM erased)
+                        OR lower(btrim(e.payload->>'email')) = $2)
                  RETURNING e.id
              )
              UPDATE jobs j SET payload = j.payload #- '{event,email}'
-             FROM scrubbed WHERE j.payload->>'event_id' = scrubbed.id::text
-               AND (j.payload->'event') ? 'email'",
+             WHERE (j.payload->'event') ? 'email'
+               AND (j.payload->>'event_id' IN (SELECT id::text FROM scrubbed)
+                    OR (j.payload->>'event_kind' = 'organization.invitation_created'
+                        AND (j.payload#>>'{event,invitation_id}' IN (SELECT id::text FROM erased)
+                             OR lower(btrim(j.payload#>>'{event,email}')) = $2)))",
         )
         .bind(id)
+        .bind(verified_email)
         .execute(&mut *tx)
         .await?;
         cancel_runs(&mut tx, "triggered_by", id).await?;

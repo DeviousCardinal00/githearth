@@ -1132,8 +1132,8 @@ async fn run_import(archive: PathBuf, storage_root: PathBuf) -> Result<()> {
         report.objects
     );
     println!(
-        "no password hashes, tokens, keys or configuration were imported; run `reset-admin` \
-         for an administrator and `setup` supplies the rest of a fresh host"
+        "run `reset-admin` for an administrator and `setup` to configure a fresh host. \
+         Re-issue service access tokens and enroll SSH keys after import."
     );
     Ok(())
 }

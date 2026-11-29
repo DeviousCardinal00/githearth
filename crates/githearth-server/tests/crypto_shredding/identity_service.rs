@@ -9,7 +9,7 @@ use githearth_git::object_store::{ObjectKey, TenantId};
 use githearth_server::{
     AppState, audit, backup,
     config::Config,
-    connect, data_keys,
+    connect, data_keys, export,
     git_admission::{self, CredentialRef, Want},
     outbox, pushes, router, secrets, ssh, ssh_keys,
 };
@@ -335,6 +335,256 @@ impl ServiceProbe<'_> {
         .await;
         ssh_probe(state, self.key, "service-org/target", false).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker PostgreSQL, git and ssh-keygen"]
+async fn portable_import_keeps_erased_codeowner_reserved_and_service_grant_usable() {
+    let installation = Installation::new("portable-identity").await;
+    let pool = installation.pool().await;
+    let (state, admin, admin_id) = admin(&installation, &pool).await;
+    let app = router(state.clone());
+    let org_id = org(&app, &admin, "portable-org").await;
+    let repository = repo(&app, &admin, "portable-org", "target").await;
+    seed(&state, repository, &installation);
+    let erased = insert_account(&pool, "erased-owner", "erased@example.com").await;
+    let work = installation
+        .path
+        .join(format!("source-{}", repository.simple()));
+    let git = |args: &[&str]| {
+        let mut command_args = vec![
+            "-C",
+            work.to_str().unwrap(),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+        ];
+        command_args.extend_from_slice(args);
+        command("git", &command_args)
+    };
+    fs::write(work.join("CODEOWNERS"), "README.md @erased-owner\n").unwrap();
+    git(&["add", "CODEOWNERS"]);
+    git(&["commit", "-m", "Declare code owner"]);
+    git(&["checkout", "-b", "feature"]);
+    fs::write(work.join("README.md"), "proposed change\n").unwrap();
+    git(&["commit", "-am", "Update owned file"]);
+    let feature_head = git(&["rev-parse", "HEAD"]);
+    let bare = state.storage.repository_path(repository);
+    git(&[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "push",
+        bare.to_str().unwrap(),
+        "main",
+        "feature",
+    ]);
+    let base = format!("{ORGANIZATIONS}/portable-org/repositories/target");
+    let pull = api(
+        &app,
+        "POST",
+        &format!("{base}/pulls"),
+        Some(&admin),
+        json!({"title": "Owned change", "source_branch": "feature", "target_branch": "main"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let pull_path = format!("{base}/pulls/{}", pull["number"]);
+    api(
+        &app,
+        "DELETE",
+        &format!("/api/v1/admin/accounts/{erased}"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+
+    let services = format!("{ORGANIZATIONS}/portable-org/service-accounts");
+    let service = id(&api(
+        &app,
+        "POST",
+        &services,
+        Some(&admin),
+        json!({"name": "automation"}),
+        StatusCode::CREATED,
+    )
+    .await);
+    let grant = id(&api(
+        &app,
+        "POST",
+        &format!("{services}/{service}/grants"),
+        Some(&admin),
+        json!({"repository_id": repository, "role": "write"}),
+        StatusCode::CREATED,
+    )
+    .await);
+    let key_path = format!("{services}/{service}/ssh-keys");
+    let (_, public) = client_key(&installation, "portable-service-key");
+    let key = api(
+        &app,
+        "POST",
+        &key_path,
+        Some(&admin),
+        json!({"name": "automation", "public_key": public}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let subject = json!({"kind": "service_account", "id": service});
+    let (_, old_token) = token(&app, &admin, subject.clone(), repository).await;
+    api(
+        &app,
+        "GET",
+        &base,
+        Some(&old_token),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+
+    let archive = installation.path.join("portable-export");
+    export::run_export(&export::ExportOptions {
+        archive: archive.clone(),
+        database_url: installation.database.url.clone(),
+        storage_root: installation.config.storage_root.clone(),
+        installation_mode: installation.config.installation_mode,
+    })
+    .await
+    .unwrap();
+    let destination = Database::for_restore("portable-identity");
+    let config = Config {
+        database_url: destination.url.clone(),
+        storage_root: installation.path.join("imported-storage"),
+        data_key_directory: installation.path.join("imported-data-keys"),
+        ..installation.config.clone()
+    };
+    export::run_import(&export::ImportOptions {
+        archive,
+        database_url: config.database_url.clone(),
+        storage_root: config.storage_root.clone(),
+    })
+    .await
+    .unwrap();
+    let imported_pool = connect(&config).await.unwrap();
+    let imported = router(AppState::new(imported_pool.clone(), config).await.unwrap());
+    let reset = githearth_server::reset_admin(&imported_pool, "local-admin")
+        .await
+        .unwrap();
+    api(
+        &imported,
+        "POST",
+        "/api/v1/password-reset/redeem",
+        None,
+        json!({"username": "local-admin", "code": reset.code, "new_password": PASSWORD}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let admin = login(&imported, "local-admin", PASSWORD).await;
+
+    api(
+        &imported,
+        "POST",
+        "/api/v1/admin/accounts",
+        Some(&admin),
+        json!({"username": "erased-owner", "password": PASSWORD}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let reviewer = insert_account(&imported_pool, "new-reviewer", "reviewer@example.com").await;
+    sqlx::query(
+        "INSERT INTO memberships (organization_id, account_id, role) VALUES ($1, $2, 'member')",
+    )
+    .bind(org_id)
+    .bind(reviewer)
+    .execute(&imported_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO grants (id, role, subject_kind, subject_id, scope_kind, scope_id, granted_by)
+         VALUES (gen_random_uuid(), 'write', 'account', $1, 'organization', $2, $3)",
+    )
+    .bind(reviewer)
+    .bind(org_id)
+    .bind(admin_id)
+    .execute(&imported_pool)
+    .await
+    .unwrap();
+    api(
+        &imported,
+        "POST",
+        &format!("{base}/protection"),
+        Some(&admin),
+        json!({"pattern": "main", "require_code_owner_review": true}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let reviewer = login(&imported, "new-reviewer", PASSWORD).await;
+    api(
+        &imported,
+        "POST",
+        &format!("{pull_path}/reviews"),
+        Some(&reviewer),
+        json!({"verdict": "approved", "commit_id": feature_head}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let detail = api(
+        &imported,
+        "GET",
+        &pull_path,
+        Some(&admin),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(detail["code_owner_review_satisfied"], false);
+    assert_eq!(detail["required_code_owners"][0]["name"], "@erased-owner");
+    api(
+        &imported,
+        "POST",
+        &format!("{pull_path}/merge"),
+        Some(&admin),
+        json!({"method": "merge", "expected_head_oid": feature_head}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+
+    let imported_grant = sqlx::query_as::<_, (Uuid, Uuid, String)>(
+        "SELECT subject_id, repository_id, role FROM grants
+         WHERE id = $1 AND subject_kind = 'service_account' AND revoked_at IS NULL",
+    )
+    .bind(grant)
+    .fetch_one(&imported_pool)
+    .await
+    .unwrap();
+    assert_eq!(imported_grant, (service, repository, "write".to_owned()));
+    api(
+        &imported,
+        "GET",
+        &base,
+        Some(&old_token),
+        Value::Null,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let mut conn = imported_pool.acquire().await.unwrap();
+    assert!(
+        ssh_keys::authenticate(&mut conn, key["fingerprint"].as_str().unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(conn);
+    let (_, new_token) = token(&imported, &admin, subject, repository).await;
+    api(
+        &imported,
+        "GET",
+        &base,
+        Some(&new_token),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -692,6 +942,16 @@ async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backu
         StatusCode::CREATED,
     )
     .await;
+    let resent = api(
+        &app,
+        "POST",
+        &invitations,
+        Some(&admin),
+        json!({"email": "erased@example.com", "role": "member"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let resent_path = format!("/api/v1/invitations/{}", resent["token"].as_str().unwrap());
     let invitation_token = invitation["token"].as_str().unwrap();
     api(
         &app,
@@ -711,24 +971,30 @@ async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backu
         StatusCode::OK,
     )
     .await;
-    assert_eq!(listed[0]["email"], "erased@example.com");
-    // Simulate an invitation event and its durable delivery from before this fix.
-    let invitation_event: Uuid = sqlx::query_scalar(
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    assert!(listed.as_array().unwrap().iter().any(|row| {
+        row["id"] == resent["id"]
+            && row["email"] == "erased@example.com"
+            && row["used_at"].is_null()
+    }));
+    // Simulate legacy invitation events and their durable deliveries.
+    let invitation_events: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE outbox_events SET payload = payload || jsonb_build_object('email', 'erased@example.com')
          WHERE organization_id = $1 AND kind = 'organization.invitation_created' RETURNING id",
-    ).bind(invitation_org).fetch_one(&pool).await.unwrap();
-    assert_eq!(outbox::fan_out_batch(&state, 10).await.unwrap(), 1);
+    ).bind(invitation_org).fetch_all(&pool).await.unwrap();
+    assert_eq!(invitation_events.len(), 2);
+    assert_eq!(outbox::fan_out_batch(&state, 10).await.unwrap(), 2);
     let legacy_jobs = sqlx::query(
         "UPDATE jobs SET payload = jsonb_set(payload, '{event,email}', to_jsonb($2::text))
-         WHERE payload->>'event_id' = $1 AND NOT ((payload->'event') ? 'email')",
+         WHERE (payload->>'event_id')::uuid = ANY($1) AND NOT ((payload->'event') ? 'email')",
     )
-    .bind(invitation_event.to_string())
+    .bind(&invitation_events)
     .bind("erased@example.com")
     .execute(&pool)
     .await
     .unwrap()
     .rows_affected();
-    assert_eq!(legacy_jobs, 1, "new fan-out must omit the legacy email");
+    assert_eq!(legacy_jobs, 2, "new fan-out must omit the legacy email");
     let org_id = org(&app, &account_session, "owner-fixture").await;
     let repository = repo(&app, &account_session, "owner-fixture", "target").await;
     let run = Uuid::new_v4();
@@ -982,17 +1248,39 @@ async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backu
     )
     .await;
     assert_eq!(listed, json!([]));
-    let (event, job): (Value, Value) = sqlx::query_as(
-        "SELECT e.payload, j.payload FROM outbox_events e
-         JOIN jobs j ON j.payload->>'event_id' = e.id::text WHERE e.id = $1",
+    let deliveries: Vec<(Value, Value)> = sqlx::query_as(
+        "SELECT e.payload, j.payload FROM audit_events a
+         JOIN outbox_events e ON e.id = a.id
+         JOIN jobs j ON j.payload->>'event_id' = e.id::text WHERE a.id = ANY($1)",
     )
-    .bind(invitation_event)
-    .fetch_one(&pool)
+    .bind(&invitation_events)
+    .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(event["invitation_id"], invitation["id"]);
-    assert_eq!(job["event"], event);
-    assert!(event.get("email").is_none());
+    assert_eq!(deliveries.len(), 2);
+    for (event, job) in deliveries {
+        assert!(
+            event["invitation_id"] == invitation["id"] || event["invitation_id"] == resent["id"]
+        );
+        assert_eq!(job["event"], event);
+        assert!(event.get("email").is_none());
+    }
+    let replacement = insert_account(&pool, "new-email-holder", "erased@example.com").await;
+    sqlx::query("UPDATE accounts SET email_verified_at = now() WHERE id = $1")
+        .bind(replacement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let replacement_session = login(&app, "new-email-holder", PASSWORD).await;
+    api(
+        &app,
+        "POST",
+        &resent_path,
+        Some(&replacement_session),
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
     let mut audit_conn = pool.acquire().await.unwrap();
     assert!(
         audit::verify(&mut audit_conn, Some(invitation_org))
