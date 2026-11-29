@@ -2423,6 +2423,14 @@ pub async fn recover_restored_access(pool: &PgPool) -> Result<()> {
          UPDATE ssh_keys SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
          UPDATE service_accounts SET disabled_at = clock_timestamp() WHERE disabled_at IS NULL;
          UPDATE accounts SET suspended = true, must_change_password = true WHERE deleted_at IS NULL;
+         INSERT INTO restored_email_history (account_id, email)
+         SELECT account_id, lower(btrim(email)) FROM (
+             SELECT account_id, email FROM email_verifications
+             UNION ALL SELECT account_id, previous_email FROM email_changes
+             UNION ALL SELECT account_id, new_email FROM email_changes
+             UNION ALL SELECT account_id, email FROM password_reset_tokens
+         ) requests WHERE email IS NOT NULL
+         ON CONFLICT DO NOTHING;
          DELETE FROM password_reset_tokens;
          DELETE FROM email_verifications;
          DELETE FROM email_changes;

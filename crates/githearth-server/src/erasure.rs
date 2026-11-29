@@ -80,6 +80,7 @@ async fn delete_account(
                  SELECT DISTINCT lower(btrim(email)) AS email FROM (
                      SELECT email FROM accounts WHERE id = $1
                      UNION ALL SELECT email FROM verified_email_history WHERE account_id = $1
+                     UNION ALL SELECT email FROM restored_email_history WHERE account_id = $1
                      UNION ALL SELECT email FROM email_verifications WHERE account_id = $1
                      UNION ALL SELECT previous_email FROM email_changes WHERE account_id = $1
                      UNION ALL SELECT new_email FROM email_changes WHERE account_id = $1
@@ -126,6 +127,8 @@ async fn delete_account(
             "memberships",
             "notification_preferences",
             "email_intents",
+            "verified_email_history",
+            "restored_email_history",
         ] {
             sqlx::query(&format!("DELETE FROM {table} WHERE account_id = $1"))
                 .bind(id)
@@ -137,9 +140,16 @@ async fn delete_account(
             .execute(&mut *tx)
             .await?;
         // Bound and accepted offers follow their recipient across address changes.
+        // A live unbound offer can still be used by the current address holder.
         let invitations: Vec<Uuid> = sqlx::query_scalar(
-            "DELETE FROM invitations WHERE used_by = $1 OR recipient_account_id = $1
-             OR (recipient_account_id IS NULL AND used_by IS NULL AND email = ANY($2)) RETURNING id",
+            "DELETE FROM invitations i WHERE i.used_by = $1 OR i.recipient_account_id = $1
+             OR (i.recipient_account_id IS NULL AND i.used_by IS NULL AND i.email = ANY($2)
+                 AND NOT (i.used_at IS NULL AND i.revoked_at IS NULL
+                          AND i.expires_at > statement_timestamp()
+                          AND EXISTS (SELECT 1 FROM accounts a WHERE a.email IS NOT NULL
+                                      AND lower(btrim(a.email)) = i.email
+                                      AND a.id <> $1 AND a.deleted_at IS NULL)))
+             RETURNING i.id",
         )
         .bind(id)
         .bind(&addresses)
@@ -199,10 +209,6 @@ async fn delete_account(
         .bind(&addresses)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM verified_email_history WHERE account_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
         cancel_runs(&mut tx, "triggered_by", id).await?;
         remove_envelopes(&mut tx, "account", id).await?;
         event_with_audit_metadata(

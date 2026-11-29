@@ -1105,6 +1105,98 @@ async fn account_erasure_clears_member_add_receipts_and_event_copies() {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker PostgreSQL and backup programs"]
+async fn restored_access_recovery_retains_request_addresses_for_erasure() {
+    let installation = Installation::new("restore-addresses").await;
+    let pool = installation.pool().await;
+    let (state, admin, admin_id) = admin(&installation, &pool).await;
+    let app = router(state);
+    let account = insert_account(&pool, "restored-owner", "current@example.com").await;
+    sqlx::query(
+        "INSERT INTO email_verifications (id, account_id, email, requested_by, expires_at, used_at)
+         VALUES (gen_random_uuid(), $1, 'superseded@example.com', $2, now(), now())",
+    )
+    .bind(account)
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO email_changes (id, account_id, previous_email, new_email, requested_by, expires_at)
+         VALUES (gen_random_uuid(), $1, 'previous@example.com', 'pending@example.com', $2, now())",
+    )
+    .bind(account)
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    org(&app, &admin, "restored-addresses").await;
+    let offer = api(
+        &app,
+        "POST",
+        &format!("{ORGANIZATIONS}/restored-addresses/invitations"),
+        Some(&admin),
+        json!({"email": "pending@example.com", "role": "member"}),
+        StatusCode::CREATED,
+    )
+    .await;
+
+    let (_db, restored) = restored_state(&installation, "addresses").await;
+    let pool = restored.pool.clone();
+    let app = router(restored);
+    let (requests_gone, addresses): (bool, Vec<String>) = sqlx::query_as(
+        "SELECT NOT EXISTS (SELECT 1 FROM email_verifications)
+             AND NOT EXISTS (SELECT 1 FROM email_changes),
+         ARRAY(SELECT email FROM restored_email_history WHERE account_id = $1 ORDER BY email)",
+    )
+    .bind(account)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(requests_gone);
+    assert_eq!(
+        addresses,
+        [
+            "pending@example.com",
+            "previous@example.com",
+            "superseded@example.com"
+        ]
+    );
+    let reset = githearth_server::reset_admin(&pool, "local-admin")
+        .await
+        .unwrap();
+    api(
+        &app,
+        "POST",
+        "/api/v1/password-reset/redeem",
+        None,
+        json!({"username": "local-admin", "code": reset.code, "new_password": PASSWORD}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let admin = login(&app, "local-admin", PASSWORD).await;
+    api(
+        &app,
+        "DELETE",
+        &format!("/api/v1/admin/accounts/{account}"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let scrubbed: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM restored_email_history WHERE account_id = $1)
+             AND NOT EXISTS (SELECT 1 FROM invitations WHERE id = $2)",
+    )
+    .bind(account)
+    .bind(id(&offer))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(scrubbed);
+}
+
+#[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn account_erasure_removes_invitations_issued_before_verification() {
     let installation = Installation::new("identity-unverified").await;
@@ -1191,6 +1283,101 @@ async fn account_erasure_removes_invitations_issued_before_verification() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn account_erasure_preserves_unbound_invitations_for_current_address_holders() {
+    let installation = Installation::new("identity-current-holders").await;
+    let pool = installation.pool().await;
+    let (state, admin, _) = admin(&installation, &pool).await;
+    let app = router(state);
+    org(&app, &admin, "current-holders").await;
+    let invitations = format!("{ORGANIZATIONS}/current-holders/invitations");
+    let request_address = async |account: Uuid, email: &str| {
+        api(
+            &app,
+            "POST",
+            &format!("/api/v1/admin/accounts/{account}/email-verification"),
+            Some(&admin),
+            json!({"email": email}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+    };
+
+    for status in ["verified", "unverified"] {
+        let address = format!("{status}@example.com");
+        let alice = insert_account(&pool, &format!("alice-{status}"), "alice@example.com").await;
+        request_address(alice, &address).await;
+        request_address(alice, "corrected@example.com").await;
+        let username = format!("bob-{status}");
+        let bob = insert_account(&pool, &username, "bob@example.com").await;
+        request_address(bob, &address).await;
+        let offer = api(
+            &app,
+            "POST",
+            &invitations,
+            Some(&admin),
+            json!({"email": address, "role": "member"}),
+            StatusCode::CREATED,
+        )
+        .await;
+        let recipient: Option<Uuid> =
+            sqlx::query_scalar("SELECT recipient_account_id FROM invitations WHERE id = $1")
+                .bind(id(&offer))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(recipient, None);
+
+        let token = format!("{:064x}", bob.as_u128());
+        sqlx::query(
+            "UPDATE email_verifications SET token_hash = sha256(convert_to($2, 'UTF8'))
+             WHERE account_id = $1 AND used_at IS NULL",
+        )
+        .bind(bob)
+        .bind(&token)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let verify = async || {
+            api(
+                &app,
+                "POST",
+                "/api/v1/email-verification/redeem",
+                None,
+                json!({"token": token}),
+                StatusCode::NO_CONTENT,
+            )
+            .await;
+        };
+        if status == "verified" {
+            verify().await;
+        }
+        api(
+            &app,
+            "DELETE",
+            &format!("/api/v1/admin/accounts/{alice}"),
+            Some(&admin),
+            Value::Null,
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        if status == "unverified" {
+            verify().await;
+        }
+        let bob_session = login(&app, &username, PASSWORD).await;
+        api(
+            &app,
+            "POST",
+            &format!("/api/v1/invitations/{}", offer["token"].as_str().unwrap()),
+            Some(&bob_session),
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
 async fn account_erasure_covers_address_bearing_tables() {
     let installation = Installation::new("identity-address-schema").await;
     let pool = installation.pool().await;
@@ -1220,6 +1407,7 @@ async fn account_erasure_covers_address_bearing_tables() {
             "external_identities.email",
             "invitations.email",
             "password_reset_tokens.email",
+            "restored_email_history.email",
             "verified_email_history.email",
         ],
         "review the erasure address sources and cleanup for schema changes"

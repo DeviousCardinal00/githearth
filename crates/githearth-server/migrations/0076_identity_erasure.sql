@@ -188,6 +188,14 @@ SELECT account_id, lower(btrim(previous_email)) FROM email_changes;
 
 CREATE INDEX verified_email_history_email ON verified_email_history (email);
 
+-- Recovery retains address associations after discarding their requests.
+-- These records are only used for erasure, since a request does not prove ownership.
+CREATE TABLE restored_email_history (
+    account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    email text NOT NULL,
+    PRIMARY KEY (account_id, email)
+);
+
 ALTER TABLE invitations
     ADD COLUMN recipient_account_id uuid REFERENCES accounts(id);
 CREATE INDEX invitations_recipient_account_id ON invitations (recipient_account_id)
@@ -199,35 +207,41 @@ UPDATE invitations i SET expires_at = statement_timestamp()
 WHERE i.used_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > statement_timestamp()
   AND EXISTS (SELECT 1 FROM verified_email_history h WHERE h.email = i.email);
 
--- Serialize release, verification, issuance and erasure for an address.
+-- Serialize assignment, release, verification, issuance and erasure for an address.
 CREATE FUNCTION lock_verified_email(address text) RETURNS void LANGUAGE sql AS $$
     SELECT pg_advisory_xact_lock(hashtextextended(address, 762658517))
 $$;
 
 CREATE FUNCTION remember_verified_email() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
+    previous_assigned_address text;
+    assigned_address text := lower(btrim(NEW.email));
     previous_address text;
     address text;
     locked_address text;
 BEGIN
-    IF TG_OP = 'UPDATE' AND OLD.email_verified_at IS NOT NULL THEN
-        previous_address := lower(btrim(OLD.email));
+    IF TG_OP = 'UPDATE' THEN
+        previous_assigned_address := lower(btrim(OLD.email));
+        IF OLD.email_verified_at IS NOT NULL THEN
+            previous_address := previous_assigned_address;
+        END IF;
     END IF;
     IF NEW.email_verified_at IS NOT NULL THEN
-        address := lower(btrim(NEW.email));
+        address := assigned_address;
     END IF;
-    IF address IS NOT DISTINCT FROM previous_address THEN
+    IF assigned_address IS NOT DISTINCT FROM previous_assigned_address
+       AND address IS NOT DISTINCT FROM previous_address THEN
         RETURN NEW;
     END IF;
 
     FOR locked_address IN
-        SELECT DISTINCT value FROM unnest(ARRAY[previous_address, address]) AS value
+        SELECT DISTINCT value FROM unnest(ARRAY[previous_assigned_address, assigned_address]) AS value
         WHERE value IS NOT NULL ORDER BY value
     LOOP
         PERFORM lock_verified_email(locked_address);
     END LOOP;
 
-    IF address IS NOT NULL THEN
+    IF address IS NOT NULL AND address IS DISTINCT FROM previous_address THEN
         IF EXISTS (
             SELECT 1 FROM verified_email_history WHERE email = address AND account_id <> NEW.id
         ) THEN
