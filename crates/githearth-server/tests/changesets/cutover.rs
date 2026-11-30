@@ -1873,7 +1873,17 @@ async fn cutover_upgrades_0078_catch_up_with_empty_git_repository() {
 async fn cutover_upgrades_0078_unmarked_catch_up_with_projected_history() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
-    let (_, bare, _) = seeded_repository(&f, work.path());
+    let (storage, bare, _) = seeded_repository(&f, work.path());
+    let empty = create_repo(
+        &f.db.pool,
+        f.organization,
+        f.actor.account_id().unwrap(),
+        "empty",
+    )
+    .await;
+    storage
+        .create(empty, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
     git(
         &bare,
         &[
@@ -1895,8 +1905,68 @@ async fn cutover_upgrades_0078_unmarked_catch_up_with_projected_history() {
     let mode = f.root.path().join(".githearth-installation-mode");
     fs::remove_file(&mode).unwrap();
 
+    let empty_dir = f.dir().with_file_name(empty.simple().to_string());
+    assert!(fs::read_dir(&empty_dir).unwrap().next().is_none());
+    let payload = fs::read_dir(f.dir()).unwrap().next().unwrap().unwrap();
+    for (repository, foreign_payload) in [
+        (empty, empty_dir.join(payload.file_name())),
+        (f.repository, f.dir().join("0".repeat(64))),
+    ] {
+        fs::copy(payload.path(), &foreign_payload).unwrap();
+        let output = operations::server_command(&hybrid)
+            .arg("migrate")
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(&format!(
+                "storage contains Scion data for repository {repository}"
+            )),
+            "{stderr}"
+        );
+        assert!(!mode.exists());
+        assert!(!f.root.path().join(".githearth-storage-id").exists());
+        fs::remove_file(foreign_payload).unwrap();
+    }
+
     migrate_0078(&f, &hybrid).await;
     assert_eq!(fs::read_to_string(mode).unwrap(), "hybrid\n");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_refuses_0078_hybrid_binding_after_switch_without_mode_marker() {
+    let f = hybrid_fixture().await;
+    let work = tempfile::tempdir().unwrap();
+    seeded_repository(&f, work.path());
+    let (hybrid, scion) = mode_configs(&f, work.path());
+    report(&hybrid, "fence").await;
+    report(&hybrid, "switch").await;
+    rewind_to_0078(&f).await;
+
+    let mode = f.root.path().join(".githearth-installation-mode");
+    let original = fs::read(&mode).unwrap();
+    assert_eq!(original, b"scion_only\n");
+    fs::remove_file(&mode).unwrap();
+
+    let output = operations::server_command(&hybrid)
+        .arg("migrate")
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("restore the original installation mode marker"),
+        "{stderr}"
+    );
+    assert!(!mode.exists());
+    assert!(!f.root.path().join(".githearth-storage-id").exists());
+
+    fs::write(mode, original).unwrap();
+    migrate_0078(&f, &scion).await;
 }
 
 #[tokio::test]

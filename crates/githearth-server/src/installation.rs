@@ -215,7 +215,7 @@ fn git_repository_inventory(
 
 fn scion_repository_inventory(
     directory: &File,
-    require_empty_payloads: bool,
+    projected_objects: Option<&BTreeSet<(Uuid, String)>>,
 ) -> Result<BTreeSet<Uuid>> {
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -242,12 +242,18 @@ fn scion_repository_inventory(
             FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
             "Scion storage repository {id} must be a real directory"
         );
-        if require_empty_payloads {
+        if let Some(objects) = projected_objects {
             let repository = openat(&store, name, flags, Mode::empty())?;
             for entry in Dir::read_from(&repository)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
+                }
                 ensure!(
-                    matches!(entry?.file_name().to_bytes(), b"." | b".."),
-                    "storage contains Scion data for repository {id} without cutover history"
+                    name.to_str()
+                        .is_ok_and(|name| objects.contains(&(id, name.to_owned()))),
+                    "storage contains Scion data for repository {id} without a matching cutover manifest"
                 );
             }
         }
@@ -265,6 +271,20 @@ async fn check_legacy(
 ) -> Result<()> {
     if matches!(binding, Binding::Archive) {
         return Ok(());
+    }
+    let root = &config.storage_root;
+    let has_switch_baseline = (!marked || config.installation_mode == InstallationMode::ScionOnly)
+        && has_table(conn, "cutover_site").await?
+        && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM cutover_site)")
+            .fetch_one(&mut *conn)
+            .await?;
+    // A reversal retains the baseline and switch report. Only the original
+    // mode marker can establish the current authority for an unbound pair.
+    if !marked {
+        ensure!(
+            !has_switch_baseline && crate::cutover::switch_evidence(root)?.is_none(),
+            "cutover evidence exists but the installation mode marker is missing; restore the original installation mode marker and rerun migrate with the matching configuration"
+        );
     }
     let has_repositories = has_table(conn, "repositories").await?;
     let scion_schema = has_table(conn, "scion_changesets").await?;
@@ -288,7 +308,6 @@ async fn check_legacy(
     } else {
         BTreeMap::new()
     };
-    let root = &config.storage_root;
     let has_scion_storage = storage_subdirectory(root, crate::changesets::ROOT_DIR)?;
     if config.installation_mode == InstallationMode::Hybrid {
         // A 0078 catch-up could run before the mode marker existed. It opened
@@ -317,26 +336,14 @@ async fn check_legacy(
             "storage contains Scion data; use a matching installation profile"
         );
         if projected {
-            check_scion_inventory(
-                directory,
-                has_scion_storage,
-                &repositories,
-                &history,
-                history.is_empty(),
-            )?;
+            check_scion_inventory(directory, has_scion_storage, &repositories, &history)?;
         }
         return git_repository_inventory(root, &repositories, false);
     }
 
-    if marked
-        && has_table(conn, "cutover_site").await?
-        && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM cutover_site)")
-            .fetch_one(&mut *conn)
-            .await?
-        && crate::cutover::switch_evidence(root)?.is_some()
-    {
+    if marked && has_switch_baseline && crate::cutover::switch_evidence(root)?.is_some() {
         git_repository_inventory(root, &repositories, true)?;
-        return check_scion_inventory(directory, has_scion_storage, &repositories, &history, false);
+        return check_scion_inventory(directory, has_scion_storage, &repositories, &history);
     }
 
     ensure!(
@@ -361,7 +368,7 @@ async fn check_legacy(
             "database contains Git activity; use its Git storage or follow the installation conversion path"
         );
     }
-    check_scion_inventory(directory, true, &repositories, &history, false)?;
+    check_scion_inventory(directory, true, &repositories, &history)?;
     ensure!(
         confirmed
             || repositories
@@ -377,11 +384,10 @@ fn check_scion_inventory(
     has_scion_storage: bool,
     repositories: &BTreeMap<Uuid, String>,
     history: &BTreeSet<Uuid>,
-    require_empty_payloads: bool,
 ) -> Result<()> {
     let directory = directory.context("Scion preview storage is missing")?;
     let inventory = if has_scion_storage {
-        scion_repository_inventory(directory, require_empty_payloads)?
+        scion_repository_inventory(directory, None)?
     } else {
         BTreeSet::new()
     };
@@ -729,10 +735,18 @@ async fn migrate_with_binding(
         let expected = scion::inventory(&mut conn)
             .await
             .context("cannot read Scion manifest inventory")?;
+        let verify_projection = identity.is_none()
+            && config.installation_mode == InstallationMode::Hybrid
+            && storage_subdirectory(root, crate::changesets::ROOT_DIR)?;
         let directory = directory.try_clone()?;
-        tokio::task::spawn_blocking(move || scion::verify_objects_at(&directory, &expected))
-            .await?
-            .context("cannot verify Scion blobs; use the original storage and database")?;
+        tokio::task::spawn_blocking(move || {
+            if verify_projection {
+                scion_repository_inventory(&directory, Some(&expected.objects))?;
+            }
+            scion::verify_objects_at(&directory, &expected)
+                .context("cannot verify Scion blobs; use the original storage and database")
+        })
+        .await??;
     }
     // Setup supplies its config and keys only after the locked check.
     prepare(created)?;
