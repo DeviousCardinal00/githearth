@@ -10,6 +10,8 @@
 mod database;
 use database::DisposableDatabase;
 
+use githearth_core::GitObjectFormat;
+use githearth_git::layout::Storage;
 use githearth_server::{MIGRATOR, pins};
 use sqlx::PgPool;
 use std::path::Path;
@@ -52,6 +54,8 @@ async fn upgraded_installation_keeps_backfilled_pins_for_the_documented_retentio
     let pool = PgPool::connect(&database).await.unwrap();
 
     // 1. The installation before the pin migrations.
+    let storage_root = tempfile::tempdir().unwrap();
+    let storage = Storage::open(storage_root.path()).unwrap();
     let old = migrations_through(44);
     run_migrations(&pool, old.path()).await;
     let pins_exist: bool =
@@ -64,6 +68,7 @@ async fn upgraded_installation_keeps_backfilled_pins_for_the_documented_retentio
     let account = Uuid::new_v4();
     let organization = Uuid::new_v4();
     let repository = Uuid::new_v4();
+    let operation = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO accounts (id, username, password_hash) VALUES ($1, 'backfill-owner', 'x')",
     )
@@ -78,6 +83,9 @@ async fn upgraded_installation_keeps_backfilled_pins_for_the_documented_retentio
     .execute(&pool)
     .await
     .unwrap();
+    storage
+        .create(repository, operation, GitObjectFormat::Sha1)
+        .unwrap();
     sqlx::query(
         "INSERT INTO repositories \
          (id, organization_id, name, status, operation_id, created_by) \
@@ -85,7 +93,7 @@ async fn upgraded_installation_keeps_backfilled_pins_for_the_documented_retentio
     )
     .bind(repository)
     .bind(organization)
-    .bind(Uuid::new_v4())
+    .bind(operation)
     .bind(account)
     .execute(&pool)
     .await
@@ -221,7 +229,6 @@ async fn upgraded_installation_keeps_backfilled_pins_for_the_documented_retentio
 
     // 4. The configured-retention pass extends a larger window and never
     // shortens the repaired one.
-    let storage = tempfile::tempdir().unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GITHEARTH_") {
@@ -230,7 +237,7 @@ async fn upgraded_installation_keeps_backfilled_pins_for_the_documented_retentio
     }
     let output = command
         .env("GITHEARTH_DATABASE_URL", &database)
-        .env("GITHEARTH_STORAGE_ROOT", storage.path())
+        .env("GITHEARTH_STORAGE_ROOT", storage_root.path())
         .env("GITHEARTH_HOUSEKEEPING_PIN_RETENTION_DAYS", "120")
         .arg("migrate")
         .output()

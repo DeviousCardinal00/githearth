@@ -1255,7 +1255,7 @@ mod tests {
         assert!(
             checks[0]
                 .detail
-                .contains("does not exist; will be created by serve")
+                .contains("does not exist; run setup or migrate to create it")
         );
     }
 
