@@ -2385,6 +2385,7 @@ pub(crate) async fn create_pull_review(
             };
 
             let mut tx = state.pool.begin().await?;
+            crate::locks::audit_actor(&mut tx, crate::AuditActor::account(actor_id)).await?;
             if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
                 return Err(not_active());
             }

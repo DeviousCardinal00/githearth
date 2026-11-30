@@ -26,14 +26,24 @@ transfer transaction. Dispatch and runner writes serialize with that change.
 Acquire only the locks a transaction needs. Within each kind, acquire
 multiple rows in ascending UUID order, independent of their role in the
 operation (for example, source vs. target). Acquire Git storage guards in UUID
-order before opening the database transaction.
+order before opening the database transaction. Operator bootstrap and reset
+take their advisory lock first. Transactions that need the enabled-administrator
+advisory lock take it before lifecycle rows.
 
-1. Organizations, then accounts, then service accounts.
+1. Organizations, then accounts, then service accounts. Email changes on
+   existing accounts and erasure take `FOR NO KEY UPDATE` on the account before
+   locking normalized email addresses in sorted order. Invitation issuance
+   takes the organization lock before the email advisory lock and may then
+   take `FOR KEY SHARE` for the recipient foreign key. Keep the account lock
+   compatible with that check until the email locks are held. Erasure can then
+   clear the unique username, which upgrades its account row lock.
 2. Fork topology and repository name advisory locks, when needed, then
    repository rows. Fork creation and transfer take the parent's topology
    lock before taking a name lock. Include both sides of a fork workflow and
    the parent and children of a transfer in the repository set. Take any
    merge-publication advisory lock after the repository row and before a pull.
+   Scion publication takes its organization quota file lock after the repository
+   row. The object store takes its quota file lock under the tenant gate.
 3. Pull requests.
 4. Runner enrollments, then runs.
 5. Jobs and credentials, including access tokens. A run lock serializes
@@ -44,7 +54,8 @@ order before opening the database transaction.
 
 Use the shared lock helpers for organization and audit-chain sets. If a
 transaction locks both a pull and its merge state, take the pull first. Audit actor
-foreign keys take an account key-share lock. Journal replay takes that lock
+foreign keys take an account key-share lock. Invitation issuance takes the
+issuer's lock before the email lock. Journal replay takes the actor lock
 before locking repository and workflow rows. A transaction that only cancels
 or reaps runs can start at the run. A transfer closes and audits its
 already-locked pulls after workflow cancellation.

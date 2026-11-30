@@ -1659,7 +1659,95 @@ async fn wait_for_blocked_backend(pool: &PgPool, blocker: i32) -> i32 {
         }
     })
     .await
-    .expect("request reached the expected row lock")
+    .expect("request reached the expected lock")
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn account_erasure_waits_for_invitation_recipient_binding() {
+    use std::time::Duration;
+
+    let installation = Installation::new("erasure-invitation-race").await;
+    let pool = installation.pool().await;
+    let (state, admin, _) = admin(&installation, &pool).await;
+    let app = router(state);
+    org(&app, &admin, "erasure-invitation-race").await;
+    let address = "recipient@example.com";
+    let account = insert_account(&pool, "recipient", address).await;
+    sqlx::query("UPDATE accounts SET email_verified_at = now() WHERE id = $1")
+        .bind(account)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // PostgreSQL fires BEFORE INSERT triggers alphabetically. Pause after
+    // bind_invitation_recipient takes the email lock and before the FK check.
+    sqlx::raw_sql(
+        "CREATE FUNCTION pause_invitation_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(77964);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER pause_invitation_insert BEFORE INSERT ON invitations
+         FOR EACH ROW EXECUTE FUNCTION pause_invitation_insert();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(77964)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+
+    let inviting = tokio::spawn({
+        let app = app.clone();
+        let admin = admin.clone();
+        async move {
+            api(
+                &app,
+                "POST",
+                &format!("{ORGANIZATIONS}/erasure-invitation-race/invitations"),
+                Some(&admin),
+                json!({"email": address, "role": "member"}),
+                StatusCode::CREATED,
+            )
+            .await
+        }
+    });
+    let inviting_pid = wait_for_blocked_backend(&pool, gate_pid).await;
+    let erasing = tokio::spawn(async move {
+        api(
+            &app,
+            "DELETE",
+            &format!("/api/v1/admin/accounts/{account}"),
+            Some(&admin),
+            Value::Null,
+            StatusCode::NO_CONTENT,
+        )
+        .await
+    });
+    wait_for_blocked_backend(&pool, inviting_pid).await;
+    gate.commit().await.unwrap();
+
+    let (invitation, erased) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(inviting, erasing)
+    })
+    .await
+    .expect("invitation issuance and erasure both finish");
+    let invitation = invitation.unwrap();
+    erased.unwrap();
+    let retained: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM invitations WHERE id = $1)")
+            .bind(id(&invitation))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!retained);
 }
 
 #[tokio::test]

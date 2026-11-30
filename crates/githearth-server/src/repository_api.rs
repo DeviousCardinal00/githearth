@@ -1085,6 +1085,7 @@ pub(crate) async fn update(
             }
 
             let mut tx = state.pool.begin().await?;
+            crate::locks::audit_actor(&mut tx, crate::AuditActor::account(loaded.actor_id)).await?;
             if let Some(ref new_name) = input.name {
                 repositories::lock_name(&mut tx, loaded.org_id, new_name).await?;
             }

@@ -236,6 +236,7 @@ pub(crate) async fn create(
     membership::lock_organization(&mut tx, loaded.org_id).await?;
     let loaded = membership::reauthorize(&mut tx, loaded).await?;
     loaded.require(state, githearth_authz::Action::InvitationCreate)?;
+    crate::locks::audit_actor(&mut tx, crate::AuditActor::account(loaded.account.id)).await?;
     let team_id: Option<Uuid> = match input.team.as_deref() {
         None => None,
         Some(slug) => {

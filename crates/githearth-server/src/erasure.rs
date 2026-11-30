@@ -37,8 +37,11 @@ async fn delete_account(
         let ids = member_organizations(&mut tx, id).await?;
         let organizations =
             crate::locks::organizations(&mut tx, &ids, crate::locks::Mode::Write).await?;
+        // Fence membership and identity writes while allowing an invitation
+        // that already holds an email lock to finish its recipient FK check.
         let target: (bool, bool, Option<String>) = sqlx::query_as(
-            "SELECT is_admin, deleted_at IS NOT NULL, username FROM accounts WHERE id = $1 FOR UPDATE",
+            "SELECT is_admin, deleted_at IS NOT NULL, username FROM accounts
+             WHERE id = $1 FOR NO KEY UPDATE",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -102,6 +105,8 @@ async fn delete_account(
         .bind(id)
         .fetch_all(&mut *tx)
         .await?;
+        // Clearing the unique username upgrades the account lock after every
+        // address lock has been acquired.
         sqlx::query(
             "UPDATE accounts SET deleted_at = clock_timestamp(), suspended = true,
              is_admin = false, must_change_password = false, username = NULL,
