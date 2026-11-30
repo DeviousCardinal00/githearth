@@ -1870,6 +1870,37 @@ async fn cutover_upgrades_0078_catch_up_with_empty_git_repository() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_upgrades_0078_unmarked_catch_up_after_interrupted_payload_write() {
+    let f = hybrid_fixture().await;
+    let work = tempfile::tempdir().unwrap();
+    let (_, bare, _) = seeded_repository(&f, work.path());
+    git(
+        &bare,
+        &[
+            "fetch",
+            work.path().to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    let (hybrid, _) = mode_configs(&f, work.path());
+    // Recreate a 0078 interruption between writing and renaming a payload,
+    // before any projection manifests have committed.
+    fs::create_dir_all(f.dir()).unwrap();
+    let staging = f.dir().join(format!(".tmp-{}", Uuid::new_v4().simple()));
+    fs::write(&staging, b"partial payload").unwrap();
+
+    let retry = report(&hybrid, "catch-up").await;
+    assert_eq!(item(&retry, f.repository)["imported"], 2);
+    assert!(staging.is_file());
+    rewind_to_0078(&f).await;
+    fs::remove_file(f.root.path().join(".githearth-installation-mode")).unwrap();
+
+    migrate_0078(&f, &hybrid).await;
+    assert_eq!(fs::read(staging).unwrap(), b"partial payload");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_upgrades_0078_unmarked_catch_up_with_projected_history() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
@@ -1911,6 +1942,10 @@ async fn cutover_upgrades_0078_unmarked_catch_up_with_projected_history() {
     for (repository, foreign_payload) in [
         (empty, empty_dir.join(payload.file_name())),
         (f.repository, f.dir().join("0".repeat(64))),
+        (
+            f.repository,
+            f.dir().join(format!(".tmp-{}", Uuid::new_v4())),
+        ),
     ] {
         fs::copy(payload.path(), &foreign_payload).unwrap();
         let output = operations::server_command(&hybrid)

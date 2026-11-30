@@ -213,6 +213,16 @@ fn git_repository_inventory(
     Ok(())
 }
 
+fn is_0078_payload_staging_name(name: &str) -> bool {
+    name.strip_prefix(".tmp-").is_some_and(|suffix| {
+        Uuid::parse_str(suffix).is_ok_and(|id| {
+            id.get_version() == Some(uuid::Version::Random)
+                && id.get_variant() == uuid::Variant::RFC4122
+                && id.simple().to_string() == suffix
+        })
+    })
+}
+
 fn scion_repository_inventory(
     directory: &File,
     projected_objects: Option<&BTreeSet<(Uuid, String)>>,
@@ -248,6 +258,15 @@ fn scion_repository_inventory(
                 let entry = entry?;
                 let name = entry.file_name();
                 if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                // A 0078 retry could commit the projection while leaving a
+                // staging file for the normal Scion payload sweep.
+                if name.to_str().is_ok_and(is_0078_payload_staging_name)
+                    && FileType::from_raw_mode(
+                        statat(&repository, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
+                    ) == FileType::RegularFile
+                {
                     continue;
                 }
                 ensure!(
