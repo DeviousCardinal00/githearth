@@ -2311,6 +2311,161 @@ async fn cutover_refuses_conflicting_0078_switch_evidence() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_rejects_stale_0078_storage_after_an_empty_commit() {
+    let f = hybrid_fixture().await;
+    let work = tempfile::tempdir().unwrap();
+    let (_, bare, _) = seeded_repository(&f, work.path());
+    git(
+        work.path(),
+        &["push", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+    let (hybrid, scion) = mode_configs(&f, work.path());
+    report(&hybrid, "catch-up").await;
+
+    let stale = tempfile::tempdir().unwrap();
+    assert!(
+        std::process::Command::new("cp")
+            .arg("-R")
+            .arg(f.root.path().join("."))
+            .arg(stale.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    for marker in [".githearth-installation-mode", ".githearth-storage-id"] {
+        fs::remove_file(stale.path().join(marker)).unwrap();
+    }
+    let stale_config = work.path().join("stale.toml");
+    let mut settings = Config::load_operations(Some(&hybrid)).unwrap();
+    settings.storage_root = stale.path().canonicalize().unwrap();
+    fs::write(&stale_config, toml::to_string(&settings).unwrap()).unwrap();
+
+    git(
+        work.path(),
+        &["commit", "--allow-empty", "-m", "empty push"],
+    );
+    git(
+        work.path(),
+        &["push", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+    let tip = oid(&bare, MAIN);
+    report(&hybrid, "fence").await;
+    report(&hybrid, "switch").await;
+    rewind_to_0078(&f).await;
+    for marker in [
+        ".githearth-installation-mode",
+        ".githearth-cutover-switch.json",
+    ] {
+        fs::remove_file(f.root.path().join(marker)).unwrap();
+    }
+    let payloads = |root: &Path| {
+        storage_snapshot(&root.join(f.dir().strip_prefix(f.root.path()).unwrap()))
+            .into_iter()
+            .map(|(path, digest)| (path.file_name().unwrap().to_owned(), digest))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(payloads(stale.path()), payloads(f.root.path()));
+
+    let before = storage_snapshot(stale.path());
+    let output = operations::server_command(&stale_config)
+        .arg("migrate")
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("legacy Git storage is stale"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("mapped Git commit {tip} is missing")),
+        "{stderr}"
+    );
+    assert_eq!(storage_snapshot(stale.path()), before);
+    let unbound: bool = sqlx::query_scalar("SELECT to_regclass('installation_identity') IS NULL")
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+    assert!(unbound);
+
+    run_migrate_0078(&f, &hybrid).await;
+    assert_pending_legacy_switch(&f).await;
+    report(&hybrid, "switch").await;
+    verify_installation(&f, &scion).await;
+    assert_eq!(oid(&bare, MAIN), tip);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_binding_transactions_override_async_commit() {
+    let f = hybrid_fixture().await;
+    let work = tempfile::tempdir().unwrap();
+    let (hybrid, scion) = mode_configs(&f, work.path());
+    seeded_repository(&f, work.path());
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "ALTER DATABASE \"{database}\" SET synchronous_commit = off"
+    ))
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    let connection = PgPool::connect(&f.db.url).await.unwrap();
+    let setting: String = sqlx::query_scalar("SHOW synchronous_commit")
+        .fetch_one(&connection)
+        .await
+        .unwrap();
+    assert_eq!(setting, "off");
+    connection.close().await;
+
+    // Recreate an unbound pre-0081 database, keeping a trigger on the identity
+    // table so each reservation and handoff must override the session default.
+    sqlx::raw_sql(
+        "DELETE FROM installation_identity;
+         ALTER TABLE installation_identity DROP COLUMN cutover_source;
+         DELETE FROM _sqlx_migrations WHERE version = 81;
+         CREATE FUNCTION assert_durable_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF current_setting('synchronous_commit') <> 'on' THEN
+                 RAISE EXCEPTION 'installation identity write must commit synchronously';
+             END IF;
+             RETURN NEW;
+         END;
+         $$;
+         CREATE TRIGGER durable_binding BEFORE INSERT OR UPDATE ON installation_identity
+             FOR EACH ROW EXECUTE FUNCTION assert_durable_binding();",
+    )
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    fs::remove_file(f.root.path().join(".githearth-storage-id")).unwrap();
+    fs::remove_file(f.root.path().join(".githearth-installation-mode")).unwrap();
+    migrate_0078(&f, &hybrid).await;
+    report(&hybrid, "fence").await;
+    report(&hybrid, "switch").await;
+    verify_installation(&f, &scion).await;
+
+    // Exercise the migration path that publishes a UUID and records an
+    // already committed legacy switch as a pending profile in 0081.
+    sqlx::query("DELETE FROM installation_identity")
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    for marker in [
+        ".githearth-storage-id",
+        ".githearth-installation-mode",
+        ".githearth-cutover-switch.json",
+    ] {
+        fs::remove_file(f.root.path().join(marker)).unwrap();
+    }
+    run_migrate_0078(&f, &hybrid).await;
+    assert_pending_legacy_switch(&f).await;
+    report(&scion, "reverse").await;
+    verify_installation(&f, &hybrid).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_resumes_0078_unmarked_switch_in_either_direction() {
     for (action, interrupt) in [("switch", false), ("reverse", false), ("reverse", true)] {
         let f = hybrid_fixture().await;

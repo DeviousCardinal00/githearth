@@ -97,17 +97,28 @@ pub struct Record {
 /// Read-only integrity check. Returns the last sequence (0 when absent)
 /// and does NOT create, write, or truncate the file.
 pub fn verify(repo_path: &Path) -> Result<u64, JournalError> {
-    let path = repo_path.join("githearth").join("journal");
-    let mut file = match fs::File::open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(JournalError::Io(e)),
-    };
-    let (records, torn) = read_frames(&mut file)?;
+    let (sequence, torn) = verified_prefix(repo_path)?;
     if let Some(offset) = torn {
         return Err(JournalError::TornTail { offset });
     }
-    Ok(records.last().map(|r| r.sequence).unwrap_or(0))
+    Ok(sequence)
+}
+
+/// Verify the intact prefix without requiring a torn final frame to be
+/// repaired first. Startup can discard that incomplete frame during replay.
+pub fn verify_complete_prefix(repo_path: &Path) -> Result<u64, JournalError> {
+    verified_prefix(repo_path).map(|(sequence, _)| sequence)
+}
+
+fn verified_prefix(repo_path: &Path) -> Result<(u64, Option<u64>), JournalError> {
+    let path = repo_path.join("githearth").join("journal");
+    let mut file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, None)),
+        Err(e) => return Err(JournalError::Io(e)),
+    };
+    let (records, torn) = read_frames(&mut file)?;
+    Ok((records.last().map_or(0, |record| record.sequence), torn))
 }
 
 #[derive(Debug)]

@@ -989,6 +989,94 @@ pub(crate) fn switch_evidence(root: &Path) -> Result<Option<BTreeMap<Uuid, Recov
     ))
 }
 
+/// Check the Git inputs needed to resume a 0078 projection or switch before
+/// migration binds a root. An empty Git commit can share all its payloads
+/// with a previous projection, so the Scion inventory alone cannot do this.
+pub(crate) async fn verify_legacy_projection(
+    conn: &mut PgConnection,
+    root: &Path,
+    pending_switch: bool,
+) -> Result<()> {
+    let storage = Storage::open_root(root, Default::default())?;
+    let mut report = switch_evidence(root)?.unwrap_or_default();
+    for (id, status) in repository_rows(conn).await? {
+        let revisions = mapping(conn, id).await?;
+        let evidence = report.remove(&id);
+        if !pending_switch
+            && revisions.is_empty()
+            && evidence.as_ref().is_none_or(|item| item.metadata_only)
+        {
+            continue;
+        }
+        let path = if storage.repository_path(id).try_exists()? {
+            Some(storage.read_path(id)?)
+        } else if root.join("trash").try_exists()? {
+            storage.find_trash(id)?.map(|entry| entry.path)
+        } else {
+            None
+        };
+        let Some(path) = path else {
+            // Expired trash can legitimately leave historical mappings behind.
+            ensure!(
+                matches!(status.as_str(), "deleted" | "failed"),
+                "projected Git repository {id} is missing"
+            );
+            continue;
+        };
+        let side = githearth_git::layout::existing_cutover_path(&path)?
+            .with_context(|| format!("missing cutover store for repository {id}"))?;
+        let evidence = evidence.unwrap_or_default();
+        evidence.verify(&side, &revisions)?;
+        if pending_switch {
+            let repo = git::Repository::new(&path);
+            repo.verify()?;
+            let git_refs = repo.refs()?;
+            let scion_refs: Vec<(String, String)> =
+                sqlx::query_as("SELECT name, revision FROM scion_refs WHERE repository_id = $1")
+                    .bind(id)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            ensure!(
+                git_refs
+                    .keys()
+                    .filter(|name| name.starts_with("refs/heads/"))
+                    .count()
+                    == scion_refs.len(),
+                "projected branch inventory differs in Git repository {id}"
+            );
+            for (name, revision) in &scion_refs {
+                ensure!(
+                    git_refs
+                        .get(name)
+                        .and_then(|oid| revisions.get(&oid.to_string()))
+                        == Some(revision),
+                    "projected ref {name} at Scion revision {revision} is missing or differs in Git repository {id}"
+                );
+            }
+            for (name, oid) in &evidence.git_refs {
+                ensure!(
+                    git_refs
+                        .get(name)
+                        .is_some_and(|tip| tip.to_string() == *oid),
+                    "switch report ref {name} at Git object {oid} is missing or differs in Git repository {id}"
+                );
+            }
+            for anchor in anchors(conn, id)
+                .await?
+                .into_iter()
+                .filter(|anchor| anchor.required)
+            {
+                ensure!(
+                    repo.has_commit(&anchor.git_oid)?,
+                    "repository {id} is missing live pinned Git commit {}",
+                    anchor.git_oid
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct PendingPublication {
     operation_id: Uuid,

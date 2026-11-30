@@ -214,6 +214,47 @@ fn git_repository_inventory(
     Ok(())
 }
 
+async fn verify_legacy_journal_positions(conn: &mut PgConnection, root: &Path) -> Result<()> {
+    let positions: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT r.id, r.status, GREATEST(r.journal_applied, p.sequence)
+         FROM repositories r
+         LEFT JOIN (
+             SELECT repository_id, max(journal_sequence) AS sequence
+             FROM repository_pushes GROUP BY repository_id
+         ) p ON p.repository_id = r.id
+         WHERE GREATEST(r.journal_applied, p.sequence) > 0",
+    )
+    .fetch_all(conn)
+    .await?;
+    if positions.is_empty() {
+        return Ok(());
+    }
+    let storage = githearth_git::layout::Storage::open_root(root, Default::default())?;
+    let has_trash = storage_subdirectory(root, "trash")?;
+    for (id, status, required) in positions {
+        let path = if storage.repository_path(id).try_exists()? {
+            Some(storage.read_path(id)?)
+        } else if has_trash {
+            storage.find_trash(id)?.map(|entry| entry.path)
+        } else {
+            None
+        };
+        let Some(path) = path else {
+            ensure!(
+                status == "deleted",
+                "repository {id} has database journal sequence {required} but no Git storage"
+            );
+            continue;
+        };
+        let available = githearth_git::journal::verify_complete_prefix(&path)?;
+        ensure!(
+            available >= required as u64,
+            "repository {id} has database journal sequence {required} beyond the storage journal sequence {available}"
+        );
+    }
+    Ok(())
+}
+
 fn is_0078_payload_staging_name(name: &str) -> bool {
     name.strip_prefix(".tmp-").is_some_and(|suffix| {
         Uuid::parse_str(suffix).is_ok_and(|id| {
@@ -516,9 +557,9 @@ async fn check(
                 if marked {
                     return Ok((identity, false));
                 }
-                if check_legacy(conn, config, Some(directory), false, Binding::Migrate).await? {
-                    return Ok((identity, true));
-                }
+                let pending_switch = config.installation_mode == InstallationMode::Hybrid
+                    && check_legacy(conn, config, Some(directory), false, Binding::Migrate).await?;
+                return Ok((identity, pending_switch));
             }
             ensure!(
                 marked && storage_id == Some(binding.storage_id),
@@ -596,6 +637,14 @@ async fn lock_database(pool: &PgPool) -> Result<sqlx::pool::PoolConnection<sqlx:
         .await
         .context("cannot lock installation database")?;
     Ok(conn)
+}
+
+async fn begin_durable(conn: &mut PgConnection) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    let mut tx = conn.begin().await?;
+    sqlx::query("SET LOCAL synchronous_commit = on")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 /// Hold the binding locks while cutover checks and changes authority.
@@ -677,10 +726,7 @@ impl CutoverBinding {
         source: InstallationMode,
         destination: InstallationMode,
     ) -> Result<()> {
-        let mut tx = self.conn.begin().await?;
-        sqlx::query("SET LOCAL synchronous_commit = on")
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = begin_durable(&mut self.conn).await?;
         let changed = sqlx::query(
             "UPDATE installation_identity SET profile = $1, cutover_source = $2
              WHERE profile = $2 AND pending_root IS NULL
@@ -703,10 +749,7 @@ impl CutoverBinding {
         config: &Config,
         source: InstallationMode,
     ) -> Result<()> {
-        let mut tx = self.conn.begin().await?;
-        sqlx::query("SET LOCAL synchronous_commit = on")
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = begin_durable(&mut self.conn).await?;
         let cleared = sqlx::query(
             "UPDATE installation_identity SET cutover_source = NULL
              WHERE profile = $1 AND cutover_source = $2",
@@ -729,7 +772,18 @@ async fn reserve_binding(
     conn: &mut PgConnection,
     config: &Config,
     directory: &File,
+    identity: Option<Identity>,
 ) -> Result<Identity> {
+    if let Some(identity) = identity {
+        if identity.pending_root.is_some() {
+            // A prior version could have reserved this row asynchronously.
+            // Write it in this transaction so commit flushes the earlier WAL too.
+            sqlx::query("UPDATE installation_identity SET pending_root = pending_root")
+                .execute(conn)
+                .await?;
+        }
+        return Ok(identity);
+    }
     let profile = config.installation_mode.as_str();
     let id = Uuid::new_v4();
     let root = root_fingerprint(directory, &config.storage_root)?;
@@ -763,15 +817,17 @@ async fn finish_binding(
         publish(directory, identity.storage_id)?;
     }
     directory.sync_all()?;
+    let mut tx = begin_durable(conn).await?;
     sqlx::query(if pending_switch {
         "UPDATE installation_identity
          SET pending_root = NULL, profile = 'scion_only', cutover_source = 'hybrid'"
     } else {
         "UPDATE installation_identity SET pending_root = NULL"
     })
-    .execute(conn)
+    .execute(&mut *tx)
     .await
     .context("cannot finalize installation identity")?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -834,6 +890,36 @@ async fn migrate_with_binding(
     }
     let _storage_lock = lock_storage_for_binding(&directory).await?;
     let (identity, pending_switch) = check(&mut conn, config, Some(&directory), binding).await?;
+    if identity.as_ref().is_none_or(|id| id.pending_root.is_some()) {
+        const STALE_GIT: &str = "legacy Git storage is stale or inconsistent with the database; use the original storage and database";
+        if pending_switch {
+            let positions = crate::backup::repository_positions(config, &mut conn)
+                .await
+                .context(STALE_GIT)?;
+            let storage = githearth_git::layout::Storage::open_existing(root)?;
+            for position in positions
+                .iter()
+                .filter(|position| position.journal_position > 0)
+            {
+                let path =
+                    crate::backup::repository_git_path(&storage, position.id, &position.status)?
+                        .context("journaled Git repository is missing")?;
+                let refs = githearth_git::layout::read_refs(&path).context(STALE_GIT)?;
+                crate::backup::verify_journaled_refs(position, &path, &refs).context(STALE_GIT)?;
+            }
+        } else if config.installation_mode == InstallationMode::Hybrid
+            && has_table(&mut conn, "repository_pushes").await?
+        {
+            verify_legacy_journal_positions(&mut conn, root)
+                .await
+                .context(STALE_GIT)?;
+        }
+        if has_table(&mut conn, "cutover_revisions").await? {
+            crate::cutover::verify_legacy_projection(&mut conn, root, pending_switch)
+                .await
+                .context(STALE_GIT)?;
+        }
+    }
     if identity.as_ref().is_none_or(|id| id.pending_root.is_some())
         && has_table(&mut conn, "scion_changesets").await?
     {
@@ -855,6 +941,16 @@ async fn migrate_with_binding(
     }
     // Setup supplies its config and keys only after the locked check.
     prepare(created)?;
+
+    // Commit the migration and its binding reservation together, so a retry
+    // can distinguish an interrupted fresh install from a legacy database.
+    let mut tx = begin_durable(&mut conn).await?;
+    MIGRATOR.run_direct(&mut *tx).await.map_err(|_| {
+        anyhow::anyhow!("migration failed; inspect database availability and migration history")
+    })?;
+    let identity = reserve_binding(&mut tx, config, &directory, identity).await?;
+    tx.commit().await?;
+
     // Leave the legacy marker absent so a retry can recover the original
     // switch after the storage identity and pending handoff become durable.
     if !pending_switch {
@@ -863,17 +959,6 @@ async fn migrate_with_binding(
             .record_in_locked_storage(root, &directory)?;
     }
 
-    // Commit the migration and its binding reservation together, so a retry
-    // can distinguish an interrupted fresh install from a legacy database.
-    let mut tx = conn.begin().await?;
-    MIGRATOR.run_direct(&mut *tx).await.map_err(|_| {
-        anyhow::anyhow!("migration failed; inspect database availability and migration history")
-    })?;
-    let identity = match identity {
-        Some(identity) => identity,
-        None => reserve_binding(&mut tx, config, &directory).await?,
-    };
-    tx.commit().await?;
     finish_binding(&mut conn, &directory, identity, pending_switch).await?;
     Ok(if pending_switch {
         MigrationOutcome::PendingSwitch
@@ -890,13 +975,12 @@ pub(crate) async fn bind_archive(pool: &PgPool, config: &Config) -> Result<()> {
     let _storage_lock = lock_storage_for_binding(&directory).await?;
     let (identity, _) = check(&mut conn, config, Some(&directory), Binding::Archive).await?;
     if has_table(&mut conn, "installation_identity").await? {
+        let mut tx = begin_durable(&mut conn).await?;
+        let identity = reserve_binding(&mut tx, config, &directory, identity).await?;
+        tx.commit().await?;
         config
             .installation_mode
             .record_in_locked_storage(&config.storage_root, &directory)?;
-        let identity = match identity {
-            Some(identity) => identity,
-            None => reserve_binding(&mut conn, config, &directory).await?,
-        };
         finish_binding(&mut conn, &directory, identity, false).await?;
     }
     Ok(())
