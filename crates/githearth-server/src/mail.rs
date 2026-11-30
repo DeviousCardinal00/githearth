@@ -152,7 +152,9 @@ impl MailTransport for MemoryTransport {
 /// an error: an installation may run without mail. A configured installation
 /// with an unreadable credential file fails at start-up, before serving.
 pub fn transport_from_config(config: &Config) -> anyhow::Result<Arc<dyn MailTransport>> {
-    if config.smtp_host.is_empty() {
+    if config.installation_mode == crate::config::InstallationMode::ScionOnly
+        || config.smtp_host.is_empty()
+    {
         return Ok(Arc::new(DisabledTransport));
     }
     let password = match &config.smtp_password_file {

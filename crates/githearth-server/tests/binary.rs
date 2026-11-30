@@ -92,16 +92,22 @@ fn execute_scalar(url: &str, statement: &str) -> String {
 
 // SQLx takes its migration advisory lock per database, even with a custom search path.
 // Keep each CLI fixture on a separate database so other test processes cannot block it.
-struct Database(DisposableDatabase);
+struct Database {
+    database: DisposableDatabase,
+    storage: StorageGuard,
+}
 impl Database {
     fn new() -> Self {
-        Self(runtime().block_on(DisposableDatabase::fresh("gh_bin")))
+        Self {
+            database: runtime().block_on(DisposableDatabase::fresh("gh_bin")),
+            storage: StorageGuard::new(),
+        }
     }
     fn url(&self) -> &str {
-        &self.0.url
+        &self.database.url
     }
     fn execute(&self, statement: &str) {
-        execute(&self.0.url, statement);
+        execute(&self.database.url, statement);
     }
 }
 
@@ -226,6 +232,7 @@ fn send_signal(pid: u32, signal: &str) {
 fn migrate(database: &Database) -> Output {
     let mut command = server();
     command.env("GITHEARTH_DATABASE_URL", database.url());
+    command.env(database.storage.env().0, database.storage.env().1);
     command.arg("migrate");
     run(command)
 }
@@ -239,7 +246,7 @@ fn bootstrap(database: &Database, username: &str, password: &[u8]) -> Output {
 
 fn graceful_signal(signal: &str) {
     let database = Database::new();
-    let storage = StorageGuard::new();
+    let storage = &database.storage;
     let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
@@ -263,7 +270,6 @@ fn graceful_signal(signal: &str) {
     assert!(status.success(), "server exited with {status}: {logs}");
     assert!(logs.contains("HTTP server listening"), "{logs}");
     assert!(logs.contains("metrics endpoint enabled"), "{logs}");
-    drop(storage);
 }
 
 #[test]
@@ -534,8 +540,7 @@ fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
     let root = tempfile::tempdir().unwrap();
     let retired = root.path().join("retired.toml");
     let current = root.path().join("current.toml");
-    let storage = root.path().join("storage");
-    fs::create_dir(&storage).unwrap();
+    let storage = database.storage.path();
     for key in [&retired, &current] {
         githearth_server::secrets::generate_raw_key_file(key).unwrap();
     }
@@ -552,7 +557,7 @@ fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
             .args(args)
             .env("GITHEARTH_DATABASE_URL", database.url())
             .env("GITHEARTH_INSTALLATION_KEY_FILE", key)
-            .env("GITHEARTH_STORAGE_ROOT", &storage);
+            .env("GITHEARTH_STORAGE_ROOT", storage);
         if previous {
             command.env("GITHEARTH_INSTALLATION_KEY_PREVIOUS_FILE", &retired);
         }
@@ -631,7 +636,7 @@ fn secrets_commands_report_and_complete_a_partially_locked_rotation() {
         &config,
         toml::to_string(&Config {
             database_url: database.url().to_owned(),
-            storage_root: storage,
+            storage_root: storage.to_path_buf(),
             installation_key_file: current,
             installation_key_previous_file: retired.clone(),
             ..Config::default()
@@ -1030,15 +1035,12 @@ fn serve_stops_on_sigterm_while_waiting_for_tenant_quota() {
     use githearth_server::config::InstallationMode;
     use rustix::fs::{FlockOperation, flock};
 
-    let database = Database::new();
-    let migrated = migrate(&database);
-    assert!(migrated.status.success(), "{}", stderr(&migrated));
-
     for (mode, command_name) in [
         (InstallationMode::ScionOnly, "serve-scion-preview"),
         (InstallationMode::Hybrid, "serve"),
     ] {
-        let storage = StorageGuard::new();
+        let database = Database::new();
+        let storage = &database.storage;
         if mode == InstallationMode::ScionOnly {
             fs::write(
                 storage.path().join(".githearth-installation-mode"),
@@ -1055,6 +1057,10 @@ fn serve_stops_on_sigterm_while_waiting_for_tenant_quota() {
         };
         let config_path = storage.path().join("server.toml");
         fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        let mut migration = server();
+        migration.arg("--config").arg(&config_path).arg("migrate");
+        let migrated = run(migration);
+        assert!(migrated.status.success(), "{}", stderr(&migrated));
 
         let tenant = Uuid::new_v4().simple();
         let objects = storage.path().join("objects");
@@ -1134,7 +1140,7 @@ fn serve_stops_on_sigterm_during_pull_request_base_backfill() {
          FROM repo, owner",
     ));
 
-    let storage = StorageGuard::new();
+    let storage = &database.storage;
     let repo = githearth_git::layout::Storage::open(storage.path())
         .unwrap()
         .repository_path(repository);
@@ -1194,7 +1200,7 @@ fn serve_stops_on_sigterm_during_pull_request_base_backfill() {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn serve_reports_bind_failure() {
     let database = Database::new();
-    let storage = StorageGuard::new();
+    let storage = &database.storage;
     let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
@@ -1210,14 +1216,13 @@ fn serve_reports_bind_failure() {
     let message = stderr(&output);
     assert!(message.contains("cannot bind HTTP listener"), "{message}");
     drop(listener);
-    drop(storage);
 }
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn serve_refuses_a_missing_or_invalid_host_key_before_listening() {
     let database = Database::new();
-    let storage = StorageGuard::new();
+    let storage = &database.storage;
     let keys = tempfile::tempdir().unwrap();
     let missing = keys.path().join("missing.key");
     let invalid = keys.path().join("invalid.key");
@@ -1255,7 +1260,7 @@ fn serve_recovers_from_an_unreadable_smtp_credential_without_echoing_it() {
     use std::os::unix::fs::PermissionsExt;
 
     let database = Database::new();
-    let storage = StorageGuard::new();
+    let storage = &database.storage;
     let files = tempfile::tempdir().unwrap();
     let damaged = files.path().join("smtp-password");
     fs::write(&damaged, b"fixture-private\xff\n").unwrap();
@@ -1321,7 +1326,7 @@ fn serve_recovers_from_an_unreadable_smtp_credential_without_echoing_it() {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn serve_needs_a_key_to_encrypt_legacy_audit_material_before_becoming_ready() {
     let database = Database::new();
-    let storage = StorageGuard::new();
+    let storage = &database.storage;
     let key_dir = tempfile::tempdir().unwrap();
     let key = key_dir.path().join("installation.key");
     githearth_server::secrets::generate_raw_key_file(&key).unwrap();
@@ -1385,7 +1390,7 @@ fn serve_needs_a_key_to_encrypt_legacy_audit_material_before_becoming_ready() {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn startup_reports_failed_background_registration_and_retries_after_repair() {
     let database = Database::new();
-    let storage = StorageGuard::new();
+    let storage = &database.storage;
     let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
     database.execute("ALTER TABLE pinned_commits RENAME TO unavailable_pinned_commits");
@@ -1691,6 +1696,7 @@ fn audit_cli_prunes_aged_addresses_and_removes_unused_wrapped_keys() {
         let mut command = server();
         command
             .env("GITHEARTH_DATABASE_URL", database.url())
+            .env(database.storage.env().0, database.storage.env().1)
             .env("GITHEARTH_INSTALLATION_KEY_FILE", &key_path)
             .args(args);
         let output = run(command);

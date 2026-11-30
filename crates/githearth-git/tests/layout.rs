@@ -399,6 +399,9 @@ fn scratch_dir_is_removed_on_drop_and_when_leaked() {
     let path = scratch.path().to_path_buf();
     assert!(path.starts_with(root.join("tmp")));
     assert!(path.is_dir());
+    let candidates = storage.list_tmp().unwrap();
+    assert_eq!(storage.clean_tmp(&candidates, &HashSet::new()).unwrap(), 0);
+    assert!(path.is_dir());
     drop(scratch);
     assert!(!path.exists());
 

@@ -43,13 +43,13 @@ keeps storage identity stable across ownership changes. The store verifies
 the digest when reading or adopting an existing file. A single file per
 object avoids a second publication boundary between payload and sidecar.
 Directory opens reject symlinks in every path component. Object opens
-reject symlinks and require regular files. Reads take a shared directory
-flock, and all object operations use names relative to that repository's
-locked directory descriptor.
+reject symlinks and require regular files. Reads take a shared flock on the
+permanent writable file at `<root>/locks/scion-repositories/<repository UUID without hyphens>`.
+All object operations use names relative to the open repository directory.
 
 ## Durability and collection
 
-Every publisher takes the repository directory flock before acquiring a
+Every publisher takes the repository file lock exclusively before acquiring a
 database connection, then locks the repository row before writing file
 contents. The publisher writes each new object to a private temporary file,
 syncs the file, renames it, and syncs the directory and its ancestors through

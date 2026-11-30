@@ -260,8 +260,8 @@ The preview server schedules the native Scion sweep using the existing
 housekeeping interval, concurrency and grace settings. The same
 `housekeeping --repository <uuid>` command runs one explicit pass.
 Scheduled sweeps participate in the backup maintenance gate. The explicit
-command coordinates with backup through a filesystem lock and shares the
-same per-repository directory lock as the server.
+command takes a shared lock on `locks/scion-snapshot.lock`, which backup
+locks exclusively. It also uses the same per-repository lock file as the server.
 
 Every accepted Scion revision is a root while its repository is active.
 That includes a detached revision referenced by a review, historical files
