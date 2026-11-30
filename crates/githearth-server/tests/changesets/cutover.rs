@@ -32,6 +32,14 @@ fn oid(root: &Path, reference: &str) -> String {
         .into()
 }
 
+fn strand_recovery_lock(repo: &Path, revision: &Value) -> PathBuf {
+    let revision = revision.as_str().unwrap();
+    let lock = repo.join(format!("{CUTOVER_REF_PREFIX}{revision}.lock"));
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, b"interrupted update-ref").unwrap();
+    lock
+}
+
 fn config(f: &Fixture, mode: InstallationMode, bind: SocketAddr) -> Config {
     Config {
         database_url: f.db.url.clone(),
@@ -296,7 +304,9 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     );
     assert_eq!(f.counts().await.0, 0);
     assert!(!f.dir().exists());
+    let lock = strand_recovery_lock(&bare, original_revision);
     let caught_up = report(&hybrid_path, "catch-up").await;
+    assert!(!lock.exists());
     assert_eq!(item(&caught_up, f.repository)["imported"], 1);
     assert_eq!(
         dry["scion_revisions_sha256"],
@@ -407,7 +417,9 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
         503
     );
     stop(source).await;
+    let lock = strand_recovery_lock(&bare, original_revision);
     let switched = report(&hybrid_path, "switch").await;
+    assert!(!lock.exists());
     assert_eq!(switched["authority"], "scion_only");
     let converted = item(&switched, f.repository);
     assert_eq!(converted["git_refs"][MAIN], final_git);
@@ -1095,6 +1107,20 @@ async fn cutover_validates_retained_trash_and_reports_expired_trash() {
     let dry = report(&hybrid_path, "dry-run").await;
     assert_eq!(item(&dry, f.repository)["journal_position"], end);
     assert_eq!(item(&dry, f.repository)["git_refs"][MAIN], baseline);
+    let revision = &item(&dry, f.repository)["revisions"][&baseline];
+    let lock = strand_recovery_lock(&trash, revision);
+    report(&hybrid_path, "catch-up").await;
+    assert!(!lock.exists());
+    let lock = strand_recovery_lock(&trash, revision);
+    report(&hybrid_path, "fence").await;
+    // Switch and reversal preserve the trash entry so Hybrid can restore it.
+    let scion_path = work.path().join("scion.toml");
+    let scion = config(&f, InstallationMode::ScionOnly, free_port());
+    fs::write(&scion_path, toml::to_string(&scion).unwrap()).unwrap();
+    report(&hybrid_path, "switch").await;
+    assert!(!lock.exists());
+    report(&scion_path, "fence").await;
+    report(&scion_path, "reverse").await;
     git(&trash, &["update-ref", "-d", MAIN]);
     let corrupt = operations::server_command(&hybrid_path)
         .args(["cutover", "dry-run"])
@@ -1264,6 +1290,155 @@ fn scion_tip(report: &Value, repository: Uuid, branch: &str) -> RevisionId {
         .as_str()
         .unwrap();
     format!("scion:sha256:{raw}").parse().unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_validates_scion_edits_and_checks_all_objects_before_replaying_branches() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    const VALID: &str = "[submodule \"lib\"]\npath = lib\nurl = ../lib\n";
+    const INVALID: &str = "[submodule \"lib\"]\npath = lib\nurl = ../lib\nupdate = !false\n";
+
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (storage, bare, _) = seeded_repository(&f, work.path());
+    let other = create_repo(
+        &f.db.pool,
+        f.organization,
+        f.actor.account_id().unwrap(),
+        "other",
+    )
+    .await;
+    let other_bare = storage
+        .create(other, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    storage.fetch_refs(other, f.repository).unwrap();
+    let (hybrid_path, scion_path) = mode_configs(&f, work.path());
+    report(&hybrid_path, "fence").await;
+    let switched = report(&hybrid_path, "switch").await;
+
+    let http = Http::start(&scion_path, &f).await;
+    let session = f.session().await;
+    let edits = format!("{SOURCE}/edits");
+    let base = scion_tip(&switched, f.repository, MAIN).to_string();
+    let add = |path: &str, bytes: &str| json!({"op": "add", "path": path, "content": STANDARD.encode(bytes), "executable": false});
+    let mut request = edit(&base, "valid submodule configuration");
+    request["edits"] = json!([add(".gitmodules", VALID), add("config.txt", INVALID)]);
+    let (status, receipt, _, _) = http
+        .request(
+            "POST",
+            &edits,
+            &session,
+            Some(request),
+            Some(Uuid::new_v4()),
+        )
+        .await;
+    assert_eq!(status, 201, "{receipt}");
+
+    let base = receipt["revision"].as_str().unwrap();
+    let before = f.counts().await;
+    for rejected in [
+        json!({"op": "modify", "path": ".gitmodules", "content": STANDARD.encode(INVALID)}),
+        json!({"op": "rename", "from": "config.txt", "to": "vendor/.GITMODULES "}),
+        add(
+            "vendor/.gitmodules",
+            "[submodule \"lib\"]\npath = lib\nurl = -bad\n",
+        ),
+        add(
+            "vendor/.gitmodules",
+            "[submodule \"lib\"]\npath = -bad\nurl = ../lib\n",
+        ),
+        add("vendor/.gitmodules/file", ""),
+        add("git~1/file", ""),
+    ] {
+        let mut request = edit(base, "invalid Git object");
+        request["edits"] = json!([rejected]);
+        let (status, body, _, _) = http
+            .request(
+                "POST",
+                &edits,
+                &session,
+                Some(request),
+                Some(Uuid::new_v4()),
+            )
+            .await;
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(body["error"], "edit cannot be replayed to Hybrid");
+    }
+    assert_eq!(f.counts().await, before);
+    drop(http);
+
+    let store = f.open();
+    let other_base = scion_tip(&switched, other, MAIN);
+    let other_tip = store
+        .publish(
+            &f.actor,
+            other,
+            change(
+                Some(MAIN),
+                Some(&other_base),
+                std::slice::from_ref(&other_base),
+                "valid",
+                b"valid",
+            ),
+        )
+        .await
+        .unwrap()
+        .revision;
+    // Model a prior release that admitted the bad revision and a later correction.
+    // Put the bad history in the last repository visited during reversal.
+    let replay_baseline: i64 =
+        sqlx::query_scalar("DELETE FROM cutover_site RETURNING replay_baseline")
+            .fetch_one(&f.db.pool)
+            .await
+            .unwrap();
+    let repository = f.repository.max(other);
+    let mut tip = if repository == other {
+        other_tip
+    } else {
+        base.parse().unwrap()
+    };
+    for contents in [INVALID, VALID] {
+        tip = store
+            .publish(
+                &f.actor,
+                repository,
+                change(
+                    Some(MAIN),
+                    Some(&tip),
+                    std::slice::from_ref(&tip),
+                    ".gitmodules",
+                    contents.as_bytes(),
+                ),
+            )
+            .await
+            .unwrap()
+            .revision;
+    }
+    sqlx::query("INSERT INTO cutover_site (replay_baseline) VALUES ($1)")
+        .bind(replay_baseline)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+
+    let refs_before = git(&bare, &["for-each-ref"]);
+    let other_refs_before = git(&other_bare, &["for-each-ref"]);
+    report(&scion_path, "fence").await;
+    let reversed = operations::server_command(&scion_path)
+        .args(["cutover", "reverse"])
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&reversed.stderr);
+    assert!(!reversed.status.success());
+    assert!(stderr.contains("gitmodulesUpdate"), "{stderr}");
+    assert_eq!(git(&bare, &["for-each-ref"]), refs_before);
+    assert_eq!(git(&other_bare, &["for-each-ref"]), other_refs_before);
+    assert_eq!(
+        fs::read_to_string(f.root.path().join(".githearth-installation-mode")).unwrap(),
+        "scion_only\n"
+    );
 }
 
 const REPOSITORY_API: &str = "/api/v1/organizations/preview/repositories/first";

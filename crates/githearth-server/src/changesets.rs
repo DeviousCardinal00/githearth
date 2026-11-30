@@ -523,8 +523,27 @@ impl ChangesetStore {
         } else {
             BTreeMap::new()
         };
+        let converted: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cutover_site)")
+            .fetch_one(&mut *tx)
+            .await?;
+        let replay_files = converted.then(|| {
+            edits
+                .iter()
+                .filter_map(|(path, entry)| {
+                    let (sha256, executable) = entry.as_ref()?;
+                    Some((
+                        path.clone(),
+                        FileEntry {
+                            sha256: sha256.clone(),
+                            executable: *executable,
+                        },
+                    ))
+                })
+                .collect()
+        });
         apply_changes(&mut files, edits)?;
 
+        let identity = crate::edits::identity(actor);
         let organization_quota = self.organization_quota;
         let repository_quota = self.repository_quota;
         let writes_payload = !objects.is_empty() || rename_uploads.is_some();
@@ -572,9 +591,10 @@ impl ChangesetStore {
         } else {
             (None, Vec::new())
         };
-        let (mut tx, quota_lock) = tokio::task::spawn_blocking({
+        let (mut tx, quota_lock, identity) = tokio::task::spawn_blocking({
             let guard = guard.clone();
             let root = self.root.clone();
+            let revision = revision.clone();
             move || {
                 if let Some((renamed, mut budget, deadline)) = rename_uploads {
                     for entry in renamed.into_values() {
@@ -587,6 +607,9 @@ impl ChangesetStore {
                         budget -= bytes.len();
                         objects.insert(entry.sha256, bytes);
                     }
+                }
+                if let Some(files) = replay_files {
+                    crate::cutover::validate_edit(&revision, &message, &identity, files, &objects)?;
                 }
                 if writes_payload && (repository_quota != 0 || organization_quota != 0) {
                     let own = contents::measure(&root, repository, Some(&objects))
@@ -618,13 +641,12 @@ impl ChangesetStore {
                         .block_on(crate::testseam::hold("SCION_QUOTA_BEFORE_WRITE"));
                 }
                 guard.publish(&root, objects).map_err(storage_error)?;
-                Ok((tx, quota_lock))
+                Ok((tx, quota_lock, identity))
             }
         })
         .await
         .map_err(storage_error)??;
 
-        let identity = crate::edits::identity(actor);
         sqlx::query(
             "INSERT INTO scion_changesets
              (repository_id, revision, manifest, publication_name, publication_email)

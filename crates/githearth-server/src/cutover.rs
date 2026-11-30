@@ -2,6 +2,7 @@
 //! stay in place; only the authoritative source backend changes.
 
 mod git;
+pub(crate) use git::validate_edit;
 
 use crate::{
     changesets::{cutover as native, operations},
@@ -19,11 +20,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -474,6 +476,10 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         let path = crate::backup::repository_git_path(&storage, repository, &position.status)?;
         let links = related_commits(&mut tx, repository).await?;
         if let Some(path) = path {
+            if report.action != Action::DryRun {
+                // The exclusive cutover lease rules out any surviving Git writer.
+                storage.remove_stale_locks_at(&path)?;
+            }
             ensure!(
                 position.journal_applied == position.journal_position,
                 "repository {repository} has unapplied journal records; reconcile and retry"
@@ -727,6 +733,13 @@ impl PendingPublication {
     }
 }
 
+struct RepositoryReplay {
+    path: PathBuf,
+    trash_after_replay: bool,
+    publications: Vec<PendingPublication>,
+    new_revisions: BTreeMap<String, String>,
+}
+
 async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<()> {
     let storage = Storage::open_existing(&config.storage_root)?;
     let mut conn = pool.acquire().await?;
@@ -751,6 +764,7 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
     let rows = repository_rows(&mut conn).await?;
     drop(conn);
 
+    let mut verified = Vec::new();
     for (repository, status) in rows {
         let mut item = RepositoryReport {
             repository,
@@ -779,7 +793,7 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
             storage.find_trash(repository)?.map(|entry| entry.path)
         };
         item.signed_git_objects = signed.remove(&repository).unwrap_or_default();
-        if let Some(path) = path {
+        let replay = if let Some(path) = path {
             // The exclusive cutover lease rules out any surviving Git writer.
             storage.remove_stale_locks_at(&path)?;
             let repo = git::Repository::new(&path);
@@ -795,7 +809,7 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                 .map(|(git, scion)| (scion, git))
                 .collect();
             let payloads = native::Payloads::open(&config.storage_root, repository)?;
-            write_revisions(
+            let new_revisions = write_revisions(
                 &mut conn,
                 &repo,
                 &payloads,
@@ -805,19 +819,50 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                 &mut item,
             )
             .await?;
-            drop(conn);
-            replay_branches(config, pool, &path, &publications, &mut item).await?;
-            if !active && live_path.exists() {
-                // Reflect Scion's tombstone in Hybrid's restore location.
-                storage.trash(repository)?;
-            }
-            repo_verify_after_replay(&storage, repository, active)?;
+            Some(RepositoryReplay {
+                path,
+                trash_after_replay: !active && live_path.exists(),
+                publications,
+                new_revisions,
+            })
         } else {
             ensure!(
                 publications.is_empty() && item.signed_git_objects.is_empty(),
                 "retained Git repository {repository} is missing"
             );
             item.trash_expired = true;
+            None
+        };
+        verified.push((item, replay));
+    }
+
+    // Verify every repository's replayed objects before moving any refs.
+    for (mut item, replay) in verified {
+        if let Some(replay) = replay {
+            let repo = git::Repository::new(&replay.path);
+            let existing_publications = item
+                .replayed_revisions
+                .iter()
+                .filter(|(revision, _)| !replay.new_revisions.contains_key(*revision));
+            repo.retain(
+                replay
+                    .new_revisions
+                    .iter()
+                    .chain(existing_publications)
+                    .map(|(revision, oid)| (revision.as_str(), oid.as_str())),
+            )?;
+            if !replay.new_revisions.is_empty() {
+                let mut tx = pool.begin().await?;
+                for (revision, oid) in replay.new_revisions {
+                    remember(&mut tx, item.repository, &oid, &revision).await?;
+                }
+                tx.commit().await?;
+            }
+            replay_branches(config, pool, &replay.path, &replay.publications, &mut item).await?;
+            if replay.trash_after_replay {
+                // Reflect Scion's tombstone in Hybrid's restore location.
+                storage.trash(item.repository)?;
+            }
         }
         report.repositories.push(item);
     }
@@ -881,7 +926,7 @@ async fn write_revisions(
     mut existing: BTreeMap<String, String>,
     publications: &[PendingPublication],
     item: &mut RepositoryReport,
-) -> Result<()> {
+) -> Result<BTreeMap<String, String>> {
     let repository = item.repository;
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut waiting = BTreeMap::new();
@@ -906,6 +951,7 @@ async fn write_revisions(
         waiting.insert(revision.clone(), remaining);
     }
     let mut blobs = BTreeMap::new();
+    let mut new_revisions = BTreeMap::new();
     while let Some(revision) = ready.pop() {
         let (manifest, identity) = plan
             .remove(&revision)
@@ -921,11 +967,10 @@ async fn write_revisions(
             &parents,
             (&manifest.message, &identity),
             snapshot,
-            payloads,
+            |digest| payloads.read(digest).map(Cow::Owned),
             &mut blobs,
         )?;
-        repo.retain([(revision.as_str(), oid.as_str())])?;
-        remember(conn, repository, &oid, &revision).await?;
+        new_revisions.insert(revision.clone(), oid.clone());
         existing.insert(revision.clone(), oid);
         waiting.remove(&revision);
         for child in children.remove(&revision).unwrap_or_default() {
@@ -951,29 +996,18 @@ async fn write_revisions(
             repo.has_commit(oid)?,
             "replayed Git commit {oid} is missing"
         );
-        repo.retain([(revision.as_str(), oid.as_str())])?;
         item.replayed_operations
             .insert(publication.operation_id, revision.clone());
         item.replayed_revisions
             .insert(revision.clone(), oid.clone());
     }
+    repo.verify()
+        .with_context(|| format!("validate replayed Git objects for repository {repository}"))?;
     item.revisions = existing
         .into_iter()
         .map(|(scion, git)| (git, scion))
         .collect();
-    Ok(())
-}
-
-fn repo_verify_after_replay(storage: &Storage, id: Uuid, active: bool) -> Result<()> {
-    let path = if active {
-        storage.read_path(id)?
-    } else {
-        storage
-            .find_trash(id)?
-            .context("retained Git trash disappeared")?
-            .path
-    };
-    git::Repository::new(&path).verify()
+    Ok(new_revisions)
 }
 
 async fn replay_branches(

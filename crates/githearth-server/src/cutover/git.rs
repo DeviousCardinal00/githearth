@@ -1,16 +1,84 @@
-use crate::changesets::{FileEntry, cutover::Payloads, valid_edit_path};
+use crate::{
+    ApiError, ApiResult,
+    changesets::{FileEntry, cutover::Payloads, valid_edit_path},
+};
 use anyhow::{Context, Result, bail, ensure};
+use axum::http::StatusCode;
 use githearth_core::ObjectId;
-use githearth_git::layout;
+use githearth_git::{layout, merge::Identity};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{Seek, Write},
     path::Path,
     process::{Command, Stdio},
 };
 
-pub(super) struct Repository<'a>(&'a Path);
+pub(super) struct Repository<'a> {
+    path: &'a Path,
+    protect_paths: bool,
+}
+
+pub(crate) fn validate_edit(
+    revision: &str,
+    message: &str,
+    identity: &Identity,
+    files: BTreeMap<String, FileEntry>,
+    objects: &BTreeMap<String, Vec<u8>>,
+) -> ApiResult<()> {
+    let unavailable = |_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Git edit validation unavailable",
+        )
+    };
+    let scratch = tempfile::tempdir().map_err(|error| unavailable(error.into()))?;
+    let repo = Repository {
+        path: scratch.path(),
+        protect_paths: true,
+    };
+    repo.run(
+        &["init", "--bare", "--template=", "--object-format=sha1"],
+        b"",
+    )
+    .map_err(unavailable)?;
+    let invalid = |_| {
+        ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "edit cannot be replayed to Hybrid",
+        )
+    };
+    // Imported trees passed fsck. Validate every new or renamed entry, with
+    // its full path and actual blob, without copying the inherited snapshot.
+    // Scion checks the combined tree for file/directory conflicts separately.
+    repo.replay_commit(
+        revision,
+        &[],
+        (message, identity),
+        files,
+        |digest| {
+            objects
+                .get(digest)
+                .map(|bytes| Cow::Borrowed(bytes.as_slice()))
+                .context("missing Scion edit object")
+        },
+        &mut BTreeMap::new(),
+    )
+    .map_err(invalid)?;
+    repo.run(
+        &[
+            "fsck",
+            "--strict",
+            "--full",
+            "--no-reflogs",
+            "--no-dangling",
+        ],
+        b"",
+    )
+    .map_err(invalid)?;
+    Ok(())
+}
 
 pub(super) struct Commit {
     pub parents: Vec<String>,
@@ -20,7 +88,10 @@ pub(super) struct Commit {
 
 impl<'a> Repository<'a> {
     pub fn new(path: &'a Path) -> Self {
-        Self(path)
+        Self {
+            path,
+            protect_paths: false,
+        }
     }
 
     fn command(&self) -> Command {
@@ -34,8 +105,11 @@ impl<'a> Repository<'a> {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             .arg("--git-dir")
-            .arg(self.0)
+            .arg(self.path)
             .args(["-c", "core.fsync=all", "-c", "core.hooksPath=/dev/null"]);
+        if self.protect_paths {
+            command.args(["-c", "core.protectHFS=true", "-c", "core.protectNTFS=true"]);
+        }
         command
     }
 
@@ -55,7 +129,7 @@ impl<'a> Repository<'a> {
         ensure!(
             output.status.success(),
             "{}: git {} failed: {}",
-            self.0.display(),
+            self.path.display(),
             args[0],
             String::from_utf8_lossy(&output.stderr).trim()
         );
@@ -68,7 +142,7 @@ impl<'a> Repository<'a> {
     }
 
     pub fn refs(&self) -> Result<HashMap<String, ObjectId>> {
-        Ok(layout::read_refs(self.0)?)
+        Ok(layout::read_refs(self.path)?)
     }
 
     pub fn has_commit(&self, oid: &str) -> Result<bool> {
@@ -219,13 +293,13 @@ impl<'a> Repository<'a> {
         Ok(files)
     }
 
-    pub fn replay_commit(
+    pub fn replay_commit<'b>(
         &self,
         revision: &str,
         parents: &[String],
-        (message, identity): (&str, &githearth_git::merge::Identity),
+        (message, identity): (&str, &Identity),
         files: BTreeMap<String, FileEntry>,
-        payloads: &Payloads,
+        mut read_blob: impl FnMut(&str) -> Result<Cow<'b, [u8]>>,
         blobs: &mut BTreeMap<String, String>,
     ) -> Result<String> {
         let staging = tempfile::tempdir()?;
@@ -235,7 +309,7 @@ impl<'a> Repository<'a> {
             let oid = match blobs.entry(entry.sha256.clone()) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(blob) => {
-                    let bytes = payloads.read(&entry.sha256)?;
+                    let bytes = read_blob(&entry.sha256)?;
                     blob.insert(
                         String::from_utf8(self.run(&["hash-object", "-w", "--stdin"], &bytes)?)?
                             .trim_end()
@@ -255,8 +329,9 @@ impl<'a> Repository<'a> {
             .args(["update-index", "-z", "--index-info"])
             .stdin(input)
             .output()?;
+        // Git can report an ignored path while exiting successfully.
         ensure!(
-            updated.status.success(),
+            updated.status.success() && updated.stderr.is_empty(),
             "cannot build Git replay index: {}",
             String::from_utf8_lossy(&updated.stderr)
         );
