@@ -1266,6 +1266,25 @@ mod tests {
             state(&keys, &directory, id).unwrap(),
             State::Shredded
         ));
+
+        let key = key_path(&directory, id);
+        let leftover = directory.join(format!(
+            ".{}.tmp-fixture",
+            key.file_name().unwrap().to_string_lossy()
+        ));
+        fs::copy(&key, &leftover).unwrap();
+        let other_key = key_path(&directory, active);
+        let other_leftover = directory.join(format!(
+            ".{}.tmp-fixture",
+            other_key.file_name().unwrap().to_string_lossy()
+        ));
+        fs::copy(&other_key, &other_leftover).unwrap();
+
+        let report = shred_account_data_key(&directory, account).unwrap();
+        assert!(report.already_shredded && report.had_key);
+        assert!(!key.exists());
+        assert!(!leftover.exists());
+        assert_eq!(fs::read(other_leftover).unwrap(), unchanged);
     }
 
     #[test]

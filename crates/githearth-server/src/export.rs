@@ -3025,4 +3025,165 @@ mod tests {
             "{error}"
         );
     }
+
+    #[test]
+    fn pre_v3_metadata_rejects_v3_identity_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let reservation = serde_json::json!({
+            "kind": "username_reservations",
+            "key_sha256": "ab".repeat(32),
+            "reservations": [{"fingerprint": "cd".repeat(32), "account_id": Uuid::new_v4()}]
+        });
+        let service = serde_json::json!({
+            "kind": "service_account",
+            "id": Uuid::new_v4(),
+            "organization_id": Uuid::new_v4(),
+            "name": "automation",
+            "created_by": Uuid::new_v4(),
+            "created_at": "2026-01-01T00:00:00Z",
+            "disabled_at": null
+        });
+        for record in [reservation, service] {
+            let mut header = serde_json::json!({
+                "kind": EXPORT_FORMAT, "format": EXPORT_FORMAT,
+                "format_version": 2, "created_unix_seconds": 0
+            });
+            let metadata = format!("{header}\n{record}\n");
+            let mut manifest = stage_empty_export(directory.path(), metadata.as_bytes(), &[]);
+            manifest.format_version = 2;
+            assert_eq!(
+                read_metadata(directory.path(), &manifest)
+                    .unwrap_err()
+                    .to_string(),
+                "metadata line 2 requires export format version 3"
+            );
+
+            header["format_version"] = EXPORT_FORMAT_VERSION.into();
+            let metadata = format!("{header}\n{record}\n");
+            manifest.metadata.sha256 = sha256_bytes(metadata.as_bytes());
+            fs::write(directory.path().join(METADATA_FILE), metadata).unwrap();
+            manifest.format_version = EXPORT_FORMAT_VERSION;
+            let (records, _) = read_metadata(directory.path(), &manifest).unwrap();
+            assert_eq!(serde_json::to_value(&records[0]).unwrap(), record);
+        }
+    }
+
+    #[test]
+    fn v3_identity_metadata_checks_relationships_before_import() {
+        use serde_json::json;
+
+        let owner = Uuid::new_v4();
+        let organization = Uuid::new_v4();
+        let outside = Uuid::new_v4();
+        let service = Uuid::new_v4();
+        let grant = Uuid::new_v4();
+        let timestamp = "2026-01-01T00:00:00Z";
+        let fingerprint = "cd".repeat(32);
+        let org_record = |id, slug| {
+            json!({
+                "kind": "organization", "id": id, "slug": slug, "name": slug,
+                "required_federation": false, "suspended": false, "created_at": timestamp
+            })
+        };
+        let pristine = vec![
+            json!({"kind": "account", "id": owner, "deleted_at": timestamp,
+                "username": null, "email": null, "email_verified_at": null,
+                "is_admin": false, "suspended": true, "created_at": timestamp}),
+            json!({"kind": "username_reservations", "key_sha256": "ab".repeat(32),
+                "reservations": [{"fingerprint": fingerprint, "account_id": owner}]}),
+            org_record(organization, "inside"),
+            org_record(outside, "outside"),
+            json!({"kind": "service_account", "id": service, "organization_id": organization,
+                "name": "automation", "created_by": owner, "created_at": timestamp,
+                "disabled_at": null}),
+            json!({"kind": "grant", "id": grant, "role": "read", "subject_kind": "service_account",
+                "subject_id": service, "scope_kind": "organization", "scope_id": organization,
+                "repository_id": null, "expires_at": null, "granted_by": owner,
+                "created_at": timestamp}),
+        ];
+        let validate = |records: Vec<serde_json::Value>| {
+            let records: Vec<MetadataRecord> = records
+                .into_iter()
+                .map(|record| serde_json::from_value(record).unwrap())
+                .collect();
+            validate_records(&records, true)
+        };
+        validate(pristine.clone()).unwrap();
+
+        let mut records = pristine.clone();
+        records.remove(1);
+        assert_eq!(
+            validate(records).unwrap_err().to_string(),
+            "export metadata is missing username reservations for erased accounts"
+        );
+        let mut records = pristine.clone();
+        records.push(records[1].clone());
+        assert_eq!(
+            validate(records).unwrap_err().to_string(),
+            "export metadata is invalid: duplicate username reservations record"
+        );
+        for (index, attribute, value, message) in [
+            (
+                1,
+                "/key_sha256",
+                json!("invalid"),
+                "invalid username reservations record".into(),
+            ),
+            (
+                1,
+                "/reservations/0/fingerprint",
+                json!("invalid"),
+                "invalid username reservation fingerprint".into(),
+            ),
+            (
+                1,
+                "/reservations",
+                json!([
+                    {"fingerprint": fingerprint, "account_id": owner},
+                    {"fingerprint": fingerprint.to_uppercase(), "account_id": owner}
+                ]),
+                "duplicate username reservation fingerprint".into(),
+            ),
+            (
+                1,
+                "/reservations/0/account_id",
+                json!(outside),
+                format!("username reservation names account {outside} which is not exported"),
+            ),
+            (
+                2,
+                "/required_federation",
+                serde_json::Value::Null,
+                "organization is missing its required federation policy setting".into(),
+            ),
+            (
+                4,
+                "/created_by",
+                json!(outside),
+                format!(
+                    "service account {service} names an organization or creator which is not exported"
+                ),
+            ),
+            (
+                4,
+                "/id",
+                json!(owner),
+                format!("duplicate record id {owner}"),
+            ),
+            (
+                5,
+                "/scope_id",
+                json!(outside),
+                format!("grant {grant} names a service account outside the scope organization"),
+            ),
+        ] {
+            let mut records = pristine.clone();
+            *records[index].pointer_mut(attribute).unwrap() = value;
+            assert_eq!(
+                validate(records).unwrap_err().to_string(),
+                format!("export metadata is invalid: {message}"),
+                "{attribute}"
+            );
+        }
+    }
 }

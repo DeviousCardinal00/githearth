@@ -371,14 +371,19 @@ async fn portable_import_keeps_erased_codeowner_reserved_and_service_grant_usabl
     git(&["commit", "-am", "Update owned file"]);
     let feature_head = git(&["rev-parse", "HEAD"]);
     let bare = state.storage.repository_path(repository);
-    git(&[
-        "-c",
-        "core.hooksPath=/dev/null",
-        "push",
-        bare.to_str().unwrap(),
-        "main",
-        "feature",
-    ]);
+    command(
+        "git",
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/main:refs/heads/main",
+            "refs/heads/feature:refs/heads/feature",
+        ],
+    );
     let base = format!("{ORGANIZATIONS}/portable-org/repositories/target");
     let pull = api(
         &app,
@@ -512,7 +517,33 @@ async fn portable_import_keeps_erased_codeowner_reserved_and_service_grant_usabl
     let error = export::run_export(&options).await.err().unwrap();
     assert!(error.to_string().contains("--reservation-key-file"));
     assert!(!archive.exists());
+    // An external spelling of the key path must not let it into the archive.
+    let archive_alias = installation.path.join("archive-alias");
+    std::os::unix::fs::symlink(&installation.path, &archive_alias).unwrap();
+    options.reservation_key_file = Some(archive_alias.join("portable-export"));
+    let error = export::run_export(&options).await.err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "reservation key file must be outside the export directory"
+    );
+    assert!(!archive.exists());
+
+    // A previous operator key must survive even when export reaches publication.
+    fs::write(&key_file, "previous operator key").unwrap();
     options.reservation_key_file = Some(key_file.clone());
+    let error = export::run_export(&options).await.err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot write reservation key file"),
+        "{error:#}"
+    );
+    assert_eq!(
+        fs::read_to_string(&key_file).unwrap(),
+        "previous operator key"
+    );
+    assert!(!archive.exists());
+    fs::remove_file(&key_file).unwrap();
     export::run_export(&options).await.unwrap();
     let reservation_key = fs::read_to_string(&key_file).unwrap();
     let metadata = fs::read_to_string(archive.join("metadata.jsonl")).unwrap();
@@ -537,8 +568,15 @@ async fn portable_import_keeps_erased_codeowner_reserved_and_service_grant_usabl
     };
     let wrong_key = installation.path.join("wrong-key");
     fs::write(&wrong_key, "00".repeat(32)).unwrap();
+    let malformed_key = installation.path.join("malformed-key");
+    fs::write(&malformed_key, "1234").unwrap();
     for (path, expected) in [
         (None, "--reservation-key-file"),
+        (
+            Some(installation.path.join("missing-key")),
+            "cannot read reservation key file",
+        ),
+        (Some(malformed_key), "invalid reservation key file"),
         (Some(wrong_key), "does not match the export"),
     ] {
         options.reservation_key_file = path;
@@ -1141,9 +1179,71 @@ async fn restored_access_recovery_retains_request_addresses_for_erasure() {
     )
     .await;
 
-    let (_db, restored) = restored_state(&installation, "addresses").await;
-    let pool = restored.pool.clone();
-    let app = router(restored);
+    let archive = installation.backup().await;
+    let db = Database::for_restore("addresses");
+    let options = installation.restore_options(&archive, &db, "addresses");
+    backup::run_restore(&options).await.unwrap();
+    let config = Config::load(Some(&options.config_path)).unwrap();
+    let pool = connect(&config).await.unwrap();
+
+    let command = "recover-restored-access";
+    let output = installation.command(&config, &[command]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--confirm-access-reviewed"));
+    assert!(backup::require_restored_access_clear(&pool).await.is_err());
+
+    // Force a late failure after the isolation marker and email requests were
+    // deleted. Recovery must roll back both and preserve the pending offer.
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_recovery() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'private fixture error'; END $$;
+         CREATE TRIGGER fail_recovery BEFORE UPDATE ON invitations FOR EACH ROW
+         EXECUTE FUNCTION fail_recovery();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let args = [command, "--confirm-access-reviewed"];
+    let output = installation.command(&config, &args).await;
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("restored access recovery failed; inspect the database"),
+        "{error}"
+    );
+    assert!(!error.contains("private fixture error"));
+    assert!(backup::require_restored_access_clear(&pool).await.is_err());
+    let (requests, retained, offer_is_live): (i64, i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM email_changes WHERE account_id = $1),
+                (SELECT count(*) FROM restored_email_history WHERE account_id = $1),
+                EXISTS (SELECT 1 FROM invitations WHERE id = $2 AND expires_at > now())",
+    )
+    .bind(account)
+    .bind(id(&offer))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((requests, retained, offer_is_live), (1, 0, true));
+    sqlx::query("DROP TRIGGER fail_recovery ON invitations")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let output = installation.command(&config, &args).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("restored credentials invalidated"));
+    backup::require_restored_access_clear(&pool).await.unwrap();
+    let output = installation.command(&config, &args).await;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no restored access recovery is pending")
+    );
+
+    let app = router(AppState::new(pool.clone(), config).await.unwrap());
     let (requests_gone, addresses): (bool, Vec<String>) = sqlx::query_as(
         "SELECT NOT EXISTS (SELECT 1 FROM email_verifications)
              AND NOT EXISTS (SELECT 1 FROM email_changes),
@@ -3000,4 +3100,419 @@ async fn federation_required_organization_fails_closed_while_local_recovery_is_a
         "{kinds:?}"
     );
     assert!(audit::verify(&mut conn, None).await.unwrap().ok);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker PostgreSQL and ssh-keygen"]
+async fn service_accounts_isolate_grants_and_revoke_individual_keys() {
+    let installation = Installation::new("service-management").await;
+    let pool = installation.pool().await;
+    let (state, admin, _) = admin(&installation, &pool).await;
+    let app = router(state);
+    org(&app, &admin, "services").await;
+    org(&app, &admin, "unrelated").await;
+    let local = repo(&app, &admin, "services", "target").await;
+    let remote = repo(&app, &admin, "unrelated", "target").await;
+    let services = format!("{ORGANIZATIONS}/services/service-accounts");
+    let other = format!("{ORGANIZATIONS}/unrelated/service-accounts");
+    let mut entries = Vec::new();
+    for name in ["first", "second"] {
+        let record = api(
+            &app,
+            "POST",
+            &services,
+            Some(&admin),
+            json!({"name": name}),
+            StatusCode::CREATED,
+        )
+        .await;
+        assert_eq!(
+            record,
+            json!({"id": id(&record), "name": name, "disabled": false})
+        );
+        entries.push(record);
+    }
+    entries.sort_by_key(id);
+    for (path, expected) in [
+        (format!("{services}?limit=1"), json!([entries[0]])),
+        (
+            format!("{services}?after={}&limit=1", id(&entries[0])),
+            json!([entries[1]]),
+        ),
+        (other.clone(), json!([])),
+    ] {
+        assert_eq!(
+            api(
+                &app,
+                "GET",
+                &path,
+                Some(&admin),
+                Value::Null,
+                StatusCode::OK
+            )
+            .await,
+            expected
+        );
+    }
+    assert_eq!(
+        api(
+            &app,
+            "GET",
+            &format!("{services}?limit=101"),
+            Some(&admin),
+            Value::Null,
+            StatusCode::BAD_REQUEST
+        )
+        .await["error"],
+        "invalid input"
+    );
+    assert_eq!(
+        api(
+            &app,
+            "POST",
+            &services,
+            Some(&admin),
+            json!({"name": ""}),
+            StatusCode::BAD_REQUEST
+        )
+        .await["error"],
+        "invalid input"
+    );
+
+    let service = id(&entries[0]);
+    let service_path = format!("{services}/{service}");
+    let grants = format!("{service_path}/grants");
+    for (repository, role, status, message) in [
+        (local, "owner", StatusCode::BAD_REQUEST, "invalid input"),
+        (
+            remote,
+            "read",
+            StatusCode::NOT_FOUND,
+            "repository not found",
+        ),
+    ] {
+        assert_eq!(
+            api(
+                &app,
+                "POST",
+                &grants,
+                Some(&admin),
+                json!({"repository_id": repository, "role": role}),
+                status
+            )
+            .await["error"],
+            message
+        );
+    }
+    assert_eq!(
+        api(
+            &app,
+            "DELETE",
+            &format!("{other}/{service}"),
+            Some(&admin),
+            Value::Null,
+            StatusCode::NOT_FOUND
+        )
+        .await["error"],
+        "service account not found"
+    );
+    let (_, public) = client_key(&installation, "service-management-key");
+    let key = api(
+        &app,
+        "POST",
+        &format!("{service_path}/ssh-keys"),
+        Some(&admin),
+        json!({"name": "automation", "public_key": public}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let key_id = id(&key);
+    let key_path = format!("{service_path}/ssh-keys/{key_id}");
+    let sibling_key_path = format!("{services}/{}/ssh-keys/{key_id}", id(&entries[1]));
+    let fingerprint = key["fingerprint"].as_str().unwrap();
+    assert_eq!(
+        api(
+            &app,
+            "DELETE",
+            &sibling_key_path,
+            Some(&admin),
+            Value::Null,
+            StatusCode::NOT_FOUND
+        )
+        .await["error"],
+        "ssh key not found"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        ssh_keys::authenticate(&mut conn, fingerprint)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    drop(conn);
+    api(
+        &app,
+        "DELETE",
+        &key_path,
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        ssh_keys::authenticate(&mut conn, fingerprint)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(conn);
+    assert_eq!(
+        api(
+            &app,
+            "DELETE",
+            &key_path,
+            Some(&admin),
+            Value::Null,
+            StatusCode::NOT_FOUND
+        )
+        .await["error"],
+        "ssh key not found"
+    );
+    for _ in 0..2 {
+        api(
+            &app,
+            "DELETE",
+            &service_path,
+            Some(&admin),
+            Value::Null,
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    }
+    entries[0]["disabled"] = json!(true);
+    assert_eq!(
+        api(
+            &app,
+            "GET",
+            &services,
+            Some(&admin),
+            Value::Null,
+            StatusCode::OK
+        )
+        .await,
+        json!(entries)
+    );
+    assert_eq!(
+        api(
+            &app,
+            "POST",
+            &grants,
+            Some(&admin),
+            json!({"repository_id": local, "role": "read"}),
+            StatusCode::NOT_FOUND
+        )
+        .await["error"],
+        "service account not found"
+    );
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE actor_id = $1 AND actor_kind = 'service_account'
+         AND kind = 'service_account.deleted'",
+    )
+    .bind(service)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker PostgreSQL and ssh-keygen"]
+async fn erasure_without_custody_completes_only_for_owners_without_keys() {
+    let installation = Installation::new("missing-custody").await;
+    let pool = installation.pool().await;
+    let (state, admin, _) = admin(&installation, &pool).await;
+    let config = Config {
+        installation_key_file: PathBuf::new(),
+        data_key_directory: PathBuf::new(),
+        ..installation.config.clone()
+    };
+    let keyless = AppState::new(pool.clone(), config).await.unwrap();
+    let app = router(keyless.clone());
+    let account = insert_account(&pool, "without-key", "without@example.com").await;
+    let organization = org(&app, &admin, "with-key").await;
+    let stored_secret = store_secret(
+        &pool,
+        &installation.keys(),
+        &installation.data_key_directory,
+        data_keys::OwnerKind::Organization,
+        organization,
+        "custody-fixture",
+        b"organization fixture",
+    )
+    .await;
+    assert_eq!(
+        githearth_server::identity::bind_organization_data_key(&pool, organization)
+            .await
+            .unwrap(),
+        Some(data_keys::organization_data_key_id(organization))
+    );
+    api(
+        &app,
+        "DELETE",
+        &format!("/api/v1/admin/accounts/{account}"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let complete: bool =
+        sqlx::query_scalar("SELECT erasure_completed_at IS NOT NULL FROM accounts WHERE id = $1")
+            .bind(account)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(complete);
+
+    let path = format!("{ORGANIZATIONS}/{organization}");
+    assert_eq!(
+        api(
+            &app,
+            "DELETE",
+            &path,
+            Some(&admin),
+            Value::Null,
+            StatusCode::SERVICE_UNAVAILABLE
+        )
+        .await["error"],
+        "identity erasure cleanup pending"
+    );
+    let (erased, complete, envelope_gone): (bool, bool, bool) = sqlx::query_as(
+        "SELECT deleted_at IS NOT NULL, erasure_completed_at IS NOT NULL,
+                NOT EXISTS (SELECT 1 FROM stored_secrets WHERE id = $2)
+         FROM organizations WHERE id = $1",
+    )
+    .bind(organization)
+    .bind(stored_secret)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((erased, complete, envelope_gone), (true, false, true));
+    assert_eq!(
+        githearth_server::reconcile::reconcile_once(&keyless, &mut HashMap::new())
+            .await
+            .unwrap()
+            .errors,
+        1
+    );
+    assert_eq!(
+        githearth_server::reconcile::reconcile_once(&state, &mut HashMap::new())
+            .await
+            .unwrap()
+            .errors,
+        0
+    );
+    let complete: bool = sqlx::query_scalar(
+        "SELECT erasure_completed_at IS NOT NULL FROM organizations WHERE id = $1",
+    )
+    .bind(organization)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(complete);
+    assert!(
+        data_keys::records(&installation.data_key_directory)
+            .unwrap()
+            .iter()
+            .any(|key| { key.owner_id == organization && key.shredded && key.had_key })
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker PostgreSQL and ssh-keygen"]
+async fn account_erasure_rechecks_ownership_added_while_waiting_for_organization_lock() {
+    let installation = Installation::new("erasure-ownership-race").await;
+    let pool = installation.pool().await;
+    let (state, admin, admin_id) = admin(&installation, &pool).await;
+    let app = router(state);
+    let first = org(&app, &admin, "already-member").await;
+    let second = org(&app, &admin, "new-owner").await;
+    let account = insert_account(&pool, "pending-erasure", "owner@example.com").await;
+    sqlx::query(
+        "INSERT INTO memberships (organization_id, account_id, role) VALUES ($1, $2, 'member')",
+    )
+    .bind(first)
+    .bind(account)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(first)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let path = format!("/api/v1/admin/accounts/{account}");
+    let task = tokio::spawn(async move {
+        api(
+            &app,
+            "DELETE",
+            &path,
+            Some(&admin),
+            Value::Null,
+            StatusCode::CONFLICT,
+        )
+        .await
+    });
+    wait_for_blocked_backend(&pool, blocker_pid).await;
+    let mut membership = pool.begin().await.unwrap();
+    sqlx::query("UPDATE grants SET revoked_at = now(), revoked_by = $2 WHERE scope_id = $1 AND role = 'owner'")
+        .bind(second)
+        .bind(admin_id)
+        .execute(&mut *membership)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO memberships (organization_id, account_id, role) VALUES ($1, $2, 'owner')",
+    )
+    .bind(second)
+    .bind(account)
+    .execute(&mut *membership)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO grants (id, role, subject_kind, subject_id, scope_kind, scope_id, granted_by)
+         VALUES (gen_random_uuid(), 'owner', 'account', $1, 'organization', $2, $1)",
+    )
+    .bind(account)
+    .bind(second)
+    .execute(&mut *membership)
+    .await
+    .unwrap();
+    membership.commit().await.unwrap();
+    blocker.commit().await.unwrap();
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({
+            "error": "transfer ownership before deleting the last owner",
+            "organizations": ["new-owner"]
+        })
+    );
+    let (username, erased): (String, bool) =
+        sqlx::query_as("SELECT username, deleted_at IS NOT NULL FROM accounts WHERE id = $1")
+            .bind(account)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((username.as_str(), erased), ("pending-erasure", false));
 }
