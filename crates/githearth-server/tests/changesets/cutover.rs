@@ -941,3 +941,290 @@ async fn cutover_validates_retained_trash_and_reports_expired_trash() {
     assert_eq!(item(&switched, f.repository)["journal_position"], 0);
     assert_eq!(push_count(&f.db.pool, &baseline).await, 1);
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_replays_branch_publications_in_order_with_their_principals() {
+    const FEATURE: &str = "refs/heads/feature";
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (_, bare, baseline) = seeded_repository(&f, work.path());
+    git(&bare, &["update-ref", FEATURE, &baseline]);
+    let owner = f.actor.account_id().unwrap();
+    let collaborator = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO accounts (id, username, password_hash) VALUES ($1, 'collaborator', 'unused')",
+    )
+    .bind(collaborator)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO memberships (organization_id, account_id, role) VALUES ($1, $2, 'member')",
+    )
+    .bind(f.organization)
+    .bind(collaborator)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO grants (id, role, subject_kind, subject_id, scope_kind, scope_id, granted_by)
+         VALUES ($1, 'write', 'account', $2, 'organization', $3, $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(collaborator)
+    .bind(f.organization)
+    .bind(owner)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    let pull = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO pull_requests
+         (id, repository_id, source_repository_id, number, title, author_id, source_branch, target_branch)
+         VALUES ($1, $2, $2, 1, 'Feature', $3, 'feature', 'main')",
+    )
+    .bind(pull)
+    .bind(f.repository)
+    .bind(owner)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO auto_merges (pull_request_id, method, source_oid, enabled_by)
+         VALUES ($1, 'merge', $2, $3)",
+    )
+    .bind(pull)
+    .bind(&baseline)
+    .bind(owner)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+
+    let (hybrid_path, scion_path) = mode_configs(&f, work.path());
+    report(&hybrid_path, "fence").await;
+    let switched = report(&hybrid_path, "switch").await;
+    let mut tip = scion_tip(&switched, f.repository, FEATURE);
+    let collaborator_actor = actor(collaborator, "collaborator");
+    let store = f.open();
+    let mut revisions = Vec::new();
+    for (publisher, file) in [
+        (&f.actor, "owner-before"),
+        (&collaborator_actor, "collaborator"),
+        (&f.actor, "owner-after"),
+    ] {
+        tip = store
+            .publish(
+                publisher,
+                f.repository,
+                change(
+                    Some(FEATURE),
+                    Some(&tip),
+                    std::slice::from_ref(&tip),
+                    file,
+                    b"edit",
+                ),
+            )
+            .await
+            .unwrap()
+            .revision;
+        revisions.push(tip.to_string().rsplit_once(':').unwrap().1.to_owned());
+    }
+    report(&scion_path, "fence").await;
+    let reversed = report(&scion_path, "reverse").await;
+    let replayed = &item(&reversed, f.repository)["replayed_revisions"];
+    let pushes: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT p.actor_id, u.old_oid, u.new_oid FROM repository_pushes p
+         JOIN ref_updates u USING (repository_id, journal_sequence)
+         WHERE p.repository_id = $1 AND u.ref_name = $2 ORDER BY p.journal_sequence",
+    )
+    .bind(f.repository)
+    .bind(FEATURE)
+    .fetch_all(&f.db.pool)
+    .await
+    .unwrap();
+    let git_tips: Vec<_> = revisions
+        .iter()
+        .map(|revision| replayed[revision].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        pushes,
+        [
+            (owner, baseline, git_tips[0].clone()),
+            (collaborator, git_tips[0].clone(), git_tips[1].clone()),
+            (owner, git_tips[1].clone(), git_tips[2].clone()),
+        ]
+    );
+    let enabled: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM auto_merges WHERE pull_request_id = $1)")
+            .bind(pull)
+            .fetch_one(&f.db.pool)
+            .await
+            .unwrap();
+    assert!(
+        !enabled,
+        "the collaborator's push must cancel the owner's auto-merge"
+    );
+    let cancelled_by: Uuid = sqlx::query_scalar(
+        "SELECT actor_id FROM audit_events WHERE kind = 'pull_request.auto_merge_cancelled'",
+    )
+    .fetch_one(&f.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(cancelled_by, collaborator);
+}
+
+fn mode_configs(f: &Fixture, work: &Path) -> (PathBuf, PathBuf) {
+    let hybrid_path = work.join("hybrid.toml");
+    let scion_path = work.join("scion.toml");
+    for (path, mode) in [
+        (&hybrid_path, InstallationMode::Hybrid),
+        (&scion_path, InstallationMode::ScionOnly),
+    ] {
+        fs::write(
+            path,
+            toml::to_string(&config(f, mode, free_port())).unwrap(),
+        )
+        .unwrap();
+    }
+    (hybrid_path, scion_path)
+}
+
+fn scion_tip(report: &Value, repository: Uuid, branch: &str) -> RevisionId {
+    let raw = item(report, repository)["scion_refs"][branch]
+        .as_str()
+        .unwrap();
+    format!("scion:sha256:{raw}").parse().unwrap()
+}
+
+const REPOSITORY_API: &str = "/api/v1/organizations/preview/repositories/first";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_finishes_an_admitted_hybrid_delete_after_a_crash() {
+    use tokio::io::AsyncWriteExt;
+
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (storage, bare, baseline) = seeded_repository(&f, work.path());
+    let hybrid = config(&f, InstallationMode::Hybrid, free_port());
+    let hybrid_path = work.path().join("hybrid.toml");
+    fs::write(&hybrid_path, toml::to_string(&hybrid).unwrap()).unwrap();
+    let held = work.path().join("delete-committed");
+    let mut source = start(
+        &hybrid_path,
+        "serve",
+        hybrid.bind,
+        Some(("HYBRID_DELETE_AFTER_STATUS", &held)),
+    )
+    .await;
+    let session = f.session().await;
+    let mut request = tokio::net::TcpStream::connect(hybrid.bind).await.unwrap();
+    request
+        .write_all(
+            format!(
+                "DELETE {REPOSITORY_API} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {session}\r\nIdempotency-Key: {}\r\nContent-Length: 0\r\n\r\n",
+                hybrid.bind,
+                Uuid::new_v4(),
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    operations::wait_for_marker(&held, &mut source).await;
+    let status: String = sqlx::query_scalar("SELECT status FROM repositories WHERE id = $1")
+        .bind(f.repository)
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "deleting");
+    assert!(bare.is_dir());
+
+    let fence = f.root.path().join(".githearth-cutover-fence");
+    let mut fencing = operations::server_command(&hybrid_path)
+        .args(["cutover", "fence"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    operations::wait_for_marker(&fence, &mut fencing).await;
+    stop(source).await;
+    drop(request);
+    fencing.kill().await.unwrap();
+
+    let switched = report(&hybrid_path, "switch").await;
+    assert_eq!(fs::read_to_string(fence).unwrap(), "hybrid\n");
+    assert_eq!(item(&switched, f.repository)["git_refs"][MAIN], baseline);
+    assert!(!bare.exists());
+    assert!(storage.find_trash(f.repository).unwrap().is_some());
+    let status: String = sqlx::query_scalar("SELECT status FROM repositories WHERE id = $1")
+        .bind(f.repository)
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "deleted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_reverses_again_after_previously_replayed_repository_trash_expires() {
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (storage, _, _) = seeded_repository(&f, work.path());
+    let (hybrid_path, scion_path) = mode_configs(&f, work.path());
+    report(&hybrid_path, "fence").await;
+    let switched = report(&hybrid_path, "switch").await;
+    let tip = scion_tip(&switched, f.repository, MAIN);
+    let publication = change(
+        Some(MAIN),
+        Some(&tip),
+        std::slice::from_ref(&tip),
+        "edited",
+        b"edit",
+    );
+    let operation = publication.operation_id;
+    f.open()
+        .publish(&f.actor, f.repository, publication)
+        .await
+        .unwrap();
+    report(&scion_path, "fence").await;
+    let first_reverse = report(&scion_path, "reverse").await;
+    assert!(
+        item(&first_reverse, f.repository)["replayed_operations"][operation.to_string()]
+            .is_string()
+    );
+
+    let hybrid = Config::load(Some(&hybrid_path)).unwrap();
+    let source = start(&hybrid_path, "serve", hybrid.bind, None).await;
+    let (status, body, _, _) = Http::request_at(
+        hybrid.bind,
+        "DELETE",
+        REPOSITORY_API,
+        &f.session().await,
+        None,
+        Some(Uuid::new_v4()),
+    )
+    .await;
+    assert_eq!(status, 204, "{body}");
+    report(&hybrid_path, "fence").await;
+    stop(source).await;
+    let trash = storage.find_trash(f.repository).unwrap().unwrap();
+    storage.remove_trash_entry(&trash).unwrap();
+
+    let switched_again = report(&hybrid_path, "switch").await;
+    assert_eq!(item(&switched_again, f.repository)["trash_expired"], true);
+    report(&scion_path, "fence").await;
+    let reversed_again = report(&scion_path, "reverse").await;
+    assert_eq!(reversed_again["authority"], "hybrid");
+    let repository = item(&reversed_again, f.repository);
+    assert_eq!(repository["trash_expired"], true);
+    assert_eq!(repository["replayed_operations"], json!({}));
+    let receipt_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM scion_operations WHERE repository_id = $1 AND operation_id = $2)",
+    )
+    .bind(f.repository)
+    .bind(operation)
+    .fetch_one(&f.db.pool)
+    .await
+    .unwrap();
+    assert!(receipt_exists);
+}

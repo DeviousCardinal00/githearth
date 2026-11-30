@@ -60,10 +60,12 @@ a cutover action.
    and keep its key under separate custody.
 3. Run `cutover switch` with the Hybrid configuration. The command requires the
    armed fence, stopped listeners, and exclusive access to the installation.
-   Surviving Git writers hold the lease until they exit. Switch replays pending
-   Git journals, captures the final journal positions and refs, verifies native content,
-   persists the report, then atomically changes the storage mode marker. The
-   older mode configuration fails startup after the flip. Start Scion with
+   Surviving Git writers hold the lease until they exit. Switch completes
+   interrupted repository lifecycle operations under the fence, replays pending
+   Git journals, and captures the final journal positions and refs. It records
+   the current Scion publication sequence as the replay baseline, verifies
+   native content, persists the report, then atomically changes the storage mode
+   marker. The older mode configuration fails startup after the flip. Start Scion with
    its configuration, update routing, and verify a sparse read at a mapped
    revision before directing writers there.
 4. Publish a test edit in Scion and save its operation ID and revision. Scion
@@ -83,11 +85,10 @@ a cutover action.
    Git author and committer fields use the stored publication identity and
    timestamp. Older native publications use the principal ID from their
    manifest and the stored timestamp. Original mapped parents keep their Git
-   IDs. The Git journal records branch updates and its normal recovery resolves
-   an interrupted ref update. Native
-   receipts and audit records remain in PostgreSQL. Journaled ref moves use
-   the repository creator for the Git push record. The native receipt records
-   the actual principal.
+   IDs. For each repository, reversal journals branch moves since the switch
+   baseline in publication order with their original principals. The normal Git journal
+   recovery resolves interrupted ref updates and applies Hybrid auto-merge
+   rules. Native receipts and audit records remain in PostgreSQL across handoffs.
 3. Compare the final Scion refs and receipt IDs against the replay mappings.
    For a detached publication, verify the Git commit at
    `refs/githearth/cutover/<raw-scion-revision>`. The replay retains these
@@ -126,7 +127,7 @@ storage root before changing the mode marker. Keep the reports private.
 | `repositories[].signed_git_objects`, `native_signed_objects` | Git OIDs and SHA-256 digests of original signed object bytes, and whether the native projection has signature fields. |
 | `repositories[].trash_expired` | Deleted repository whose Git directory has already been purged. Retained trash is verified against its journal. |
 | `repositories[].historical_links_without_revision` | Expired anchors without a recoverable Git commit at the point of capture. |
-| `repositories[].replayed_operations`, `replayed_revisions` | Retained native operation IDs to Scion revision IDs, and Scion revision IDs to Git OIDs, including detached publications. |
+| `repositories[].replayed_operations`, `replayed_revisions` | Native operation IDs to Scion revision IDs, and Scion revision IDs to Git OIDs, for publications since the latest switch, including detached publications. |
 
 A fence-only report has no snapshot positions. Use the switch or reverse report
 with the corresponding backup to record the final position. Portable export

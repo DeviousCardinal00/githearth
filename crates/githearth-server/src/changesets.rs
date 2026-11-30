@@ -657,9 +657,20 @@ impl ChangesetStore {
             .await?;
         }
         sqlx::query(
-            "INSERT INTO scion_operations (repository_id, operation_id, actor_kind, actor_id, revision, ref_name)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        ).bind(repository).bind(operation_id).bind(author.kind).bind(author.id).bind(&revision).bind(reference).execute(&mut *tx).await?;
+            "INSERT INTO scion_operations
+             (repository_id, operation_id, actor_kind, actor_id, revision, ref_name, previous_revision, run_account_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(repository)
+        .bind(operation_id)
+        .bind(author.kind)
+        .bind(author.id)
+        .bind(&revision)
+        .bind(reference)
+        .bind(expected)
+        .bind(author.account.filter(|_| author.kind == "run"))
+        .execute(&mut *tx)
+        .await?;
         crate::event_with_actor(&mut tx, Some(repo.organization_id), author, "scion.changeset.published",
             json!({"repository_id": repository, "operation_id": operation_id, "revision": receipt.revision.to_string(),
                 "ref": reference, "previous_revision": target.and_then(|t| t.expected_tip).map(|id| id.to_string())}),

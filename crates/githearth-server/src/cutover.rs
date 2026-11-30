@@ -9,7 +9,11 @@ use crate::{
     maintenance::{self, Fence, Phase},
 };
 use anyhow::{Context, Result, bail, ensure};
-use githearth_git::{layout::Storage, merge::Identity};
+use githearth_git::{
+    journal::Principal,
+    layout::{Storage, StorageOptions},
+    merge::Identity,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -253,6 +257,14 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         .await
         .map_err(|error| anyhow::anyhow!("database schema does not match: {error}"))?;
     if action == Action::Switch {
+        let storage = Arc::new(Storage::open_with(
+            root,
+            StorageOptions {
+                hooks_path: root.join("hooks"),
+                max_input_size: config.git_push_limit_bytes,
+            },
+        )?);
+        crate::reconcile::recover_pending_hybrid(&pool, &storage).await?;
         recover_hybrid_journals(config, &pool).await?;
     }
     if action == Action::Reverse {
@@ -307,9 +319,9 @@ async fn wal_position(conn: &mut PgConnection) -> Result<String> {
         .await?)
 }
 
-async fn repository_rows(conn: &mut PgConnection) -> Result<Vec<(Uuid, String, Uuid)>> {
+async fn repository_rows(conn: &mut PgConnection) -> Result<Vec<(Uuid, String)>> {
     Ok(
-        sqlx::query_as("SELECT id, status, created_by FROM repositories ORDER BY id")
+        sqlx::query_as("SELECT id, status FROM repositories ORDER BY id")
             .fetch_all(conn)
             .await?,
     )
@@ -322,7 +334,7 @@ async fn repository_rows(conn: &mut PgConnection) -> Result<Vec<(Uuid, String, U
 pub async fn recover_hybrid_journals(config: &Config, pool: &PgPool) -> Result<()> {
     let storage = Storage::open_existing(&config.storage_root)?;
     let rows = repository_rows(&mut *pool.acquire().await?).await?;
-    for (repository, status, _) in rows {
+    for (repository, status) in rows {
         if matches!(status.as_str(), "active" | "deleted")
             && let Some(path) = crate::backup::repository_git_path(&storage, repository, &status)?
             && path.join("githearth/journal").try_exists()?
@@ -542,9 +554,13 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         report.scion_revisions_sha256 = Some(inventory.revisions_sha256.clone());
         operations::verify_objects(root, &inventory)?;
         if report.action == Action::Switch {
-            sqlx::query("INSERT INTO cutover_site DEFAULT VALUES ON CONFLICT DO NOTHING")
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "INSERT INTO cutover_site (replay_baseline)
+                 SELECT COALESCE(max(publication_sequence), 0) FROM scion_operations
+                 ON CONFLICT (singleton) DO UPDATE SET replay_baseline = EXCLUDED.replay_baseline",
+            )
+            .execute(&mut *tx)
+            .await?;
         }
         sqlx::query("SET LOCAL synchronous_commit = on")
             .execute(&mut *tx)
@@ -685,16 +701,39 @@ struct SignedEvidence {
     signed_git_objects: BTreeMap<String, String>,
 }
 
+#[derive(sqlx::FromRow)]
+struct PendingPublication {
+    operation_id: Uuid,
+    revision: String,
+    ref_name: Option<String>,
+    previous_revision: Option<String>,
+    actor_kind: String,
+    actor_id: Uuid,
+    run_account_id: Option<Uuid>,
+}
+
+impl PendingPublication {
+    fn principal(&self) -> Result<Option<Principal>> {
+        match self.actor_kind.as_str() {
+            "account" => Ok(None),
+            "service_account" => Ok(Some(Principal::ServiceAccount)),
+            "run" => Ok(Some(Principal::Run {
+                account: self
+                    .run_account_id
+                    .context("Scion publication has no run account")?,
+            })),
+            kind => bail!("unknown Scion publication principal {kind}"),
+        }
+    }
+}
+
 async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<()> {
     let storage = Storage::open_existing(&config.storage_root)?;
     let mut conn = pool.acquire().await?;
-    let retained: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cutover_site)")
-        .fetch_one(&mut *conn)
-        .await?;
-    ensure!(
-        retained,
-        "this Scion installation has no retained Hybrid source"
-    );
+    let baseline: i64 = sqlx::query_scalar("SELECT replay_baseline FROM cutover_site")
+        .fetch_optional(&mut *conn)
+        .await?
+        .context("this Scion installation has no retained Hybrid source")?;
     let before = metadata(&mut conn).await?;
     let mut evidence: SwitchEvidence = serde_json::from_slice(
         &fs::read(config.storage_root.join(".githearth-cutover-switch.json"))
@@ -712,12 +751,21 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
     let rows = repository_rows(&mut conn).await?;
     drop(conn);
 
-    for (repository, status, actor) in rows {
+    for (repository, status) in rows {
         let mut item = RepositoryReport {
             repository,
             ..Default::default()
         };
         let mut conn = pool.acquire().await?;
+        let publications = sqlx::query_as::<_, PendingPublication>(
+            "SELECT operation_id, revision, ref_name, previous_revision, actor_kind, actor_id, run_account_id
+             FROM scion_operations WHERE repository_id = $1 AND publication_sequence > $2
+             ORDER BY publication_sequence",
+        )
+        .bind(repository)
+        .bind(baseline)
+        .fetch_all(&mut *conn)
+        .await?;
         let mut files = replay_plan(&mut conn, &mut item).await?;
         let active = status == "active";
         ensure!(
@@ -745,25 +793,29 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                 .map(|(git, scion)| (scion, git))
                 .collect();
             let payloads = native::Payloads::open(&config.storage_root, repository)?;
-            write_revisions(&mut conn, &repo, &payloads, &mut files, existing, &mut item).await?;
+            write_revisions(
+                &mut conn,
+                &repo,
+                &payloads,
+                &mut files,
+                existing,
+                &publications,
+                &mut item,
+            )
+            .await?;
             drop(conn);
-            replay_branches(config, pool, &path, actor, &mut item).await?;
+            replay_branches(config, pool, &path, &publications, &mut item).await?;
             if !active && live_path.exists() {
                 // Reflect Scion's tombstone in Hybrid's restore location.
                 storage.trash(repository)?;
             }
             repo_verify_after_replay(&storage, repository, active)?;
         } else {
-            let has_writes: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM scion_operations WHERE repository_id = $1)",
-            )
-            .bind(repository)
-            .fetch_one(&mut *conn)
-            .await?;
             ensure!(
-                !has_writes && item.signed_git_objects.is_empty(),
+                publications.is_empty() && item.signed_git_objects.is_empty(),
                 "retained Git repository {repository} is missing"
             );
+            item.trash_expired = true;
         }
         report.repositories.push(item);
     }
@@ -825,15 +877,10 @@ async fn write_revisions(
     payloads: &native::Payloads,
     plan: &mut ReplayPlan,
     mut existing: BTreeMap<String, String>,
+    publications: &[PendingPublication],
     item: &mut RepositoryReport,
 ) -> Result<()> {
     let repository = item.repository;
-    let receipts: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT operation_id, revision FROM scion_operations WHERE repository_id = $1",
-    )
-    .bind(repository)
-    .fetch_all(&mut *conn)
-    .await?;
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut waiting = BTreeMap::new();
     let mut ready = Vec::new();
@@ -893,17 +940,20 @@ async fn write_revisions(
         waiting.is_empty(),
         "Scion replay has missing or cyclic parents"
     );
-    for (operation, revision) in receipts {
+    for publication in publications {
+        let revision = &publication.revision;
         let oid = existing
-            .get(&revision)
+            .get(revision)
             .context("Scion receipt has no replayed commit")?;
         ensure!(
             repo.has_commit(oid)?,
             "replayed Git commit {oid} is missing"
         );
         repo.retain([(revision.as_str(), oid.as_str())])?;
-        item.replayed_operations.insert(operation, revision.clone());
-        item.replayed_revisions.insert(revision, oid.clone());
+        item.replayed_operations
+            .insert(publication.operation_id, revision.clone());
+        item.replayed_revisions
+            .insert(revision.clone(), oid.clone());
     }
     item.revisions = existing
         .into_iter()
@@ -928,7 +978,7 @@ async fn replay_branches(
     config: &Config,
     pool: &PgPool,
     path: &Path,
-    actor: Uuid,
+    publications: &[PendingPublication],
     item: &mut RepositoryReport,
 ) -> Result<()> {
     use githearth_git::journal::{self, Journal, Kind, Update};
@@ -938,45 +988,87 @@ async fn replay_branches(
     // CAS took effect or it did not; ordinary Git journal replay decides.
     crate::pushes::replay_metadata_at(pool, path, config, repository).await?;
     let repo = git::Repository::new(path);
-    let before = repo.refs()?;
+    let mut tips: BTreeMap<_, _> = repo
+        .refs()?
+        .into_iter()
+        .map(|(name, oid)| (name, oid.to_string()))
+        .collect();
     let by_scion: BTreeMap<_, _> = item
         .revisions
         .iter()
-        .map(|(git, scion)| (scion, git))
+        .map(|(git, scion)| (scion.as_str(), git))
         .collect();
-    for (name, revision) in &item.scion_refs {
-        let new = by_scion
-            .get(revision)
-            .context("Scion branch has no replayed commit")?;
-        let old = before
+    let branch_updates = publications
+        .iter()
+        .enumerate()
+        .filter_map(|(index, publication)| {
+            publication
+                .ref_name
+                .as_deref()
+                .map(|name| (index, name, publication))
+        });
+    let mut replayed_through = BTreeMap::new();
+    // Journal recovery applied all completed updates. The retained Git tip
+    // identifies the already-published prefix on each branch after a retry.
+    for (index, name, publication) in branch_updates.clone() {
+        if let Some(tip) = tips.get(name)
+            && item.revisions.get(tip) == Some(&publication.revision)
+        {
+            replayed_through.insert(name, index);
+        }
+    }
+    for (index, name, publication) in branch_updates {
+        if replayed_through
             .get(name)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "0".repeat(new.len()));
-        if *new == &old {
+            .is_some_and(|through| index <= *through)
+        {
             continue;
         }
-        // Scion v1 can create and advance branches. It has no ref-delete API.
+        let new = by_scion
+            .get(publication.revision.as_str())
+            .context("Scion branch update has no replayed commit")?;
+        let current = tips.get(name);
+        let old = match &publication.previous_revision {
+            Some(revision) => {
+                let old = by_scion
+                    .get(revision.as_str())
+                    .context("previous Scion tip has no replayed commit")?;
+                ensure!(
+                    current == Some(*old),
+                    "Git ref {name} does not match the previous Scion tip"
+                );
+                old.to_string()
+            }
+            None => {
+                ensure!(current.is_none(), "Git ref {name} already exists");
+                "0".repeat(new.len())
+            }
+        };
+        let principal = publication.principal()?;
         let operation = Uuid::new_v4();
         let mut journal = Journal::open(path)?;
-        journal.append_prepared(
+        journal.append_prepared_as(
             operation,
-            Some(actor),
+            Some(publication.actor_id),
+            principal,
             vec![Update {
                 old: old.clone(),
                 new: (*new).clone(),
-                reference: name.clone(),
+                reference: name.to_owned(),
             }],
             None,
         )?;
         repo.update(name, &old, new)?;
         crate::testseam::hold("CUTOVER_REVERSE_REF").await;
         journal.append_marker(operation, Kind::Committed)?;
+        tips.insert(name.to_owned(), (*new).clone());
     }
     crate::pushes::replay_metadata_at(pool, path, config, repository).await?;
     let after = repo.refs()?;
     for (name, revision) in &item.scion_refs {
         ensure!(
-            after.get(name).map(ToString::to_string).as_ref() == by_scion.get(revision).copied(),
+            after.get(name).map(ToString::to_string).as_ref()
+                == by_scion.get(revision.as_str()).copied(),
             "Git ref {name} does not match the final Scion position"
         );
     }

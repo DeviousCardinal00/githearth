@@ -267,10 +267,14 @@ fn main() {
 
 #[tokio::main]
 async fn run_cli(args: Args) {
-    tracing_subscriber::fmt()
+    let logging = tracing_subscriber::fmt()
         .json()
-        .with_env_filter("githearth_server=info")
-        .init();
+        .with_env_filter("githearth_server=info");
+    if matches!(args.command, Command::Cutover { .. }) {
+        logging.with_writer(std::io::stderr).init();
+    } else {
+        logging.init();
+    }
     if let Err(error) = run(args).await {
         // Only configuration and explicitly sanitized application errors are printed here.
         // `{:#}` keeps the operator-actionable cause (the key id or path), not just the context.

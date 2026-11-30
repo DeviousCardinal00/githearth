@@ -12,8 +12,17 @@ CREATE TABLE cutover_revisions (
 -- While Scion is authoritative, retain Git's original history and all native
 -- Scion publications, including those in repositories deleted during rehearsal.
 CREATE TABLE cutover_site (
-    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton)
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    replay_baseline bigint NOT NULL CHECK (replay_baseline >= 0)
 );
+
+-- Publications are serialized within each repository. Record that order and
+-- the old branch position (NULL for a new branch), independent of commit time.
+ALTER TABLE scion_operations
+    ADD COLUMN publication_sequence bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+    ADD COLUMN previous_revision text,
+    ADD COLUMN run_account_id uuid,
+    ADD FOREIGN KEY (repository_id, previous_revision) REFERENCES scion_changesets;
 
 -- Capture the publishing principal's Git identity at publication time.
 -- scion_changesets.created_at already records the publication timestamp.
