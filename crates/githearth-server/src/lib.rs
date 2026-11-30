@@ -123,19 +123,14 @@ async fn open_object_store(
     let root = storage_root.join("objects");
     let deadline = std::time::Duration::from_secs(config.object_upload_deadline_seconds);
     let quota = config.organization_quota_bytes;
-    // Tokio waits for blocking tasks during runtime shutdown. Dropping this
-    // future must also release a worker waiting for a tenant's quota locks.
-    let cancellation = tokio_util::sync::CancellationToken::new();
-    let _cancel_on_drop = cancellation.clone().drop_guard();
     let store = tokio::task::spawn_blocking(move || {
-        githearth_git::object_store::FsObjectStore::open_with_cancellation(
+        githearth_git::object_store::FsObjectStore::open_with(
             root,
             githearth_git::object_store::ObjectStoreOptions {
                 upload_deadline: deadline,
                 quota_bytes: quota,
                 ..githearth_git::object_store::ObjectStoreOptions::default()
             },
-            || cancellation.is_cancelled(),
         )
     })
     .await??;

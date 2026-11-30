@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
@@ -1091,8 +1091,9 @@ fn serve_stops_on_sigterm_while_waiting_for_tenant_quota() {
         let status = child
             .wait_for_exit(Duration::from_secs(3))
             .unwrap_or_else(|| panic!("{command_name} did not exit while the quota lock was held"));
-        assert!(
-            status.success(),
+        assert_eq!(
+            status.signal(),
+            Some(rustix::process::Signal::TERM.as_raw()),
             "{command_name} exited with {status}: {}",
             child.stderr()
         );
@@ -1103,6 +1104,90 @@ fn serve_stops_on_sigterm_while_waiting_for_tenant_quota() {
         .unwrap();
         drop(quota);
     }
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn serve_stops_on_sigterm_during_pull_request_base_backfill() {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::Errno;
+
+    let database = Database::new();
+    let migrated = migrate(&database);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+    let repository = Uuid::new_v4();
+    database.execute(&format!(
+        "WITH owner AS (
+            INSERT INTO accounts (id, username, password_hash)
+            VALUES (gen_random_uuid(), 'owner', 'unused') RETURNING id
+         ), org AS (
+            INSERT INTO organizations (id, slug, name)
+            VALUES (gen_random_uuid(), 'acme', 'Acme') RETURNING id
+         ), repo AS (
+            INSERT INTO repositories (id, organization_id, name, status, operation_id, created_by)
+            SELECT '{repository}', org.id, 'widget', 'active', gen_random_uuid(), owner.id
+            FROM org, owner RETURNING id
+         )
+         INSERT INTO pull_requests (id, repository_id, source_repository_id, number, title,
+                                    author_id, source_branch, target_branch)
+         SELECT gen_random_uuid(), repo.id, repo.id, 1, 'Backfill', owner.id, 'feature', 'main'
+         FROM repo, owner",
+    ));
+
+    let storage = StorageGuard::new();
+    let repo = githearth_git::layout::Storage::open(storage.path())
+        .unwrap()
+        .repository_path(repository);
+    let init = Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", stderr(&init));
+    let config = repo.join("config");
+    let original_config = repo.join("config.original");
+    fs::rename(&config, &original_config).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&config)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut command = server();
+    command
+        .arg("serve")
+        .env("GITHEARTH_DATABASE_URL", database.url())
+        .env("GITHEARTH_BIND", "127.0.0.1:0")
+        .env(storage.env().0, storage.env().1);
+    let mut child = ChildGuard::new(command);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    // The writer can open only once Git opens its config for reading.
+    let writer = loop {
+        match open(&config, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(writer) => break writer,
+            Err(Errno::NXIO) => (),
+            Err(error) => panic!("opening Git config FIFO: {error}"),
+        }
+        if let Some(status) = child.child.try_wait().unwrap() {
+            panic!("serve exited with {status}: {}", child.stderr());
+        }
+        assert!(Instant::now() < deadline, "Git backfill did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Git stays blocked on the already-open FIFO until the writer closes.
+    // Restore the path so Git can finish if it reopens the config afterward.
+    fs::rename(&original_config, &config).unwrap();
+    send_signal(child.pid(), "TERM");
+    let status = child
+        .wait_for_exit(Duration::from_secs(3))
+        .expect("serve did not exit while Git was stalled");
+    drop(writer);
+    assert_eq!(
+        status.signal(),
+        Some(rustix::process::Signal::TERM.as_raw())
+    );
 }
 
 #[test]

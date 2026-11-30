@@ -68,29 +68,6 @@ impl From<io::Error> for StorageError {
     }
 }
 
-fn flock(
-    file: &std::fs::File,
-    operation: rustix::fs::FlockOperation,
-    is_cancelled: Option<&dyn Fn() -> bool>,
-) -> io::Result<()> {
-    loop {
-        if is_cancelled.is_some_and(|check| check()) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "lock wait cancelled",
-            ));
-        }
-        match rustix::fs::flock(file, operation) {
-            Ok(()) => return Ok(()),
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(rustix::io::Errno::WOULDBLOCK) if is_cancelled.is_some() => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
 fn git() -> Command {
     let mut command = Command::new("git");
     configure_git(&mut command);
