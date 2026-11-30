@@ -1115,6 +1115,8 @@ async fn cutover_validates_retained_trash_and_reports_expired_trash() {
     report(&hybrid_path, "catch-up").await;
     assert!(!lock.exists());
     let lock = strand_recovery_lock(&trash, revision);
+    let empty = trash.join("refs/heads/Feature");
+    fs::create_dir_all(empty.join("nested")).unwrap();
     report(&hybrid_path, "fence").await;
     // Switch and reversal preserve the trash entry so Hybrid can restore it.
     let scion_path = work.path().join("scion.toml");
@@ -1122,8 +1124,11 @@ async fn cutover_validates_retained_trash_and_reports_expired_trash() {
     fs::write(&scion_path, toml::to_string(&scion).unwrap()).unwrap();
     report(&hybrid_path, "switch").await;
     assert!(!lock.exists());
+    assert!(!empty.exists());
+    fs::create_dir(&empty).unwrap();
     report(&scion_path, "fence").await;
     report(&scion_path, "reverse").await;
+    assert!(!empty.exists());
     git(&trash, &["update-ref", "-d", MAIN]);
     let corrupt = operations::server_command(&hybrid_path)
         .args(["cutover", "dry-run"])
@@ -1200,6 +1205,51 @@ async fn cutover_rejects_case_aliases_in_branch_directories_before_reversal() {
             "refs/heads/Other/topic/b",
             MAIN
         ])
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_reverses_branch_after_interrupted_hybrid_branch_creation() {
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (_, bare, _) = seeded_repository(&f, work.path());
+    let stranded = bare.join("refs/heads/Feature");
+    fs::create_dir(&stranded).unwrap();
+    fs::write(stranded.join("a.lock"), b"interrupted branch creation").unwrap();
+
+    let (hybrid_path, scion_path) = mode_configs(&f, work.path());
+    report(&hybrid_path, "fence").await;
+    let switched = report(&hybrid_path, "switch").await;
+    assert!(!stranded.exists());
+    let tip = scion_tip(&switched, f.repository, MAIN);
+    let store = f.open();
+    let branch = "refs/heads/feature/b";
+    let publication = change(Some(branch), None, &[tip], "new branch", b"edit");
+
+    fs::create_dir(&stranded).unwrap();
+    let error = store
+        .publish(&f.actor, f.repository, publication.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(error.message(), "branch cannot be replayed to Hybrid");
+    fs::remove_dir(&stranded).unwrap();
+    let receipt = store
+        .publish(&f.actor, f.repository, publication)
+        .await
+        .unwrap();
+
+    fs::create_dir(&stranded).unwrap();
+    report(&scion_path, "fence").await;
+    let reversed = report(&scion_path, "reverse").await;
+    let repository = item(&reversed, f.repository);
+    let revision = receipt.revision.to_string();
+    let revision = revision.strip_prefix("scion:sha256:").unwrap();
+    assert_eq!(reversed["authority"], "hybrid");
+    assert_eq!(
+        repository["git_refs"][branch].as_str().unwrap(),
+        repository["replayed_revisions"][revision].as_str().unwrap()
     );
 }
 

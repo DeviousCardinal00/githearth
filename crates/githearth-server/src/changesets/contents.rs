@@ -56,6 +56,46 @@ fn directory(parent: impl AsFd, name: &str, create: bool) -> rustix::io::Result<
     openat(parent, name, DIRECTORY_FLAGS, Mode::empty()).map(File::from)
 }
 
+/// Check the actual spelling of retained Git directories along a new ref path.
+pub(crate) fn git_ref_directory_conflict(
+    root: &File,
+    repository: Uuid,
+    reference: &str,
+) -> rustix::io::Result<bool> {
+    let id = repository.simple().to_string();
+    let repo = directory(root, "repositories", false)
+        .and_then(|repos| directory(repos, &id[..2], false))
+        .and_then(|shard| directory(shard, &format!("{id}.git"), false));
+    let mut dir = match repo {
+        Ok(dir) => dir,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut components = reference.split('/').peekable();
+    while let Some(component) = components.next() {
+        let mut exact = false;
+        for entry in Dir::read_from(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = name.to_bytes();
+            if bytes.eq_ignore_ascii_case(component.as_bytes())
+                && FileType::from_raw_mode(statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode)
+                    == FileType::Directory
+            {
+                if bytes != component.as_bytes() || components.peek().is_none() {
+                    return Ok(true);
+                }
+                exact = true;
+            }
+        }
+        if !exact {
+            break;
+        }
+        dir = directory(&dir, component, false)?;
+    }
+    Ok(false)
+}
+
 pub(super) fn snapshot_directory(root: &Path) -> io::Result<File> {
     Ok(directory(open_root(root)?, STORE, true)?)
 }

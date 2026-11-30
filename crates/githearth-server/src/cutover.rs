@@ -361,6 +361,7 @@ fn portable_branch(name: &str) -> bool {
 }
 
 pub(crate) async fn check_new_scion_branch(
+    root: &File,
     conn: &mut PgConnection,
     repository: Uuid,
     name: &str,
@@ -369,7 +370,10 @@ pub(crate) async fn check_new_scion_branch(
         axum::http::StatusCode::UNPROCESSABLE_ENTITY,
         "branch cannot be replayed to Hybrid",
     );
-    if !portable_branch(name) {
+    if !portable_branch(name)
+        || crate::changesets::git_ref_directory_conflict(root, repository, name)
+            .map_err(crate::changesets::storage_error)?
+    {
         return Err(unavailable);
     }
     let mut existing =
@@ -488,6 +492,7 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
             if report.action != Action::DryRun {
                 // The exclusive cutover lease rules out any surviving Git writer.
                 storage.remove_stale_locks_at(&path)?;
+                storage.prune_empty_ref_dirs_at(&path)?;
             }
             ensure!(
                 position.journal_applied == position.journal_position,
@@ -805,6 +810,7 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         let replay = if let Some(path) = path {
             // The exclusive cutover lease rules out any surviving Git writer.
             storage.remove_stale_locks_at(&path)?;
+            storage.prune_empty_ref_dirs_at(&path)?;
             let repo = git::Repository::new(&path);
             for (oid, expected) in &item.signed_git_objects {
                 ensure!(

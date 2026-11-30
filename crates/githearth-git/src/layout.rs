@@ -890,6 +890,19 @@ impl Storage {
         remove_lock_files_recursively(&path.join("refs"))
     }
 
+    /// Prune empty directories below refs/ after stale lock cleanup, while
+    /// holding the exclusive cutover lease. Git requires refs/ itself to exist.
+    pub fn prune_empty_ref_dirs_at(&self, path: &Path) -> Result<(), StorageError> {
+        let refs = self.verified_dir(path)?.join("refs");
+        match fs::symlink_metadata(&refs) {
+            Ok(metadata) if metadata.is_dir() => prune_empty_subdirs(&refs)?,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
     pub fn scan(&self) -> Result<Scan, StorageError> {
         let mut repositories = Vec::new();
         let mut malformed = Vec::new();
@@ -1244,6 +1257,22 @@ fn remove_lock_files_recursively(dir: &Path) -> Result<(), StorageError> {
             remove_lock_files_recursively(&entry.path())?;
         } else if entry.file_name().to_string_lossy().ends_with(".lock") {
             let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn prune_empty_subdirs(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let path = entry.path();
+            prune_empty_subdirs(&path)?;
+            match fs::remove_dir(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())

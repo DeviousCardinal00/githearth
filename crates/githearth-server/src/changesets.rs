@@ -26,6 +26,7 @@ use crate::{
     Actor, ApiError, ApiResult, AuditActor, Credential, config::InstallationMode, facts,
     protection, repositories,
 };
+pub(crate) use contents::git_ref_directory_conflict;
 use contents::{Lock, LockMode, Observations, RepositoryDir};
 
 /// An internal preview backend for an explicitly marked Scion-only data root.
@@ -126,7 +127,7 @@ pub(crate) const PUBLICATION_TIMEOUT: ApiError = ApiError(
 const MAX_PATH_BYTES: usize = 2048;
 const MAX_PATH_COMPONENTS: usize = 128;
 
-fn storage_error(error: impl std::fmt::Display) -> ApiError {
+pub(crate) fn storage_error(error: impl std::fmt::Display) -> ApiError {
     tracing::error!(%error, "Scion content storage operation failed");
     ApiError(StatusCode::SERVICE_UNAVAILABLE, "Scion storage unavailable")
 }
@@ -502,7 +503,8 @@ impl ChangesetStore {
                 return Err(STALE);
             }
             if converted && tip.is_none() {
-                crate::cutover::check_new_scion_branch(&mut tx, repository, name).await?;
+                crate::cutover::check_new_scion_branch(&self.root, &mut tx, repository, name)
+                    .await?;
             }
             if expected.is_some() && parents.first().map(String::as_str) != expected {
                 return Err(crate::invalid());
