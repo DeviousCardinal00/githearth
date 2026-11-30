@@ -22,7 +22,15 @@ pub(super) struct Repository<'a> {
     protect_paths: bool,
 }
 
-pub(crate) fn verify_recovery_store(path: &Path, oids: &[String]) -> Result<()> {
+const SIGNED_TAG_REF_PREFIX: &str = "refs/githearth/signed-tags/";
+const RETAINED_OBJECT_REF_PREFIX: &str = "refs/githearth/cutover-objects/";
+
+pub(super) fn verify_recovery_store(
+    path: &Path,
+    revisions: &BTreeMap<String, String>,
+    signed: &BTreeMap<String, String>,
+    other_objects: BTreeSet<&str>,
+) -> Result<()> {
     ensure!(
         !path.join("objects/info/alternates").try_exists()?,
         "cutover store {} uses an alternate object database",
@@ -31,7 +39,7 @@ pub(crate) fn verify_recovery_store(path: &Path, oids: &[String]) -> Result<()> 
     let repo = Repository::new(path);
     repo.verify()?;
     let mut input = Vec::new();
-    for oid in oids {
+    for oid in revisions.keys() {
         ensure!(
             crate::pushes::valid_oid(oid),
             "invalid mapped Git object ID"
@@ -43,13 +51,56 @@ pub(crate) fn verify_recovery_store(path: &Path, oids: &[String]) -> Result<()> 
         &input,
     )?;
     let mut lines = std::str::from_utf8(&output)?.lines();
-    for oid in oids {
+    for oid in revisions.keys() {
         let found = lines.next().and_then(|line| line.split_once(' '));
         ensure!(
             found == Some((oid.as_str(), "commit")),
             "mapped Git commit {oid} is missing from {}",
             path.display()
         );
+    }
+    let refs = repo.run(
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            layout::CUTOVER_REF_PREFIX,
+            SIGNED_TAG_REF_PREFIX,
+            RETAINED_OBJECT_REF_PREFIX,
+        ],
+        b"",
+    )?;
+    let refs: HashMap<_, _> = std::str::from_utf8(&refs)?
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .collect();
+    let expect_ref = |prefix: &str, name: &str, oid: &str| {
+        let reference = format!("{prefix}{name}");
+        ensure!(
+            refs.get(reference.as_str()) == Some(&oid),
+            "cutover retention ref {reference} is missing or does not point to {oid}"
+        );
+        Ok(())
+    };
+    for (oid, revision) in revisions {
+        expect_ref(layout::CUTOVER_REF_PREFIX, revision, oid)?;
+    }
+    for (oid, digest) in signed {
+        ensure!(
+            crate::pushes::valid_oid(oid),
+            "invalid signed Git object ID"
+        );
+        ensure!(
+            repo.object_digest(oid)
+                .with_context(|| format!("cannot read retained signed Git object {oid}"))?
+                == *digest,
+            "retained signed Git object {oid} differs"
+        );
+        if !revisions.contains_key(oid) {
+            expect_ref(SIGNED_TAG_REF_PREFIX, oid, oid)?;
+        }
+    }
+    for oid in other_objects {
+        expect_ref(RETAINED_OBJECT_REF_PREFIX, oid, oid)?;
     }
     Ok(())
 }
@@ -234,6 +285,16 @@ impl<'a> Repository<'a> {
         sync().with_context(|| format!("cannot sync cutover store {}", self.path.display()))
     }
 
+    pub fn sync_existing_packs(&self) -> Result<()> {
+        let objects = self.path.join("objects");
+        let packs = objects.join("pack");
+        if packs.try_exists()? {
+            sync_repository_tree(&packs)?;
+        }
+        File::open(objects)?.sync_all()?;
+        Ok(())
+    }
+
     /// Transfer complete object closures without fetch negotiation or ref writes.
     pub fn copy_from<'b>(
         &self,
@@ -291,6 +352,24 @@ impl<'a> Repository<'a> {
             self.path.display(),
             String::from_utf8_lossy(&indexed.stderr)
         );
+        let hash = std::str::from_utf8(&indexed.stdout)?
+            .trim_end()
+            .strip_prefix("pack\t")
+            .filter(|hash| crate::pushes::valid_oid(hash))
+            .context("index-pack did not report a pack ID")?;
+        let objects = self.path.join("objects");
+        let packs = objects.join("pack");
+        for extension in ["pack", "idx", "rev"] {
+            let file = File::open(packs.join(format!("pack-{hash}.{extension}")));
+            match file {
+                Ok(file) => file.sync_all()?,
+                Err(error)
+                    if extension == "rev" && error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        File::open(packs)?.sync_all()?;
+        File::open(objects)?.sync_all()?;
         Ok(())
     }
 
@@ -532,6 +611,7 @@ impl<'a> Repository<'a> {
         &self,
         revisions: impl IntoIterator<Item = (&'b str, &'b str)>,
         signed_tags: impl IntoIterator<Item = &'b str>,
+        other_objects: impl IntoIterator<Item = &'b str>,
     ) -> Result<()> {
         let mut updates = Vec::new();
         for (revision, oid) in revisions {
@@ -542,7 +622,10 @@ impl<'a> Repository<'a> {
             )?;
         }
         for oid in signed_tags {
-            writeln!(updates, "update refs/githearth/signed-tags/{oid} {oid}")?;
+            writeln!(updates, "update {SIGNED_TAG_REF_PREFIX}{oid} {oid}")?;
+        }
+        for oid in other_objects {
+            writeln!(updates, "update {RETAINED_OBJECT_REF_PREFIX}{oid} {oid}")?;
         }
         if !updates.is_empty() {
             self.run(&["update-ref", "--stdin"], &updates)?;

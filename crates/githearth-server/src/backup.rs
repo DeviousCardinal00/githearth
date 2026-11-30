@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{ConnectOptions, PgPool, postgres::PgPoolOptions};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::OsStr,
     fs,
     io::{Read, Write},
@@ -1978,14 +1978,12 @@ async fn build_backup(
          to publish a dump that may carry a plaintext secret",
     )?;
 
-    let (scion, recovery_mappings) = if scion_mode {
-        (
-            Some(scion::inventory(&mut conn).await?),
-            recovery_mappings(&mut conn).await?,
-        )
+    let scion = if scion_mode {
+        Some(scion::inventory(&mut conn).await?)
     } else {
-        (None, Vec::new())
+        None
     };
+    let recovery = RecoveryInventory::read(&mut conn).await?;
     dump_database(
         &config.database_url,
         &staging.join("database.dump"),
@@ -2151,7 +2149,7 @@ async fn build_backup(
     // the backup happens: read the written archive back, verify every part,
     // extract the storage snapshot and run the same check `restore` runs.
     // Only then is the operator's output path published.
-    if let Err(error) = verify_written_archive(&archive, passphrase, staging, &recovery_mappings) {
+    if let Err(error) = verify_written_archive(&archive, passphrase, staging, &recovery) {
         let _ = fs::remove_file(&archive);
         return Err(error);
     }
@@ -2192,7 +2190,7 @@ fn verify_written_archive(
     archive: &Path,
     passphrase: &[u8],
     staging: &Path,
-    recovery_mappings: &[RecoveryMapping],
+    recovery: &RecoveryInventory,
 ) -> Result<()> {
     let verify = staging.join("verify");
     fs::create_dir_all(&verify)?;
@@ -2214,14 +2212,13 @@ fn verify_written_archive(
     verify_parts(&root, &manifest)?;
     let storage_dir = verify.join("storage");
     extract_tar(&root.join("storage.tar"), &storage_dir)?;
-    archived_configuration(&root, &storage_dir, &manifest)?;
+    let archived = archived_configuration(&root, &storage_dir, &manifest)?;
+    verify_objects(&storage_dir, &manifest.objects)?;
+    recovery.verify(&storage_dir, archived.installation_mode)?;
     if let Some(inventory) = &manifest.scion {
-        verify_objects(&storage_dir, &manifest.objects)?;
-        scion::verify_objects(&storage_dir.canonicalize()?, inventory)?;
-        return verify_recovery_stores(&storage_dir, recovery_mappings);
+        return scion::verify_objects(&storage_dir.canonicalize()?, inventory);
     }
     let storage = Storage::open_existing(&storage_dir)?;
-    verify_objects(&storage_dir, &manifest.objects)?;
     verify_snapshot_refs(&storage_dir, &manifest.repositories)?;
     let (_, problems) = storage.check()?;
     if let Some(first) = problems.first() {
@@ -2239,46 +2236,86 @@ fn verify_written_archive(
 struct RecoveryMapping {
     repository_id: Uuid,
     status: String,
-    git_oids: Vec<String>,
+    revisions: sqlx::types::Json<BTreeMap<String, String>>,
 }
 
-async fn recovery_mappings(conn: &mut sqlx::PgConnection) -> Result<Vec<RecoveryMapping>> {
-    // A restored dump can predate the cutover schema.
-    let has_mappings: bool =
-        sqlx::query_scalar("SELECT to_regclass('cutover_revisions') IS NOT NULL")
+#[derive(Default)]
+struct RecoveryInventory {
+    has_switch_baseline: bool,
+    repositories: Vec<RecoveryMapping>,
+}
+
+impl RecoveryInventory {
+    async fn read(conn: &mut sqlx::PgConnection) -> Result<Self> {
+        // A restored dump can predate the cutover schema.
+        let has_schema: bool =
+            sqlx::query_scalar("SELECT to_regclass('cutover_revisions') IS NOT NULL")
+                .fetch_one(&mut *conn)
+                .await?;
+        if !has_schema {
+            return Ok(Self::default());
+        }
+        let has_switch_baseline = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cutover_site)")
             .fetch_one(&mut *conn)
             .await?;
-    if !has_mappings {
-        return Ok(Vec::new());
+        let repositories = sqlx::query_as(
+            "SELECT r.id AS repository_id, r.status,
+                    COALESCE(jsonb_object_agg(m.git_oid, m.scion_revision)
+                        FILTER (WHERE m.git_oid IS NOT NULL), '{}'::jsonb) AS revisions
+             FROM repositories r LEFT JOIN cutover_revisions m ON r.id = m.repository_id
+             GROUP BY r.id",
+        )
+        .fetch_all(conn)
+        .await?;
+        Ok(Self {
+            has_switch_baseline,
+            repositories,
+        })
     }
-    Ok(sqlx::query_as(
-        "SELECT r.id AS repository_id, r.status, array_agg(m.git_oid) AS git_oids
-         FROM cutover_revisions m JOIN repositories r ON r.id = m.repository_id
-         GROUP BY r.id",
-    )
-    .fetch_all(conn)
-    .await?)
-}
 
-fn verify_recovery_stores(root: &Path, mappings: &[RecoveryMapping]) -> Result<()> {
-    if mappings.is_empty() {
-        return Ok(());
+    fn verify(&self, root: &Path, mode: InstallationMode) -> Result<()> {
+        let switch = crate::cutover::switch_evidence(root)?;
+        anyhow::ensure!(
+            switch.is_some() || !self.has_switch_baseline || mode == InstallationMode::Hybrid,
+            "the switch report is required for reversal"
+        );
+        let switch = switch.unwrap_or_default();
+        if switch.is_empty()
+            && self
+                .repositories
+                .iter()
+                .all(|repo| repo.revisions.is_empty())
+        {
+            return Ok(());
+        }
+        let storage = Storage::open_existing(root)?;
+        let empty = crate::cutover::RecoveryEvidence::default();
+        for mapping in &self.repositories {
+            let id = mapping.repository_id;
+            let report = switch.get(&id);
+            if mapping.revisions.is_empty() && report.is_none_or(|repo| repo.metadata_only) {
+                continue;
+            }
+            let path = match repository_git_path(&storage, id, &mapping.status)? {
+                Some(path) => path,
+                // Hybrid can purge trash. Scion can also inherit already-purged rows.
+                None if mapping.status == "deleted"
+                    && (mode == InstallationMode::Hybrid
+                        || report.is_some_and(|repo| repo.metadata_only)) =>
+                {
+                    continue;
+                }
+                None => bail!("repository {id} is missing its retained Git directory"),
+            };
+            let side = githearth_git::layout::existing_cutover_path(&path)?
+                .with_context(|| format!("repository {id} is missing its cutover store"))?;
+            report
+                .unwrap_or(&empty)
+                .verify(&side, &mapping.revisions)
+                .with_context(|| format!("verify cutover store for repository {id}"))?;
+        }
+        Ok(())
     }
-    let storage = Storage::open_existing(root)?;
-    for mapping in mappings {
-        let id = mapping.repository_id;
-        let path = repository_git_path(&storage, id, &mapping.status)?;
-        // A purged Hybrid trash entry retains metadata and mappings only.
-        let path = match path {
-            Some(path) => path,
-            None if mapping.status == "deleted" => continue,
-            None => bail!("repository {id} is missing its retained Git directory"),
-        };
-        let side = githearth_git::layout::existing_cutover_path(&path)?
-            .with_context(|| format!("repository {id} is missing its cutover store"))?;
-        crate::cutover::verify_recovery_store(&side, &mapping.git_oids)?;
-    }
-    Ok(())
 }
 
 fn archived_configuration(root: &Path, storage: &Path, manifest: &Manifest) -> Result<Config> {
@@ -2664,8 +2701,7 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
                 expected == &actual,
                 "restored Scion history disagrees with the snapshot inventory"
             );
-            let mappings = recovery_mappings(&mut conn).await?;
-            verify_recovery_stores(&staged_storage, &mappings)
+            Ok(())
         } else {
             verify_restored(
                 &pool,
@@ -2676,6 +2712,9 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
         };
         let verification = match verification {
             Ok(()) => {
+                RecoveryInventory::read(&mut *pool.acquire().await?)
+                    .await?
+                    .verify(&staged_storage, archived.installation_mode)?;
                 // The restored database must be readable with the installation
                 // key and owner-key custody the destination holds. This runs
                 // before the storage tree or configuration is published; a
@@ -3365,7 +3404,7 @@ esac > "$archive"
             &archive,
             b"storage-check",
             &directory.path().join("staging"),
-            &[],
+            &RecoveryInventory::default(),
         )
         .unwrap_err()
         .to_string();

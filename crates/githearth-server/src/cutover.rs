@@ -3,7 +3,7 @@
 
 mod git;
 
-pub(crate) use git::{validate_edit, verify_recovery_store};
+pub(crate) use git::validate_edit;
 
 use crate::{
     changesets::{cutover as native, operations},
@@ -36,6 +36,7 @@ use uuid::Uuid;
 const FENCE: &str = ".githearth-cutover-fence";
 const COMMAND: &str = ".githearth-cutover-command";
 const SERVER: &str = ".githearth-server-lease";
+const SWITCH_REPORT: &str = ".githearth-cutover-switch.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -297,7 +298,7 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
             Mode::Hybrid
         };
         let filename = if action == Action::Switch {
-            ".githearth-cutover-switch.json"
+            SWITCH_REPORT
         } else {
             ".githearth-cutover-reverse.json"
         };
@@ -634,12 +635,15 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                     .keys()
                     .filter(|oid| !item.revisions.contains_key(*oid))
                     .map(String::as_str);
+                let other_objects =
+                    other_ref_tips(&item.git_refs, &item.revisions, &item.signed_git_objects);
                 side.copy_from(
                     &repo,
                     item.revisions
                         .keys()
                         .map(String::as_str)
-                        .chain(signed_tags.clone()),
+                        .chain(signed_tags.clone())
+                        .chain(other_objects.iter().copied()),
                     None,
                 )?;
                 side.retain(
@@ -647,6 +651,7 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                         .iter()
                         .map(|(oid, revision)| (revision.as_str(), oid.as_str())),
                     signed_tags,
+                    other_objects,
                 )?;
                 side.verify()?;
                 side.sync()?;
@@ -833,13 +838,67 @@ async fn update_scion_refs(conn: &mut PgConnection, item: &RepositoryReport) -> 
 
 #[derive(Deserialize)]
 struct SwitchEvidence {
-    repositories: Vec<SignedEvidence>,
+    repositories: Vec<RecoveryEvidence>,
 }
 
-#[derive(Deserialize)]
-struct SignedEvidence {
+fn other_ref_tips<'a>(
+    refs: &'a BTreeMap<String, String>,
+    revisions: &BTreeMap<String, String>,
+    signed: &BTreeMap<String, String>,
+) -> BTreeSet<&'a str> {
+    refs.values()
+        .filter(|oid| !revisions.contains_key(*oid) && !signed.contains_key(*oid))
+        .map(String::as_str)
+        .collect()
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct RecoveryEvidence {
     repository: Uuid,
+    pub(crate) metadata_only: bool,
+    revisions: BTreeMap<String, String>,
     signed_git_objects: BTreeMap<String, String>,
+    git_refs: BTreeMap<String, String>,
+}
+
+impl RecoveryEvidence {
+    pub(crate) fn verify(
+        &self,
+        path: &Path,
+        database_revisions: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let mut revisions = self.revisions.clone();
+        for (oid, revision) in database_revisions {
+            let previous = revisions.insert(oid.clone(), revision.clone());
+            ensure!(
+                previous.is_none_or(|previous| previous == *revision),
+                "switch and database mappings disagree for Git commit {oid}"
+            );
+        }
+        git::verify_recovery_store(
+            path,
+            &revisions,
+            &self.signed_git_objects,
+            other_ref_tips(&self.git_refs, &revisions, &self.signed_git_objects),
+        )
+    }
+}
+
+pub(crate) fn switch_evidence(root: &Path) -> Result<Option<BTreeMap<Uuid, RecoveryEvidence>>> {
+    let bytes = match fs::read(root.join(SWITCH_REPORT)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("cannot read the cutover switch report"),
+    };
+    let evidence: SwitchEvidence =
+        serde_json::from_slice(&bytes).context("invalid cutover switch report")?;
+    Ok(Some(
+        evidence
+            .repositories
+            .into_iter()
+            .map(|repo| (repo.repository, repo))
+            .collect(),
+    ))
 }
 
 #[derive(sqlx::FromRow)]
@@ -883,15 +942,8 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         .await?
         .context("this Scion installation has no retained Hybrid source")?;
     let before = metadata(&mut conn).await?;
-    let mut evidence: SwitchEvidence = serde_json::from_slice(
-        &fs::read(config.storage_root.join(".githearth-cutover-switch.json"))
-            .context("the switch report is required for reversal")?,
-    )?;
-    let mut signed: BTreeMap<_, _> = evidence
-        .repositories
-        .drain(..)
-        .map(|repo| (repo.repository, repo.signed_git_objects))
-        .collect();
+    let mut evidence = switch_evidence(&config.storage_root)?
+        .context("the switch report is required for reversal")?;
     report.postgres_lsn = Some(wal_position(&mut conn).await?);
     let inventory = operations::inventory(&mut conn).await?;
     report.scion_revisions_sha256 = Some(inventory.revisions_sha256.clone());
@@ -908,7 +960,10 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         };
         let mut conn = pool.acquire().await?;
         let anchors = anchors(&mut conn, repository).await?;
-        item.signed_git_objects = signed.remove(&repository).unwrap_or_default();
+        item.signed_git_objects = evidence
+            .remove(&repository)
+            .unwrap_or_default()
+            .signed_git_objects;
         let publications = sqlx::query_as::<_, PendingPublication>(
             "SELECT operation_id, revision, ref_name, previous_revision, actor_kind, actor_id, run_account_id
              FROM scion_operations WHERE repository_id = $1 AND publication_sequence > $2
@@ -1149,6 +1204,7 @@ async fn write_revisions(
             .iter()
             .map(|(revision, oid)| (revision.as_str(), oid.as_str())),
         [],
+        [],
     )?;
     repo.verify()
         .with_context(|| format!("validate replayed Git objects for repository {repository}"))?;
@@ -1170,10 +1226,12 @@ async fn replay_branches(
     use githearth_git::journal::{self, Journal, Kind, Update};
 
     let repository = item.repository;
+    let repo = git::Repository::new(path);
+    // Sync packs from a previous attempt before reusing them or replaying metadata.
+    repo.sync_existing_packs()?;
     // Finish any prepared update left by an interrupted reversal. Either its
     // CAS took effect or it did not; ordinary Git journal replay decides.
     crate::pushes::replay_metadata_at(pool, path, config, repository).await?;
-    let repo = git::Repository::new(path);
     let side_path = githearth_git::layout::cutover_path(path);
     let side = git::Repository::new(&side_path);
     let mut tips: BTreeMap<_, _> = repo

@@ -37,7 +37,7 @@ a cutover action.
    omitted unless a scanned ref, pin, or retained review anchor still resolves
    to it or a descendant. Previously imported tips remain mapped. Each
    repository's independent `githearth-cutover.git` bare store holds the
-   recovery refs, their object closures, and signed tag evidence. It travels
+   recovery refs, their object closures, and annotated tag objects. It travels
    with its owning repository through backup, restore, and trash. Cutover
    initializes the store in a staging directory and renames it into place.
    Retries clear stale Git locks under the exclusive lease, and cutover syncs
@@ -87,8 +87,11 @@ a cutover action.
 
 1. Run `cutover fence` with the Scion configuration. Verify a late write is
    refused, stop Scion, and take an encrypted Scion backup before reversal.
-   Backup and restore check the recovery stores and mapped Git commits for
-   live repositories and retained trash.
+   In both Hybrid and Scion modes, backup and restore verify the side stores
+   for live repositories and retained trash recorded by cutover. They check
+   mapped commits, named tips and signed objects from the switch report, and
+   the refs that keep those objects reachable. An earlier cutover may need to
+   be rerun to retain unsigned annotated tags in its side stores.
 2. Run `cutover reverse` with the Scion configuration. It verifies the native
    manifests and payloads, checks the retained signed Git objects, then replays
    Scion changesets as Git commits with ordered parents and equivalent trees.
@@ -104,6 +107,9 @@ a cutover action.
    `refs/githearth/cutover/<raw-scion-revision>` in `githearth-cutover.git`.
    Reversal rebuilds recovery refs there for all mapped revisions and copies
    the objects needed for each journaled branch publication into served Git.
+   It syncs the installed pack and its indexes, then `objects/pack/` and
+   `objects/`, before appending a prepared journal record or updating the ref.
+   A retry syncs packs left by a previous attempt before reusing their objects.
    Existing Hybrid candidates remain fetchable from their original repository.
    A deletion during the Scion window stays deleted. Reversal updates the
    branch tips before moving the repository to Hybrid trash, where undelete

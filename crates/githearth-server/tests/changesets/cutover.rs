@@ -1737,6 +1737,162 @@ fn scion_tip(report: &Value, repository: Uuid, branch: &str) -> RevisionId {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_backup_rejects_missing_hybrid_side_store_after_catch_up() {
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (storage, bare, baseline) = seeded_repository(&f, work.path());
+    let (hybrid_path, _) = mode_configs(&f, work.path());
+    report(&hybrid_path, "catch-up").await;
+
+    let replacement = String::from_utf8(git(
+        work.path(),
+        &["commit-tree", "HEAD^{tree}", "-m", "replacement root"],
+    ))
+    .unwrap();
+    git(
+        work.path(),
+        &["update-ref", "refs/heads/main", replacement.trim()],
+    );
+    git(
+        &bare,
+        &[
+            "fetch",
+            work.path().to_str().unwrap(),
+            "+HEAD:refs/heads/main",
+        ],
+    );
+    git(&bare, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&bare, &["gc", "--prune=now"]);
+    assert!(
+        !storage
+            .repository_has_object(f.repository, &baseline)
+            .unwrap()
+    );
+    report(&hybrid_path, "fence").await;
+
+    let mut hybrid = config(&f, InstallationMode::Hybrid, free_port());
+    hybrid.backup_snapshot_mode = "fence".into();
+    let archive = work.path().canonicalize().unwrap().join("hybrid.backup");
+    fs::remove_dir_all(cutover_path(&bare)).unwrap();
+    let error = backup::run_backup(&hybrid, None, b"hybrid recovery test key", &archive)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("missing its cutover store"),
+        "{error:#}"
+    );
+    assert!(!archive.exists());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_backup_rejects_missing_retained_tags_in_trash() {
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (storage, bare, baseline) = seeded_repository(&f, work.path());
+    let key = work.path().join("signing-key");
+    assert!(
+        std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .unwrap()
+            .success()
+    );
+    git(work.path(), &["config", "gpg.format", "ssh"]);
+    git(
+        work.path(),
+        &["config", "user.signingkey", key.to_str().unwrap()],
+    );
+    git(
+        work.path(),
+        &["tag", "-a", "-m", "annotated tag", "unsigned", &baseline],
+    );
+    git(
+        work.path(),
+        &["tag", "-s", "-m", "signed tag", "signed", &baseline],
+    );
+    git(&bare, &["fetch", "--tags", work.path().to_str().unwrap()]);
+    let unsigned = oid(&bare, "refs/tags/unsigned");
+    let signed = oid(&bare, "refs/tags/signed");
+    let mut deletion = f.db.pool.begin().await.unwrap();
+    assert!(
+        repositories::set_status(
+            &mut deletion,
+            f.repository,
+            RepositoryStatus::Active,
+            RepositoryStatus::Deleting,
+        )
+        .await
+        .unwrap()
+    );
+    let trash = storage.trash(f.repository).unwrap();
+    assert!(
+        repositories::finish_delete(&mut deletion, f.repository, f.actor.account_id().unwrap())
+            .await
+            .unwrap()
+    );
+    deletion.commit().await.unwrap();
+    let side = cutover_path(&trash);
+    let (hybrid_path, _) = mode_configs(&f, work.path());
+    report(&hybrid_path, "fence").await;
+    report(&hybrid_path, "switch").await;
+
+    let mut scion = config(&f, InstallationMode::ScionOnly, free_port());
+    scion.backup_snapshot_mode = "fence".into();
+    let archive = work.path().canonicalize().unwrap().join("tags.backup");
+    let key = b"tag recovery test key";
+    backup::run_backup(&scion, None, key, &archive)
+        .await
+        .unwrap();
+    fs::remove_file(&archive).unwrap();
+
+    let signed_ref = format!("refs/githearth/signed-tags/{signed}");
+    let unsigned_ref = format!("refs/githearth/cutover-objects/{unsigned}");
+    git(&side, &["update-ref", "-d", &signed_ref]);
+    let error = backup::run_backup(&scion, None, key, &archive)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(format!("{error:#}").contains(&signed_ref), "{error:#}");
+    assert!(!archive.exists());
+    git(&side, &["update-ref", &signed_ref, &signed]);
+
+    for (tag, reference, expected) in [
+        (&unsigned, &unsigned_ref, unsigned_ref.as_str()),
+        (&signed, &signed_ref, "retained signed Git object"),
+    ] {
+        git(&side, &["update-ref", "-d", reference]);
+        git(&side, &["gc", "--prune=now"]);
+        assert!(
+            !std::process::Command::new("git")
+                .current_dir(&side)
+                .args(["cat-file", "-e", tag])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let error = backup::run_backup(&scion, None, key, &archive)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert!(!archive.exists());
+        git(
+            &side,
+            &[
+                "fetch",
+                "--no-tags",
+                trash.to_str().unwrap(),
+                &format!("{tag}:{reference}"),
+            ],
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_backup_rejects_missing_recovery_store_and_mapped_commit() {
     let f = Fixture::new().await;
     let work = tempfile::tempdir().unwrap();
