@@ -2210,12 +2210,15 @@ fn verify_written_archive(
     verify_parts(&root, &manifest)?;
     let storage_dir = verify.join("storage");
     extract_tar(&root.join("storage.tar"), &storage_dir)?;
+    // The output directory may be reached through a symlink. Resolve the
+    // extracted root before the verifiers open its path without following links.
+    let storage_dir = storage_dir.canonicalize()?;
     let mut archived = archived_configuration(&root, &storage_dir, &manifest)?;
     archived.storage_root = storage_dir.clone();
     installation::verify_archived_identity(identity, &archived)?;
     if let Some(inventory) = &manifest.scion {
         verify_objects(&storage_dir, &manifest.objects)?;
-        return scion::verify_objects(&storage_dir.canonicalize()?, inventory);
+        return scion::verify_objects(&storage_dir, inventory);
     }
     let storage = Storage::open_existing(&storage_dir)?;
     verify_objects(&storage_dir, &manifest.objects)?;

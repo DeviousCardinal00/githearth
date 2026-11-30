@@ -227,7 +227,11 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
 
     let key = client.path().join("archive.key");
     fs::write(&key, "test Scion recovery passphrase").unwrap();
-    let archive = client.path().join("point.ghbackup");
+    let output_dir = client.path().join("backups");
+    fs::create_dir(&output_dir).unwrap();
+    let output_alias = client.path().join("backup-alias");
+    std::os::unix::fs::symlink(&output_dir, &output_alias).unwrap();
+    let archive = output_alias.join("point.ghbackup");
     let gate = client.path().join("gate.marker");
     let dump = client.path().join("dump.marker");
     let mut child = server_command(&config_path)
