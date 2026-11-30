@@ -897,6 +897,7 @@ fn check_storage(config: &Config) -> Result<()> {
         let compatible = match name.as_ref() {
             "repositories" | "lost+found" => kind.is_dir(),
             InstallationMode::STORAGE_MARKER => config.installation_mode.check_storage(root)?,
+            crate::installation::STORAGE_LOCK => kind.is_file(),
             _ if name
                 .strip_prefix(InstallationMode::MARKER_TEMP_PREFIX)
                 .is_some_and(|id| id.len() == 32 && Uuid::try_parse(id).is_ok()) =>

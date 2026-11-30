@@ -103,10 +103,8 @@ impl InstallationMode {
         if self.check_storage(root)? {
             return Ok(());
         }
-        // Serialize publication on filesystems without an exclusive rename.
-        // Lock the directory itself so there is no extra persistent lock file.
         let directory = fs::File::open(root)?;
-        directory.lock()?;
+        let _storage_lock = crate::installation::lock_storage(&directory)?;
         self.record_in_locked_storage(root, &directory)
     }
 

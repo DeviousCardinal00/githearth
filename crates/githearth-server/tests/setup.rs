@@ -1003,6 +1003,8 @@ fn setup_resumes_after_the_database_reserves_the_storage_identity() {
     let id_marker = storage.join(".githearth-storage-id");
     fs::create_dir_all(&storage).unwrap();
     fs::write(mode_marker, "hybrid\n").unwrap();
+    // Let setup take the binding lock, then fail when it publishes the ID marker.
+    fs::File::create(storage.join(".githearth-installation.lock")).unwrap();
     fs::set_permissions(&storage, fs::Permissions::from_mode(0o500)).unwrap();
 
     let interrupted = run(setup(&installation, &database.url));

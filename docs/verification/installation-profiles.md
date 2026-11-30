@@ -158,9 +158,9 @@ cover one encrypted backup per profile.
 | Hybrid | 1,076,648 | 2.35 | 3.79 |
 | Scion only | 824,723 | 3.77 | 4.74 |
 
-This single development run used loopback HTTP, serial requests and ordinary
-OS caches. The host and Docker VM were shared with builds and tests. Cold-cache
-runs would require independent cache control on both the macOS host and the
-Docker VM. These figures describe the measured client paths and fixture size.
-Concurrency, HTTPS and SSH throughput, Linux production sizing, remote
-backup retrieval and whole-site conversion require separate verification.
+The reported p95s come from a single warm-cache development run per profile
+using loopback HTTP and serial requests. The host and Docker VM were shared
+with builds and tests. Production sizing requires repeated runs and controlled
+cold-cache measurements on both the host and the Docker VM. Concurrency,
+HTTPS and SSH throughput, remote backup retrieval and whole-site conversion
+require separate verification.

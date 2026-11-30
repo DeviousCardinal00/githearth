@@ -16,7 +16,8 @@ use std::{
 use uuid::Uuid;
 
 const MARKER: &str = ".githearth-storage-id";
-const LOCK: i64 = 0x4748_5052_4f46_494c;
+pub(crate) const STORAGE_LOCK: &str = ".githearth-installation.lock";
+const DATABASE_LOCK: i64 = 0x4748_5052_4f46_494c;
 #[derive(sqlx::FromRow)]
 struct Identity {
     profile: String,
@@ -90,6 +91,33 @@ fn open_root(config: &Config) -> Result<Option<File>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("cannot open storage {}", root.display())),
     }
+}
+
+pub(crate) fn lock_storage(directory: &File) -> Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    // Exclusive flock on Linux NFS requires a writable descriptor. Keep the
+    // file in place so every caller locks the same inode.
+    let lock = File::from(
+        openat(
+            directory,
+            STORAGE_LOCK,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .context("cannot open installation storage lock")?,
+    );
+    ensure!(
+        lock.metadata()?.is_file(),
+        "installation storage lock must be a regular file"
+    );
+    lock.lock().context("cannot lock installation storage")?;
+    Ok(lock)
+}
+
+async fn lock_storage_for_binding(directory: &File) -> Result<File> {
+    let directory = directory.try_clone()?;
+    tokio::task::spawn_blocking(move || lock_storage(&directory)).await?
 }
 
 fn check_profile(config: &Config, found: &str) -> Result<()> {
@@ -401,7 +429,7 @@ async fn lock_database(pool: &PgPool) -> Result<sqlx::pool::PoolConnection<sqlx:
     // A canceled or failed command must never return a session holding this lock.
     conn.close_on_drop();
     sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(LOCK)
+        .bind(DATABASE_LOCK)
         .execute(&mut *conn)
         .await
         .context("cannot lock installation database")?;
@@ -491,7 +519,16 @@ async fn migrate_with_binding(
             (directory, created)
         }
     };
-    directory.lock()?;
+    // Reject mismatched legacy roots before creating a persistent lock file.
+    // Recheck under the lock in case another installation bound this root.
+    use rustix::fs::{AtFlags, statat};
+    if !created
+        && statat(&directory, STORAGE_LOCK, AtFlags::SYMLINK_NOFOLLOW)
+            .is_err_and(|error| error == rustix::io::Errno::NOENT)
+    {
+        check(&mut conn, config, Some(&directory), binding).await?;
+    }
+    let _storage_lock = lock_storage_for_binding(&directory).await?;
     let identity = check(&mut conn, config, Some(&directory), binding).await?;
     if config.installation_mode == InstallationMode::ScionOnly
         && identity.as_ref().is_none_or(|id| id.pending_root.is_some())
@@ -530,7 +567,7 @@ async fn migrate_with_binding(
 pub(crate) async fn bind_archive(pool: &PgPool, config: &Config) -> Result<()> {
     let mut conn = lock_database(pool).await?;
     let directory = open_root(config)?.context("archive has no storage root")?;
-    directory.lock()?;
+    let _storage_lock = lock_storage_for_binding(&directory).await?;
     let identity = check(&mut conn, config, Some(&directory), Binding::Archive).await?;
     if has_table(&mut conn, "installation_identity").await? {
         config
@@ -543,4 +580,32 @@ pub(crate) async fn bind_archive(pool: &PgPool, config: &Config) -> Result<()> {
         finish_binding(&mut conn, &directory, identity).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::OpenOptions, fs::TryLockError};
+
+    #[test]
+    fn independent_storage_lock_holders_serialize() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = File::open(root.path()).unwrap();
+        let first = lock_storage(&directory).unwrap();
+        let second = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join(STORAGE_LOCK))
+            .unwrap();
+        assert!(matches!(second.try_lock(), Err(TryLockError::WouldBlock)));
+
+        drop(first);
+        second.try_lock().unwrap();
+        let third = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join(STORAGE_LOCK))
+            .unwrap();
+        assert!(matches!(third.try_lock(), Err(TryLockError::WouldBlock)));
+    }
 }
