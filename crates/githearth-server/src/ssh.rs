@@ -276,7 +276,7 @@ impl russh::server::Handler for SshHandler {
         // until receive-pack has exited and the journal has been replayed.
         let maintenance_permit = if want == Want::Push {
             match state.maintenance.admit_write() {
-                Some(permit) => Some(permit),
+                Some(permit) => Some(Arc::new(permit)),
                 None => {
                     return refuse(
                         session,
@@ -358,7 +358,7 @@ impl russh::server::Handler for SshHandler {
                     "githearth: repository not found\n".as_bytes(),
                 );
             }
-            Some(guard)
+            Some(std::sync::Arc::new(guard))
         } else {
             None
         };
@@ -370,53 +370,37 @@ impl russh::server::Handler for SshHandler {
             }
         };
 
-        // A push is measured against the tenant total here; the hook cannot
-        // read PostgreSQL. A failed measurement refuses the push instead of
-        // treating the missing bytes as free (fail closed).
-        let storage = if want == Want::Push {
-            match crate::storage_quota::other_repositories(&state, admitted.organization, repo_id)
-                .await
-            {
-                Ok(measured) => Some(measured),
-                Err(e) => {
-                    return refuse(
-                        session,
-                        channel,
-                        format!("githearth: cannot measure storage quota: {e}\n").as_bytes(),
-                    );
-                }
-            }
-        } else {
-            None
-        };
-
-        let hook_token = if want == Want::Push {
-            let token = crate::git_http::new_hook_token();
-            state
-                .hook_tokens
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(token.clone(), admitted.clone());
-            Some(token)
-        } else {
-            None
-        };
         let operation = if want == Want::Push {
             Some(Uuid::new_v4())
         } else {
             None
         };
-        let token_guard = hook_token
-            .clone()
-            .map(|token| crate::git_http::HookTokenGuard::new(state.hook_tokens.clone(), token));
-
+        let (journal_guard, token_guard) =
+            operation
+                .zip(repo_guard.as_ref())
+                .map_or((None, None), |(op_id, guard)| {
+                    let (journal, publication) = crate::journal_auth::Publication::register(
+                        &state,
+                        repo_id,
+                        op_id,
+                        admitted.account,
+                        None,
+                        None,
+                        Arc::new((guard.clone(), maintenance_permit.clone())),
+                    );
+                    let token = crate::git_http::register_push_admission(
+                        &state,
+                        admitted.clone(),
+                        publication,
+                    );
+                    (Some(journal), Some(token))
+                });
         let mut hook_cmd = tokio::process::Command::from(cmd);
-        if let (Some(token), Some(op_id), Some(storage)) = (&hook_token, operation, storage) {
+        if let (Some(token), Some(journal)) = (&token_guard, &journal_guard) {
             hook_cmd
                 .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
-                .env("GITHEARTH_HOOK_TOKEN", token)
-                .env("GITHEARTH_OPERATION", op_id.to_string())
-                .env("GITHEARTH_ACTOR", admitted.account.to_string())
+                .env("GITHEARTH_HOOK_TOKEN", token.token())
+                .env("GITHEARTH_JOURNAL_TOKEN", journal.token())
                 .env(
                     "GITHEARTH_QUOTA_BYTES",
                     state.config.repository_quota_bytes.to_string(),
@@ -424,8 +408,7 @@ impl russh::server::Handler for SshHandler {
                 .env(
                     "GITHEARTH_ORGANIZATION_QUOTA_BYTES",
                     state.config.organization_quota_bytes.to_string(),
-                )
-                .env("GITHEARTH_ORGANIZATION_OTHER_BYTES", storage.to_string());
+                );
         }
         if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
             hook_cmd.env("LLVM_PROFILE_FILE", profile);
@@ -514,6 +497,7 @@ impl russh::server::Handler for SshHandler {
             tokio::spawn(async move {
                 // The hook token must outlive git, which runs the hooks.
                 let _token_guard = token_guard;
+                let _repo_guard = repo_guard;
                 let _maintenance_permit = maintenance_permit;
                 let exit_code = stream_git_io(
                     channel,
@@ -525,14 +509,16 @@ impl russh::server::Handler for SshHandler {
                 )
                 .await;
 
-                if want == Want::Push {
-                    drop(repo_guard);
+                if let Some(journal) = journal_guard
+                    && let crate::journal_auth::PublicationFinish::Drained(_) =
+                        journal.finish().await
+                {
                     // Only a replayed journal proves the push was accepted (and
                     // then a `repository_pushes` row exists). On a replay error
                     // the reconciler will apply it later, so keeping the
                     // credential preserves provenance; removing it here would
                     // strip the credential from a push that did land.
-                    match pushes::replay(&state, repo_id).await {
+                    match pushes::replay_with_deferred_auto_merge(&state, repo_id).await {
                         Ok(_) => {
                             // A refused push leaves no `repository_pushes` row;
                             // remove the credential recorded before spawning so

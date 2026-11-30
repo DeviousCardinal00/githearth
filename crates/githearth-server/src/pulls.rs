@@ -3164,7 +3164,7 @@ pub(crate) async fn apply_pull_suggestion(
 
     // Serialize with every other ref writer on this repository, held for the
     // whole mutation.
-    let _guard = state
+    let guard = state
         .storage
         .lock_repository(loaded.repo.id)
         .await
@@ -3172,8 +3172,13 @@ pub(crate) async fn apply_pull_suggestion(
     // Re-check under the lock: a protection rule added or a grant revoked
     // between the early check and now must not let a stale permission through.
     require_apply_permission_locked(state, &loaded, &pull).await?;
+    crate::pushes::replay_with_deferred_auto_merge(state, loaded.repo.id)
+        .await
+        .map_err(|error| {
+            tracing::warn!(repository_id = %loaded.repo.id, %error, "pre-suggestion journal replay failed");
+            storage_error()
+        })?;
     let repo_path = state.storage.repository_path(loaded.repo.id);
-    let hooks_dir = state.config.storage_root.join("hooks");
     let timeout = Duration::from_secs(state.config.git_timeout_seconds);
 
     // The expected old oid is the current head; the compare-and-swap refuses
@@ -3244,15 +3249,18 @@ pub(crate) async fn apply_pull_suggestion(
     };
     let new_oid = build.map_err(suggestion_storage_error)?;
 
+    let guard = std::sync::Arc::new(guard);
     let update = {
-        let repo = repo_path.clone();
         let reference = format!("refs/heads/{}", pull.source_branch);
         let new_oid = new_oid.clone();
         let head = head.clone();
+        let state = state.clone();
+        let repository = loaded.repo.id;
+        let write_guards = std::sync::Arc::new((guard.clone(), state.maintenance.track_write()));
         tokio::task::spawn_blocking(move || {
-            githearth_git::merge::update_ref_expected(
-                &repo,
-                &hooks_dir,
+            crate::journal_auth::update_ref_expected(
+                &state,
+                repository,
                 &reference,
                 &new_oid,
                 &head,
@@ -3260,6 +3268,7 @@ pub(crate) async fn apply_pull_suggestion(
                 actor_id,
                 Origin::Suggestion,
                 timeout,
+                write_guards,
             )
         })
         .await
@@ -3270,14 +3279,33 @@ pub(crate) async fn apply_pull_suggestion(
             )
         })?
     };
-    match update {
-        Ok(()) => {}
-        Err(githearth_git::StorageError::RefMoved(_)) => return Err(head_moved()),
-        Err(error) => return Err(suggestion_storage_error(error)),
-    }
+    let replay = match update {
+        Ok(replay) => replay,
+        Err(crate::pushes::ReplayError::Storage(githearth_git::StorageError::RefMoved(_))) => {
+            return Err(head_moved());
+        }
+        Err(crate::pushes::ReplayError::Storage(error)) => {
+            return Err(suggestion_storage_error(error));
+        }
+        Err(crate::pushes::ReplayError::Quota(_)) => {
+            return Err(ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "suggestion exceeds storage quota",
+            ));
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "cannot checkpoint suggestion");
+            return Err(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cannot checkpoint suggestion",
+            ));
+        }
+    };
 
     // Record the push + audit event from the journal; the reconciler retries.
-    if let Err(error) = crate::pushes::replay(state, loaded.repo.id).await {
+    if replay == crate::journal_auth::ReplayDisposition::Inline
+        && let Err(error) = crate::pushes::replay(state, loaded.repo.id).await
+    {
         tracing::warn!(
             repository_id = %loaded.repo.id,
             error = %error,

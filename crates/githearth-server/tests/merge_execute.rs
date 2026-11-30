@@ -5,6 +5,10 @@
 //! to `executing` with SQL to model the worker claim before `execute_intent`
 //! performs the journaled ref update in ADR 0004.
 
+#[path = "support/journal.rs"]
+mod journal_support;
+use journal_support::checkpoint_fixture;
+
 use axum::{
     Router,
     body::Body,
@@ -1657,6 +1661,7 @@ async fn branch_round_trips_invalidate_candidate_checks_and_code_owner_reviews()
             journal.append_marker(operation, Kind::Committed).unwrap();
         }
         drop(journal);
+        checkpoint_fixture(&f.pool, f.repo_id, &f.repo_path).await;
 
         assert_eq!(
             githearth_server::merge_worker::run_once(&f.state, Some(f.repo_id))

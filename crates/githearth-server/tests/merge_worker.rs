@@ -576,8 +576,9 @@ async fn merge_retries_after_repository_lock_storage_recovers() {
         1
     );
     assert_eq!(main_tip(&paths).await, before);
-    let (state, attempt, short_retry): (String, i32, bool) = sqlx::query_as(
-        "SELECT state, lease_attempt, lease_expires_at - updated_at = interval '10 seconds'
+    let (state, attempt, failures, short_retry): (String, i32, i32, bool) = sqlx::query_as(
+        "SELECT state, lease_attempt, chargeable_failures,
+                lease_expires_at - updated_at = interval '10 seconds'
          FROM merge_intents WHERE operation_id = $1",
     )
     .bind(op)
@@ -586,6 +587,7 @@ async fn merge_retries_after_repository_lock_storage_recovers() {
     .unwrap();
     assert_eq!(state, "executing");
     assert_eq!(attempt, 1);
+    assert_eq!(failures, 1);
     assert!(short_retry);
 
     std::fs::remove_file(&locks).unwrap();
@@ -806,11 +808,11 @@ async fn attempt_cap_marks_failed_without_executing() {
     assert_eq!(status, StatusCode::CREATED);
     let op: Uuid = intent["operation_id"].as_str().unwrap().parse().unwrap();
 
-    // Set lease_attempt to 6 (one past MAX_ATTEMPTS) with an expired lease so
-    // the intent is claimable; the worker must fail it without executing.
+    // Expire the lease after five chargeable failures. The next claim must
+    // fail the intent without executing.
     sqlx::query(
         "UPDATE merge_intents SET state = 'executing', lease_holder = $1, \
-         lease_attempt = 6, lease_expires_at = now() - interval '1 second' WHERE operation_id = $2",
+         lease_attempt = 6, chargeable_failures = 5, lease_expires_at = now() - interval '1 second' WHERE operation_id = $2",
     )
     .bind(Uuid::new_v4())
     .bind(op)

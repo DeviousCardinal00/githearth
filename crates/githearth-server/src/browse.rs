@@ -1263,6 +1263,7 @@ mod tests {
             .unwrap();
         let git_slots = Arc::new(Semaphore::new(git_concurrency));
         let state = AppState {
+            checkpoint_pool: crate::journal_auth::checkpoint_pool(&pool),
             scion: None,
             pool,
             ssh_listeners: Arc::default(),

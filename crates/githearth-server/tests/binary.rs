@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
@@ -1027,6 +1027,173 @@ fn serve_stops_gracefully_on_sigterm() {
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn serve_stops_gracefully_on_sigint() {
     graceful_signal("INT");
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn serve_stops_on_sigterm_while_waiting_for_tenant_quota() {
+    use githearth_server::config::InstallationMode;
+    use rustix::fs::{FlockOperation, flock};
+
+    for (mode, command_name) in [
+        (InstallationMode::ScionOnly, "serve-scion-preview"),
+        (InstallationMode::Hybrid, "serve"),
+    ] {
+        let database = Database::new();
+        let storage = &database.storage;
+        if mode == InstallationMode::ScionOnly {
+            fs::write(
+                storage.path().join(".githearth-installation-mode"),
+                "scion_only\n",
+            )
+            .unwrap();
+        }
+        let config = Config {
+            installation_mode: mode,
+            storage_root: storage.path().canonicalize().unwrap(),
+            database_url: database.url().to_owned(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let config_path = storage.path().join("server.toml");
+        fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        let mut migration = server();
+        migration.arg("--config").arg(&config_path).arg("migrate");
+        let migrated = run(migration);
+        assert!(migrated.status.success(), "{}", stderr(&migrated));
+
+        let tenant = Uuid::new_v4().simple();
+        let objects = storage.path().join("objects");
+        let locks = objects.join("locks");
+        fs::create_dir_all(objects.join("data").join(tenant.to_string())).unwrap();
+        fs::create_dir_all(&locks).unwrap();
+        let quota = fs::File::create(locks.join(format!("quota-{tenant}"))).unwrap();
+        flock(&quota, FlockOperation::LockExclusive).unwrap();
+
+        let mut command = server();
+        command.arg("--config").arg(&config_path).arg(command_name);
+        let mut child = ChildGuard::new(command);
+        // Reconciliation takes the gate before waiting for the held quota lock.
+        let gate = locks.join(format!("gate-{tenant}"));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(gate) = fs::File::open(&gate) {
+                match flock(&gate, FlockOperation::NonBlockingLockExclusive) {
+                    Err(rustix::io::Errno::WOULDBLOCK) => break,
+                    result => result.unwrap(),
+                }
+            }
+            if let Some(status) = child.child.try_wait().unwrap() {
+                panic!("{command_name} exited with {status}: {}", child.stderr());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{command_name} never took the gate"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        send_signal(child.pid(), "TERM");
+        let status = child
+            .wait_for_exit(Duration::from_secs(3))
+            .unwrap_or_else(|| panic!("{command_name} did not exit while the quota lock was held"));
+        assert_eq!(
+            status.signal(),
+            Some(rustix::process::Signal::TERM.as_raw()),
+            "{command_name} exited with {status}: {}",
+            child.stderr()
+        );
+        flock(
+            fs::File::open(gate).unwrap(),
+            FlockOperation::NonBlockingLockExclusive,
+        )
+        .unwrap();
+        drop(quota);
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn serve_stops_on_sigterm_during_pull_request_base_backfill() {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::Errno;
+
+    let database = Database::new();
+    let migrated = migrate(&database);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+    let repository = Uuid::new_v4();
+    database.execute(&format!(
+        "WITH owner AS (
+            INSERT INTO accounts (id, username, password_hash)
+            VALUES (gen_random_uuid(), 'owner', 'unused') RETURNING id
+         ), org AS (
+            INSERT INTO organizations (id, slug, name)
+            VALUES (gen_random_uuid(), 'acme', 'Acme') RETURNING id
+         ), repo AS (
+            INSERT INTO repositories (id, organization_id, name, status, operation_id, created_by)
+            SELECT '{repository}', org.id, 'widget', 'active', gen_random_uuid(), owner.id
+            FROM org, owner RETURNING id
+         )
+         INSERT INTO pull_requests (id, repository_id, source_repository_id, number, title,
+                                    author_id, source_branch, target_branch)
+         SELECT gen_random_uuid(), repo.id, repo.id, 1, 'Backfill', owner.id, 'feature', 'main'
+         FROM repo, owner",
+    ));
+
+    let storage = &database.storage;
+    let repo = githearth_git::layout::Storage::open(storage.path())
+        .unwrap()
+        .repository_path(repository);
+    let init = Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", stderr(&init));
+    let config = repo.join("config");
+    let original_config = repo.join("config.original");
+    fs::rename(&config, &original_config).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&config)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut command = server();
+    command
+        .arg("serve")
+        .env("GITHEARTH_DATABASE_URL", database.url())
+        .env("GITHEARTH_BIND", "127.0.0.1:0")
+        .env(storage.env().0, storage.env().1);
+    let mut child = ChildGuard::new(command);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    // The writer can open only once Git opens its config for reading.
+    let writer = loop {
+        match open(&config, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(writer) => break writer,
+            Err(Errno::NXIO) => (),
+            Err(error) => panic!("opening Git config FIFO: {error}"),
+        }
+        if let Some(status) = child.child.try_wait().unwrap() {
+            panic!("serve exited with {status}: {}", child.stderr());
+        }
+        assert!(Instant::now() < deadline, "Git backfill did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Git stays blocked on the already-open FIFO until the writer closes.
+    // Restore the path so Git can finish if it reopens the config afterward.
+    fs::rename(&original_config, &config).unwrap();
+    send_signal(child.pid(), "TERM");
+    let status = child
+        .wait_for_exit(Duration::from_secs(3))
+        .expect("serve did not exit while Git was stalled");
+    drop(writer);
+    assert_eq!(
+        status.signal(),
+        Some(rustix::process::Signal::TERM.as_raw())
+    );
 }
 
 #[test]

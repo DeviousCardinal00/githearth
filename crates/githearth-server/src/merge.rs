@@ -290,25 +290,18 @@ pub(crate) async fn storage_quota_exceeded(
 ) -> Result<Option<String>, MergeError> {
     let storage = crate::storage_quota::measure(state, organization_id, repository_id)
         .await
-        .map_err(MergeError::Accounting)?;
-    if state.config.repository_quota_bytes > 0
-        && storage.repository > state.config.repository_quota_bytes
-    {
-        return Ok(Some(format!(
-            "repository storage quota exceeded: {} of {} bytes",
-            storage.repository, state.config.repository_quota_bytes
-        )));
+        .map_err(storage_accounting_error)?;
+    Ok(storage.refusal(
+        state.config.repository_quota_bytes,
+        state.config.organization_quota_bytes,
+    ))
+}
+
+fn storage_accounting_error(error: anyhow::Error) -> MergeError {
+    match error.downcast::<sqlx::Error>() {
+        Ok(error) => MergeError::Database(error),
+        Err(error) => MergeError::Accounting(format!("{error:#}")),
     }
-    if state.config.organization_quota_bytes > 0
-        && storage.organization_total() > state.config.organization_quota_bytes
-    {
-        return Ok(Some(format!(
-            "organization storage quota exceeded: {} of {} bytes",
-            storage.organization_total(),
-            state.config.organization_quota_bytes
-        )));
-    }
-    Ok(None)
 }
 
 /// Transaction-scoped fence shared by merge publication and evidence writers.
@@ -370,11 +363,11 @@ pub async fn execute_intent(
     let guards = Arc::new((source_guard, target_guard));
 
     let repo_path = state.storage.repository_path(repository_id);
-    let hooks_dir = state.config.storage_root.join("hooks");
     let timeout = Duration::from_secs(state.config.git_timeout_seconds);
 
     // 3. Journal lookup: apply any committed-but-unapplied record first (a
     // crash, or an earlier worker), then re-read the intent.
+    state.storage.remove_stale_locks(repository_id)?;
     crate::pushes::replay_with_deferred_auto_merge(state, repository_id).await?;
     let intent = match load_intent(&state.pool, operation_id).await? {
         Some(intent) => intent,
@@ -686,18 +679,6 @@ pub async fn execute_intent(
     // point, so the candidate's objects survive a prune and a retry reuses the
     // same commit. The update is fenced on `executing`, so a cancelled intent
     // is not resurrected.
-    //
-    // First charge what the merge just wrote to the published quotas. The push
-    // hook cannot see this path, so without this check a server-side merge
-    // (and a cross-repository fork fetch, which copies objects in before the
-    // candidate) could take a repository or an organization past its limit
-    // with no refusal. Both figures are measured on disk after the candidate
-    // exists and before the ref moves; the cost is one walk of the tenant's
-    // `objects/` set per merge (see `storage_quota`).
-    if let Some(reason) = storage_quota_exceeded(state, repo.organization_id, repository_id).await?
-    {
-        return Ok(MergeOutcome::Failed { reason });
-    }
 
     let persisted = sqlx::query(
         "UPDATE merge_intents SET candidate_oid = $1, updated_at = now() \
@@ -720,7 +701,15 @@ pub async fn execute_intent(
     // guards still fence ref movement, candidate replacement and push policy.
     // Keep the transaction alive in the blocking task through the Git CAS,
     // even if the worker awaiting it is cancelled.
-    let mut publication = state.pool.begin().await?;
+    // Keep the fence on its own connection. Status writers waiting for it
+    // may occupy the general pool, while the hook uses the checkpoint pool.
+    let mut publication = state.pool.acquire().await?.detach();
+    sqlx::query("BEGIN").execute(&mut publication).await?;
+    // Git's deadline bounds the publication. An idle session timeout must
+    // not release the evidence fence while the prepared hook waits on I/O.
+    sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
+        .execute(&mut publication)
+        .await?;
     lock_publication(&mut publication, repository_id).await?;
     if crate::protection::current_generation(&mut publication, repository_id).await?
         != intent.policy_generation
@@ -745,18 +734,17 @@ pub async fn execute_intent(
         });
     }
 
-    let repo = repo_path.clone();
     let target_ref_for_update = target_ref.clone();
     let expected_old = intent.expected_target_oid.clone();
     let new_oid_for_update = new_oid.clone();
     let actor_id = intent.actor_id;
-    let publication_guards = guards.clone();
+    let publication_guards = Arc::new((guards.clone(), state.maintenance.track_write()));
+    let state_for_update = state.clone();
     let update = tokio::task::spawn_blocking(move || {
-        let _guards = publication_guards;
         let _publication = publication;
-        githearth_git::merge::update_ref_expected(
-            &repo,
-            &hooks_dir,
+        crate::journal_auth::update_ref_expected(
+            &state_for_update,
+            repository_id,
             &target_ref_for_update,
             &new_oid_for_update,
             &expected_old,
@@ -764,22 +752,29 @@ pub async fn execute_intent(
             actor_id,
             githearth_git::journal::Origin::Merge,
             timeout,
+            publication_guards,
         )
     })
     .await?;
-    match update {
-        Ok(()) => {}
-        Err(githearth_git::StorageError::RefMoved(_)) => {
+    let replay = match update {
+        Ok(replay) => replay,
+        Err(ReplayError::Storage(githearth_git::StorageError::RefMoved(_))) => {
             return Ok(MergeOutcome::Stale {
                 reason: "target moved".into(),
             });
         }
-        Err(error) => return Err(MergeError::Storage(error)),
-    }
+        Err(ReplayError::Quota(reason)) => return Ok(MergeOutcome::Failed { reason }),
+        Err(ReplayError::Storage(error)) => return Err(MergeError::Storage(error)),
+        Err(ReplayError::Database(error)) => return Err(MergeError::Database(error)),
+        Err(error) => return Err(MergeError::Replay(error)),
+    };
 
     // 8. Apply the journaled merge to metadata. A replay failure after the ref
     // moved never turns a merge into a failure; the reconciler converges it.
-    if let Err(error) = crate::pushes::replay_with_deferred_auto_merge(state, repository_id).await {
+    if replay == crate::journal_auth::ReplayDisposition::Inline
+        && let Err(error) =
+            crate::pushes::replay_with_deferred_auto_merge(state, repository_id).await
+    {
         tracing::warn!(
             repository_id = %repository_id,
             operation_id = %operation_id,

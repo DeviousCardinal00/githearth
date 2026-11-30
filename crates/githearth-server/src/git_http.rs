@@ -514,21 +514,6 @@ pub(crate) async fn receive_admitted(
     let git_protocol = extract_git_protocol(&headers);
     let hooks_dir = state.config.storage_root.join("hooks");
 
-    // The organization total is measured here, once, and handed to the hook:
-    // the hook cannot read PostgreSQL, and the target repository's own
-    // `objects/` (with the incoming quarantine) is what it measures directly.
-    // Either figure failing to measure refuses the push (fail closed).
-    let storage = crate::storage_quota::other_repositories(&state, admitted.organization, repo_id)
-        .await
-        .map_err(|e| {
-            tracing::error!(
-                category = "git",
-                repository_id = %repo_id,
-                "storage accounting failed: {e}"
-            );
-            GitHttpError::ServerError
-        })?;
-
     let cmd = state
         .storage
         .receive_pack(
@@ -546,24 +531,33 @@ pub(crate) async fn receive_admitted(
             GitHttpError::ServerError
         })?;
 
-    let hook_token = new_hook_token();
-    state
-        .hook_tokens
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(hook_token.clone(), admitted.clone());
-    // RAII: a cancelled request or an aborted supervisor still releases the
-    // one-use token.
-    let token_guard = HookTokenGuard::new(state.hook_tokens.clone(), hook_token.clone());
-
     let actor = admitted.actor.audit_actor();
+    let principal = match &admitted.actor {
+        crate::Actor::Account { .. } => None,
+        crate::Actor::ServiceAccount { .. } => {
+            Some(githearth_git::journal::Principal::ServiceAccount)
+        }
+        crate::Actor::Run { account, .. } => {
+            Some(githearth_git::journal::Principal::Run { account: *account })
+        }
+    };
+    let repo_guard = Arc::new(repo_guard);
+    let maintenance_permit = Arc::new(maintenance_permit);
+    let (journal_guard, publication) = crate::journal_auth::Publication::register(
+        &state,
+        repo_id,
+        operation,
+        actor.id,
+        principal,
+        None,
+        Arc::new((repo_guard.clone(), maintenance_permit.clone())),
+    );
+    let token_guard = register_push_admission(&state, admitted.clone(), publication.clone());
     let mut hook_cmd = tokio::process::Command::from(cmd);
     hook_cmd
         .env("GITHEARTH_HOOK_SOCKET", &state.hook_socket_path)
-        .env("GITHEARTH_HOOK_TOKEN", &hook_token)
-        .env("GITHEARTH_OPERATION", operation.to_string())
-        .env("GITHEARTH_ACTOR", actor.id.to_string())
-        .env("GITHEARTH_ACTOR_KIND", actor.kind)
+        .env("GITHEARTH_HOOK_TOKEN", token_guard.token())
+        .env("GITHEARTH_JOURNAL_TOKEN", journal_guard.token())
         .env(
             "GITHEARTH_QUOTA_BYTES",
             state.config.repository_quota_bytes.to_string(),
@@ -571,11 +565,7 @@ pub(crate) async fn receive_admitted(
         .env(
             "GITHEARTH_ORGANIZATION_QUOTA_BYTES",
             state.config.organization_quota_bytes.to_string(),
-        )
-        .env("GITHEARTH_ORGANIZATION_OTHER_BYTES", storage.to_string());
-    if let Some(account) = actor.account {
-        hook_cmd.env("GITHEARTH_ACTOR_ACCOUNT", account.to_string());
-    }
+        );
     // coverage: let the hook subprocess (the same instrumented binary) record
     // its own profile under the test harness.
     if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
@@ -696,6 +686,12 @@ pub(crate) async fn receive_admitted(
             let _guard = repo_guard;
             let _token_guard = token_guard;
             let _maintenance_permit = maintenance_permit;
+            if matches!(
+                journal_guard.finish().await,
+                crate::journal_auth::PublicationFinish::TimedOut
+            ) {
+                return;
+            }
             // Tests hold here to prove the permit outlives the client's
             // response and the journal replay; a no-op unless set.
             crate::testseam::hold("HTTP_PUSH_AFTER_EXIT").await;
@@ -772,7 +768,24 @@ pub(crate) async fn receive_admitted(
     if decode_failed.load(Ordering::SeqCst) {
         return Err(GitHttpError::BadRequest("invalid git request body"));
     }
+    // Internal edits use report-status without sideband. Admission has
+    // already decided quota when receive-pack emits its first status packet.
+    if edit_deadline.is_some()
+        && let Some(reason) = publication.quota_refusal()
+    {
+        return Err(GitHttpError::StorageQuota(reason.into()));
+    }
     if first_output.is_none() && matches!(done_rx.await, Ok(false)) {
+        // A denied reference-transaction hook can make Git exit before
+        // emitting a receive status. Preserve the definitive refusal reason.
+        if let Some(reason) = publication.quota_refusal() {
+            return Err(GitHttpError::StorageQuota(reason.into()));
+        }
+        if publication.frame_too_large() {
+            return Err(GitHttpError::BadRequest(
+                "ref transaction exceeds the journal frame limit",
+            ));
+        }
         return Err(GitHttpError::MissingReceiveStatus);
     }
     let body = Body::from_stream(output);
@@ -793,6 +806,9 @@ pub(crate) async fn receive_admitted(
 // ---------------------------------------------------------------------------
 
 const HOOK_REQUEST_LIMIT: usize = 1024 * 1024;
+// Journal callbacks carry JSON, which can double the size of the admitted
+// ref lines through field names and escaping. The checkpoint limits the frame.
+const JOURNAL_HOOK_REQUEST_LIMIT: usize = 2 * HOOK_REQUEST_LIMIT;
 const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn new_hook_token() -> String {
@@ -801,32 +817,76 @@ pub(crate) fn new_hook_token() -> String {
     hex::encode(bytes)
 }
 
-/// Removes a one-use hook token when dropped, so a cancelled request or an
-/// aborted supervisor cannot leak the admitted principal.
+#[doc(hidden)]
+pub enum HookCapability {
+    Admission(Box<PushAdmission>),
+    Journal(Arc<crate::journal_auth::Publication>),
+}
+
+#[doc(hidden)]
+pub struct PushAdmission {
+    admitted: git_admission::Admitted,
+    publication: Arc<crate::journal_auth::Publication>,
+}
+
+/// Register a one-use pre-receive admission capability.
+pub(crate) fn register_push_admission(
+    state: &AppState,
+    admitted: git_admission::Admitted,
+    publication: Arc<crate::journal_auth::Publication>,
+) -> HookTokenGuard {
+    let token = new_hook_token();
+    state
+        .hook_tokens
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            token.clone(),
+            HookCapability::Admission(Box::new(PushAdmission {
+                admitted,
+                publication,
+            })),
+        );
+    HookTokenGuard::new(state.hook_tokens.clone(), token)
+}
+
+type HookTokens = Arc<std::sync::Mutex<std::collections::HashMap<String, HookCapability>>>;
+
+/// Removes a hook capability when the Git child finishes.
 pub(crate) struct HookTokenGuard {
-    tokens: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, git_admission::Admitted>>,
-    >,
+    tokens: HookTokens,
     token: String,
 }
 
 impl HookTokenGuard {
-    pub(crate) fn new(
-        tokens: std::sync::Arc<
-            std::sync::Mutex<std::collections::HashMap<String, git_admission::Admitted>>,
-        >,
-        token: String,
-    ) -> Self {
+    pub(crate) fn new(tokens: HookTokens, token: String) -> Self {
         Self { tokens, token }
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+impl HookTokenGuard {
+    pub(crate) async fn finish(self) -> crate::journal_auth::PublicationFinish {
+        if let Some(HookCapability::Journal(publication)) = self.remove() {
+            return publication.close().await;
+        }
+        crate::journal_auth::PublicationFinish::Drained(None)
+    }
+
+    fn remove(&self) -> Option<HookCapability> {
+        self.tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.token)
     }
 }
 
 impl Drop for HookTokenGuard {
     fn drop(&mut self) {
-        self.tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.token);
+        self.remove();
     }
 }
 
@@ -848,6 +908,7 @@ pub(crate) async fn hook_accept_loop(listener: tokio::net::UnixListener, state: 
 async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppState) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let mut is_journal = false;
     let decision = tokio::time::timeout(HOOK_TIMEOUT, async {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -856,7 +917,14 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > HOOK_REQUEST_LIMIT {
+                    is_journal =
+                        buf.starts_with(crate::git_hooks::CHECKPOINT_REQUEST_PREFIX.as_bytes());
+                    let limit = if is_journal {
+                        JOURNAL_HOOK_REQUEST_LIMIT
+                    } else {
+                        HOOK_REQUEST_LIMIT
+                    };
+                    if buf.len() > limit {
                         return Err("request too large".to_owned());
                     }
                 }
@@ -866,22 +934,58 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
 
         let text = String::from_utf8_lossy(&buf);
         let (token, rest) = text.split_once('\n').unwrap_or((text.as_ref(), ""));
-        // One use: removed here even if the hook never runs again.
-        let admitted = state
-            .hook_tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(token.trim_end())
-            .ok_or_else(|| "invalid or expired hook token".to_owned())?;
+        if let Some(token) = token.strip_prefix(crate::git_hooks::CHECKPOINT_REQUEST_PREFIX) {
+            let publication = {
+                let tokens = state
+                    .hook_tokens
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match tokens.get(token) {
+                    Some(HookCapability::Journal(publication)) => publication.clone(),
+                    _ => return Err("invalid or expired journal token".to_owned()),
+                }
+            };
+            let (kind, payload) = rest.split_once('\n').ok_or("malformed journal request")?;
+            let kind = match kind {
+                "prepared" => githearth_git::journal::Kind::Prepared,
+                "committed" => githearth_git::journal::Kind::Committed,
+                "aborted" => githearth_git::journal::Kind::Aborted,
+                _ => return Err("invalid journal stage".into()),
+            };
+            let updates = serde_json::from_str(payload).map_err(|_| "malformed journal updates")?;
+            // The socket deadline can expire independently of the database
+            // operation. The callback owns the repository and maintenance
+            // guards through its disk writes so replay and backup can wait.
+            let state = state.clone();
+            return tokio::spawn(async move { publication.journal(&state, kind, updates).await })
+                .await
+                .map_err(|_| "journal callback panicked".to_owned())?;
+        }
+        // Admission capabilities are single use, even when admission fails.
+        let admitted = {
+            let mut tokens = state
+                .hook_tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(HookCapability::Admission(admitted)) = tokens.remove(token.trim_end()) else {
+                return Err("invalid or expired hook token".to_owned());
+            };
+            admitted
+        };
 
-        // The second line carries the receive-pack quarantine object directory
-        // (empty when the push brought no objects), so signature verification
-        // can read commits that exist only in the incoming pack.
+        // The hook passes the object size it measured and the quarantine
+        // directory where signature verification can read incoming commits.
+        let (object_bytes, rest) = rest.split_once('\n').ok_or("missing object usage")?;
+        let object_bytes = object_bytes.parse().map_err(|_| "invalid object usage")?;
+        let (incoming_bytes, rest) = rest.split_once('\n').ok_or("missing quarantine usage")?;
+        let incoming_bytes = incoming_bytes
+            .parse()
+            .map_err(|_| "invalid quarantine usage")?;
         let (object_dir, rest) = rest.split_once('\n').unwrap_or((rest, ""));
         let object_dir = object_dir.trim();
         let updates = parse_hook_updates(rest)?;
 
-        let fresh = git_admission::reload(&state, &admitted)
+        let fresh = git_admission::reload(&state, &admitted.admitted)
             .await
             .map_err(|e| match e.0 {
                 StatusCode::NOT_FOUND => "repository is no longer available".to_owned(),
@@ -893,13 +997,22 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
             }
         }
         verify_signed_commits(&state, &fresh, object_dir, &updates).await?;
-        Ok(())
+        admitted
+            .publication
+            .reserve_receive(
+                &state,
+                fresh.organization,
+                object_bytes,
+                incoming_bytes,
+                &updates,
+            )
+            .await
     })
     .await;
 
     // Count every ref-update decision by its outcome only. The reason text is
     // deliberately not a label here: it can name a ref or an object id.
-    if let Some(recorder) = &state.recorder {
+    if !is_journal && let Some(recorder) = &state.recorder {
         let outcome = match &decision {
             Ok(Ok(())) => "succeeded",
             Ok(Err(_)) => "refused",
@@ -1608,6 +1721,7 @@ pub(crate) enum GitHttpError {
     ConcurrencyExhausted,
     RateLimited,
     PayloadTooLarge,
+    StorageQuota(String),
     ServerError,
     UnsupportedContentEncoding,
     Diverged,
@@ -1640,6 +1754,7 @@ impl IntoResponse for GitHttpError {
             Self::PayloadTooLarge => {
                 (StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds limit").into_response()
             }
+            Self::StorageQuota(reason) => (StatusCode::PAYLOAD_TOO_LARGE, reason).into_response(),
             Self::ServerError => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
             }

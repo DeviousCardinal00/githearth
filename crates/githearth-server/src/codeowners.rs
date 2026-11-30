@@ -1170,6 +1170,7 @@ mod tests {
             .connect_lazy("postgres://localhost/unused")
             .unwrap();
         let state = AppState {
+            checkpoint_pool: crate::journal_auth::checkpoint_pool(&pool),
             scion: None,
             pool,
             ssh_listeners: Arc::default(),
