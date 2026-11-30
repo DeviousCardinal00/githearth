@@ -1028,6 +1028,8 @@ async fn cutover_keeps_private_fork_recovery_roots_out_of_git_fetch() {
     );
     let private_commit = oid(&fork_path, MAIN);
     assert_ne!(private_commit, baseline);
+    let private_tree = oid(&fork_path, "main^{tree}");
+    let private_blob = oid(&fork_path, "main:new-file");
     storage
         .mirror_objects(f.repository, fork, &private_commit, None)
         .unwrap();
@@ -1086,76 +1088,94 @@ async fn cutover_keeps_private_fork_recovery_roots_out_of_git_fetch() {
     git(&bare, &["pack-refs", "--all"]);
     assert!(!bare.join(&recovery_ref).exists());
 
-    let hybrid_server = start(&hybrid_path, "serve", hybrid.bind, None).await;
-    assert_eq!(
-        Http::request_at(
-            hybrid.bind,
-            "GET",
-            &format!("{SOURCE}/pulls/1"),
-            "",
-            None,
-            None
-        )
-        .await
-        .0,
-        401
-    );
-    for remote in [
-        format!("http://{}/preview", hybrid.bind),
-        format!("ssh://git@{}/preview", hybrid.ssh_bind),
-    ] {
-        let target = format!("{remote}/first.git");
-        for version in ["protocol.version=0", "protocol.version=2"] {
-            let client = tempfile::tempdir().unwrap();
-            git(client.path(), &["init"]);
-            let run = |args: &[&str]| {
-                let mut command = tokio::process::Command::new("git");
-                command
-                    .current_dir(client.path())
-                    .kill_on_drop(true)
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .env("GIT_SSH_COMMAND", &ssh)
-                    .args(["-c", version])
-                    .args(args);
-                command
-            };
-            let refs = run(&["ls-remote", "--refs", &target])
-                .output()
-                .await
-                .unwrap();
-            assert!(refs.status.success(), "{target}: {:?}", refs.stderr);
-            assert_eq!(refs.stdout, format!("{baseline}\t{MAIN}\n").as_bytes());
-            assert!(
-                !run(&["ls-remote", &format!("{remote}/fork.git")])
+    let scion_path = work.path().join("scion.toml");
+    let scion = config(&f, InstallationMode::ScionOnly, free_port());
+    fs::write(&scion_path, toml::to_string(&scion).unwrap()).unwrap();
+    for after_reversal in [false, true] {
+        if after_reversal {
+            report(&hybrid_path, "fence").await;
+            report(&hybrid_path, "switch").await;
+            report(&scion_path, "fence").await;
+            report(&scion_path, "reverse").await;
+        }
+        let hybrid_server = start(&hybrid_path, "serve", hybrid.bind, None).await;
+        assert_eq!(
+            Http::request_at(
+                hybrid.bind,
+                "GET",
+                &format!("{SOURCE}/pulls/1"),
+                "",
+                None,
+                None
+            )
+            .await
+            .0,
+            401
+        );
+        for remote in [
+            format!("http://{}/preview", hybrid.bind),
+            format!("ssh://git@{}/preview", hybrid.ssh_bind),
+        ] {
+            let target = format!("{remote}/first.git");
+            for version in ["protocol.version=0", "protocol.version=2"] {
+                let client = tempfile::tempdir().unwrap();
+                git(client.path(), &["init"]);
+                let run = |args: &[&str]| {
+                    let mut command = tokio::process::Command::new("git");
+                    command
+                        .current_dir(client.path())
+                        .kill_on_drop(true)
+                        .env("GIT_TRACE_PACKET", "1")
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .env("GIT_SSH_COMMAND", &ssh)
+                        .args(["-c", version])
+                        .args(args);
+                    command
+                };
+                let refs = run(&["ls-remote", "--refs", &target])
                     .output()
                     .await
-                    .unwrap()
-                    .status
-                    .success()
-            );
-            for want in [&recovery_ref, &private_commit] {
-                let fetch = run(&["fetch", &target, want]).output().await.unwrap();
+                    .unwrap();
+                assert!(refs.status.success(), "{target}: {:?}", refs.stderr);
+                assert_eq!(refs.stdout, format!("{baseline}\t{MAIN}\n").as_bytes());
+                let trace = String::from_utf8_lossy(&refs.stderr);
+                assert_eq!(
+                    trace.contains("< version 2"),
+                    version.ends_with('2'),
+                    "{trace}"
+                );
                 assert!(
-                    !fetch.status.success(),
-                    "{target} served {want} via {version}"
+                    !run(&["ls-remote", &format!("{remote}/fork.git")])
+                        .output()
+                        .await
+                        .unwrap()
+                        .status
+                        .success()
+                );
+                for want in [&recovery_ref, &private_commit, &private_tree, &private_blob] {
+                    let fetch = run(&["fetch", &target, want]).output().await.unwrap();
+                    assert!(
+                        !fetch.status.success(),
+                        "{target} served {want} via {version}"
+                    );
+                }
+                let fetch = run(&["fetch", &target, MAIN]).output().await.unwrap();
+                assert!(fetch.status.success(), "{target}: {:?}", fetch.stderr);
+                assert_eq!(oid(client.path(), "FETCH_HEAD"), baseline);
+                assert!(
+                    !run(&["cat-file", "-e", &private_commit])
+                        .output()
+                        .await
+                        .unwrap()
+                        .status
+                        .success()
                 );
             }
-            let fetch = run(&["fetch", &target, MAIN]).output().await.unwrap();
-            assert!(fetch.status.success(), "{target}: {:?}", fetch.stderr);
-            assert_eq!(oid(client.path(), "FETCH_HEAD"), baseline);
-            assert!(
-                !run(&["cat-file", "-e", &private_commit])
-                    .output()
-                    .await
-                    .unwrap()
-                    .status
-                    .success()
-            );
         }
+        stop(hybrid_server).await;
     }
-    stop(hybrid_server).await;
 }
 
 async fn ssh_client(f: &Fixture, hybrid: &mut Config, work: &Path, account: Uuid) -> String {

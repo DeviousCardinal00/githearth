@@ -465,14 +465,32 @@ fn pull_allowed(
     target_branch: &str,
     action: Action,
 ) -> bool {
-    let authz_repo = repositories::authz_repository(&loaded.repo);
+    pull_allowed_with_facts(
+        state,
+        &loaded.repo,
+        &loaded.facts,
+        Some(Duration::from_secs(loaded.auth_age)),
+        (id, author, target_branch),
+        action,
+    )
+}
+
+pub(crate) fn pull_allowed_with_facts(
+    state: &AppState,
+    repo: &crate::repositories::RepositoryRow,
+    facts: &crate::facts::Facts,
+    auth_age: Option<Duration>,
+    (id, author, target_branch): (Uuid, Uuid, &str),
+    action: Action,
+) -> bool {
+    let authz_repo = repositories::authz_repository(repo);
     let entity = PullRequest {
         id,
-        repository: loaded.repo.id,
+        repository: repo.id,
         author,
         // shortcut: no protection rules yet; they arrive with branch protection.
         target: Ref {
-            repository: loaded.repo.id,
+            repository: repo.id,
             name: format!("refs/heads/{target_branch}"),
             protection: None,
             exists: true,
@@ -480,10 +498,10 @@ fn pull_allowed(
     };
     state
         .authz
-        .authorize(&loaded.facts.request(
+        .authorize(&facts.request(
             action,
             Resource::PullRequest(&authz_repo, &entity),
-            Some(Duration::from_secs(loaded.auth_age)),
+            auth_age,
         ))
         .is_allowed()
 }

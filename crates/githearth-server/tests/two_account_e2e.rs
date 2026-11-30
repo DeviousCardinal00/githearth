@@ -256,6 +256,21 @@ fn start_server(installation: &Installation, smtp_port: u16) -> Running {
     }
 }
 
+fn cutover(config: &Path, action: &str) -> Value {
+    let output = server_binary()
+        .arg("--config")
+        .arg(config)
+        .args(["cutover", action])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cutover {action}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 // ---------------------------------------------------------------------------
 // A loopback SMTP sink, so verification mail is read the way a person would
 // ---------------------------------------------------------------------------
@@ -637,6 +652,71 @@ fn git_fail(command: Command) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn check_candidate(
+    client: &Path,
+    remote: &str,
+    http_auth: Option<&str>,
+    ssh: Option<(&Path, u16)>,
+    candidate_oid: &str,
+    file: &str,
+) {
+    std::fs::create_dir(client).unwrap();
+    git_ok(git_in(Some(client), &["init"], None, None));
+    let refs = git_ok(git_in(Some(client), &["ls-remote", remote], http_auth, ssh));
+    assert!(!refs.contains(candidate_oid), "candidate was advertised");
+    git_fail(git_in(
+        Some(client),
+        &["cat-file", "-e", candidate_oid],
+        None,
+        None,
+    ));
+
+    let mut command = git_in(
+        Some(client),
+        &["-c", "protocol.version=2", "fetch", remote, candidate_oid],
+        http_auth,
+        ssh,
+    );
+    command.env("GIT_TRACE_PACKET", "1");
+    let fetched = git_run(command);
+    let trace = String::from_utf8_lossy(&fetched.stderr);
+    assert!(fetched.status.success(), "{trace}");
+    assert!(trace.contains("< version 2"), "{trace}");
+    assert_eq!(
+        git_ok(git_in(
+            Some(client),
+            &["rev-parse", "FETCH_HEAD"],
+            None,
+            None
+        ))
+        .trim(),
+        candidate_oid
+    );
+    git_ok(git_in(
+        Some(client),
+        &["checkout", "--detach", "FETCH_HEAD"],
+        None,
+        None,
+    ));
+    assert!(
+        std::fs::read_to_string(client.join(file))
+            .unwrap()
+            .ends_with("transport\n")
+    );
+}
+
+fn report_candidate_check(server: &Running, repo_path: &str, token: &str, candidate: &Value) {
+    let oid = candidate["candidate_oid"].as_str().unwrap();
+    let (status, result) = api(
+        server,
+        "POST",
+        &format!("{repo_path}/commits/{oid}/statuses"),
+        Some(token),
+        Some(json!({"context": "ci", "state": "success", "candidate_id": candidate["id"]})),
+    );
+    assert_eq!(status, 201, "report the required check: {result}");
+}
+
 fn basic_auth(username: &str, password: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
 }
@@ -925,6 +1005,7 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
             "pattern": "main",
             "require_pull_request": true,
             "required_approvals": 1,
+            "required_status_checks": ["ci"],
             "allow_force_push": false,
             "allow_deletion": false,
         })),
@@ -1037,6 +1118,13 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
         Some(json!({"body": "Read the diff; it does what it says."})),
     );
     assert_eq!(status, 201, "review comment: {body}");
+    let stopped = shutdown::terminate(&mut server.child).unwrap();
+    assert!(stopped.success(), "serve shut down with {stopped}");
+    let caught_up = cutover(&installation.config(), "catch-up");
+    assert_eq!(caught_up["metadata_matches"], true);
+    assert!(caught_up["repositories"][0]["imported"].as_u64().unwrap() > 0);
+    server = start_server(&installation, sink.port);
+
     let (status, candidate) = api(
         &server,
         "POST",
@@ -1052,22 +1140,15 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
     let candidate_oid = candidate["candidate_oid"]
         .as_str()
         .expect("prepared candidate OID");
-    git_ok(git_in(
-        Some(&alice_http),
-        &["-c", "protocol.version=2", "fetch", "origin", candidate_oid],
-        Some(&alice_auth),
+    check_candidate(
+        &work.join("ci-http"),
+        &http_url,
+        Some(&bob_auth),
         None,
-    ));
-    assert_eq!(
-        git_ok(git_in(
-            Some(&alice_http),
-            &["rev-parse", "FETCH_HEAD"],
-            None,
-            None
-        ))
-        .trim(),
-        candidate_oid
+        candidate_oid,
+        "http-feature.txt",
     );
+    report_candidate_check(&server, &repo_path, &bob, &candidate);
     let (status, body) = api(
         &server,
         "POST",
@@ -1188,6 +1269,26 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
         status, 403,
         "an SSH round merge without approval must be refused: {body}"
     );
+    cutover(&installation.config(), "fence");
+    let stopped = shutdown::terminate(&mut server.child).unwrap();
+    assert!(stopped.success(), "serve shut down with {stopped}");
+    cutover(&installation.config(), "switch");
+    let scion_config = installation.join("githearth/scion.toml");
+    let config = std::fs::read_to_string(installation.config()).unwrap();
+    std::fs::write(
+        &scion_config,
+        config.replace(
+            r#"installation_mode = "hybrid""#,
+            r#"installation_mode = "scion_only""#,
+        ),
+    )
+    .unwrap();
+    cutover(&scion_config, "fence");
+    let reversed = cutover(&scion_config, "reverse");
+    assert_eq!(reversed["authority"], "hybrid");
+    assert_eq!(reversed["metadata_matches"], true);
+    server = start_server(&installation, sink.port);
+
     let (status, candidate) = api(
         &server,
         "POST",
@@ -1200,6 +1301,15 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
         })),
     );
     assert_eq!(status, 201, "prepare the SSH candidate: {candidate}");
+    check_candidate(
+        &work.join("ci-ssh"),
+        &ssh_url,
+        None,
+        Some((&bob_key, server.ssh_port)),
+        candidate["candidate_oid"].as_str().unwrap(),
+        "ssh-feature.txt",
+    );
+    report_candidate_check(&server, &repo_path, &bob, &candidate);
     let (status, body) = api(
         &server,
         "POST",

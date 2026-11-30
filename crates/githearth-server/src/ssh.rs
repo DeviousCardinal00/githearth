@@ -363,10 +363,27 @@ impl russh::server::Handler for SshHandler {
             None
         };
 
-        let cmd = match build_git_cmd(&state, repo_id, want, git_protocol.as_deref()) {
+        let (mut cmd, use_v2) = match build_git_cmd(&state, repo_id, want, git_protocol.as_deref())
+        {
             Ok(c) => c,
             Err(msg) => {
                 return refuse(session, channel, format!("{msg}\n").as_bytes());
+            }
+        };
+
+        let candidate_file = match crate::git_fetch::protect_recovery(
+            &state,
+            &mut cmd,
+            &admitted.repository,
+            Some(&admitted.facts),
+            use_v2,
+        )
+        .await
+        {
+            Ok(file) => file,
+            Err(e) => {
+                tracing::error!(repository_id = %repo_id, error = %e, "cannot configure Git fetch access");
+                return refuse(session, channel, b"githearth: service unavailable\n");
             }
         };
 
@@ -510,6 +527,7 @@ impl russh::server::Handler for SshHandler {
             tokio::spawn(async move {
                 // The hook token must outlive git, which runs the hooks.
                 let _token_guard = token_guard;
+                let _candidate_file = candidate_file;
                 let _maintenance_permit = maintenance_permit;
                 let exit_code = stream_git_io(
                     channel,
@@ -696,18 +714,16 @@ fn build_git_cmd(
     repo_id: Uuid,
     want: Want,
     git_protocol: Option<&str>,
-) -> Result<std::process::Command, String> {
+) -> Result<(std::process::Command, bool), String> {
     let session = githearth_git::layout::PackMode::Session;
     let built = if want == Want::Fetch {
-        state
-            .storage
-            .upload_pack(repo_id, session, git_protocol)
-            .map(|(cmd, _)| cmd)
+        state.storage.upload_pack(repo_id, session, git_protocol)
     } else {
         let hooks_dir = state.config.storage_root.join("hooks");
         state
             .storage
             .receive_pack(repo_id, session, git_protocol, &hooks_dir)
+            .map(|cmd| (cmd, false))
     };
     built.map_err(|e| {
         tracing::error!(category = "git", repository_id = %repo_id, "storage error: {e}");

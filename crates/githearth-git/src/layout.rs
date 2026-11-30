@@ -837,16 +837,14 @@ impl Storage {
         if let Some(proto) = protocol {
             validate_git_protocol(proto)?;
             use_v2 = proto.split(':').any(|part| part == "version=2");
-            // Git v2 accepts a want by object ID even if its ref is hidden.
-            // Negotiate v0 in repositories containing cutover recovery roots.
-            if use_v2 && has_cutover_refs(&path)? {
-                use_v2 = false;
-                cmd.env("GIT_PROTOCOL", "version=0");
-            } else {
-                cmd.env("GIT_PROTOCOL", proto);
-            }
+            cmd.env("GIT_PROTOCOL", proto);
         }
         Ok((cmd, use_v2))
+    }
+
+    /// Whether the repository has loose or packed cutover recovery roots.
+    pub fn has_cutover_refs(&self, repository: Uuid) -> Result<bool, StorageError> {
+        has_cutover_refs(&self.verified_dir(&self.repository_path(repository))?).map_err(Into::into)
     }
 
     /// Launch receive-pack and its hooks with the server's inherited resource limits.

@@ -256,6 +256,14 @@ enum SecretsCommand {
     },
 }
 fn main() {
+    let mut argv = std::env::args_os().skip(1);
+    if argv.next().is_some_and(|arg| arg == "git-pack-objects") {
+        if let Err(error) = githearth_server::git_fetch::pack_objects(argv) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let args = Args::parse();
     // Hooks inherit receive-pack's limits. They use blocking I/O and need no
     // runtime, so dispatch them before allocating Tokio's worker stacks.

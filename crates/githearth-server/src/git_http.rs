@@ -249,7 +249,7 @@ async fn upload_pack(
 
     let git_protocol = extract_git_protocol(&headers);
 
-    let (cmd, _) = state
+    let (mut cmd, use_v2) = state
         .storage
         .upload_pack(
             repo_id,
@@ -264,6 +264,19 @@ async fn upload_pack(
             );
             GitHttpError::ServerError
         })?;
+
+    let candidate_file = crate::git_fetch::protect_recovery(
+        &state,
+        &mut cmd,
+        &admission.repository,
+        admission.facts.as_ref(),
+        use_v2,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(repository_id = %repo_id, error = %e, "cannot configure Git fetch access");
+        GitHttpError::ServerError
+    })?;
 
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
@@ -353,7 +366,10 @@ async fn upload_pack(
     if decode_failed.load(Ordering::SeqCst) {
         return Err(GitHttpError::BadRequest("invalid git request body"));
     }
-    let body = Body::from_stream(output);
+    let body = Body::from_stream(output.map(move |item| {
+        let _keep_candidate_file = &candidate_file;
+        item
+    }));
 
     let mut response = Response::new(body);
     response.headers_mut().insert(
