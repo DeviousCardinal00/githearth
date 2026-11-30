@@ -782,6 +782,9 @@ async fn logout_submit(
         .begin()
         .await
         .map_err(|_| unavailable_page(Some(&account.username)))?;
+    crate::locks::audit_actor(&mut tx, crate::AuditActor::account(account.id))
+        .await
+        .map_err(|_| unavailable_page(Some(&account.username)))?;
     if sqlx::query("DELETE FROM sessions WHERE token_hash=$1")
         .bind(&token_hash)
         .execute(&mut *tx)

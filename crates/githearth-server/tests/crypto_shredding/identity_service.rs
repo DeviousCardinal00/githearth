@@ -1642,30 +1642,30 @@ async fn account_erasure_permanently_blocks_workflow_retries() {
     assert!(ci::claim(&pool, &credential).await.unwrap().is_none());
 }
 
+async fn wait_for_blocked_backend(pool: &PgPool, blocker: i32) -> i32 {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(pid) = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            {
+                break pid;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("request reached the expected row lock")
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn legacy_run_token_issuance_waits_for_organization_erasure() {
     use std::time::Duration;
-
-    async fn wait_for_blocked_backend(pool: &PgPool, blocker: i32) -> i32 {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(pid) = sqlx::query_scalar(
-                    "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
-                )
-                .bind(blocker)
-                .fetch_optional(pool)
-                .await
-                .unwrap()
-                {
-                    break pid;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("request reached the expected row lock")
-    }
 
     let installation = Installation::new("run-token-erasure").await;
     let pool = installation.pool().await;
@@ -1746,6 +1746,110 @@ async fn legacy_run_token_issuance_waits_for_organization_erasure() {
     .await
     .unwrap();
     assert_eq!(status, "cancelled");
+    assert_eq!(tokens, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn service_token_issuance_waits_for_organization_erasure() {
+    let installation = Installation::new("service-token-erasure").await;
+    let pool = installation.pool().await;
+    let (state, admin, _) = admin(&installation, &pool).await;
+    let app = router(state);
+    let organization = org(&app, &admin, "service-token-erasure").await;
+    let repository = repo(&app, &admin, "service-token-erasure", "target").await;
+    let service = id(&api(
+        &app,
+        "POST",
+        &format!("{ORGANIZATIONS}/service-token-erasure/service-accounts"),
+        Some(&admin),
+        json!({"name": "CI"}),
+        StatusCode::CREATED,
+    )
+    .await);
+
+    // Pause erasure after its organization lock and before it reaches the
+    // service account. Issuance must wait with the service row still free.
+    sqlx::raw_sql(
+        "CREATE FUNCTION pause_organization_erasure() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(77963);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER pause_organization_erasure BEFORE UPDATE OF deleted_at ON organizations
+         FOR EACH ROW WHEN (NEW.deleted_at IS NOT NULL) EXECUTE FUNCTION pause_organization_erasure();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(77963)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let erasing = tokio::spawn({
+        let app = app.clone();
+        let auth = format!("Bearer {admin}");
+        async move {
+            send(
+                &app,
+                "DELETE",
+                &format!("{ORGANIZATIONS}/{organization}"),
+                Some(auth),
+                None,
+                Value::Null,
+            )
+            .await
+        }
+    });
+    let erasing_pid = wait_for_blocked_backend(&pool, gate_pid).await;
+    let issuing = tokio::spawn(async move {
+        send(
+            &app,
+            "POST",
+            TOKENS,
+            Some(format!("Bearer {admin}")),
+            None,
+            json!({
+                "name": "service token",
+                "scopes": ["repo:read"],
+                "subject": {"kind": "service_account", "id": service},
+                "resource_set": [{"type": "repository", "id": repository}],
+            }),
+        )
+        .await
+    });
+    wait_for_blocked_backend(&pool, erasing_pid).await;
+    sqlx::query("SELECT id FROM service_accounts WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
+        .bind(service)
+        .execute(&mut *gate)
+        .await
+        .expect("issuance is waiting without locking the service account");
+    gate.commit().await.unwrap();
+
+    let (erased, issued) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(erasing, issuing)
+    })
+    .await
+    .expect("both requests completed");
+    let (status, body) = erased.unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = issued.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (disabled, tokens): (bool, i64) = sqlx::query_as(
+        "SELECT disabled_at IS NOT NULL,
+                (SELECT count(*) FROM access_tokens WHERE service_account_id = $1)
+         FROM service_accounts WHERE id = $1",
+    )
+    .bind(service)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(disabled);
     assert_eq!(tokens, 0);
 }
 

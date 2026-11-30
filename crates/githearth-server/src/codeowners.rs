@@ -844,11 +844,17 @@ async fn request_reviews(state: &AppState, job: &jobs::Job) -> jobs::JobOutcome 
             Ok(tx) => tx,
             Err(_) => return retry(),
         };
+        if pulls::lock_review_accounts(&mut tx, reviewer_id, pull.author_id)
+            .await
+            .is_err()
+        {
+            return retry();
+        }
         // Re-check inside the transaction, on the row lock, that the pull is
         // still open and ready: a ready-to-draft toggle that commits between
         // the check above and this insert must not notify the reviewer.
         let ready: Option<bool> = match sqlx::query_scalar(
-            "SELECT NOT draft FROM pull_requests WHERE id = $1 AND state = 'open' FOR UPDATE",
+            "SELECT NOT draft FROM pull_requests WHERE id = $1 AND state = 'open' FOR NO KEY UPDATE",
         )
         .bind(pull.id)
         .fetch_optional(&mut *tx)

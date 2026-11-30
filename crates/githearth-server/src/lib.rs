@@ -34,6 +34,7 @@ pub mod issues;
 mod issues_ui;
 pub mod jobs;
 pub mod limits;
+mod locks;
 mod login_throttle;
 pub mod mail;
 pub mod maintenance;
@@ -1883,6 +1884,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<
     let token_hash = credential.hash();
     let (account, _) = authenticate_credential(&state.pool, credential).await?;
     let mut tx = state.pool.begin().await?;
+    crate::locks::audit_actor(&mut tx, AuditActor::account(account.id)).await?;
     sqlx::query("DELETE FROM sessions WHERE token_hash=$1")
         .bind(token_hash)
         .execute(&mut *tx)
@@ -2107,8 +2109,7 @@ async fn write_event(
     extra: serde_json::Value,
     metadata: Option<serde_json::Value>,
 ) -> Result<(), sqlx::Error> {
-    // See ADR 0018 for lifecycle writers spanning organizations. Lock the
-    // site chain last when it is also needed.
+    crate::locks::audit_actor(tx, actor).await?;
     let id = Uuid::new_v4();
     let client_ip = CLIENT_IP.try_with(|ip| ip.to_string()).ok();
     // The digest only hides the IP once its key is deleted: IPv4 is

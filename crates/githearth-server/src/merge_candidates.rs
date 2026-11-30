@@ -213,23 +213,11 @@ pub(crate) async fn prepare_candidate(
                 &pull.source_branch,
             )
             .await?;
-            let source_guard = if pull.source_repository_id != repo_id {
-                Some(
-                    state
-                        .storage
-                        .lock_repository(pull.source_repository_id)
-                        .await
-                        .map_err(|_| storage())?,
-                )
-            } else {
-                None
-            };
-            let target_guard = state
-                .storage
-                .lock_repository(repo_id)
-                .await
-                .map_err(|_| storage())?;
-            let guards = Arc::new((source_guard, target_guard));
+            let guards = Arc::new(
+                crate::locks::repository_storage(&state.storage, pull.source_repository_id, repo_id)
+                    .await
+                    .map_err(|_| storage())?,
+            );
             let (head, target) = tips(state, loaded.org_id, repo_id, &pull).await?;
             if head.as_ref() != Some(&input.expected_head_oid)
                 || target.as_ref() != Some(&input.expected_target_oid)

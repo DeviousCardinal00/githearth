@@ -205,11 +205,11 @@ async fn apply_outcome(
     .await?;
 
     if let Some(pull_id) = pull_id {
-        crate::event(&mut tx, Some(claim.organization_id), claim.actor_id, kind).await?;
         if new_state == "stale" {
             crate::auto_merge::enqueue_recheck(&mut tx, pull_id, claim.actor_id, recheck_delay)
                 .await?;
         }
+        crate::event(&mut tx, Some(claim.organization_id), claim.actor_id, kind).await?;
     }
     tx.commit().await?;
     Ok(())

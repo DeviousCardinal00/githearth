@@ -232,10 +232,7 @@ pub(crate) async fn lock_organization(
     conn: &mut PgConnection,
     org_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT 1 FROM organizations WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(org_id)
-        .execute(conn)
-        .await?;
+    crate::locks::organizations(conn, &[org_id], crate::locks::Mode::Write).await?;
     Ok(())
 }
 

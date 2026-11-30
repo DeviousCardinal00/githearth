@@ -30,17 +30,32 @@ async fn delete_account(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Response> {
     let (actor, credential) = account_admin::administrator(&state, &headers).await?;
-    let mut tx = state.pool.begin().await?;
-    account_admin::lock_enabled_admins(&mut tx).await?;
-    require_current_administrator(&mut tx, &credential).await?;
-    let target: Option<(bool, bool, Option<String>)> = sqlx::query_as(
-        "SELECT is_admin, deleted_at IS NOT NULL, username
-         FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let (is_admin, deleted, username) = target.ok_or_else(not_found)?;
+    let (mut tx, target, organizations) = loop {
+        let mut tx = state.pool.begin().await?;
+        account_admin::lock_enabled_admins(&mut tx).await?;
+        require_current_administrator(&mut tx, &credential).await?;
+        let ids = member_organizations(&mut tx, id).await?;
+        let organizations =
+            crate::locks::organizations(&mut tx, &ids, crate::locks::Mode::Write).await?;
+        let target: (bool, bool, Option<String>) = sqlx::query_as(
+            "SELECT is_admin, deleted_at IS NOT NULL, username FROM accounts WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(not_found)?;
+        // Membership inserts take an account share lock. If one committed
+        // while we were acquiring the locks, retry with its organization too.
+        if member_organizations(&mut tx, id)
+            .await?
+            .iter()
+            .all(|id| ids.contains(id))
+        {
+            break (tx, target, organizations);
+        }
+        tx.rollback().await?;
+    };
+    let (is_admin, deleted, username) = target;
     if !deleted {
         if is_admin && !account_admin::another_enabled_admin(&mut tx, id).await? {
             return Err(ApiError(
@@ -48,19 +63,12 @@ async fn delete_account(
                 "the last enabled administrator cannot be deleted",
             ));
         }
-        let organizations: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT o.id, o.slug FROM organizations o JOIN memberships m ON m.organization_id = o.id
-             WHERE m.account_id = $1 AND o.deleted_at IS NULL ORDER BY o.id FOR NO KEY UPDATE OF o",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
         let mut stranded = Vec::new();
-        for (org, slug) in organizations {
-            if membership::owns_organization(&mut tx, org, id).await?
-                && membership::reachable_owner_count(&mut tx, org, id).await? == 0
+        for row in organizations.into_iter().filter(|row| !row.deleted) {
+            if membership::owns_organization(&mut tx, row.id, id).await?
+                && membership::reachable_owner_count(&mut tx, row.id, id).await? == 0
             {
-                stranded.push(slug);
+                stranded.push(row.slug);
             }
         }
         if !stranded.is_empty() {
@@ -110,6 +118,8 @@ async fn delete_account(
         .bind(actor.id)
         .execute(&mut *tx)
         .await?;
+        crate::workflows::invalidate_runs(&mut tx, crate::workflows::RemovedScope::Account, id)
+            .await?;
         // These are account-owned records. Authored content and audit actor
         // references keep their UUID; owned envelopes are removed separately.
         for table in [
@@ -175,8 +185,6 @@ async fn delete_account(
         .bind(&username)
         .execute(&mut *tx)
         .await?;
-        crate::workflows::invalidate_runs(&mut tx, crate::workflows::RemovedScope::Account, id)
-            .await?;
         sqlx::query(
             "UPDATE jobs SET payload = payload #- '{event,username}'
              WHERE (payload->'event') ? 'username'
@@ -226,6 +234,19 @@ async fn delete_account(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+async fn member_organizations(
+    conn: &mut sqlx::PgConnection,
+    account: Uuid,
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT m.organization_id FROM memberships m JOIN organizations o ON o.id = m.organization_id
+         WHERE m.account_id = $1 AND o.deleted_at IS NULL",
+    )
+    .bind(account)
+    .fetch_all(conn)
+    .await
+}
+
 async fn delete_organization(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -235,16 +256,22 @@ async fn delete_organization(
     let mut tx = state.pool.begin().await?;
     account_admin::lock_enabled_admins(&mut tx).await?;
     require_current_administrator(&mut tx, &credential).await?;
-    let deleted: Option<bool> = sqlx::query_scalar(
-        "SELECT deleted_at IS NOT NULL FROM organizations WHERE id = $1 FOR NO KEY UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if !deleted.ok_or_else(not_found)? {
+    let rows = crate::locks::organizations(&mut tx, &[id], crate::locks::Mode::Write).await?;
+    if !rows.first().ok_or_else(not_found)?.deleted {
         sqlx::query(
             "UPDATE organizations SET suspended = true, deleted_at = clock_timestamp(),
              name = '[deleted]' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "WITH locked AS MATERIALIZED (
+                 SELECT id FROM service_accounts WHERE organization_id = $1 AND disabled_at IS NULL
+                 ORDER BY id FOR NO KEY UPDATE
+             )
+             UPDATE service_accounts s SET disabled_at = clock_timestamp()
+             FROM locked WHERE s.id = locked.id",
         )
         .bind(id)
         .execute(&mut *tx)
@@ -277,24 +304,11 @@ async fn delete_organization(
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "UPDATE service_accounts SET disabled_at = clock_timestamp()
-             WHERE organization_id = $1 AND disabled_at IS NULL",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        for table in ["access_tokens", "ssh_keys"] {
-            sqlx::query(&format!(
-                "DELETE FROM {table} WHERE service_account_id IN
-                 (SELECT id FROM service_accounts WHERE organization_id = $1)"
-            ))
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        sqlx::query(
-            "UPDATE ci_runners SET revoked_at = clock_timestamp()
-             WHERE organization_id = $1 AND revoked_at IS NULL",
+            "WITH locked AS MATERIALIZED (
+                 SELECT id FROM ci_runners WHERE organization_id = $1 AND revoked_at IS NULL
+                 ORDER BY id FOR NO KEY UPDATE
+             )
+             UPDATE ci_runners r SET revoked_at = clock_timestamp() FROM locked WHERE r.id = locked.id",
         )
         .bind(id)
         .execute(&mut *tx)
@@ -306,6 +320,15 @@ async fn delete_organization(
             id,
         )
         .await?;
+        for table in ["access_tokens", "ssh_keys"] {
+            sqlx::query(&format!(
+                "DELETE FROM {table} WHERE service_account_id IN
+                 (SELECT id FROM service_accounts WHERE organization_id = $1)"
+            ))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
         remove_envelopes(&mut tx, "organization", id).await?;
         event_with(
             &mut tx,

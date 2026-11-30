@@ -214,7 +214,7 @@ pub(crate) async fn restore_repository_scoped(
 
     if repo.status == RepositoryStatus::Deleted {
         let mut tx = state.pool.begin().await?;
-        if !repositories::lock_live_organizations(&mut tx, org_id, org_id).await? {
+        if !crate::locks::live_organizations(&mut tx, &[org_id], crate::locks::Mode::Share).await? {
             return Err(not_found());
         }
         repositories::lock_name(&mut tx, org_id, &repo.name).await?;

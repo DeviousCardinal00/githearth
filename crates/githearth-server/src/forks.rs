@@ -336,12 +336,7 @@ pub(crate) async fn create_fork(
             // refs and objects in (ADR 0008 chooses a full copy). Both locks are
             // taken before any pool connection (lock ordering).
             let storage = state.storage.clone();
-            let fork_guard = storage
-                .lock_repository(fork_id)
-                .await
-                .map_err(|_| storage_error())?;
-            let parent_guard = storage
-                .lock_repository(parent_id)
+            let guards = crate::locks::repository_storage(&storage, fork_id, parent_id)
                 .await
                 .map_err(|_| storage_error())?;
             let current_status = repository_api::read_creation_state(
@@ -356,8 +351,7 @@ pub(crate) async fn create_fork(
             match current_status {
                 RepositoryStatus::Creating => {
                     tokio::task::spawn_blocking(move || {
-                        let _fork = fork_guard;
-                        let _parent = parent_guard;
+                        let _guards = guards;
                         let parent_path = storage.read_path(parent_id)?;
                         let format = githearth_git::layout::detect_object_format(&parent_path)?;
                         storage.create(fork_id, operation_id, format)?;
@@ -378,12 +372,10 @@ pub(crate) async fn create_fork(
                     })?;
                 }
                 RepositoryStatus::Active => {
-                    drop(fork_guard);
-                    drop(parent_guard);
+                    drop(guards);
                 }
                 _ => {
-                    drop(fork_guard);
-                    drop(parent_guard);
+                    drop(guards);
                     return Err(not_active());
                 }
             }

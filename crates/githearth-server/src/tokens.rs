@@ -147,6 +147,18 @@ struct Subject {
     organization: Option<Uuid>,
 }
 
+async fn lock_token_organization(conn: &mut sqlx::PgConnection, id: Uuid) -> ApiResult<()> {
+    let rows = crate::locks::organizations(conn, &[id], crate::locks::Mode::Share).await?;
+    if rows
+        .first()
+        .is_some_and(|row| !row.deleted && !row.suspended)
+    {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::FORBIDDEN, "not permitted"))
+    }
+}
+
 async fn resolve_subject(
     conn: &mut sqlx::PgConnection,
     caller: Uuid,
@@ -158,24 +170,38 @@ async fn resolve_subject(
             organization: None,
         }),
         SubjectInput::ServiceAccount { id } => {
-            let row: Option<(Uuid, bool)> = sqlx::query_as(
-                "SELECT sa.organization_id, (sa.disabled_at IS NOT NULL) \
-                 FROM service_accounts sa JOIN memberships m ON m.organization_id = sa.organization_id
-                 JOIN organizations o ON o.id = sa.organization_id
-                 JOIN accounts a ON a.id = m.account_id
-                 WHERE sa.id = $1 AND m.account_id = $2 AND m.role = 'owner'
-                   AND NOT o.suspended AND NOT a.suspended AND NOT a.must_change_password
+            let denied = || ApiError(StatusCode::FORBIDDEN, "not permitted");
+            let organization: Uuid =
+                sqlx::query_scalar("SELECT organization_id FROM service_accounts WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .ok_or_else(denied)?;
+            lock_token_organization(conn, organization).await?;
+            // Membership mutations take the organization write lock.
+            sqlx::query(
+                "SELECT 1 FROM accounts a WHERE a.id = $1 AND NOT a.suspended
+                   AND NOT a.must_change_password AND a.deleted_at IS NULL
+                   AND EXISTS (SELECT 1 FROM memberships m
+                               WHERE m.organization_id = $2 AND m.account_id = a.id AND m.role = 'owner')
                    AND NOT EXISTS (SELECT 1 FROM organization_identity_policies p
-                                   WHERE p.organization_id = o.id AND p.policy = 'required')
-                 FOR SHARE OF sa, m, o, a"
+                                   WHERE p.organization_id = $2 AND p.policy = 'required')
+                 FOR SHARE",
+            )
+            .bind(caller)
+            .bind(organization)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(denied)?;
+            let disabled: bool = sqlx::query_scalar(
+                "SELECT disabled_at IS NOT NULL FROM service_accounts
+                 WHERE id = $1 AND organization_id = $2 FOR SHARE",
             )
             .bind(id)
-            .bind(caller)
+            .bind(organization)
             .fetch_optional(&mut *conn)
-            .await?;
-            let Some((organization, disabled)) = row else {
-                return Err(ApiError(StatusCode::FORBIDDEN, "not permitted"));
-            };
+            .await?
+            .ok_or_else(denied)?;
             if disabled {
                 return Err(ApiError(
                     StatusCode::FORBIDDEN,
@@ -199,18 +225,10 @@ async fn resolve_subject(
             .fetch_optional(&mut *conn)
             .await?
             .ok_or_else(denied)?;
-            // Lock the erasure gates explicitly before locking the run.
+            lock_token_organization(conn, organization).await?;
             if !crate::workflows::lock_account(conn, caller).await? {
                 return Err(denied());
             }
-            sqlx::query(
-                "SELECT 1 FROM organizations WHERE id = $1 AND deleted_at IS NULL
-                 AND NOT suspended FOR SHARE",
-            )
-            .bind(organization)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(denied)?;
             let (status, ended): (String, bool) = sqlx::query_as(
                 "SELECT status, ended_at IS NOT NULL FROM ci_runs
                  WHERE id = $1 AND triggered_by = $2 AND organization_id = $3
@@ -683,15 +701,16 @@ pub(crate) async fn revoke_token(state: &AppState, account_id: Uuid, id: Uuid) -
     let Some(row) = row else {
         return Err(ApiError(StatusCode::NOT_FOUND, "token not found"));
     };
-    sqlx::query("UPDATE access_tokens SET revoked_at = clock_timestamp() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
     let actor = match row.get::<String, _>("subject_kind").as_str() {
         "service_account" => AuditActor::service_account(row.get("service_account_id")),
         "run" => AuditActor::run(row.get("run_id"), row.get("triggered_by")),
         _ => AuditActor::account(row.get("account_id")),
     };
+    crate::locks::audit_actor(&mut tx, actor).await?;
+    sqlx::query("UPDATE access_tokens SET revoked_at = clock_timestamp() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     event_with_actor(
         &mut tx,
         row.get("organization"),

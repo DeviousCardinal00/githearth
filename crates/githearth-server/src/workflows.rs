@@ -126,14 +126,20 @@ pub(crate) async fn lock_account(conn: &mut PgConnection, account: Uuid) -> sqlx
     )
 }
 
-/// Follow ADR 0018. Lock the target before its source fork, including detached
-/// forks, as transfer locks a repository before its children.
+enum ScopeLock {
+    Locked(Uuid),
+    AccountUnavailable,
+    RepositoryUnavailable,
+}
+
+/// Lock the organization, account, and repository lifecycle gates in ADR 0018 order.
 async fn lock_workflow_repositories(
     conn: &mut PgConnection,
+    account: Uuid,
     repository: Uuid,
     source: Uuid,
     dispatch: bool,
-) -> sqlx::Result<Option<Uuid>> {
+) -> sqlx::Result<ScopeLock> {
     let organizations: Option<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT p.organization_id, s.organization_id
          FROM repositories p, repositories s WHERE p.id = $1 AND s.id = $2",
@@ -143,38 +149,40 @@ async fn lock_workflow_repositories(
     .fetch_optional(&mut *conn)
     .await?;
     let Some((organization, source_org)) = organizations else {
-        return Ok(None);
+        return Ok(ScopeLock::RepositoryUnavailable);
     };
-    if !crate::repositories::lock_live_organizations(conn, organization, source_org).await? {
-        return Ok(None);
+    if !crate::locks::live_organizations(
+        conn,
+        &[organization, source_org],
+        crate::locks::Mode::Share,
+    )
+    .await?
+    {
+        return Ok(ScopeLock::RepositoryUnavailable);
     }
-    let available = sqlx::query(
-        "SELECT 1 FROM repositories WHERE id = $1 AND organization_id = $2
-         AND status = 'active' AND (NOT $3 OR NOT archived) FOR SHARE",
+    if !lock_account(conn, account).await? {
+        return Ok(ScopeLock::AccountUnavailable);
+    }
+    let locked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM repositories WHERE status = 'active' AND (
+             (id = $1 AND organization_id = $2 AND (NOT $5 OR NOT archived))
+             OR (id = $3 AND $3 <> $1 AND organization_id = $4)
+         ) ORDER BY id FOR SHARE",
     )
     .bind(repository)
     .bind(organization)
+    .bind(source)
+    .bind(source_org)
     .bind(dispatch)
-    .fetch_optional(&mut *conn)
-    .await?
-    .is_some();
-    if !available {
-        return Ok(None);
-    }
-    if source != repository
-        && sqlx::query(
-            "SELECT 1 FROM repositories WHERE id = $1 AND organization_id = $2
-             AND status = 'active' FOR SHARE",
-        )
-        .bind(source)
-        .bind(source_org)
-        .fetch_optional(conn)
-        .await?
-        .is_none()
-    {
-        return Ok(None);
-    }
-    Ok(Some(organization))
+    .fetch_all(conn)
+    .await?;
+    Ok(
+        if locked.len() == if repository == source { 1 } else { 2 } {
+            ScopeLock::Locked(organization)
+        } else {
+            ScopeLock::RepositoryUnavailable
+        },
+    )
 }
 
 #[derive(sqlx::FromRow)]
@@ -202,14 +210,11 @@ impl RunScope {
     }
 
     async fn lock(&self, conn: &mut PgConnection, organization: Uuid) -> sqlx::Result<bool> {
-        if !lock_account(conn, self.triggered_by).await? {
-            return Ok(false);
-        }
-        Ok(
-            lock_workflow_repositories(conn, self.repository_id, self.source_repository_id, false)
-                .await?
-                == Some(organization),
-        )
+        Ok(matches!(
+            lock_workflow_repositories(conn, self.triggered_by, self.repository_id,
+                                       self.source_repository_id, false).await?,
+            ScopeLock::Locked(id) if id == organization
+        ))
     }
 }
 
@@ -230,12 +235,16 @@ pub async fn approve_fork(
 ) -> Result<(), Error> {
     check_commit(commit)?;
     let mut tx = pool.begin().await?;
-    if !lock_account(&mut tx, actor).await? {
-        return Err(refuse("approval_denied", "target organization owner required").into());
-    }
-    let organization = lock_workflow_repositories(&mut tx, repository, repository, true)
-        .await?
-        .ok_or_else(|| refuse("repository_unavailable", repository.to_string()))?;
+    let organization =
+        match lock_workflow_repositories(&mut tx, actor, repository, repository, true).await? {
+            ScopeLock::Locked(id) => id,
+            ScopeLock::AccountUnavailable => {
+                return Err(refuse("approval_denied", "target organization owner required").into());
+            }
+            ScopeLock::RepositoryUnavailable => {
+                return Err(refuse("repository_unavailable", repository.to_string()).into());
+            }
+        };
     if !is_owner(&mut tx, organization, actor).await? {
         return Err(refuse("approval_denied", "target organization owner required").into());
     }
@@ -279,9 +288,6 @@ pub async fn dispatch(
         return Err(refuse("invalid_dispatch", "event, pull request or delay").into());
     }
     let mut tx = pool.begin().await?;
-    if !lock_account(&mut tx, input.triggered_by).await? {
-        return Err(refuse("account_unavailable", input.triggered_by.to_string()).into());
-    }
     let source = match input.pull_request_id {
         Some(pull_id) => sqlx::query_scalar(
             "SELECT source_repository_id FROM pull_requests WHERE id = $1 AND repository_id = $2",
@@ -293,9 +299,23 @@ pub async fn dispatch(
         .ok_or_else(|| refuse("pull_request_unavailable", pull_id.to_string()))?,
         None => input.repository_id,
     };
-    let organization = lock_workflow_repositories(&mut tx, input.repository_id, source, true)
-        .await?
-        .ok_or_else(|| refuse("repository_unavailable", input.repository_id.to_string()))?;
+    let organization = match lock_workflow_repositories(
+        &mut tx,
+        input.triggered_by,
+        input.repository_id,
+        source,
+        true,
+    )
+    .await?
+    {
+        ScopeLock::Locked(id) => id,
+        ScopeLock::AccountUnavailable => {
+            return Err(refuse("account_unavailable", input.triggered_by.to_string()).into());
+        }
+        ScopeLock::RepositoryUnavailable => {
+            return Err(refuse("repository_unavailable", input.repository_id.to_string()).into());
+        }
+    };
     let pull = if let Some(pull_id) = input.pull_request_id {
         Some(lock_pull(&mut tx, input.repository_id, pull_id, input.commit).await?)
     } else {

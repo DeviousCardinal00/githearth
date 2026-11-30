@@ -567,21 +567,17 @@ async fn accept_in(
     account_id: Uuid,
     hash: &[u8],
 ) -> Result<Accepted, ApiError> {
-    // Match erasure's account-before-organization lock order. Even an
-    // acceptance that reuses an existing membership must wait for erasure.
-    let Some(email) = verified_email(tx, account_id).await? else {
-        return Err(refused());
-    };
-    // Take the organization lock before the invitation and membership locks,
-    // following the order of other membership mutations.
+    // Find the organization without locking the account. Recheck the
+    // recipient after acquiring the organization and account locks.
     let Some(org_id) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT organization_id FROM invitations \
-         WHERE token_hash = $1 AND email = $2 AND used_at IS NULL AND revoked_at IS NULL \
-         AND (recipient_account_id IS NULL OR recipient_account_id = $3) \
-         AND expires_at > clock_timestamp()",
+        "SELECT i.organization_id FROM invitations i JOIN accounts a ON a.id = $2
+         WHERE i.token_hash = $1 AND i.used_at IS NULL AND i.revoked_at IS NULL
+           AND i.email = lower(btrim(a.email)) AND a.email_verified_at IS NOT NULL
+           AND NOT a.suspended AND NOT a.must_change_password
+           AND (i.recipient_account_id IS NULL OR i.recipient_account_id = $2)
+           AND i.expires_at > clock_timestamp()",
     )
     .bind(hash)
-    .bind(&email)
     .bind(account_id)
     .fetch_optional(&mut **tx)
     .await?
@@ -589,6 +585,9 @@ async fn accept_in(
         return Err(refused());
     };
     membership::lock_organization(tx, org_id).await?;
+    let Some(email) = verified_email(tx, account_id).await? else {
+        return Err(refused());
+    };
     // Re-read the whole invitation under the lock: a concurrent acceptance of
     // the same token or a revocation that committed while this waited wins, and
     // this one refuses with the same body. The row is locked for update.

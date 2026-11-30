@@ -226,9 +226,11 @@ pub(crate) async fn run(
             }
 
             let mut tx = state.pool.begin().await?;
-            if !repositories::lock_live_organizations(&mut tx, loaded.org_id, target_org).await? {
+            if !crate::locks::live_organizations(&mut tx, &[loaded.org_id, target_org], crate::locks::Mode::Share).await? {
                 return Err(not_found());
             }
+            crate::locks::audit_actor(&mut tx, crate::AuditActor::account(actor)).await?;
+            repositories::lock_fork_topology(&mut tx, repo_id).await?;
             // Whether the target already holds the name, decided before the
             // claim so a collision is refused without waiting on the claim's
             // upsert. This is the refusal U07 and ADR 0003 require.
@@ -237,6 +239,14 @@ pub(crate) async fn run(
             // Recheck availability under the name lock after waiting.
             let free = repositories::transfer_name_free(&mut tx, target_org, &requested).await?
                 && repositories::claim_name(&mut tx, target_org, &requested).await?;
+            // The topology lock fences concurrent child insertion.
+            sqlx::query(
+                "SELECT id FROM repositories WHERE id = $1 OR parent_repository_id = $1
+                 ORDER BY id FOR NO KEY UPDATE",
+            )
+            .bind(repo_id)
+            .fetch_all(&mut *tx)
+            .await?;
             let current = repository_api::lock_requested_repository(&mut tx, &loaded, true).await?;
             // Re-read the source authority after taking its row lock.
             let facts = facts::account_snapshot(
@@ -259,15 +269,6 @@ pub(crate) async fn run(
                 return Err(repository_api::target_refusal(access));
             }
 
-            // Fork deletion locks its repository before closing its pulls.
-            // Lock children before pulls so detaching them cannot invert that order.
-            sqlx::query(
-                "SELECT id FROM repositories WHERE parent_repository_id = $1
-                 ORDER BY id FOR NO KEY UPDATE",
-            )
-            .bind(repo_id)
-            .fetch_all(&mut *tx)
-            .await?;
             // Both deletion and transfer lock pulls before their merge intents.
             let fork_pulls = repositories::lock_open_fork_pulls(&mut tx, repo_id).await?;
 
@@ -282,7 +283,7 @@ pub(crate) async fn run(
             sqlx::query(
                 "SELECT operation_id FROM merge_intents \
                  WHERE repository_id = $1 AND state IN ('queued','validating','executing') \
-                 FOR UPDATE",
+                 ORDER BY operation_id FOR UPDATE",
             )
             .bind(repo_id)
             .fetch_all(&mut *tx)

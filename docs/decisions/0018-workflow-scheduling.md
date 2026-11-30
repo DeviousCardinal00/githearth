@@ -23,21 +23,35 @@ transfer transaction. Dispatch and runner writes serialize with that change.
 
 ## Lifecycle lock order
 
-Acquire only the rows a transaction needs, in the order below.
+Acquire only the locks a transaction needs. Within each kind, acquire
+multiple rows in ascending UUID order, independent of their role in the
+operation (for example, source vs. target). Acquire Git storage guards in UUID
+order before opening the database transaction.
 
-1. Account lifecycle row, then organizations in ascending UUID order.
-2. Repositories. Lock a pull's target before its source, even after detachment.
-   Transfer locks the parent before its children and orders children by UUID.
-3. Pull requests in ascending UUID order.
-4. Runner enrollment, when used, then runs in ascending UUID order.
-5. Workflow jobs and run tokens. A run lock serializes writers of its jobs.
-6. Audit chains, ordered by organization UUID when a deletion emits events
-   across organizations.
+1. Organizations, then accounts, then service accounts.
+2. Fork topology and repository name advisory locks, when needed, then
+   repository rows. Fork creation and transfer take the parent's topology
+   lock before taking a name lock. Include both sides of a fork workflow and
+   the parent and children of a transfer in the repository set. Take any
+   merge-publication advisory lock after the repository row and before a pull.
+3. Pull requests.
+4. Runner enrollments, then runs.
+5. Jobs and credentials, including access tokens. A run lock serializes
+   writers of its workflow jobs. Single-row worker claims can pick by priority
+   with `SKIP LOCKED`.
+6. Audit chains by chain UUID. The site chain uses the nil UUID. Append
+   events across chains only after locking the full set for the transaction.
 
-Read identifiers without row locks when locating lifecycle rows, then recheck
-eligibility under the locks. Paths that only cancel or reap runs can start at
-the run. A transfer closes and audits its already-locked pulls only after
-cancellation, so it never holds the audit chain while waiting for a run.
+Use the shared lock helpers for organization and audit-chain sets. If a
+transaction locks both a pull and its merge state, take the pull first. Audit actor
+foreign keys take an account key-share lock. Journal replay takes that lock
+before locking repository and workflow rows. A transaction that only cancels
+or reaps runs can start at the run. A transfer closes and audits its
+already-locked pulls after workflow cancellation.
+
+Read identifiers without locks when locating lifecycle rows, then recheck
+eligibility under the locks. Account erasure retries lock acquisition if a
+membership was added in another organization while it was acquiring locks.
 
 Fork approval is a deliberate action by an owner of the target organization.
 It binds to the target repository and organization, an exact head, and the

@@ -1282,11 +1282,17 @@ pub(crate) async fn delete(
                 was_failed = loaded.repo.status == RepositoryStatus::Failed;
 
                 let mut tx = state.pool.begin().await?;
-                if !repositories::lock_live_organizations(&mut tx, loaded.org_id, loaded.org_id)
-                    .await?
+                if !crate::locks::live_organizations(
+                    &mut tx,
+                    &[loaded.org_id],
+                    crate::locks::Mode::Share,
+                )
+                .await?
                 {
                     return Err(not_found());
                 }
+                crate::locks::audit_actor(&mut tx, crate::AuditActor::account(loaded.actor_id))
+                    .await?;
                 lock_requested_repository(&mut tx, &loaded, true).await?;
                 if !repositories::set_status(
                     &mut tx,

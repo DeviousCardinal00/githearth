@@ -25,9 +25,9 @@ pub async fn enroll(
         .into());
     }
     let mut tx = pool.begin().await?;
-    if !lock_account(&mut tx, owner).await?
-        || !crate::repositories::lock_live_organizations(&mut tx, organization, organization)
-            .await?
+    if !crate::locks::live_organizations(&mut tx, &[organization], crate::locks::Mode::Share)
+        .await?
+        || !lock_account(&mut tx, owner).await?
         || !is_owner(&mut tx, organization, owner).await?
     {
         return Err(refuse("enrollment_denied", "organization owner required").into());

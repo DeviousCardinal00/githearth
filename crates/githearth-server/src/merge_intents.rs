@@ -1107,6 +1107,8 @@ pub async fn record_merge_result(
     let sequence = journal_sequence as i64;
 
     let mut tx = conn.begin().await?;
+    let audit_actor = crate::AuditActor::account(actor);
+    crate::locks::audit_actor(&mut tx, audit_actor).await?;
     let inserted = sqlx::query(
         "INSERT INTO repository_pushes (repository_id, journal_sequence, operation_id, actor_id) \
          VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
@@ -1176,12 +1178,6 @@ pub async fn record_merge_result(
             // every pin of it, so there is nothing to extend again.
         }
 
-        let organization_id: Option<Uuid> =
-            sqlx::query_scalar("SELECT organization_id FROM repositories WHERE id = $1")
-                .bind(repository_id)
-                .fetch_one(&mut *tx)
-                .await?;
-
         // A merged pull request no longer has a pending auto-merge; record its
         // completion so the auto-merge audit trail ends with an event rather
         // than a silently vanished row.
@@ -1191,10 +1187,31 @@ pub async fn record_merge_result(
         .bind(merged_pull)
         .fetch_optional(&mut *tx)
         .await?;
+        let mut update = crate::auto_merge::apply_source_update(
+            &mut tx,
+            &locked_pulls,
+            repository_id,
+            ref_name,
+            old_oid,
+            new_oid,
+            audit_actor,
+        )
+        .await?;
+        crate::auto_merge::enqueue_source_rechecks(&mut tx, &mut update.retargeted, actor).await?;
+        let organization: Uuid =
+            sqlx::query_scalar("SELECT organization_id FROM repositories WHERE id = $1")
+                .bind(repository_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        crate::locks::audit_chains(
+            &mut tx,
+            std::iter::once(organization).chain(update.cancelled.iter().map(|&(_, org)| org)),
+        )
+        .await?;
         if let Some(pull_request_id) = completed_auto_merge {
             crate::event_with(
                 &mut tx,
-                organization_id,
+                Some(organization),
                 actor,
                 "pull_request.auto_merge_completed",
                 serde_json::json!({ "pull_request_id": pull_request_id }),
@@ -1202,32 +1219,22 @@ pub async fn record_merge_result(
             .await?;
         }
 
-        crate::auto_merge::apply_source_update(
-            &mut tx,
-            &locked_pulls,
-            repository_id,
-            ref_name,
-            old_oid,
-            new_oid,
-            crate::AuditActor::account(actor),
-        )
-        .await?;
+        crate::auto_merge::audit_source_cancellations(&mut tx, update.cancelled, audit_actor)
+            .await?;
 
         let audit_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO audit_events (id, organization_id, actor_id, kind) \
-             SELECT $1, r.organization_id, $2, 'pull_request.merged' \
-             FROM repositories r WHERE r.id = $3",
+             VALUES ($1, $3, $2, 'pull_request.merged')",
         )
         .bind(audit_id)
         .bind(actor)
-        .bind(repository_id)
+        .bind(organization)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
             "INSERT INTO outbox_events (id, organization_id, kind, payload) \
-             SELECT $1, r.organization_id, 'pull_request.merged', $2 \
-             FROM repositories r WHERE r.id = $3",
+             VALUES ($1, $3, 'pull_request.merged', $2)",
         )
         .bind(audit_id)
         .bind(serde_json::json!({
@@ -1239,7 +1246,7 @@ pub async fn record_merge_result(
             "old": old_oid,
             "new": new_oid,
         }))
-        .bind(repository_id)
+        .bind(organization)
         .execute(&mut *tx)
         .await?;
 

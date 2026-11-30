@@ -132,6 +132,17 @@ pub(crate) async fn lock_name(
     Ok(())
 }
 
+/// Serialize a transfer's fork enumeration with insertion of a new child.
+pub(crate) async fn lock_fork_topology(conn: &mut PgConnection, parent: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('fork-topology:' || $1::uuid::text, 0))",
+    )
+    .bind(parent)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn insert_creating_impl(
     conn: &mut PgConnection,
@@ -144,6 +155,38 @@ async fn insert_creating_impl(
     object_format: &str,
     parent_repository_id: Option<Uuid>,
 ) -> Result<RepositoryRow, sqlx::Error> {
+    let parent_org = match parent_repository_id {
+        Some(parent) => Some(
+            sqlx::query_scalar::<_, Uuid>("SELECT organization_id FROM repositories WHERE id = $1")
+                .bind(parent)
+                .fetch_one(&mut *conn)
+                .await?,
+        ),
+        None => None,
+    };
+    if !crate::locks::live_organizations(
+        conn,
+        &[organization_id, parent_org.unwrap_or(organization_id)],
+        crate::locks::Mode::Share,
+    )
+    .await?
+    {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    crate::locks::audit_actor(conn, crate::AuditActor::account(created_by)).await?;
+    if let Some(parent) = parent_repository_id {
+        lock_fork_topology(conn, parent).await?;
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM repositories WHERE id = $1 AND organization_id = $2)",
+        )
+        .bind(parent)
+        .bind(parent_org)
+        .fetch_one(&mut *conn)
+        .await?
+        {
+            return Err(sqlx::Error::RowNotFound);
+        }
+    }
     let id = Uuid::new_v4();
     // Serialize name use with a transfer that is claiming the same name. The
     // claim row is uncommitted in the transfer's transaction, so a plain
@@ -223,6 +266,7 @@ pub async fn finish_delete(
     id: Uuid,
     actor: Uuid,
 ) -> Result<bool, sqlx::Error> {
+    crate::locks::audit_actor(tx, crate::AuditActor::account(actor)).await?;
     let Some(closed) = mark_deleted(tx, id, actor).await? else {
         return Ok(false);
     };
@@ -305,7 +349,7 @@ pub(crate) async fn audit_repository_deletion(
     repository_org: Option<Uuid>,
     closed_pull_orgs: Vec<Uuid>,
 ) -> sqlx::Result<()> {
-    let mut events: Vec<_> = repository_org
+    let events: Vec<_> = repository_org
         .map(|org| (org, "repository.deleted"))
         .into_iter()
         .chain(
@@ -314,7 +358,8 @@ pub(crate) async fn audit_repository_deletion(
                 .map(|org| (org, "pull_request.closed")),
         )
         .collect();
-    events.sort_by_key(|&(org, _)| org);
+    crate::locks::audit_actor(tx, crate::AuditActor::account(actor)).await?;
+    crate::locks::audit_chains(tx, events.iter().map(|&(org, _)| org)).await?;
     for (org, kind) in events {
         crate::event(tx, Some(org), actor, kind).await?;
     }
@@ -328,6 +373,7 @@ pub async fn close_fork_pull_requests(
     actor: Uuid,
     reason: &str,
 ) -> sqlx::Result<u64> {
+    crate::locks::audit_actor(tx, crate::AuditActor::account(actor)).await?;
     let closed = close_source_pulls(tx, source_repository_id, reason).await?;
     let count = closed.len() as u64;
     audit_repository_deletion(tx, actor, None, closed).await?;
@@ -611,22 +657,6 @@ pub(crate) async fn commit_with_repository_lock(
 }
 
 /// Lock organization lifecycles before taking repository row locks.
-pub(crate) async fn lock_live_organizations(
-    conn: &mut PgConnection,
-    first: Uuid,
-    second: Uuid,
-) -> Result<bool, sqlx::Error> {
-    let locked: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM organizations WHERE id IN ($1, $2) AND deleted_at IS NULL
-         ORDER BY id FOR SHARE",
-    )
-    .bind(first)
-    .bind(second)
-    .fetch_all(conn)
-    .await?;
-    Ok(locked.len() == if first == second { 1 } else { 2 })
-}
-
 /// Locks the row if it is `active`, so a concurrent delete (which updates the
 /// status) waits for the caller's transaction to commit. Call it inside the
 /// mutation's transaction; false means the repository is no longer active.

@@ -118,9 +118,7 @@ pub async fn register(pool: &PgPool, consumer: &Consumer) -> Result<(), sqlx::Er
     let mut tx = pool.begin().await?;
     // The chain rows first, under the lock every audit writer takes, so no
     // writer commits a new seq between the head read below and this commit.
-    sqlx::query("SELECT chain FROM audit_chain FOR SHARE")
-        .execute(&mut *tx)
-        .await?;
+    let chains = crate::locks::audit_watermarks(&mut tx).await?;
     // `xmax = 0` is true only for a row this statement inserted. Positions are
     // drawn for a *new* consumer only: a chain created after it registered has
     // no position row, which the fan-out reads as zero so the chain is
@@ -147,9 +145,6 @@ pub async fn register(pool: &PgPool, consumer: &Consumer) -> Result<(), sqlx::Er
     .fetch_one(&mut *tx)
     .await?;
     if inserted {
-        let chains: Vec<(Uuid, i64)> = sqlx::query_as("SELECT chain, last_seq FROM audit_chain")
-            .fetch_all(&mut *tx)
-            .await?;
         for (chain, last_seq) in chains {
             // The first position a consumer has on a chain is its registration
             // position; the primary key makes every later call a no-op.

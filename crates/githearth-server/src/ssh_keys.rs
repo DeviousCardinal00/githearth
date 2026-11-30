@@ -298,6 +298,7 @@ async fn revoke(
 /// missing id or another account's key is a 404 for both callers.
 pub(crate) async fn revoke_ssh_key(state: &AppState, account_id: Uuid, id: Uuid) -> ApiResult<()> {
     let mut tx = state.pool.begin().await?;
+    crate::locks::audit_actor(&mut tx, AuditActor::account(account_id)).await?;
     let fingerprint: String = sqlx::query_scalar(
         "UPDATE ssh_keys SET revoked_at = clock_timestamp() \
          WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL RETURNING fingerprint",

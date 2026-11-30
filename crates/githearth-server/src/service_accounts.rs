@@ -59,6 +59,7 @@ async fn lock_owner<'a>(
     let loaded = owner(state, headers, org).await?;
     let mut tx = state.pool.begin().await?;
     membership::lock_organization(&mut tx, loaded.org_id).await?;
+    crate::locks::audit_actor(&mut tx, AuditActor::account(loaded.account.id)).await?;
     let loaded = membership::reauthorize(&mut tx, &loaded).await?;
     loaded.require(state, Action::OrganizationManageMembers)?;
     Ok((tx, loaded))
@@ -71,7 +72,7 @@ fn not_found() -> ApiError {
 async fn require_live(tx: &mut Transaction<'_, Postgres>, org: Uuid, id: Uuid) -> ApiResult<()> {
     sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM service_accounts WHERE id = $1 AND organization_id = $2
-         AND disabled_at IS NULL FOR UPDATE",
+         AND disabled_at IS NULL FOR NO KEY UPDATE",
     )
     .bind(id)
     .bind(org)
@@ -203,7 +204,7 @@ async fn revoke(
 ) -> ApiResult<StatusCode> {
     let (mut tx, loaded) = lock_owner(&state, &headers, &org).await?;
     let disabled: Option<bool> = sqlx::query_scalar(
-        "SELECT disabled_at IS NOT NULL FROM service_accounts WHERE id = $1 AND organization_id = $2 FOR UPDATE",
+        "SELECT disabled_at IS NOT NULL FROM service_accounts WHERE id = $1 AND organization_id = $2 FOR NO KEY UPDATE",
     )
     .bind(id)
     .bind(loaded.org_id)

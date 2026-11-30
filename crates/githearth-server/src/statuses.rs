@@ -204,6 +204,7 @@ async fn create(
             }
 
             let mut tx = state.pool.begin().await?;
+            crate::locks::audit_actor(&mut tx, audit_actor).await?;
             let locked = repository_api::lock_requested_repository(&mut tx, &loaded, false).await?;
             if locked.status != RepositoryStatus::Active {
                 return Err(issues::not_active());
