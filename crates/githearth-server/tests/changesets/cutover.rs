@@ -1769,6 +1769,39 @@ fn mode_configs(f: &Fixture, work: &Path) -> (PathBuf, PathBuf) {
     (hybrid_path, scion_path)
 }
 
+async fn rewind_to_0078(f: &Fixture) {
+    // 0079 and 0081 only add installation identity state. Keep the
+    // rehearsal's layout, data, and original migration checksums.
+    sqlx::raw_sql(
+        "DROP TABLE installation_identity;
+         DELETE FROM _sqlx_migrations WHERE version > 78",
+    )
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    fs::remove_file(f.root.path().join(".githearth-storage-id")).unwrap();
+}
+
+async fn migrate_0078(f: &Fixture, path: &Path) {
+    let output = operations::server_command(path)
+        .arg("migrate")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config = Config::load_operations(Some(path)).unwrap();
+    githearth_server::installation::verify(&f.db.pool, &config)
+        .await
+        .unwrap();
+    githearth_server::doctor::schema_check(&f.db.pool)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_upgrades_0078_catch_up_switch_and_reversal() {
@@ -1797,34 +1830,73 @@ async fn cutover_upgrades_0078_catch_up_switch_and_reversal() {
         assert!(f.dir().is_dir());
         assert!(bare.is_dir());
 
-        // 0079 and 0081 only add installation identity state. Keep the
-        // rehearsal's layout, data, and original migration checksums.
-        sqlx::raw_sql(
-            "DROP TABLE installation_identity;
-             DELETE FROM _sqlx_migrations WHERE version > 78",
-        )
-        .execute(&f.db.pool)
+        rewind_to_0078(&f).await;
+        migrate_0078(&f, destination).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_upgrades_0078_catch_up_with_empty_git_repository() {
+    let f = hybrid_fixture().await;
+    let work = tempfile::tempdir().unwrap();
+    Storage::open(f.root.path())
+        .unwrap()
+        .create(f.repository, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    let (hybrid, _) = mode_configs(&f, work.path());
+    report(&hybrid, "catch-up").await;
+    assert!(fs::read_dir(f.dir()).unwrap().next().is_none());
+    let mappings: i64 = sqlx::query_scalar("SELECT count(*) FROM cutover_revisions")
+        .fetch_one(&f.db.pool)
         .await
         .unwrap();
-        fs::remove_file(f.root.path().join(".githearth-storage-id")).unwrap();
-        let output = operations::server_command(destination)
-            .arg("migrate")
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{action}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let config = Config::load_operations(Some(destination)).unwrap();
-        githearth_server::installation::verify(&f.db.pool, &config)
-            .await
-            .unwrap();
-        githearth_server::doctor::schema_check(&f.db.pool)
-            .await
-            .unwrap();
-    }
+    assert_eq!(mappings, 0);
+    rewind_to_0078(&f).await;
+
+    let foreign_payload = f.dir().join("foreign-payload");
+    fs::write(&foreign_payload, b"unexpected Scion content").unwrap();
+    let output = operations::server_command(&hybrid)
+        .arg("migrate")
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("storage contains Scion data"));
+    fs::remove_file(foreign_payload).unwrap();
+
+    migrate_0078(&f, &hybrid).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_upgrades_0078_unmarked_catch_up_with_projected_history() {
+    let f = hybrid_fixture().await;
+    let work = tempfile::tempdir().unwrap();
+    let (_, bare, _) = seeded_repository(&f, work.path());
+    git(
+        &bare,
+        &[
+            "fetch",
+            work.path().to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    let (hybrid, _) = mode_configs(&f, work.path());
+    report(&hybrid, "catch-up").await;
+    assert!(fs::read_dir(f.dir()).unwrap().next().is_some());
+    let mappings: i64 = sqlx::query_scalar("SELECT count(*) FROM cutover_revisions")
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(mappings, 2);
+    rewind_to_0078(&f).await;
+    // Catch-up on a pre-marker Hybrid root left the mode marker absent.
+    let mode = f.root.path().join(".githearth-installation-mode");
+    fs::remove_file(&mode).unwrap();
+
+    migrate_0078(&f, &hybrid).await;
+    assert_eq!(fs::read_to_string(mode).unwrap(), "hybrid\n");
 }
 
 #[tokio::test]

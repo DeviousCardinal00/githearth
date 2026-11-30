@@ -213,15 +213,14 @@ fn git_repository_inventory(
     Ok(())
 }
 
-fn scion_repository_inventory(directory: &File) -> Result<BTreeSet<Uuid>> {
+fn scion_repository_inventory(
+    directory: &File,
+    require_empty_payloads: bool,
+) -> Result<BTreeSet<Uuid>> {
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
-    let store = openat(
-        directory,
-        crate::changesets::ROOT_DIR,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .context("cannot open the original Scion preview repository directory")?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let store = openat(directory, crate::changesets::ROOT_DIR, flags, Mode::empty())
+        .context("cannot open the original Scion preview repository directory")?;
     let mut ids = BTreeSet::new();
     for entry in Dir::read_from(&store)? {
         let entry = entry?;
@@ -243,6 +242,15 @@ fn scion_repository_inventory(directory: &File) -> Result<BTreeSet<Uuid>> {
             FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
             "Scion storage repository {id} must be a real directory"
         );
+        if require_empty_payloads {
+            let repository = openat(&store, name, flags, Mode::empty())?;
+            for entry in Dir::read_from(&repository)? {
+                ensure!(
+                    matches!(entry?.file_name().to_bytes(), b"." | b".."),
+                    "storage contains Scion data for repository {id} without cutover history"
+                );
+            }
+        }
         ids.insert(id);
     }
     Ok(ids)
@@ -283,18 +291,20 @@ async fn check_legacy(
     let root = &config.storage_root;
     let has_scion_storage = storage_subdirectory(root, crate::changesets::ROOT_DIR)?;
     if config.installation_mode == InstallationMode::Hybrid {
-        let projected = marked
-            && (has_scion_storage || !history.is_empty())
+        // A 0078 catch-up could run before the mode marker existed. It opened
+        // payload directories even for empty Git repositories, so an empty
+        // projection can have storage and no revision mappings.
+        let projected = (has_scion_storage || !history.is_empty())
+            && scion_schema
             && has_table(conn, "cutover_revisions").await?
             && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM cutover_revisions)
-                    AND NOT EXISTS (
-                        SELECT 1 FROM scion_changesets c
-                        WHERE NOT EXISTS (
-                            SELECT 1 FROM cutover_revisions m
-                            WHERE m.repository_id = c.repository_id AND m.scion_revision = c.revision
-                        )
-                    )",
+                "SELECT NOT EXISTS (
+                    SELECT 1 FROM scion_changesets c
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM cutover_revisions m
+                        WHERE m.repository_id = c.repository_id AND m.scion_revision = c.revision
+                    )
+                )",
             )
             .fetch_one(&mut *conn)
             .await?;
@@ -307,7 +317,13 @@ async fn check_legacy(
             "storage contains Scion data; use a matching installation profile"
         );
         if projected {
-            check_scion_inventory(directory, has_scion_storage, &repositories, &history)?;
+            check_scion_inventory(
+                directory,
+                has_scion_storage,
+                &repositories,
+                &history,
+                history.is_empty(),
+            )?;
         }
         return git_repository_inventory(root, &repositories, false);
     }
@@ -320,7 +336,7 @@ async fn check_legacy(
         && crate::cutover::switch_evidence(root)?.is_some()
     {
         git_repository_inventory(root, &repositories, true)?;
-        return check_scion_inventory(directory, has_scion_storage, &repositories, &history);
+        return check_scion_inventory(directory, has_scion_storage, &repositories, &history, false);
     }
 
     ensure!(
@@ -345,7 +361,7 @@ async fn check_legacy(
             "database contains Git activity; use its Git storage or follow the installation conversion path"
         );
     }
-    check_scion_inventory(directory, true, &repositories, &history)?;
+    check_scion_inventory(directory, true, &repositories, &history, false)?;
     ensure!(
         confirmed
             || repositories
@@ -361,10 +377,11 @@ fn check_scion_inventory(
     has_scion_storage: bool,
     repositories: &BTreeMap<Uuid, String>,
     history: &BTreeSet<Uuid>,
+    require_empty_payloads: bool,
 ) -> Result<()> {
     let directory = directory.context("Scion preview storage is missing")?;
     let inventory = if has_scion_storage {
-        scion_repository_inventory(directory)?
+        scion_repository_inventory(directory, require_empty_payloads)?
     } else {
         BTreeSet::new()
     };
