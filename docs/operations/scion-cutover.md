@@ -123,13 +123,15 @@ storage root before changing the mode marker. Keep the reports private.
 | --- | --- |
 | `version`, `action`, `authority` | Schema version, operation performed, and authoritative mode after success. |
 | `late_write_handling` | Fence or listener result. An operator can verify enforcement by probing a write. |
-| `metadata_matches`, `metadata` | Before/after equality of the canonical tenant, repository, fork, pull, review, review comment and pin records. Relationship arrays keep their database IDs and original Git anchors. |
+| `metadata_matches`, `metadata` | Verification requires equal before/after relationship records and a verified mapping for every reported anchor. The canonical records keep their database IDs and original Git anchors. Review records also include the candidate ID, when present. |
 | `postgres_lsn`, `scion_revisions_sha256` | Observed PostgreSQL WAL position and digest of the native revision inventory. |
 | `repositories[].journal_position`, `git_refs`, `scion_refs` | Git journal high-water mark and named tips in both modes. |
 | `repositories[].revisions`, `imported` | Git OID to raw Scion digest mapping and number of newly projected commits in this pass. Prefix a Scion digest with `scion:sha256:` for the source API. |
 | `repositories[].signed_git_objects`, `native_signed_objects` | Git OIDs and SHA-256 digests of original signed object bytes, and whether the native projection has signature fields. |
+| `repositories[].metadata_only` | A failed provisioning row or deleted repository with no retained Git storage. Cutover preserves the row and skips Git projection or replay. |
 | `repositories[].trash_expired` | Deleted repository whose Git directory has already been purged. Retained trash is verified against its journal. |
-| `repositories[].historical_links_without_revision` | Expired anchors without a recoverable Git commit at the point of capture. |
+| `repositories[].anchors` | Reviews, review comments, and pins grouped under their owning repository. Each entry gives its record ID, Git OID, and verified Scion revision when available. Merge-candidate reviews belong to the target repository. |
+| `repositories[].historical_links_without_revision` | Git OIDs for anchors without a verified mapping at the point of capture. These produce `metadata_matches: false`. |
 | `repositories[].replayed_operations`, `replayed_revisions` | Native operation IDs to Scion revision IDs, and Scion revision IDs to Git OIDs, for publications since the latest switch, including detached publications. |
 
 A fence-only report has no snapshot positions. Use the switch or reverse report

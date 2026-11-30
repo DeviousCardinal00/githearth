@@ -63,16 +63,29 @@ pub struct Report {
 struct RepositoryReport {
     repository: Uuid,
     journal_position: u64,
+    metadata_only: bool,
     trash_expired: bool,
     git_refs: BTreeMap<String, String>,
     scion_refs: BTreeMap<String, String>,
     revisions: BTreeMap<String, String>,
     signed_git_objects: BTreeMap<String, String>,
     native_signed_objects: bool,
+    anchors: Vec<AnchorReport>,
     historical_links_without_revision: Vec<String>,
     imported: usize,
     replayed_operations: BTreeMap<Uuid, String>,
     replayed_revisions: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct AnchorReport {
+    kind: String,
+    id: Uuid,
+    git_oid: String,
+    #[serde(skip)]
+    required: bool,
+    #[sqlx(default)]
+    scion_revision: Option<String>,
 }
 
 fn exclusive_file_lock(root: &Path, name: &str) -> Result<File> {
@@ -304,7 +317,7 @@ async fn metadata(conn: &mut PgConnection) -> Result<Value> {
                 id, source_repository_id, source_branch, repository_id, target_branch)
                 ORDER BY id), '[]') FROM pull_requests),
             'reviews', (SELECT COALESCE(jsonb_agg(jsonb_build_array(
-                id, pull_request_id, commit_id) ORDER BY id), '[]') FROM pull_request_reviews),
+                id, pull_request_id, commit_id, candidate_id) ORDER BY id), '[]') FROM pull_request_reviews),
             'review_comments', (SELECT COALESCE(jsonb_agg(jsonb_build_array(
                 id, pull_request_id, commit_id, side, in_reply_to) ORDER BY id), '[]') FROM pull_request_comments),
             'pins', (SELECT COALESCE(jsonb_agg(jsonb_build_array(
@@ -426,24 +439,69 @@ async fn remember(
     Ok(())
 }
 
-async fn related_commits(
-    conn: &mut PgConnection,
-    repository: Uuid,
-) -> Result<BTreeMap<String, bool>> {
+async fn anchors(conn: &mut PgConnection, repository: Uuid) -> Result<Vec<AnchorReport>> {
+    // A review keeps its candidate ID even after the prepared candidate is replaced.
     Ok(sqlx::query_as(
-        "SELECT oid, bool_or(required) FROM (
-           SELECT commit_oid AS oid, retain_until IS NULL OR retain_until > statement_timestamp() AS required
+        "SELECT kind, id, git_oid, required FROM (
+           SELECT 'pin' AS kind, id, commit_oid AS git_oid,
+                  retain_until IS NULL OR retain_until > statement_timestamp() AS required
            FROM pinned_commits WHERE repository_id = $1
            UNION ALL
-           SELECT r.commit_id, false FROM pull_request_reviews r
-           JOIN pull_requests p ON p.id = r.pull_request_id WHERE p.source_repository_id = $1
+           SELECT 'review', r.id, r.commit_id, false FROM pull_request_reviews r
+           JOIN pull_requests p ON p.id = r.pull_request_id
+           WHERE CASE WHEN r.candidate_id IS NOT NULL THEN p.repository_id
+                      ELSE p.source_repository_id END = $1
            UNION ALL
-           SELECT c.commit_id, false FROM pull_request_comments c
+           SELECT 'review_comment', c.id, c.commit_id, false FROM pull_request_comments c
            JOIN pull_requests p ON p.id = c.pull_request_id
            WHERE c.commit_id IS NOT NULL AND
            CASE WHEN c.side = 'old' THEN p.repository_id ELSE p.source_repository_id END = $1
-         ) links GROUP BY oid",
-    ).bind(repository).fetch_all(conn).await?.into_iter().collect())
+         ) links ORDER BY kind, id",
+    )
+    .bind(repository)
+    .fetch_all(conn)
+    .await?)
+}
+
+fn report_anchors(
+    mut anchors: Vec<AnchorReport>,
+    revisions: &BTreeMap<String, String>,
+) -> (Vec<AnchorReport>, Vec<String>) {
+    let mut missing = BTreeSet::new();
+    for anchor in &mut anchors {
+        anchor.scion_revision = revisions.get(&anchor.git_oid).cloned();
+        if anchor.scion_revision.is_none() {
+            missing.insert(anchor.git_oid.clone());
+        }
+    }
+    (anchors, missing.into_iter().collect())
+}
+
+fn failed_without_storage(storage: &Storage, repository: Uuid, status: &str) -> Result<bool> {
+    match status {
+        "active" | "deleted" => Ok(false),
+        "failed" => {
+            let live = storage.repository_path(repository);
+            let live_exists = match fs::symlink_metadata(live) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(
+                !live_exists && storage.find_trash(repository)?.is_none(),
+                "failed repository {repository} still has retained Git storage"
+            );
+            Ok(true)
+        }
+        _ => bail!("repository {repository} has unsettled lifecycle status {status}"),
+    }
+}
+
+fn anchors_match(report: &Report) -> bool {
+    report
+        .repositories
+        .iter()
+        .all(|item| item.historical_links_without_revision.is_empty())
 }
 
 async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<()> {
@@ -476,18 +534,22 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
     let mut projected = BTreeSet::new();
     for position in positions {
         let repository = position.id;
-        ensure!(
-            matches!(position.status.as_str(), "active" | "deleted"),
-            "repository {repository} has unsettled lifecycle status {}",
-            position.status
-        );
+        let failed = failed_without_storage(&storage, repository, &position.status)?;
         let mut item = RepositoryReport {
             repository,
             journal_position: position.journal_position,
             ..Default::default()
         };
-        let path = crate::backup::repository_git_path(&storage, repository, &position.status)?;
-        let links = related_commits(&mut tx, repository).await?;
+        let anchors = anchors(&mut tx, repository).await?;
+        let mut links = BTreeMap::new();
+        for anchor in &anchors {
+            *links.entry(anchor.git_oid.clone()).or_default() |= anchor.required;
+        }
+        let path = if failed {
+            None
+        } else {
+            crate::backup::repository_git_path(&storage, repository, &position.status)?
+        };
         if let Some(path) = path {
             if report.action != Action::DryRun {
                 // The exclusive cutover lease rules out any surviving Git writer.
@@ -528,32 +590,30 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                         .iter()
                         .map(|(oid, revision)| (revision.as_str(), oid.as_str())),
                 )?;
+                update_scion_refs(&mut tx, &item).await?;
             }
         } else {
-            item.trash_expired = true;
-            let retained = mapping(&mut tx, repository).await?;
+            item.metadata_only = true;
+            item.trash_expired = !failed;
+            if !failed {
+                item.revisions = mapping(&mut tx, repository).await?;
+            }
             for (oid, required) in links {
-                if retained.contains_key(&oid) {
-                    continue;
-                }
                 ensure!(
-                    !required,
+                    !required || item.revisions.contains_key(&oid),
                     "repository {repository} is missing live pinned Git commit {oid}"
                 );
-                item.historical_links_without_revision.push(oid);
             }
-            item.revisions = retained;
         }
-        if scratch.is_none() {
-            update_scion_refs(&mut tx, &item).await?;
-        }
+        (item.anchors, item.historical_links_without_revision) =
+            report_anchors(anchors, &item.revisions);
         report.repositories.push(item);
     }
-    report.metadata_matches = Some(metadata(&mut tx).await? == before);
     ensure!(
-        report.metadata_matches == Some(true),
+        metadata(&mut tx).await? == before,
         "forge metadata changed during projection"
     );
+    report.metadata_matches = Some(anchors_match(report));
     report.metadata = Some(before);
 
     if scratch.is_some() {
@@ -617,7 +677,6 @@ async fn import_repository(
                 "repository {} is missing live pinned Git commit {oid}",
                 item.repository
             );
-            item.historical_links_without_revision.push(oid);
         }
     }
     let mut revisions = mapping(conn, item.repository).await?;
@@ -780,11 +839,14 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
 
     let mut verified = Vec::new();
     for (repository, status) in rows {
+        let failed = failed_without_storage(&storage, repository, &status)?;
         let mut item = RepositoryReport {
             repository,
             ..Default::default()
         };
         let mut conn = pool.acquire().await?;
+        let anchors = anchors(&mut conn, repository).await?;
+        item.signed_git_objects = signed.remove(&repository).unwrap_or_default();
         let publications = sqlx::query_as::<_, PendingPublication>(
             "SELECT operation_id, revision, ref_name, previous_revision, actor_kind, actor_id, run_account_id
              FROM scion_operations WHERE repository_id = $1 AND publication_sequence > $2
@@ -794,20 +856,18 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         .bind(baseline)
         .fetch_all(&mut *conn)
         .await?;
-        let mut files = replay_plan(&mut conn, &mut item).await?;
         let active = status == "active";
-        ensure!(
-            active || status == "deleted",
-            "repository {repository} is in transition"
-        );
         let live_path = storage.repository_path(repository);
-        let path = if active || live_path.exists() {
+        let path = if failed {
+            None
+        } else if active || live_path.exists() {
             Some(storage.read_path(repository)?)
         } else {
             storage.find_trash(repository)?.map(|entry| entry.path)
         };
-        item.signed_git_objects = signed.remove(&repository).unwrap_or_default();
+        let mut anchor_revisions = BTreeMap::new();
         let replay = if let Some(path) = path {
+            let mut files = replay_plan(&mut conn, &mut item).await?;
             // The exclusive cutover lease rules out any surviving Git writer.
             storage.remove_stale_locks_at(&path)?;
             storage.prune_empty_ref_dirs_at(&path)?;
@@ -818,8 +878,16 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                     "retained signed Git object {oid} differs in repository {repository}"
                 );
             }
-            let existing: BTreeMap<_, _> = mapping(&mut conn, repository)
-                .await?
+            let revisions = mapping(&mut conn, repository).await?;
+            let anchor_oids: BTreeSet<_> = anchors.iter().map(|anchor| &anchor.git_oid).collect();
+            for oid in anchor_oids {
+                if let Some(revision) = revisions.get(oid)
+                    && repo.has_commit(oid)?
+                {
+                    anchor_revisions.insert(oid.clone(), revision.clone());
+                }
+            }
+            let existing = revisions
                 .into_iter()
                 .map(|(git, scion)| (scion, git))
                 .collect();
@@ -845,9 +913,16 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                 publications.is_empty() && item.signed_git_objects.is_empty(),
                 "retained Git repository {repository} is missing"
             );
-            item.trash_expired = true;
+            ensure!(
+                !failed || !anchors.iter().any(|anchor| anchor.required),
+                "failed repository {repository} has live Git pins"
+            );
+            item.metadata_only = true;
+            item.trash_expired = !failed;
             None
         };
+        (item.anchors, item.historical_links_without_revision) =
+            report_anchors(anchors, &anchor_revisions);
         verified.push((item, replay));
     }
 
@@ -883,11 +958,11 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
     }
 
     let mut conn = pool.acquire().await?;
-    report.metadata_matches = Some(metadata(&mut conn).await? == before);
     ensure!(
-        report.metadata_matches == Some(true),
+        metadata(&mut conn).await? == before,
         "forge relationships changed during reversal"
     );
+    report.metadata_matches = Some(anchors_match(report));
     report.metadata = Some(before);
     Ok(())
 }

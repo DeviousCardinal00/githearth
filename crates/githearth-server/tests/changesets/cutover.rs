@@ -292,7 +292,7 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     assert_eq!(dry["metadata"]["pull_requests"][0][1], fork.to_string());
     assert_eq!(
         dry["metadata"]["reviews"][0],
-        json!([review, pull, baseline])
+        json!([review, pull, baseline, null])
     );
     let original_revision = &item(&dry, f.repository)["revisions"][&baseline];
     assert!(original_revision.is_string());
@@ -728,6 +728,228 @@ fn seeded_repository(f: &Fixture, work: &Path) -> (Storage, PathBuf, String) {
     (storage, bare, baseline)
 }
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_carries_failed_provisioning_as_metadata_only() {
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (storage, _, baseline) = seeded_repository(&f, work.path());
+    let failed = repositories::insert_creating(
+        &mut f.db.pool.acquire().await.unwrap(),
+        f.organization,
+        "failed-provisioning",
+        f.actor.account_id().unwrap(),
+        Uuid::new_v4(),
+        "private",
+        "",
+    )
+    .await
+    .unwrap()
+    .id;
+    assert!(
+        repositories::set_status(
+            &mut f.db.pool.acquire().await.unwrap(),
+            failed,
+            RepositoryStatus::Creating,
+            RepositoryStatus::Failed,
+        )
+        .await
+        .unwrap()
+    );
+    let (hybrid, scion) = mode_configs(&f, work.path());
+    let live = storage
+        .create(failed, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    let rejected = operations::server_command(&hybrid)
+        .args(["cutover", "dry-run"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("still has retained Git storage"));
+    fs::remove_dir_all(live).unwrap();
+
+    let dry = report(&hybrid, "dry-run").await;
+    let caught_up = report(&hybrid, "catch-up").await;
+    report(&hybrid, "fence").await;
+    let switched = report(&hybrid, "switch").await;
+    report(&scion, "fence").await;
+
+    storage
+        .create(failed, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    let trash = storage.trash(failed).unwrap();
+    let rejected = operations::server_command(&scion)
+        .args(["cutover", "reverse"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("still has retained Git storage"));
+    fs::remove_dir_all(trash).unwrap();
+
+    let reversed = report(&scion, "reverse").await;
+    assert_eq!(reversed["authority"], "hybrid");
+    assert_eq!(item(&switched, f.repository)["git_refs"][MAIN], baseline);
+    for observed in [&dry, &caught_up, &switched, &reversed] {
+        assert_eq!(observed["metadata_matches"], true);
+        assert_eq!(observed["metadata"], dry["metadata"]);
+        assert!(
+            observed["metadata"]["repositories"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([failed, f.organization, null, "failed"]))
+        );
+        let failed_item = item(observed, failed);
+        assert_eq!(failed_item["metadata_only"], true);
+        assert_eq!(failed_item["trash_expired"], false);
+        assert_eq!(failed_item["revisions"], json!({}));
+        assert_eq!(failed_item["scion_refs"], json!({}));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_verifies_fork_candidate_reviews_and_pins_in_the_target() {
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (storage, bare, base) = seeded_repository(&f, work.path());
+    let owner = f.actor.account_id().unwrap();
+    let fork = create_repo(&f.db.pool, f.organization, owner, "fork").await;
+    let fork_path = storage
+        .create(fork, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    git(
+        &fork_path,
+        &[
+            "fetch",
+            work.path().to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    let head = oid(&fork_path, MAIN);
+    let tree = oid(work.path(), "HEAD^{tree}");
+    let candidate = String::from_utf8(git(
+        work.path(),
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &base,
+            "-p",
+            &head,
+            "-m",
+            "Merge candidate",
+        ],
+    ))
+    .unwrap();
+    let candidate = candidate.trim_end();
+    git(
+        work.path(),
+        &["update-ref", "refs/heads/candidate", candidate],
+    );
+    git(
+        &bare,
+        &[
+            "fetch",
+            work.path().to_str().unwrap(),
+            "refs/heads/candidate",
+        ],
+    );
+    let pull = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO pull_requests (id, repository_id, source_repository_id, number, title, author_id, source_branch, target_branch)
+         VALUES ($1, $2, $3, 1, 'Fork candidate review', $4, 'main', 'main')",
+    )
+    .bind(pull)
+    .bind(f.repository)
+    .bind(fork)
+    .bind(owner)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    let review = Uuid::new_v4();
+    let candidate_id = Uuid::new_v4();
+    // A replaced candidate keeps its review and pin after the preparation row is removed.
+    sqlx::query(
+        "INSERT INTO pull_request_reviews (id, pull_request_id, reviewer_id, verdict, commit_id, candidate_id)
+         VALUES ($1, $2, $3, 'approved', $4, $5)",
+    )
+    .bind(review)
+    .bind(pull)
+    .bind(owner)
+    .bind(candidate)
+    .bind(candidate_id)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    githearth_server::pins::pin_review_commit(
+        &mut f.db.pool.acquire().await.unwrap(),
+        f.repository,
+        candidate,
+    )
+    .await
+    .unwrap();
+    let pin: Uuid = sqlx::query_scalar(
+        "SELECT id FROM pinned_commits WHERE repository_id = $1 AND commit_oid = $2",
+    )
+    .bind(f.repository)
+    .bind(candidate)
+    .fetch_one(&f.db.pool)
+    .await
+    .unwrap();
+
+    let (hybrid, scion) = mode_configs(&f, work.path());
+    let dry = report(&hybrid, "dry-run").await;
+    let revision = item(&dry, f.repository)["revisions"][candidate]
+        .as_str()
+        .unwrap();
+    let expected = json!([
+        {"kind": "pin", "id": pin, "git_oid": candidate, "scion_revision": revision},
+        {"kind": "review", "id": review, "git_oid": candidate, "scion_revision": revision},
+    ]);
+    report(&hybrid, "fence").await;
+    let switched = report(&hybrid, "switch").await;
+    report(&scion, "fence").await;
+    let reversed = report(&scion, "reverse").await;
+    for observed in [&dry, &switched, &reversed] {
+        assert_eq!(observed["metadata_matches"], true);
+        assert_eq!(item(observed, f.repository)["anchors"], expected);
+        assert_eq!(item(observed, fork)["anchors"], json!([]));
+        assert_eq!(item(observed, fork)["revisions"][candidate], Value::Null);
+    }
+
+    let missing = "f".repeat(40);
+    let missing_review = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO pull_request_reviews (id, pull_request_id, reviewer_id, verdict, commit_id, candidate_id)
+         VALUES ($1, $2, $3, 'approved', $4, $5)",
+    )
+    .bind(missing_review)
+    .bind(pull)
+    .bind(owner)
+    .bind(&missing)
+    .bind(Uuid::new_v4())
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    let incomplete = report(&hybrid, "dry-run").await;
+    assert_eq!(incomplete["metadata_matches"], false);
+    assert!(
+        item(&incomplete, f.repository)["anchors"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({
+                "kind": "review", "id": missing_review, "git_oid": missing, "scion_revision": null
+            }))
+    );
+    assert_eq!(
+        item(&incomplete, f.repository)["historical_links_without_revision"],
+        json!([missing])
+    );
+    assert_eq!(item(&incomplete, fork)["anchors"], json!([]));
+}
+
 async fn push_count(pool: &PgPool, oid: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM ref_updates WHERE new_oid=$1")
         .bind(oid)
@@ -1141,6 +1363,7 @@ async fn cutover_validates_retained_trash_and_reports_expired_trash() {
     report(&hybrid_path, "fence").await;
     let switched = report(&hybrid_path, "switch").await;
     assert_eq!(item(&switched, f.repository)["trash_expired"], true);
+    assert_eq!(item(&switched, f.repository)["metadata_only"], true);
     assert_eq!(item(&switched, f.repository)["journal_position"], 0);
     assert_eq!(push_count(&f.db.pool, &baseline).await, 1);
 }
@@ -1677,6 +1900,7 @@ async fn cutover_reverses_again_after_previously_replayed_repository_trash_expir
     assert_eq!(reversed_again["authority"], "hybrid");
     let repository = item(&reversed_again, f.repository);
     assert_eq!(repository["trash_expired"], true);
+    assert_eq!(repository["metadata_only"], true);
     assert_eq!(repository["replayed_operations"], json!({}));
     let receipt_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM scion_operations WHERE repository_id = $1 AND operation_id = $2)",
