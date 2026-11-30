@@ -161,20 +161,18 @@ def db_cpu(container):
                ["usage_usec"]) / 1000
 
 
-def app_stats(pid):
-    rss, cpu = run("ps", "-p", str(pid), "-o", "rss=", "-o", "time=").decode().split()
-    millis = 0
-    for part in cpu.split(":"):
-        millis = millis * 60 + float(part) * 1000
-    return int(rss) * 1024, millis
+def app_rss_bytes(pid):
+    return int(run("ps", "-p", str(pid), "-o", "rss=")) * 1024
 
 
-class DarwinChildCpu:
-    """Read the reaped-child fields of the macOS rusage_info_v1 ABI."""
+class DarwinCpu:
+    """Read process and reaped-child CPU counters from macOS rusage_info_v1."""
 
     class Usage(ctypes.Structure):
         _fields_ = [("uuid", ctypes.c_uint8 * 16),
-                    ("process_fields", ctypes.c_uint64 * 10),
+                    ("user", ctypes.c_uint64),
+                    ("system", ctypes.c_uint64),
+                    ("remaining_process_fields", ctypes.c_uint64 * 8),
                     ("child_user", ctypes.c_uint64),
                     ("child_system", ctypes.c_uint64),
                     ("remaining_child_fields", ctypes.c_uint64 * 4)]
@@ -190,18 +188,36 @@ class DarwinChildCpu:
             raise RuntimeError("could not determine the macOS process CPU timebase")
         self.tick_ms = timebase.numer / timebase.denom / 1_000_000
 
-    def __call__(self, pid):
+    def usage(self, pid):
         usage = self.Usage()
         if self.get_usage(pid, 1, ctypes.byref(usage)) != 0:
             error = ctypes.get_errno()
             raise OSError(error, os.strerror(error))
+        return usage
+
+    def app_ticks(self, pid):
+        usage = self.usage(pid)
+        return usage.user + usage.system
+
+    def child_ms(self, pid):
+        usage = self.usage(pid)
         return (usage.child_user + usage.child_system) * self.tick_ms
 
 
+def linux_stat_fields(pid):
+    # Field 3 follows the parenthesized command, which may itself contain ") ".
+    return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+
+
+def linux_app_cpu_ticks(pid):
+    fields = linux_stat_fields(pid)
+    # Fields 14 and 15 count the process's user and system ticks.
+    return int(fields[11]) + int(fields[12])
+
+
 def linux_child_cpu(pid):
-    # Field 3 follows the parenthesized command. Fields 16 and 17 are
-    # cumulative user and system ticks of waited-for children.
-    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    fields = linux_stat_fields(pid)
+    # Fields 16 and 17 count user and system ticks of waited-for children.
     return (int(fields[13]) + int(fields[14])) * 1000 / os.sysconf("SC_CLK_TCK")
 
 
@@ -443,10 +459,17 @@ def verify_read(client, revision, directory, expected):
 def benchmark(profile, binary, args, container, db_url, root):
     samples, warmups = args.samples, args.warmups
     system = platform.system()
+    app_cpu_ticks = None
+    app_tick_ms = None
     child_cpu = None
     if system == "Darwin":
-        child_cpu = DarwinChildCpu()
+        darwin_cpu = DarwinCpu()
+        app_cpu_ticks = darwin_cpu.app_ticks
+        app_tick_ms = darwin_cpu.tick_ms
+        child_cpu = darwin_cpu.child_ms
     elif system == "Linux":
+        app_cpu_ticks = linux_app_cpu_ticks
+        app_tick_ms = 1000 / os.sysconf("SC_CLK_TCK")
         child_cpu = linux_child_cpu
     root.mkdir(mode=0o700)
     baseline, scion = profile == "git_baseline", profile == "scion_only"
@@ -486,7 +509,7 @@ def benchmark(profile, binary, args, container, db_url, root):
         # Let the server settle after seeding. Take one idle snapshot before warmups.
         time.sleep(2)
         report["idle"] = {
-            "app_rss_bytes": app_stats(pid)[0],
+            "app_rss_bytes": app_rss_bytes(pid),
             "postgres_cgroup_memory_bytes": int(cgroup(container, "memory.current")),
             "database_bytes": int(sql(container, database, "SELECT pg_database_size(current_database())")),
             "storage_regular_file_bytes": file_bytes(storage),
@@ -495,7 +518,8 @@ def benchmark(profile, binary, args, container, db_url, root):
         snapshot = {name: fixture[name] for name in list(fixture)[:SNAPSHOT_FILES - 1]}
         for index in range(-warmups, samples):
             if index == 0:
-                app_before, db_before = app_stats(pid)[1], db_cpu(container)
+                app_before = app_cpu_ticks(pid) if app_cpu_ticks else None
+                db_before = db_cpu(container)
                 children_before = child_cpu(pid) if child_cpu else None
                 workload_start = time.perf_counter()
             data = payload(f"sample {index}")
@@ -517,7 +541,8 @@ def benchmark(profile, binary, args, container, db_url, root):
                       snapshot_read_kind="blob_requests" if baseline else "batch_read",
                       matched_snapshot_read=summary(snapshot_rows), write=summary(write_rows),
                       workload_elapsed_ms=(time.perf_counter() - workload_start) * 1000,
-                      workload_app_cpu_ms=app_stats(pid)[1] - app_before,
+                      workload_app_cpu_ms=((app_cpu_ticks(pid) - app_before) * app_tick_ms
+                                           if app_cpu_ticks else None),
                       workload_server_child_cpu_ms=(child_cpu(pid) - children_before
                                                     if child_cpu else None),
                       workload_postgres_cpu_ms=db_cpu(container) - db_before)
