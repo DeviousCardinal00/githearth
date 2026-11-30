@@ -225,7 +225,7 @@ fn is_0078_payload_staging_name(name: &str) -> bool {
 
 fn scion_repository_inventory(
     directory: &File,
-    projected_objects: Option<&BTreeSet<(Uuid, String)>>,
+    mut objects_to_verify: Option<&mut BTreeSet<(Uuid, String)>>,
 ) -> Result<BTreeSet<Uuid>> {
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -252,7 +252,7 @@ fn scion_repository_inventory(
             FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
             "Scion storage repository {id} must be a real directory"
         );
-        if let Some(objects) = projected_objects {
+        if let Some(objects) = objects_to_verify.as_deref_mut() {
             let repository = openat(&store, name, flags, Mode::empty())?;
             for entry in Dir::read_from(&repository)? {
                 let entry = entry?;
@@ -260,8 +260,6 @@ fn scion_repository_inventory(
                 if matches!(name.to_bytes(), b"." | b"..") {
                     continue;
                 }
-                // A 0078 retry could commit the projection while leaving a
-                // staging file for the normal Scion payload sweep.
                 if name.to_str().is_ok_and(is_0078_payload_staging_name)
                     && FileType::from_raw_mode(
                         statat(&repository, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
@@ -269,11 +267,12 @@ fn scion_repository_inventory(
                 {
                     continue;
                 }
-                ensure!(
-                    name.to_str()
-                        .is_ok_and(|name| objects.contains(&(id, name.to_owned()))),
-                    "storage contains Scion data for repository {id} without a matching cutover manifest"
-                );
+                let digest = name
+                    .to_str()
+                    .ok()
+                    .filter(|name| name.parse::<githearth_core::ChangesetId>().is_ok())
+                    .with_context(|| format!("storage contains Scion data for repository {id} with an invalid payload name"))?;
+                objects.insert((id, digest.to_owned()));
             }
         }
         ids.insert(id);
@@ -329,9 +328,20 @@ async fn check_legacy(
     };
     let has_scion_storage = storage_subdirectory(root, crate::changesets::ROOT_DIR)?;
     if config.installation_mode == InstallationMode::Hybrid {
-        // A 0078 catch-up could run before the mode marker existed. It opened
-        // payload directories even for empty Git repositories, so an empty
-        // projection can have storage and no revision mappings.
+        // 0078 prepared the Git side store and opened the payload directories,
+        // even for an empty Git repo. For each new revision it wrote and synced
+        // .tmp-<uuid> blobs, renamed them to SHA-256 digests, synced the
+        // directories, then inserted the manifest, indexes and mapping. It
+        // retained and synced Git recovery refs before updating Scion refs.
+        // One transaction committed all those DB rows and the switch baseline
+        // (switch only). Switch then published its report, then the mode
+        // marker, each by syncing a temp file, renaming it and syncing the root.
+        //
+        // Require the 0078 schema and a consistent repository and manifest
+        // inventory. Verify all digest-named files and require every manifest
+        // blob in its own repository. Rollback, retry and branch deletion can
+        // leave verified orphans and regular staging files for the Scion
+        // sweep, even with no committed mappings.
         let projected = (has_scion_storage || !history.is_empty())
             && scion_schema
             && has_table(conn, "cutover_revisions").await?
@@ -751,7 +761,7 @@ async fn migrate_with_binding(
     if identity.as_ref().is_none_or(|id| id.pending_root.is_some())
         && has_table(&mut conn, "scion_changesets").await?
     {
-        let expected = scion::inventory(&mut conn)
+        let mut expected = scion::inventory(&mut conn)
             .await
             .context("cannot read Scion manifest inventory")?;
         let verify_projection = identity.is_none()
@@ -760,7 +770,7 @@ async fn migrate_with_binding(
         let directory = directory.try_clone()?;
         tokio::task::spawn_blocking(move || {
             if verify_projection {
-                scion_repository_inventory(&directory, Some(&expected.objects))?;
+                scion_repository_inventory(&directory, Some(&mut expected.objects))?;
             }
             scion::verify_objects_at(&directory, &expected)
                 .context("cannot verify Scion blobs; use the original storage and database")

@@ -1854,6 +1854,27 @@ async fn cutover_upgrades_0078_catch_up_with_empty_git_repository() {
     assert_eq!(mappings, 0);
     rewind_to_0078(&f).await;
 
+    // Without the 0078 projection schema, a valid digest still cannot
+    // establish that this is a Hybrid rehearsal store.
+    let orphan = f.dir().join(digest(b"orphan"));
+    fs::write(&orphan, b"orphan").unwrap();
+    sqlx::query("ALTER TABLE cutover_revisions RENAME TO saved_cutover_revisions")
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    let output = operations::server_command(&hybrid)
+        .arg("migrate")
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("storage contains Scion data"));
+    sqlx::query("ALTER TABLE saved_cutover_revisions RENAME TO cutover_revisions")
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    fs::remove_file(orphan).unwrap();
+
     let foreign_payload = f.dir().join("foreign-payload");
     fs::write(&foreign_payload, b"unexpected Scion content").unwrap();
     let output = operations::server_command(&hybrid)
@@ -1870,33 +1891,198 @@ async fn cutover_upgrades_0078_catch_up_with_empty_git_repository() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_upgrades_0078_unmarked_catch_up_after_interrupted_payload_write() {
-    let f = hybrid_fixture().await;
-    let work = tempfile::tempdir().unwrap();
-    let (_, bare, _) = seeded_repository(&f, work.path());
-    git(
-        &bare,
-        &[
-            "fetch",
-            work.path().to_str().unwrap(),
-            "HEAD:refs/heads/main",
-        ],
-    );
-    let (hybrid, _) = mode_configs(&f, work.path());
-    // Recreate a 0078 interruption between writing and renaming a payload,
-    // before any projection manifests have committed.
-    fs::create_dir_all(f.dir()).unwrap();
-    let staging = f.dir().join(format!(".tmp-{}", Uuid::new_v4().simple()));
-    fs::write(&staging, b"partial payload").unwrap();
+async fn cutover_upgrades_every_0078_projection_write_prefix() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Step {
+        StoreCreated,
+        RepositoryOpened,
+        StagingCreated,
+        StagingPartiallyWritten,
+        StagingWritten,
+        PayloadRenamed,
+        ManifestAndIndexesInserted,
+        MappingInserted,
+        ProjectedRefsInserted,
+        ProjectionCommitted,
+        SwitchBaselineCommitted,
+        SwitchReportStaged,
+        SwitchReportPublished,
+        SwitchMarkerStaged,
+        SwitchMarkerPublished,
+    }
 
-    let retry = report(&hybrid, "catch-up").await;
-    assert_eq!(item(&retry, f.repository)["imported"], 2);
-    assert!(staging.is_file());
-    rewind_to_0078(&f).await;
-    fs::remove_file(f.root.path().join(".githearth-installation-mode")).unwrap();
+    use Step::*;
+    for (step, delete_branch, retry) in [
+        (StoreCreated, false, false),
+        (RepositoryOpened, false, false),
+        (StagingCreated, false, false),
+        (StagingPartiallyWritten, false, false),
+        (StagingPartiallyWritten, false, true),
+        (StagingWritten, false, false),
+        (PayloadRenamed, false, false),
+        (PayloadRenamed, false, true),
+        (PayloadRenamed, true, false),
+        (PayloadRenamed, true, true),
+        (ManifestAndIndexesInserted, false, false),
+        (MappingInserted, false, false),
+        (ProjectedRefsInserted, false, false),
+        (ProjectionCommitted, false, false),
+        (ProjectionCommitted, true, false),
+        (ProjectionCommitted, true, true),
+        (SwitchBaselineCommitted, false, false),
+        (SwitchReportStaged, false, false),
+        (SwitchReportPublished, false, false),
+        (SwitchMarkerStaged, false, false),
+        (SwitchMarkerPublished, false, false),
+    ] {
+        let f = hybrid_fixture().await;
+        let work = tempfile::tempdir().unwrap();
+        let (_, bare, baseline) = seeded_repository(&f, work.path());
+        let branch = "refs/heads/discard";
+        git(
+            &bare,
+            &[
+                "fetch",
+                work.path().to_str().unwrap(),
+                "HEAD:refs/heads/discard",
+            ],
+        );
+        let (hybrid, scion) = mode_configs(&f, work.path());
+        let store = f.dir();
+        let staging = store.join(format!(".tmp-{}", Uuid::new_v4().simple()));
+        let payload = store.join(digest(b"pushed"));
+        let mode = f.root.path().join(".githearth-installation-mode");
+        let switch_report = f.root.path().join(".githearth-cutover-switch.json");
 
-    migrate_0078(&f, &hybrid).await;
-    assert_eq!(fs::read(staging).unwrap(), b"partial payload");
+        match step {
+            StoreCreated => fs::create_dir(store.parent().unwrap()).unwrap(),
+            RepositoryOpened => fs::create_dir_all(&store).unwrap(),
+            StagingCreated | StagingPartiallyWritten | StagingWritten => {
+                fs::create_dir_all(&store).unwrap();
+                let bytes: &[u8] = match step {
+                    StagingCreated => b"",
+                    StagingPartiallyWritten => b"pu",
+                    _ => b"pushed",
+                };
+                fs::write(&staging, bytes).unwrap();
+            }
+            PayloadRenamed => {
+                // Rename and the following directory syncs expose the same name.
+                fs::create_dir_all(&store).unwrap();
+                fs::write(&staging, b"pushed").unwrap();
+                fs::rename(&staging, &payload).unwrap();
+            }
+            ManifestAndIndexesInserted | MappingInserted | ProjectedRefsInserted => {
+                // Interrupt the real writer on the next write or at commit.
+                // PostgreSQL rolls back the entire projection in each case.
+                let (table, constraint) = match step {
+                    ManifestAndIndexesInserted => (
+                        "cutover_revisions",
+                        format!("CHECK (git_oid = '{baseline}')"),
+                    ),
+                    MappingInserted => ("scion_refs", "CHECK (false)".to_owned()),
+                    _ => {
+                        sqlx::query("CREATE TABLE missing_repositories (id uuid PRIMARY KEY)")
+                            .execute(&f.db.pool)
+                            .await
+                            .unwrap();
+                        (
+                            "scion_refs",
+                            "FOREIGN KEY (repository_id) REFERENCES missing_repositories
+                             DEFERRABLE INITIALLY DEFERRED"
+                                .to_owned(),
+                        )
+                    }
+                };
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD CONSTRAINT interrupt_projection {constraint} NOT VALID"
+                ))
+                .execute(&f.db.pool)
+                .await
+                .unwrap();
+                let output = operations::server_command(&hybrid)
+                    .args(["cutover", "catch-up"])
+                    .output()
+                    .await
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    !output.status.success() && stderr.contains("interrupt_projection"),
+                    "{stderr}"
+                );
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} DROP CONSTRAINT interrupt_projection"
+                ))
+                .execute(&f.db.pool)
+                .await
+                .unwrap();
+                assert_eq!(f.counts().await, (0, 0, 0, 0, 0, 0, 0), "{step:?}");
+                assert_eq!(fs::read(&payload).unwrap(), b"pushed", "{step:?}");
+                if step == ProjectedRefsInserted {
+                    sqlx::query("DROP TABLE missing_repositories")
+                        .execute(&f.db.pool)
+                        .await
+                        .unwrap();
+                }
+            }
+            ProjectionCommitted => {
+                assert_eq!(
+                    item(&report(&hybrid, "catch-up").await, f.repository)["imported"],
+                    2
+                );
+            }
+            _ => {
+                report(&hybrid, "fence").await;
+                report(&hybrid, "switch").await;
+                // Recreate publication boundaries after the atomic switch DB
+                // commit. Before the mode rename the marked root is Hybrid.
+                if step < SwitchMarkerPublished {
+                    if step == SwitchMarkerStaged {
+                        fs::rename(&mode, f.root.path().join(".tmp-marker")).unwrap();
+                    }
+                    f.mark("hybrid");
+                }
+                if step == SwitchReportStaged {
+                    fs::rename(&switch_report, f.root.path().join(".tmp-report")).unwrap();
+                } else if step == SwitchBaselineCommitted {
+                    fs::remove_file(&switch_report).unwrap();
+                }
+            }
+        }
+
+        if delete_branch {
+            git(&bare, &["update-ref", "-d", branch]);
+        }
+        if retry {
+            let expected_imports = match (step, delete_branch) {
+                (ProjectionCommitted, _) => 0,
+                (_, true) => 1,
+                _ => 2,
+            };
+            assert_eq!(
+                item(&report(&hybrid, "catch-up").await, f.repository)["imported"],
+                expected_imports,
+                "{step:?}, deleted branch: {delete_branch}"
+            );
+        }
+        rewind_to_0078(&f).await;
+        if step < SwitchBaselineCommitted {
+            fs::remove_file(&mode).unwrap();
+        }
+
+        let destination = if step == SwitchMarkerPublished {
+            &scion
+        } else {
+            &hybrid
+        };
+        migrate_0078(&f, destination).await;
+        if step == StagingPartiallyWritten {
+            assert_eq!(fs::read(&staging).unwrap(), b"pu");
+        }
+        if step == PayloadRenamed {
+            assert_eq!(fs::read(&payload).unwrap(), b"pushed");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1939,32 +2125,81 @@ async fn cutover_upgrades_0078_unmarked_catch_up_with_projected_history() {
     let empty_dir = f.dir().with_file_name(empty.simple().to_string());
     assert!(fs::read_dir(&empty_dir).unwrap().next().is_none());
     let payload = fs::read_dir(f.dir()).unwrap().next().unwrap().unwrap();
-    for (repository, foreign_payload) in [
-        (empty, empty_dir.join(payload.file_name())),
-        (f.repository, f.dir().join("0".repeat(64))),
-        (
-            f.repository,
-            f.dir().join(format!(".tmp-{}", Uuid::new_v4())),
-        ),
-    ] {
-        fs::copy(payload.path(), &foreign_payload).unwrap();
+    let reject = async |expected: &str| {
         let output = operations::server_command(&hybrid)
             .arg("migrate")
             .output()
             .await
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success());
         assert!(
-            stderr.contains(&format!(
-                "storage contains Scion data for repository {repository}"
-            )),
+            !output.status.success() && stderr.contains(expected),
             "{stderr}"
         );
         assert!(!mode.exists());
         assert!(!f.root.path().join(".githearth-storage-id").exists());
-        fs::remove_file(foreign_payload).unwrap();
-    }
+    };
+
+    // A valid digest in a second repository is allowed as an orphan, but
+    // cannot satisfy the original repository's manifest.
+    let misplaced = empty_dir.join(payload.file_name());
+    fs::rename(payload.path(), &misplaced).unwrap();
+    reject("cannot verify Scion blobs").await;
+    fs::copy(&misplaced, payload.path()).unwrap();
+
+    let corrupt = empty_dir.join("0".repeat(64));
+    fs::copy(payload.path(), &corrupt).unwrap();
+    reject("Scion file digest mismatch").await;
+    fs::remove_file(corrupt).unwrap();
+
+    let malformed = f.dir().join(format!(".tmp-{}", Uuid::new_v4()));
+    fs::copy(payload.path(), &malformed).unwrap();
+    reject("invalid payload name").await;
+    fs::remove_file(malformed).unwrap();
+
+    let foreign_repo = f.dir().with_file_name(Uuid::new_v4().simple().to_string());
+    fs::create_dir(&foreign_repo).unwrap();
+    reject("without a database row").await;
+    fs::remove_dir(foreign_repo).unwrap();
+
+    let (git_oid, revision): (String, String) = sqlx::query_as(
+        "DELETE FROM cutover_revisions WHERE repository_id = $1 AND git_oid = $2
+         RETURNING git_oid, scion_revision",
+    )
+    .bind(f.repository)
+    .bind(oid(&bare, MAIN))
+    .fetch_one(&f.db.pool)
+    .await
+    .unwrap();
+    reject("database contains Scion history").await;
+    sqlx::query("INSERT INTO cutover_revisions VALUES ($1, $2, $3)")
+        .bind(f.repository)
+        .bind(git_oid)
+        .bind(&revision)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+
+    let replace_manifest = |manifest: Vec<u8>| {
+        sqlx::query(
+            "UPDATE scion_changesets SET manifest = $3 WHERE repository_id = $1 AND revision = $2",
+        )
+        .bind(f.repository)
+        .bind(&revision)
+        .bind(manifest)
+        .execute(&f.db.pool)
+    };
+    let manifest: Vec<u8> = sqlx::query_scalar(
+        "SELECT manifest FROM scion_changesets WHERE repository_id = $1 AND revision = $2",
+    )
+    .bind(f.repository)
+    .bind(&revision)
+    .fetch_one(&f.db.pool)
+    .await
+    .unwrap();
+    replace_manifest(b"{}".to_vec()).await.unwrap();
+    reject("invalid Scion manifest").await;
+    replace_manifest(manifest).await.unwrap();
 
     migrate_0078(&f, &hybrid).await;
     assert_eq!(fs::read_to_string(mode).unwrap(), "hybrid\n");
