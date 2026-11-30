@@ -565,8 +565,15 @@ async fn run(args: Args) -> Result<()> {
         } => {
             if confirm_original_scion_preview_pairing {
                 installation::migrate_confirmed_scion_preview(&pool, &config).await?;
-            } else {
-                installation::migrate(&pool, &config, |_| Ok(())).await?;
+            } else if installation::migrate(&pool, &config, |_| Ok(())).await?
+                == installation::MigrationOutcome::PendingSwitch
+            {
+                println!("schema migrated to a pending switch");
+                println!("{}", installation::RESUME_UNMARKED_SWITCH);
+                println!(
+                    "rerun migrate with the resulting configuration to finish post-migration work"
+                );
+                return Ok(());
             }
             let _lease = githearth_server::cutover::command_lease(&config, &pool).await?;
             // 0059 repairs 0045's fixed 30-day backfill with the documented

@@ -21,11 +21,18 @@ manifest. A missing blob or mismatch stops migration before it records an
 identity or applies schema changes.
 
 For a cutover rehearsal at schema 0078, run `migrate` with the configuration
-that matches the storage mode marker. Hybrid can retain a verified Scion
+that matches the storage mode marker, or with the Hybrid configuration if
+the original Hybrid root had no marker. Hybrid can retain a verified Scion
 projection after catch-up or reversal. Scion can retain Git repositories
 when PostgreSQL has the switch baseline and storage has the switch report.
-If a 0079 handoff is interrupted, resume it with the binary that started it
-before upgrading. See the [cutover runbook](scion-cutover.md) for recovery.
+If an unmarked root has a committed switch baseline and no evidence of Scion
+writes after that baseline or of reversal, `migrate` records a pending switch.
+Finish or reverse it before starting either service. If a marker or report
+conflicts with the database, recover the original matching database and
+storage before retrying.
+If a handoff started with an installation identity, resume it with the binary
+that started it before upgrading. See the [cutover runbook](scion-cutover.md)
+for recovery.
 
 Scion preview repositories with no published edits may have no storage
 directory. Use the [offline binding procedure](#bind-a-preview-with-empty-repositories)

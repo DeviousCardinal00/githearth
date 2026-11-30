@@ -8,7 +8,7 @@ pub(crate) use git::validate_edit;
 use crate::{
     changesets::{cutover as native, operations},
     config::{Config, InstallationMode as Mode},
-    installation::{self, CutoverBinding},
+    installation::{self, CutoverBinding, CutoverSource},
     maintenance::{self, Fence, Phase},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -297,20 +297,34 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         return Ok(report);
     }
     let mut binding = CutoverBinding::lock(&pool, config).await?;
-    if binding
+    let source = binding
         .verify_source(config, transition.map(|(mode, _)| mode))
-        .await?
+        .await?;
+    let legacy_switch = matches!(source, CutoverSource::UnmarkedLegacySwitch);
+    if matches!(source, CutoverSource::Committed { .. })
+        || (legacy_switch && action == Action::Switch)
     {
         let (target, filename) = transition.context("cutover transition is missing")?;
-        let report: Report = serde_json::from_slice(&fs::read(root.join(filename))?)?;
-        ensure!(
-            report.action == action && report.authority == target,
-            "invalid report for the committed cutover transition"
-        );
-        publish_mode(config, &mut binding, target).await?;
-        return Ok(report);
+        match fs::read(root.join(filename)) {
+            Ok(bytes) => {
+                let report: Report = serde_json::from_slice(&bytes)?;
+                ensure!(
+                    report.action == action && report.authority == target,
+                    "invalid report for the committed cutover transition"
+                );
+                let unmarked =
+                    legacy_switch || matches!(source, CutoverSource::Committed { unmarked: true });
+                publish_mode(config, &mut binding, target, unmarked).await?;
+                return Ok(report);
+            }
+            Err(error) if legacy_switch && error.kind() == std::io::ErrorKind::NotFound => {
+                // The legacy DB commit preceded report publication. Rebuild
+                // the report from the fenced Hybrid source.
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
-    if transition.is_some() {
+    if transition.is_some() && !legacy_switch {
         ensure!(
             fenced(config)?,
             "run cutover fence before changing authority"
@@ -328,7 +342,7 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         recover_hybrid_journals(config, &pool).await?;
     }
     if action == Action::Reverse {
-        reverse(config, &pool, &mut report).await?;
+        reverse(config, &pool, &mut report, legacy_switch).await?;
     } else {
         forward(config, &pool, &mut report).await?;
     }
@@ -339,14 +353,26 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         // commit and marker publication both configurations fail startup.
         // A retry can finish publication without redoing projection or replay.
         durable_replace(root, filename, &serde_json::to_vec_pretty(&report)?)?;
-        binding.change_profile(mode, target).await?;
-        crate::testseam::hold("CUTOVER_PROFILE_COMMITTED").await;
-        publish_mode(config, &mut binding, target).await?;
+        if !(legacy_switch && action == Action::Switch) {
+            binding.change_profile(mode, target).await?;
+            crate::testseam::hold("CUTOVER_PROFILE_COMMITTED").await;
+        }
+        publish_mode(config, &mut binding, target, legacy_switch).await?;
     }
     Ok(report)
 }
 
-async fn publish_mode(config: &Config, binding: &mut CutoverBinding, mode: Mode) -> Result<()> {
+async fn publish_mode(
+    config: &Config,
+    binding: &mut CutoverBinding,
+    mode: Mode,
+    unmarked: bool,
+) -> Result<()> {
+    if unmarked && mode == Mode::Hybrid {
+        // A direct reversal can inherit the legacy switch's Hybrid fence.
+        // Fence Scion before publishing Hybrid, as in a normal reversal.
+        durable_replace(&config.storage_root, FENCE, b"scion_only\n")?;
+    }
     let marker = format!("{}\n", mode.as_str());
     durable_replace(
         &config.storage_root,
@@ -894,6 +920,8 @@ async fn update_scion_refs(conn: &mut PgConnection, item: &RepositoryReport) -> 
 
 #[derive(Deserialize)]
 struct SwitchEvidence {
+    action: Action,
+    authority: Mode,
     repositories: Vec<RecoveryEvidence>,
 }
 
@@ -948,6 +976,10 @@ pub(crate) fn switch_evidence(root: &Path) -> Result<Option<BTreeMap<Uuid, Recov
     };
     let evidence: SwitchEvidence =
         serde_json::from_slice(&bytes).context("invalid cutover switch report")?;
+    ensure!(
+        evidence.action == Action::Switch && evidence.authority == Mode::ScionOnly,
+        "invalid cutover switch report"
+    );
     Ok(Some(
         evidence
             .repositories
@@ -990,7 +1022,12 @@ struct RepositoryReplay {
     new_revisions: BTreeMap<String, String>,
 }
 
-async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<()> {
+async fn reverse(
+    config: &Config,
+    pool: &PgPool,
+    report: &mut Report,
+    legacy_switch: bool,
+) -> Result<()> {
     let storage = Storage::open_existing(&config.storage_root)?;
     let mut conn = pool.acquire().await?;
     let baseline: i64 = sqlx::query_scalar("SELECT replay_baseline FROM cutover_site")
@@ -998,8 +1035,12 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         .await?
         .context("this Scion installation has no retained Hybrid source")?;
     let before = metadata(&mut conn).await?;
-    let mut evidence = switch_evidence(&config.storage_root)?
-        .context("the switch report is required for reversal")?;
+    let mut evidence = match switch_evidence(&config.storage_root)? {
+        Some(evidence) => evidence,
+        // Migration verified that the source never admitted Scion writes.
+        None if legacy_switch => BTreeMap::new(),
+        None => bail!("the switch report is required for reversal"),
+    };
     report.postgres_lsn = Some(wal_position(&mut conn).await?);
     let inventory = operations::inventory(&mut conn).await?;
     report.scion_revisions_sha256 = Some(inventory.revisions_sha256.clone());

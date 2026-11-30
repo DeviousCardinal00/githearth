@@ -132,6 +132,17 @@ offline writes, and backups while the handoff is pending. If the process
 exited after finalizing, use `doctor` with the destination configuration to
 verify the installation identity and recover the saved report from storage.
 
+With schema 0078, a switch from an unmarked Hybrid root could commit the
+replay baseline before publishing the report and Scion mode marker. Stop
+the service and run `migrate` with the original Hybrid configuration. If the
+evidence matches an interrupted switch, migration binds the original storage
+and records a pending handoff. Run `cutover switch` with the Hybrid
+configuration to finish the switch. It rebuilds the switch report if needed.
+To return directly to Hybrid, run `cutover reverse` with the Scion
+configuration. The command fences Scion and publishes the Hybrid marker
+even if the switch report was never written. After either command succeeds,
+rerun `migrate` with the resulting configuration to finish post-migration work.
+
 ## JSON report version 1
 
 All successful actions print JSON on stdout. Switch and reverse also publish

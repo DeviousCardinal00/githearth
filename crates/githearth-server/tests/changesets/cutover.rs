@@ -1782,7 +1782,7 @@ async fn rewind_to_0078(f: &Fixture) {
     fs::remove_file(f.root.path().join(".githearth-storage-id")).unwrap();
 }
 
-async fn migrate_0078(f: &Fixture, path: &Path) {
+async fn run_migrate_0078(f: &Fixture, path: &Path) {
     let output = operations::server_command(path)
         .arg("migrate")
         .output()
@@ -1793,13 +1793,21 @@ async fn migrate_0078(f: &Fixture, path: &Path) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    githearth_server::doctor::schema_check(&f.db.pool)
+        .await
+        .unwrap();
+}
+
+async fn verify_installation(f: &Fixture, path: &Path) {
     let config = Config::load_operations(Some(path)).unwrap();
     githearth_server::installation::verify(&f.db.pool, &config)
         .await
         .unwrap();
-    githearth_server::doctor::schema_check(&f.db.pool)
-        .await
-        .unwrap();
+}
+
+async fn migrate_0078(f: &Fixture, path: &Path) {
+    run_migrate_0078(f, path).await;
+    verify_installation(f, path).await;
 }
 
 #[tokio::test]
@@ -1912,7 +1920,7 @@ async fn cutover_upgrades_every_0078_projection_write_prefix() {
     }
 
     use Step::*;
-    for (step, delete_branch, retry) in [
+    for (step, delete_branch, retry, marked) in [
         (StoreCreated, false, false),
         (RepositoryOpened, false, false),
         (StagingCreated, false, false),
@@ -1934,7 +1942,11 @@ async fn cutover_upgrades_every_0078_projection_write_prefix() {
         (SwitchReportPublished, false, false),
         (SwitchMarkerStaged, false, false),
         (SwitchMarkerPublished, false, false),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|(step, delete_branch, retry)| {
+        [false, true].map(|marked| (step, delete_branch, retry, marked))
+    }) {
         let f = hybrid_fixture().await;
         let work = tempfile::tempdir().unwrap();
         let (_, bare, baseline) = seeded_repository(&f, work.path());
@@ -2066,7 +2078,7 @@ async fn cutover_upgrades_every_0078_projection_write_prefix() {
             );
         }
         rewind_to_0078(&f).await;
-        if step < SwitchBaselineCommitted {
+        if !marked && step < SwitchMarkerPublished {
             fs::remove_file(&mode).unwrap();
         }
 
@@ -2075,7 +2087,15 @@ async fn cutover_upgrades_every_0078_projection_write_prefix() {
         } else {
             &hybrid
         };
-        migrate_0078(&f, destination).await;
+        if !marked && (SwitchBaselineCommitted..SwitchMarkerPublished).contains(&step) {
+            run_migrate_0078(&f, destination).await;
+            assert!(!mode.exists(), "{step:?}");
+            assert_pending_legacy_switch(&f).await;
+            report(&hybrid, "switch").await;
+            verify_installation(&f, &scion).await;
+        } else {
+            migrate_0078(&f, destination).await;
+        }
         if step == StagingPartiallyWritten {
             assert_eq!(fs::read(&staging).unwrap(), b"pu");
         }
@@ -2083,6 +2103,17 @@ async fn cutover_upgrades_every_0078_projection_write_prefix() {
             assert_eq!(fs::read(&payload).unwrap(), b"pushed");
         }
     }
+}
+
+async fn assert_pending_legacy_switch(f: &Fixture) {
+    let (profile, source, pending_root): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT profile, cutover_source, pending_root FROM installation_identity")
+            .fetch_one(&f.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(profile, "scion_only");
+    assert_eq!(source.as_deref(), Some("hybrid"));
+    assert!(pending_root.is_none());
 }
 
 #[tokio::test]
@@ -2207,36 +2238,148 @@ async fn cutover_upgrades_0078_unmarked_catch_up_with_projected_history() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_refuses_0078_hybrid_binding_after_switch_without_mode_marker() {
+async fn cutover_refuses_conflicting_0078_switch_evidence() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     seeded_repository(&f, work.path());
     let (hybrid, scion) = mode_configs(&f, work.path());
     report(&hybrid, "fence").await;
-    report(&hybrid, "switch").await;
+    let switched = report(&hybrid, "switch").await;
+    let tip = scion_tip(&switched, f.repository, MAIN);
+    f.open()
+        .publish(
+            &f.actor,
+            f.repository,
+            change(
+                Some(MAIN),
+                Some(&tip),
+                std::slice::from_ref(&tip),
+                "edited",
+                b"edit",
+            ),
+        )
+        .await
+        .unwrap();
+    report(&scion, "fence").await;
+    report(&scion, "reverse").await;
     rewind_to_0078(&f).await;
 
     let mode = f.root.path().join(".githearth-installation-mode");
-    let original = fs::read(&mode).unwrap();
-    assert_eq!(original, b"scion_only\n");
-    fs::remove_file(&mode).unwrap();
+    let switch_report = f.root.path().join(".githearth-cutover-switch.json");
+    let saved_report = fs::read(&switch_report).unwrap();
+    let reject = async |config: &Path, expected: &str| {
+        let output = operations::server_command(config)
+            .arg("migrate")
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "{stderr}"
+        );
+        assert!(!f.root.path().join(".githearth-storage-id").exists());
+    };
 
-    let output = operations::server_command(&hybrid)
-        .arg("migrate")
-        .output()
+    fs::remove_file(&mode).unwrap();
+    reject(&hybrid, "evidence of Scion writes or reversal").await;
+    let reverse_report = f.root.path().join(".githearth-cutover-reverse.json");
+    let saved_reverse = fs::read(&reverse_report).unwrap();
+    fs::remove_file(&reverse_report).unwrap();
+    reject(&hybrid, "evidence of Scion writes or reversal").await;
+    fs::write(reverse_report, saved_reverse).unwrap();
+    assert!(!mode.exists());
+
+    fs::remove_file(&switch_report).unwrap();
+    f.mark("scion_only");
+    reject(&scion, "database switch baseline but no switch report").await;
+
+    fs::write(&switch_report, saved_report).unwrap();
+    let baseline: i64 = sqlx::query_scalar("DELETE FROM cutover_site RETURNING replay_baseline")
+        .fetch_one(&f.db.pool)
         .await
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(
-        stderr.contains("restore the original installation mode marker"),
-        "{stderr}"
-    );
-    assert!(!mode.exists());
-    assert!(!f.root.path().join(".githearth-storage-id").exists());
+    reject(&scion, "switch report has no database switch baseline").await;
+    sqlx::query("INSERT INTO cutover_site (replay_baseline) VALUES ($1)")
+        .bind(baseline)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    f.mark("hybrid");
+    migrate_0078(&f, &hybrid).await;
+}
 
-    fs::write(mode, original).unwrap();
-    migrate_0078(&f, &scion).await;
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_resumes_0078_unmarked_switch_in_either_direction() {
+    for (action, interrupt) in [("switch", false), ("reverse", false), ("reverse", true)] {
+        let f = hybrid_fixture().await;
+        let work = tempfile::tempdir().unwrap();
+        let (_, bare, baseline) = seeded_repository(&f, work.path());
+        let (hybrid, scion) = mode_configs(&f, work.path());
+        report(&hybrid, "fence").await;
+        report(&hybrid, "switch").await;
+        rewind_to_0078(&f).await;
+        let mode = f.root.path().join(".githearth-installation-mode");
+        fs::remove_file(&mode).unwrap();
+        fs::remove_file(f.root.path().join(".githearth-cutover-switch.json")).unwrap();
+
+        run_migrate_0078(&f, &hybrid).await;
+        assert_pending_legacy_switch(&f).await;
+        assert!(!mode.exists());
+        let storage_id = f.root.path().join(".githearth-storage-id");
+        let original_id = fs::read(&storage_id).unwrap();
+
+        // The binding blocks both modes even if the old fence is removed.
+        let fence = f.root.path().join(".githearth-cutover-fence");
+        fs::remove_file(&fence).unwrap();
+        for (config, args) in [
+            (&hybrid, vec!["serve"]),
+            (&scion, vec!["serve-scion-preview"]),
+            (&hybrid, vec!["reset-admin", "--username", "owner"]),
+        ] {
+            let output = operations::server_command(config)
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{stderr}");
+            assert!(
+                stderr.contains("resume cutover with `cutover switch`"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("or `cutover reverse`"), "{stderr}");
+        }
+        fs::write(&fence, "hybrid\n").unwrap();
+
+        let (source, destination, profile) = if action == "switch" {
+            (&hybrid, &scion, "scion_only")
+        } else {
+            (&scion, &hybrid, "hybrid")
+        };
+        if interrupt {
+            // A crash after committing the reversal still leaves the mode
+            // marker absent. The next reverse must use its durable report.
+            let committed = work.path().join("reverse-profile-committed");
+            let mut reverse = operations::server_command(&scion)
+                .args(["cutover", "reverse"])
+                .env("GITHEARTH_TEST_HOLD_CUTOVER_PROFILE_COMMITTED", &committed)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            operations::wait_for_marker(&committed, &mut reverse).await;
+            reverse.kill().await.unwrap();
+            assert!(!mode.exists());
+        }
+        assert_eq!(report(source, action).await["authority"], profile);
+        migrate_0078(&f, destination).await;
+        let config = Config::load_operations(Some(destination)).unwrap();
+        assert!(!githearth_server::cutover::fenced(&config).unwrap());
+        assert_eq!(fs::read_to_string(&mode).unwrap().trim_end(), profile);
+        assert_eq!(fs::read(storage_id).unwrap(), original_id);
+        assert_eq!(oid(&bare, MAIN), baseline);
+    }
 }
 
 #[tokio::test]
