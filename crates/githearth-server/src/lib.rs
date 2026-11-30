@@ -28,6 +28,7 @@ pub mod git_http;
 pub mod housekeeping;
 pub mod idempotency;
 pub mod identity;
+pub mod installation;
 pub mod invitations;
 mod invitations_ui;
 pub mod issues;
@@ -75,6 +76,7 @@ mod tokens;
 pub mod transfer;
 mod transfer_ui;
 pub mod ui;
+pub mod workflows;
 
 use anyhow::Context;
 use argon2::{
@@ -288,16 +290,17 @@ impl AppState {
                 .await??;
         let storage = tokio::task::spawn_blocking({
             let root = config.storage_root.clone();
-            let hooks_path = root.join("hooks");
-            let max_input_size = config.git_push_limit_bytes;
+            let options = githearth_git::layout::StorageOptions {
+                hooks_path: root.join("hooks"),
+                max_input_size: config.git_push_limit_bytes,
+            };
+            let native = scion.is_some();
             move || {
-                githearth_git::layout::Storage::open_with(
-                    &root,
-                    githearth_git::layout::StorageOptions {
-                        hooks_path,
-                        max_input_size,
-                    },
-                )
+                if native {
+                    githearth_git::layout::Storage::open_root(&root, options)
+                } else {
+                    githearth_git::layout::Storage::open_with(&root, options)
+                }
             }
         })
         .await??;
@@ -506,7 +509,7 @@ pub async fn connect_scion_preview(config: &Config) -> anyhow::Result<PgPool> {
     connect_validated(config).await
 }
 
-async fn connect_validated(config: &Config) -> anyhow::Result<PgPool> {
+pub(crate) async fn connect_validated(config: &Config) -> anyhow::Result<PgPool> {
     let options = PgConnectOptions::from_str(&config.database_url)
         .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection URL"))?
         .disable_statement_logging();
@@ -540,6 +543,17 @@ async fn connect_validated(config: &Config) -> anyhow::Result<PgPool> {
 pub fn router(state: AppState) -> Router {
     let preview = state.scion.is_some();
     let base = Router::new()
+        .route("/health/live", get(|| async { StatusCode::OK }))
+        .route("/health/ready", get(ready))
+        .route("/api/v1/capabilities", get(capabilities::discover))
+        .route(
+            "/api/v1/organizations",
+            post(create_organization).get(list_organizations),
+        )
+        .route(
+            "/api/v1/organizations/{org}/repositories",
+            post(repository_api::create).get(repository_api::list),
+        )
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/me", get(me))
@@ -555,9 +569,7 @@ pub fn router(state: AppState) -> Router {
             delete(repository_api::delete),
         )
     } else {
-        base.route("/health/live", get(|| async { StatusCode::OK }))
-            .route("/health/ready", get(ready))
-            .route("/api/v1/capabilities", get(capabilities::discover))
+        base
             // The team and invitation API and pages. They are merged deliberately,
             // not appended as empty nested routers: axum 0.8 routes by path shape
             // and method, so each route below is registered like every other one.
@@ -568,10 +580,6 @@ pub fn router(state: AppState) -> Router {
             .merge(teams_ui::router())
             .merge(invitations_ui::router())
             .merge(invitations_ui::accept_router())
-            .route(
-                "/api/v1/organizations",
-                post(create_organization).get(list_organizations),
-            )
             .route("/api/v1/organizations/{id}", get(read_organization))
             .merge(issues::router())
             .merge(forks::router())
@@ -591,10 +599,6 @@ pub fn router(state: AppState) -> Router {
             .merge(notification_email::router())
             .merge(ssh_keys::router())
             .merge(notifications::router())
-            .route(
-                "/api/v1/organizations/{org}/repositories",
-                post(repository_api::create).get(repository_api::list),
-            )
             .route(
                 "/api/v1/organizations/{org}/repositories/{name}",
                 get(repository_api::read)

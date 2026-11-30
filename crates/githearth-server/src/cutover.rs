@@ -8,6 +8,7 @@ pub(crate) use git::validate_edit;
 use crate::{
     changesets::{cutover as native, operations},
     config::{Config, InstallationMode as Mode},
+    installation::{self, CutoverBinding},
     maintenance::{self, Fence, Phase},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -24,9 +25,8 @@ use sqlx::{PgConnection, PgPool};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -35,10 +35,12 @@ use uuid::Uuid;
 
 const FENCE: &str = ".githearth-cutover-fence";
 const COMMAND: &str = ".githearth-cutover-command";
+const AUTHORITY: &str = ".githearth-cutover-authority.lock";
 const SERVER: &str = ".githearth-server-lease";
 const SWITCH_REPORT: &str = ".githearth-cutover-switch.json";
+pub(crate) const REVERSE_REPORT: &str = ".githearth-cutover-reverse.json";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     DryRun,
@@ -48,12 +50,12 @@ pub enum Action {
     Reverse,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Report {
     version: u32,
     action: Action,
     authority: Mode,
-    late_write_handling: &'static str,
+    late_write_handling: String,
     metadata: Option<Value>,
     metadata_matches: Option<bool>,
     postgres_lsn: Option<String>,
@@ -61,7 +63,7 @@ pub struct Report {
     repositories: Vec<RepositoryReport>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 struct RepositoryReport {
     repository: Uuid,
     journal_position: u64,
@@ -79,7 +81,7 @@ struct RepositoryReport {
     replayed_revisions: BTreeMap<String, String>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Deserialize, Serialize, sqlx::FromRow)]
 struct AnchorReport {
     kind: String,
     id: Uuid,
@@ -91,22 +93,28 @@ struct AnchorReport {
 }
 
 fn exclusive_file_lock(root: &Path, name: &str) -> Result<File> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(root.join(name))?;
+    storage_lock(root, name, true)
+}
+
+fn storage_lock(root: &Path, name: &str, exclusive: bool) -> Result<File> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
+    let directory = open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    // The served and side repositories share this lease. Keep the file in
+    // place and open it writable so Linux NFS can take an exclusive flock.
+    let file = File::from(openat(
+        &directory,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
     ensure!(
         file.metadata()?.is_file(),
         "installation lease must be a regular file"
     );
-    lock_file(file, true)
-}
-
-fn lock_file(file: File, exclusive: bool) -> Result<File> {
-    use rustix::fs::{FlockOperation, flock};
     let operation = if exclusive {
         FlockOperation::NonBlockingLockExclusive
     } else {
@@ -119,15 +127,7 @@ fn lock_file(file: File, exclusive: bool) -> Result<File> {
 }
 
 fn authority_lock(root: &Path, exclusive: bool) -> Result<File> {
-    let directory = rustix::fs::open(
-        root,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?;
-    lock_file(File::from(directory), exclusive)
+    storage_lock(root, AUTHORITY, exclusive)
 }
 
 fn inherit_lease<const N: usize>(files: [File; N]) -> Result<Arc<[File]>> {
@@ -151,12 +151,24 @@ pub fn command_lease(config: &Config) -> Result<Arc<[File]>> {
     inherit_lease([lease])
 }
 
-pub fn serve_lease(config: &Config) -> Result<Arc<[File]>> {
-    fs::create_dir_all(&config.storage_root)?;
+pub fn mutation_lease(config: &Config) -> Result<Option<Arc<[File]>>> {
+    // Setup and migration may be validating a new or mismatched root. Only
+    // serving and cutover initialize the authority lease.
+    let lease = match config.storage_root.join(AUTHORITY).symlink_metadata() {
+        Ok(_) => Some(command_lease(config)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    require_unfenced(config)?;
+    Ok(lease)
+}
+
+pub async fn serve_lease(config: &Config, pool: &PgPool) -> Result<Arc<[File]>> {
+    // Check the pairing before creating any files, then check again while
+    // holding the authority lease in case cutover started during preflight.
+    installation::verify(pool, config).await?;
     let lease = authority_lock(&config.storage_root, false)?;
-    config
-        .installation_mode
-        .check_storage(&config.storage_root)?;
+    installation::verify(pool, config).await?;
     let server = exclusive_file_lock(&config.storage_root, SERVER)
         .context("another server or its Git subprocess still owns this installation")?;
     inherit_lease([lease, server])
@@ -227,7 +239,7 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         version: 1,
         action,
         authority: mode,
-        late_write_handling: "source remains authoritative",
+        late_write_handling: "source remains authoritative".into(),
         metadata: None,
         metadata_matches: None,
         postgres_lsn: None,
@@ -237,11 +249,14 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
     if action == Action::Fence {
         let _lease = command_lease(config)?;
         let _command = exclusive_file_lock(root, COMMAND)?;
+        let pool = crate::connect_validated(config).await?;
+        installation::verify(&pool, config).await?;
         let fence = arm(config).await?;
         report.late_write_handling = match fence {
             Fence::NotRunning { .. } => "listeners stopped; next startup remains fenced",
             _ => "drained; HTTP and SSH writes are refused",
-        };
+        }
+        .into();
         return Ok(report);
     }
 
@@ -259,13 +274,18 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         },
         "action does not match the authoritative installation mode"
     );
-    if matches!(action, Action::Switch | Action::Reverse) {
+    let transition = match action {
+        Action::Switch => Some((Mode::ScionOnly, SWITCH_REPORT)),
+        Action::Reverse => Some((Mode::Hybrid, REVERSE_REPORT)),
+        _ => None,
+    };
+    if transition.is_some() {
         ensure!(
             fenced(config)?,
             "run cutover fence before changing authority"
         );
         report.late_write_handling =
-            "source fenced and stopped; previous mode refused at startup after handoff";
+            "source fenced and stopped; previous mode refused at startup after handoff".into();
     }
     let pool = match mode {
         Mode::Hybrid => crate::connect(config).await?,
@@ -274,6 +294,25 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
     crate::doctor::schema_check(&pool)
         .await
         .map_err(|error| anyhow::anyhow!("database schema does not match: {error}"))?;
+    if action == Action::DryRun {
+        installation::verify(&pool, config).await?;
+        forward(config, &pool, &mut report).await?;
+        return Ok(report);
+    }
+    let mut binding = CutoverBinding::lock(&pool, config).await?;
+    if binding
+        .verify_source(config, transition.map(|(mode, _)| mode))
+        .await?
+    {
+        let (target, filename) = transition.context("cutover transition is missing")?;
+        let report: Report = serde_json::from_slice(&fs::read(root.join(filename))?)?;
+        ensure!(
+            report.action == action && report.authority == target,
+            "invalid report for the committed cutover transition"
+        );
+        publish_mode(config, &mut binding, target).await?;
+        return Ok(report);
+    }
     if action == Action::Switch {
         let storage = Arc::new(Storage::open_with(
             root,
@@ -291,22 +330,32 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         forward(config, &pool, &mut report).await?;
     }
 
-    if matches!(action, Action::Switch | Action::Reverse) {
-        report.authority = if action == Action::Switch {
-            Mode::ScionOnly
-        } else {
-            Mode::Hybrid
-        };
-        let filename = if action == Action::Switch {
-            SWITCH_REPORT
-        } else {
-            ".githearth-cutover-reverse.json"
-        };
+    if let Some((target, filename)) = transition {
+        report.authority = target;
+        // Persist the report before committing the profile. Between that
+        // commit and marker publication both configurations fail startup.
+        // A retry can finish publication without redoing projection or replay.
         durable_replace(root, filename, &serde_json::to_vec_pretty(&report)?)?;
-        let marker = format!("{}\n", report.authority.as_str());
-        durable_replace(root, Mode::STORAGE_MARKER, marker.as_bytes())?;
+        binding.change_profile(mode, target).await?;
+        crate::testseam::hold("CUTOVER_PROFILE_COMMITTED").await;
+        publish_mode(config, &mut binding, target).await?;
     }
     Ok(report)
+}
+
+async fn publish_mode(config: &Config, binding: &mut CutoverBinding, mode: Mode) -> Result<()> {
+    let marker = format!("{}\n", mode.as_str());
+    durable_replace(
+        &config.storage_root,
+        Mode::STORAGE_MARKER,
+        marker.as_bytes(),
+    )?;
+    binding
+        .verify_destination(&Config {
+            installation_mode: mode,
+            ..config.clone()
+        })
+        .await
 }
 
 async fn metadata(conn: &mut PgConnection) -> Result<Value> {

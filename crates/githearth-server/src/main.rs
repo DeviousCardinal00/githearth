@@ -2,8 +2,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use githearth_server::audit_retention::{self, DEFAULT_BATCH_SIZE};
 use githearth_server::{
-    AppState, MIGRATOR, bootstrap_admin, config::Config, connect, connect_scion_preview, doctor,
-    jobs, reconcile, reset_admin, router, setup, ssh,
+    AppState, bootstrap_admin,
+    config::{Config, InstallationMode},
+    connect, connect_scion_preview, doctor, installation, jobs, reconcile, reset_admin, router,
+    setup, ssh, workflows,
 };
 use std::{
     io::{self, BufRead, IsTerminal, Read},
@@ -29,7 +31,12 @@ enum Command {
         #[arg(long)]
         repository: uuid::Uuid,
     },
-    Migrate,
+    /// Apply database migrations and bind the installation to its storage.
+    Migrate {
+        /// Confirm the pairing from the stopped preview's original deployment records.
+        #[arg(long)]
+        confirm_original_scion_preview_pairing: bool,
+    },
     /// Run read-only preflight checks against configuration, storage, database, and Git.
     Doctor,
     /// Create the first admin; password is read from stdin (never command arguments).
@@ -57,23 +64,7 @@ enum Command {
     /// first administrator, then the doctor checks. Safe to run again.
     /// The database URL comes from GITHEARTH_DATABASE_URL or stdin; the
     /// administrator password from stdin (never from command arguments).
-    Setup {
-        /// Configuration file to write; when absent, the global --config is
-        /// used, and otherwise /etc/githearth/config.toml. The two flags are
-        /// mutually exclusive, so the tool never silently prefers one.
-        #[arg(long, conflicts_with = "config")]
-        config_path: Option<PathBuf>,
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-        http_port: Option<u16>,
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-        ssh_port: Option<u16>,
-        #[arg(long)]
-        no_ssh: bool,
-        #[arg(long)]
-        storage_root: Option<PathBuf>,
-        #[arg(long)]
-        ssh_host_key_path: Option<PathBuf>,
-    },
+    Setup(SetupArgs),
     /// Repository lifecycle commands.
     Repository {
         #[command(subcommand)]
@@ -98,6 +89,11 @@ enum Command {
     Jobs {
         #[command(subcommand)]
         action: JobsCommand,
+    },
+    /// Schedule and manage workflows as an installation operator.
+    Workflow {
+        #[command(subcommand)]
+        action: WorkflowCommand,
     },
     /// Enter, leave or observe the write fence `backup` proves.
     Maintenance {
@@ -163,6 +159,28 @@ enum Command {
     },
 }
 
+#[derive(clap::Args)]
+struct SetupArgs {
+    /// Configuration file to write; when absent, the global --config is
+    /// used, and otherwise /etc/githearth/config.toml. The two flags are
+    /// mutually exclusive, so the tool never silently prefers one.
+    #[arg(long, conflicts_with = "config")]
+    config_path: Option<PathBuf>,
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    http_port: Option<u16>,
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    ssh_port: Option<u16>,
+    #[arg(long)]
+    no_ssh: bool,
+    #[arg(long)]
+    storage_root: Option<PathBuf>,
+    #[arg(long)]
+    ssh_host_key_path: Option<PathBuf>,
+    /// Storage and protocol profile for a new installation.
+    #[arg(long, value_parser = ["hybrid", "scion_only"])]
+    installation_mode: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum JobsCommand {
     /// Re-enqueue outbox deliveries that exhausted their budget (state
@@ -181,6 +199,78 @@ enum JobsCommand {
     },
     /// List dead deliveries, which `jobs requeue` recovers.
     List,
+}
+
+#[derive(Subcommand)]
+enum WorkflowCommand {
+    /// Dispatch a definition read on stdin and resolved at the specified revision.
+    Dispatch {
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[arg(long)]
+        repository: uuid::Uuid,
+        #[arg(long)]
+        actor: uuid::Uuid,
+        #[arg(long)]
+        event: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long, default_value = "")]
+        branch: String,
+        #[arg(long)]
+        pull_request: Option<uuid::Uuid>,
+        #[arg(long, default_value_t = 0)]
+        delay_seconds: u64,
+        #[arg(long)]
+        allow_external_action: Vec<String>,
+    },
+    /// Approve the resolved head of a fork pull request as a target owner.
+    ApproveFork {
+        #[arg(long)]
+        repository: uuid::Uuid,
+        #[arg(long)]
+        pull_request: uuid::Uuid,
+        #[arg(long)]
+        owner: uuid::Uuid,
+        #[arg(long)]
+        commit: String,
+    },
+    /// Issue an organization runner credential and print it once.
+    Enroll {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        owner: uuid::Uuid,
+        #[arg(long)]
+        ttl_seconds: u64,
+    },
+    /// Revoke a runner enrollment as an organization owner.
+    Revoke {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        owner: uuid::Uuid,
+        #[arg(long)]
+        runner: uuid::Uuid,
+    },
+    /// Cancel a run and fence its in-flight jobs.
+    Cancel {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        run: uuid::Uuid,
+    },
+    /// Retry one failed job in a run.
+    Retry {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        job: String,
+    },
+    /// Try one job with the local isolation stub. Reads the runner credential on stdin.
+    WorkOnce,
 }
 
 #[derive(Subcommand)]
@@ -283,25 +373,8 @@ async fn run_cli(args: Args) {
     }
 }
 async fn run(args: Args) -> Result<()> {
-    if let Command::Setup {
-        config_path,
-        http_port,
-        ssh_port,
-        no_ssh,
-        storage_root,
-        ssh_host_key_path,
-    } = args.command
-    {
-        return run_setup(
-            args.config,
-            config_path,
-            http_port,
-            ssh_port,
-            no_ssh,
-            storage_root,
-            ssh_host_key_path,
-        )
-        .await;
+    if let Command::Setup(setup) = args.command {
+        return run_setup(args.config, setup).await;
     }
     if let Command::Cutover { action } = args.command {
         let config = Config::load_operations(args.config.as_deref())?;
@@ -363,21 +436,16 @@ async fn run(args: Args) -> Result<()> {
         Command::ServeScionPreview | Command::RebuildScionIndex { .. }
     ) {
         let config = Config::load_scion_preview(args.config.as_deref())?;
-        let _command_lease;
-        let serve_lease = if matches!(args.command, Command::ServeScionPreview) {
-            Some(githearth_server::cutover::serve_lease(&config)?)
-        } else {
-            _command_lease = githearth_server::cutover::command_lease(&config)?;
-            if githearth_server::cutover::require_unfenced(&config).is_err() {
-                githearth_server::maintenance::prove(&config).await?;
-            }
-            None
-        };
         let pool = connect_scion_preview(&config).await?;
         if let Err(message) = doctor::schema_check(&pool).await {
             bail!("database schema does not match this binary: {message}");
         }
         if let Command::RebuildScionIndex { repository } = args.command {
+            let _lease = githearth_server::cutover::command_lease(&config)?;
+            if githearth_server::cutover::require_unfenced(&config).is_err() {
+                githearth_server::maintenance::prove(&config).await?;
+            }
+            installation::verify(&pool, &config).await?;
             let _lock = githearth_server::changesets::operations::command_lock(
                 &config.storage_root,
                 false,
@@ -393,41 +461,20 @@ async fn run(args: Args) -> Result<()> {
             println!("rebuilt {revisions} Scion revisions in {repository}");
             return Ok(());
         }
-        let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
-        githearth_server::secrets::startup_with_data_keys(
-            &pool,
-            keys.as_ref(),
-            Some(&config.data_key_directory()),
-            githearth_server::secrets::BACKFILL_BATCH,
-        )
-        .await?;
-        let listener = tokio::net::TcpListener::bind(config.bind).await?;
-        let state = AppState::for_scion_preview(pool, config)
-            .await?
-            .with_serve_lease(serve_lease.expect("Scion serve lease"));
-        let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
-        let housekeeping = githearth_server::housekeeping::spawn_scion(
-            state.clone(),
-            housekeeping_shutdown.clone(),
-        );
-        let result = axum::serve(
-            listener,
-            router(state).into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown())
-        .await;
-        housekeeping_shutdown.cancel();
-        housekeeping.await?;
-        result?;
-        return Ok(());
+        return serve_scion(config, pool).await;
     }
     let config = if matches!(
         args.command,
-        Command::Backup { .. }
+        Command::Serve
+            | Command::Doctor
+            | Command::Migrate { .. }
+            | Command::BootstrapAdmin { .. }
+            | Command::Backup { .. }
             | Command::Maintenance { .. }
             | Command::Housekeeping { .. }
             | Command::Export { .. }
             | Command::ResetAdmin { .. }
+            | Command::Workflow { .. }
     ) {
         Config::load_operations(args.config.as_deref())?
     } else {
@@ -470,23 +517,16 @@ async fn run(args: Args) -> Result<()> {
         return run_maintenance(&config, action).await;
     }
     let _command_lease;
-    let serve_lease = if matches!(args.command, Command::Serve) {
-        Some(githearth_server::cutover::serve_lease(&config)?)
-    } else {
-        if config.storage_root.join("repositories").is_dir()
-            || config.installation_mode == githearth_server::config::InstallationMode::ScionOnly
-        {
-            _command_lease = githearth_server::cutover::command_lease(&config)?;
-            githearth_server::cutover::require_unfenced(&config)?;
-        }
-        None
-    };
+    if !matches!(args.command, Command::Serve) {
+        _command_lease = githearth_server::cutover::mutation_lease(&config)?;
+    }
     if let Command::Housekeeping { repository } = args.command
         && config.installation_mode == githearth_server::config::InstallationMode::ScionOnly
     {
+        let pool = connect_scion_preview(&config).await?;
+        installation::verify(&pool, &config).await?;
         let _lock =
             githearth_server::changesets::operations::command_lock(&config.storage_root, false)?;
-        let pool = connect_scion_preview(&config).await?;
         let store = githearth_server::changesets::ChangesetStore::open(
             pool,
             config.installation_mode,
@@ -505,9 +545,13 @@ async fn run(args: Args) -> Result<()> {
         }
         return Ok(());
     }
-    let scion_reset = matches!(args.command, Command::ResetAdmin { .. })
-        && config.installation_mode == githearth_server::config::InstallationMode::ScionOnly;
-    let pool = if scion_reset {
+    if matches!(args.command, Command::Workflow { .. })
+        && !config.installation_mode.supports_workflow_scheduling()
+    {
+        bail!("workflow scheduling requires a Hybrid installation");
+    }
+    let scion = config.installation_mode == InstallationMode::ScionOnly;
+    let pool = if scion {
         connect_scion_preview(&config).await?
     } else {
         config.check_storage_mode()?;
@@ -517,19 +561,21 @@ async fn run(args: Args) -> Result<()> {
         Command::Doctor | Command::ServeScionPreview | Command::RebuildScionIndex { .. } => {
             unreachable!("handled above")
         }
-        Command::Setup { .. } => unreachable!("handled above"),
+        Command::Setup(_) => unreachable!("handled above"),
         Command::Backup { .. }
         | Command::Restore { .. }
         | Command::Export { .. }
         | Command::Import { .. }
         | Command::Maintenance { .. }
         | Command::Cutover { .. } => unreachable!("handled above"),
-        Command::Migrate => {
-            MIGRATOR.run(&pool).await.map_err(|_| {
-                anyhow::anyhow!(
-                    "migration failed; inspect database availability and migration history"
-                )
-            })?;
+        Command::Migrate {
+            confirm_original_scion_preview_pairing,
+        } => {
+            if confirm_original_scion_preview_pairing {
+                installation::migrate_confirmed_scion_preview(&pool, &config).await?;
+            } else {
+                installation::migrate(&pool, &config, |_| Ok(())).await?;
+            }
             // 0059 repairs 0045's fixed 30-day backfill with the documented
             // default; this raises it further if the operator configured a
             // longer retention. A SQL migration cannot read the config file.
@@ -592,7 +638,7 @@ async fn run(args: Args) -> Result<()> {
                     tracing::info!(id = %credential.id, "administrator reset");
                     println!("single-use credential (shown once): {}", credential.code);
                     println!("redeem before: {}", credential.expires_at);
-                    let browser = if scion_reset {
+                    let browser = if scion {
                         ""
                     } else {
                         " or /reset in the browser"
@@ -614,10 +660,17 @@ async fn run(args: Args) -> Result<()> {
             }
         }
         Command::SshKeygen => unreachable!("handled above"),
+        Command::Serve if scion => {
+            if let Err(message) = doctor::schema_check(&pool).await {
+                bail!("database schema does not match this binary: {message}");
+            }
+            return serve_scion(config, pool).await;
+        }
         Command::Serve => {
             if let Err(message) = doctor::schema_check(&pool).await {
                 bail!("database schema does not match this binary: {message}");
             }
+            let serve_lease = githearth_server::cutover::serve_lease(&config, &pool).await?;
             // A wrong or missing installation key must stop start-up here,
             // before a listener accepts a request: starting with unreadable
             // secrets would be silent data loss. A fresh installation with no
@@ -640,7 +693,7 @@ async fn run(args: Args) -> Result<()> {
             let mut state = AppState::new(pool.clone(), config.clone())
                 .await
                 .context("cannot initialize authentication")?
-                .with_serve_lease(serve_lease.expect("Hybrid serve lease"));
+                .with_serve_lease(serve_lease);
             if githearth_server::cutover::fenced(&config)? {
                 githearth_server::cutover::recover_hybrid_journals(&config, &pool).await?;
             }
@@ -671,6 +724,7 @@ async fn run(args: Args) -> Result<()> {
             let _housekeeping = githearth_server::housekeeping::spawn(state.clone());
             let _outbox = githearth_server::outbox::spawn(state.clone(), jobs_shutdown.clone());
             let jobs = jobs::spawn(state.clone(), registry, jobs_shutdown.clone());
+            let ci_reaper = workflows::spawn_reaper(state.pool.clone(), jobs_shutdown.clone());
             let listener = tokio::net::TcpListener::bind(config.bind)
                 .await
                 .context("cannot bind HTTP listener")?;
@@ -700,7 +754,7 @@ async fn run(args: Args) -> Result<()> {
             .context("HTTP server failed")?;
             // Let in-flight jobs finish and release their leases (ADR 0006).
             jobs_shutdown.cancel();
-            let _ = jobs.await;
+            let _ = tokio::join!(jobs, ci_reaper);
         }
         // Handled in `main` before any configuration is loaded.
         Command::GitHook { .. } => unreachable!("git-hook is dispatched in main"),
@@ -738,6 +792,7 @@ async fn run(args: Args) -> Result<()> {
                 }
             }
         }
+        Command::Workflow { action } => run_workflow(&pool, action).await?,
         Command::Repository { action } => match action {
             RepositoryCommand::Restore {
                 organization,
@@ -990,18 +1045,53 @@ async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
+async fn serve_scion(config: Config, pool: sqlx::PgPool) -> Result<()> {
+    let serve_lease = githearth_server::cutover::serve_lease(&config, &pool).await?;
+    let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
+    githearth_server::secrets::startup_with_data_keys(
+        &pool,
+        keys.as_ref(),
+        Some(&config.data_key_directory()),
+        githearth_server::secrets::BACKFILL_BATCH,
+    )
+    .await?;
+    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let state = AppState::for_scion_preview(pool, config)
+        .await?
+        .with_serve_lease(serve_lease);
+    let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
+    let housekeeping =
+        githearth_server::housekeeping::spawn_scion(state.clone(), housekeeping_shutdown.clone());
+    let result = axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await;
+    housekeeping_shutdown.cancel();
+    housekeeping.await?;
+    result?;
+    Ok(())
+}
+
 /// `githearth-server setup`: resolves the explicit settings, reads the
 /// database URL from the environment or stdin, then installs. The URL is never
 /// accepted as an argument, and it is never printed.
-async fn run_setup(
-    global_config: Option<PathBuf>,
-    config: Option<PathBuf>,
-    http_port: Option<u16>,
-    ssh_port: Option<u16>,
-    no_ssh: bool,
-    storage_root: Option<PathBuf>,
-    ssh_host_key_path: Option<PathBuf>,
-) -> Result<()> {
+async fn run_setup(global_config: Option<PathBuf>, args: SetupArgs) -> Result<()> {
+    let SetupArgs {
+        config_path: config,
+        http_port,
+        ssh_port,
+        no_ssh,
+        storage_root,
+        ssh_host_key_path,
+        installation_mode,
+    } = args;
+    if installation_mode.as_deref() == Some("scion_only")
+        && (ssh_port.is_some() || ssh_host_key_path.is_some())
+    {
+        bail!("Scion only does not support --ssh-port or --ssh-host-key-path");
+    }
     // clap only rejects the two flags when the global `--config` is parsed
     // inside the subcommand; written before `setup` it is a separate scope. Both
     // values are visible here, so the ambiguity is refused for either order.
@@ -1027,6 +1117,11 @@ async fn run_setup(
     let mut options = setup::Options::new(path, database_url_from_environment_or_stdin(recorded)?)?;
     // Named in the report when an existing configuration overrides them, so a
     // supplied value is never ignored without a word.
+    options.installation_mode = installation_mode.as_deref().map(|mode| match mode {
+        "hybrid" => InstallationMode::Hybrid,
+        "scion_only" => InstallationMode::ScionOnly,
+        _ => unreachable!("validated by clap"),
+    });
     let mut supplied_flags = Vec::new();
     if let Some(port) = http_port {
         supplied_flags.push("--http-port");
@@ -1299,6 +1394,98 @@ async fn run_restore(
              empty); every secret is under the installation key, so the archive cannot be \
              shredded at all and retention is its only control."
         );
+    }
+    Ok(())
+}
+
+async fn run_workflow(pool: &sqlx::PgPool, action: WorkflowCommand) -> Result<()> {
+    use std::time::Duration;
+
+    match action {
+        WorkflowCommand::Dispatch {
+            id,
+            repository,
+            actor,
+            event,
+            commit,
+            branch,
+            pull_request,
+            delay_seconds,
+            allow_external_action,
+        } => {
+            let event = workflows::Event::parse(&event)?;
+            let mut yaml = String::new();
+            io::stdin()
+                .take((workflows::MAX_WORKFLOW_BYTES + 1) as u64)
+                .read_to_string(&mut yaml)?;
+            let definition = workflows::parse(&yaml, &allow_external_action)?;
+            let input = workflows::Dispatch {
+                id,
+                repository_id: repository,
+                triggered_by: actor,
+                event,
+                commit: &commit,
+                branch: &branch,
+                pull_request_id: pull_request,
+                delay: Duration::from_secs(delay_seconds),
+            };
+            if workflows::dispatch(pool, input, &definition).await? {
+                println!("scheduled run {id}");
+            } else {
+                println!("no new run for {id}");
+            }
+        }
+        WorkflowCommand::ApproveFork {
+            repository,
+            pull_request,
+            owner,
+            commit,
+        } => {
+            workflows::approve_fork(pool, repository, pull_request, owner, &commit).await?;
+            println!("approved pull request {pull_request} at {commit}");
+        }
+        WorkflowCommand::Enroll {
+            organization,
+            owner,
+            ttl_seconds,
+        } => {
+            let (runner, credential) =
+                workflows::enroll(pool, organization, owner, Duration::from_secs(ttl_seconds))
+                    .await?;
+            println!("runner {runner}");
+            println!("{credential}");
+        }
+        WorkflowCommand::Revoke {
+            organization,
+            owner,
+            runner,
+        } => {
+            let revoked = workflows::revoke(pool, organization, owner, runner).await?;
+            println!("runner revoked = {revoked}");
+        }
+        WorkflowCommand::WorkOnce => {
+            let mut credential = String::new();
+            io::stdin().take(128).read_to_string(&mut credential)?;
+            if workflows::work_once(pool, credential.trim_end(), &workflows::UnavailableExecutor)
+                .await?
+            {
+                println!("claimed one job with the local isolation stub");
+            } else {
+                println!("no job claimed");
+            }
+        }
+        WorkflowCommand::Cancel { organization, run } => {
+            let cancelled = workflows::cancel(pool, organization, run).await?;
+            println!("run cancelled = {cancelled}");
+        }
+        WorkflowCommand::Retry {
+            organization,
+            run,
+            job,
+        } => {
+            let scheduled = workflows::retry_failed(pool, organization, run, &job).await?;
+            println!("retry scheduled = {scheduled}");
+        }
     }
     Ok(())
 }

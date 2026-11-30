@@ -1,0 +1,9 @@
+version: 1
+on:
+  push:
+    branches: ["release/*"]
+jobs:
+  check:
+    runs-on: dedicated
+    steps:
+      - run: echo fixture

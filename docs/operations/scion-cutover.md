@@ -40,8 +40,9 @@ a cutover action.
    recovery refs, their object closures, and annotated tag objects. It travels
    with its owning repository through backup, restore, and trash. Cutover
    initializes the store in a staging directory and renames it into place.
-   Retries clear stale Git locks under the exclusive lease, and cutover syncs
-   the store and its parent directory before committing revision mappings. Hybrid
+   Retries clear stale Git locks under the exclusive lease on the installation's
+   writable authority lock file. Cutover syncs the store and its parent directory
+   before committing revision mappings. Hybrid
    housekeeping maintains its objects using its own refs as roots. HTTP and
    SSH use only the served Git object database. Hybrid remains the writer until
    the marker flips.
@@ -72,8 +73,12 @@ a cutover action.
    interrupted repository lifecycle operations under the fence, replays pending
    Git journals, and captures the final journal positions and refs. It records
    the current Scion publication sequence as the replay baseline, verifies
-   native content, persists the report, then atomically changes the storage mode
-   marker. The older mode configuration fails startup after the flip. Start Scion with
+   native content, persists the report, commits the Scion profile to PostgreSQL,
+   and replaces the storage mode marker. The storage identity stays the same.
+   If switch or reverse stops between the profile commit and marker update,
+   rerun the same command with the source configuration to finish the handoff.
+   Both configurations fail startup until the marker matches the committed
+   profile. Start Scion with
    its configuration, update routing, and verify a sparse read at a mapped
    revision before directing writers there.
 4. Publish a test edit in Scion and save its operation ID and revision. Scion

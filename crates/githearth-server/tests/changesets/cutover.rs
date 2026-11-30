@@ -43,6 +43,13 @@ fn strand_recovery_lock(repo: &Path, revision: &Value) -> PathBuf {
     lock
 }
 
+async fn hybrid_fixture() -> Fixture {
+    let fixture = Fixture::new().await;
+    fixture.mark("hybrid");
+    fixture.bind_mode(InstallationMode::Hybrid).await;
+    fixture
+}
+
 fn config(f: &Fixture, mode: InstallationMode, bind: SocketAddr) -> Config {
     Config {
         database_url: f.db.url.clone(),
@@ -197,8 +204,7 @@ async fn projection_writes(pool: &PgPool) -> Vec<(String, i64)> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() {
-    let f = Fixture::new().await;
-    f.mark("hybrid");
+    let f = hybrid_fixture().await;
     let owner = f.actor.account_id().unwrap();
     let work = tempfile::tempdir().unwrap();
     let storage = Storage::open(f.root.path()).unwrap();
@@ -282,6 +288,9 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     fs::write(&hybrid_path, toml::to_string(&hybrid).unwrap()).unwrap();
     fs::write(&scion_path, toml::to_string(&scion).unwrap()).unwrap();
 
+    drop(githearth_server::cutover::command_lease(&hybrid).unwrap());
+    let storage_id_path = f.root.path().join(".githearth-storage-id");
+    let storage_id = fs::read(&storage_id_path).unwrap();
     let files_before = storage_snapshot(f.root.path());
     let writes_before = projection_writes(&f.db.pool).await;
     let dry = report(&hybrid_path, "dry-run").await;
@@ -593,7 +602,28 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
         }
     }
 
+    let committed = work.path().join("profile-committed");
+    let mut reverse = operations::server_command(&scion_path)
+        .args(["cutover", "reverse"])
+        .env("GITHEARTH_TEST_HOLD_CUTOVER_PROFILE_COMMITTED", &committed)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    operations::wait_for_marker(&committed, &mut reverse).await;
+    reverse.kill().await.unwrap();
+    for config in [&scion, &hybrid] {
+        assert!(
+            githearth_server::installation::verify(&f.db.pool, config)
+                .await
+                .is_err()
+        );
+    }
     let reversed = report(&scion_path, "reverse").await;
+    githearth_server::installation::verify(&f.db.pool, &hybrid)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(storage_id_path).unwrap(), storage_id);
     assert!(locks.iter().all(|path| !path.exists()));
     let replay = item(&reversed, f.repository);
     assert_eq!(reversed["authority"], "hybrid");
@@ -696,8 +726,7 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_rejects_unsupported_tree_without_changing_mode() {
-    let f = Fixture::new().await;
-    f.mark("hybrid");
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let storage = Storage::open(f.root.path()).unwrap();
     let bare = storage
@@ -750,7 +779,6 @@ async fn cutover_rejects_unsupported_tree_without_changing_mode() {
 }
 
 fn seeded_repository(f: &Fixture, work: &Path) -> (Storage, PathBuf, String) {
-    f.mark("hybrid");
     let storage = Storage::open(f.root.path()).unwrap();
     let bare = storage
         .create(f.repository, Uuid::new_v4(), ObjectFormat::Sha1)
@@ -773,7 +801,7 @@ fn seeded_repository(f: &Fixture, work: &Path) -> (Storage, PathBuf, String) {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_carries_failed_provisioning_as_metadata_only() {
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (storage, _, baseline) = seeded_repository(&f, work.path());
     let failed = repositories::insert_creating(
@@ -853,7 +881,7 @@ async fn cutover_carries_failed_provisioning_as_metadata_only() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_verifies_fork_candidate_reviews_and_pins_in_the_target() {
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (storage, bare, base) = seeded_repository(&f, work.path());
     let owner = f.actor.account_id().unwrap();
@@ -1004,7 +1032,7 @@ async fn push_count(pool: &PgPool, oid: &str) -> i64 {
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_recovers_acknowledged_http_push_after_crash() {
     for restart in [false, true] {
-        let f = Fixture::new().await;
+        let f = hybrid_fixture().await;
         let work = tempfile::tempdir().unwrap();
         let (_, bare, _) = seeded_repository(&f, work.path());
         let hash = githearth_server::hash_password("test-cutover-push-password").unwrap();
@@ -1052,7 +1080,7 @@ async fn cutover_recovers_acknowledged_http_push_after_crash() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_keeps_private_fork_recovery_roots_out_of_git_fetch() {
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (storage, bare, baseline) = seeded_repository(&f, work.path());
     let owner = f.actor.account_id().unwrap();
@@ -1299,7 +1327,7 @@ async fn ssh_client(f: &Fixture, hybrid: &mut Config, work: &Path, account: Uuid
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_waits_for_orphaned_ssh_receive_pack_before_snapshot() {
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (_, bare, baseline) = seeded_repository(&f, work.path());
     let mut hybrid = config(&f, InstallationMode::Hybrid, free_port());
@@ -1388,7 +1416,7 @@ fi
 async fn cutover_validates_retained_trash_and_reports_expired_trash() {
     use githearth_git::journal::{Journal, Kind, Update};
 
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (storage, bare, baseline) = seeded_repository(&f, work.path());
     let owner = f.actor.account_id().unwrap();
@@ -1475,7 +1503,7 @@ async fn cutover_validates_retained_trash_and_reports_expired_trash() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_rejects_case_aliases_in_branch_directories_before_reversal() {
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (_, bare, baseline) = seeded_repository(&f, work.path());
     let existing = "refs/heads/Feature/a";
@@ -1538,7 +1566,7 @@ async fn cutover_rejects_case_aliases_in_branch_directories_before_reversal() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_reverses_branch_after_interrupted_hybrid_branch_creation() {
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (_, bare, _) = seeded_repository(&f, work.path());
     let stranded = bare.join("refs/heads/Feature");
@@ -1584,7 +1612,7 @@ async fn cutover_reverses_branch_after_interrupted_hybrid_branch_creation() {
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_replays_branch_publications_in_order_with_their_principals() {
     const FEATURE: &str = "refs/heads/feature";
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (_, bare, baseline) = seeded_repository(&f, work.path());
     git(&bare, &["update-ref", FEATURE, &baseline]);
@@ -1738,7 +1766,7 @@ fn scion_tip(report: &Value, repository: Uuid, branch: &str) -> RevisionId {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_backup_rejects_missing_hybrid_side_store_after_catch_up() {
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (storage, bare, baseline) = seeded_repository(&f, work.path());
     let (hybrid_path, _) = mode_configs(&f, work.path());
@@ -1788,7 +1816,7 @@ async fn cutover_backup_rejects_missing_hybrid_side_store_after_catch_up() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_backup_rejects_missing_retained_tags_in_trash() {
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (storage, bare, baseline) = seeded_repository(&f, work.path());
     let key = work.path().join("signing-key");
@@ -1894,7 +1922,7 @@ async fn cutover_backup_rejects_missing_retained_tags_in_trash() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_backup_rejects_missing_recovery_store_and_mapped_commit() {
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (_, bare, baseline) = seeded_repository(&f, work.path());
     let (hybrid_path, _) = mode_configs(&f, work.path());
@@ -1938,7 +1966,7 @@ async fn cutover_validates_scion_edits_and_checks_all_objects_before_replaying_b
     const VALID: &str = "[submodule \"lib\"]\npath = lib\nurl = ../lib\n";
     const INVALID: &str = "[submodule \"lib\"]\npath = lib\nurl = ../lib\nupdate = !false\n";
 
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (storage, bare, _) = seeded_repository(&f, work.path());
     let other = create_repo(
@@ -2086,7 +2114,7 @@ const REPOSITORY_API: &str = "/api/v1/organizations/preview/repositories/first";
 async fn cutover_finishes_an_admitted_hybrid_delete_after_a_crash() {
     use tokio::io::AsyncWriteExt;
 
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (storage, bare, baseline) = seeded_repository(&f, work.path());
     let hybrid = config(&f, InstallationMode::Hybrid, free_port());
@@ -2149,7 +2177,7 @@ async fn cutover_finishes_an_admitted_hybrid_delete_after_a_crash() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_reverses_again_after_previously_replayed_repository_trash_expires() {
-    let f = Fixture::new().await;
+    let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (storage, _, _) = seeded_repository(&f, work.path());
     let (hybrid_path, scion_path) = mode_configs(&f, work.path());

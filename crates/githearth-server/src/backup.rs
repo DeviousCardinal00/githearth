@@ -2715,6 +2715,11 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
                 RecoveryInventory::read(&mut *pool.acquire().await?)
                     .await?
                     .verify(&staged_storage, archived.installation_mode)?;
+                let identity_config = Config {
+                    storage_root: staged_storage.canonicalize()?,
+                    ..archived.clone()
+                };
+                crate::installation::bind_archive(&pool, &identity_config).await?;
                 // The restored database must be readable with the installation
                 // key and owner-key custody the destination holds. This runs
                 // before the storage tree or configuration is published; a

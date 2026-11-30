@@ -3342,15 +3342,20 @@ pub(crate) async fn apply_suggestion_record(
         .bind(&update.new)
         .execute(&mut *tx)
         .await?;
-        crate::auto_merge::apply_source_update(
-            &mut tx,
-            repository,
-            &update.reference,
-            &update.old,
-            &update.new,
-            crate::AuditActor::account(actor),
-        )
-        .await?;
+        if let Some(branch) = update.reference.strip_prefix("refs/heads/") {
+            let locked_pulls =
+                crate::workflows::source_pushed(&mut tx, repository, &[branch], None).await?;
+            crate::auto_merge::apply_source_update(
+                &mut tx,
+                &locked_pulls,
+                repository,
+                &update.reference,
+                &update.old,
+                &update.new,
+                crate::AuditActor::account(actor),
+            )
+            .await?;
+        }
         let organization_id: Option<Uuid> =
             sqlx::query_scalar("SELECT organization_id FROM repositories WHERE id = $1")
                 .bind(repository)

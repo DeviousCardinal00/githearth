@@ -12,7 +12,7 @@ GitHearth is a source-available, self-hosted Git forge for repositories, code re
 
 The November 28 owner decision permits reviewed, live-qualified merges with `RUSTSEC-2026-0543` as the sole advisory exception while issue #6 remains open. Production deployment requires its own decision. [Merge decision](https://github.com/DeviousCardinal00/githearth/issues/6#issuecomment-7239994780)
 
-**Installation roadmap.** The reviewed Phase 8 candidate defaults to **Hybrid** for the whole installation and keeps ordinary Git client support. Later phases add scoped source API reads and edits. **Scion only** is reserved for the changeset workflows and installation gates in phases 11–12. [Phase-by-phase backlog](docs/plan/08-delivery-backlog.md#delivery-phases)
+**Installation profiles.** **Hybrid** is the default and serves Git clients and the Git source API. For a fresh native changeset installation, select **Scion only** and use the sparse source API or the `githearth remote` client. [Installation and client instructions](docs/operations/install.md) · [Phase-by-phase backlog](docs/plan/08-delivery-backlog.md#delivery-phases)
 
 ## Product commitments
 

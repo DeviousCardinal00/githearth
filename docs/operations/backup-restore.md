@@ -372,9 +372,9 @@ releases did not fence writers. Do not combine it with these commands; use
 ## Scion-only preview
 
 Use the same `backup`, `maintenance` and `restore` commands against an
-explicitly marked preview installation. Configure a loopback `bind` and
-`ssh_enabled = false` for the sparse preview. Resume service with
-`serve-scion-preview` and the restored configuration.
+explicitly marked Scion only installation. Configure a loopback `bind` and
+`ssh_enabled = false`. Resume service with `serve` and the restored
+configuration.
 
 The online gate drains sparse writes and scheduled sweeps before exporting
 the PostgreSQL snapshot and cloning storage. The archive checks the

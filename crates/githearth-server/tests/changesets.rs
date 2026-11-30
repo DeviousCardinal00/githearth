@@ -120,6 +120,25 @@ impl Fixture {
         .unwrap();
     }
 
+    async fn bind_installation(&self) {
+        self.bind_mode(InstallationMode::ScionOnly).await;
+    }
+
+    async fn bind_mode(&self, mode: InstallationMode) {
+        let storage_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO installation_identity (profile, storage_id) VALUES ($1, $2)")
+            .bind(mode.as_str())
+            .bind(storage_id)
+            .execute(&self.db.pool)
+            .await
+            .unwrap();
+        fs::write(
+            self.root.path().join(".githearth-storage-id"),
+            format!("{storage_id}\n"),
+        )
+        .unwrap();
+    }
+
     fn dir(&self) -> PathBuf {
         self.root
             .path()
@@ -1233,6 +1252,7 @@ async fn scion_sparse_cli_and_rebuilt_index_at_same_position() {
     assert_eq!(before[4].0["entries"][0]["mode"], "100755");
     assert_eq!(before[7].0["text"], "new\n");
 
+    f.bind_installation().await;
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"))
         .arg("--config")
         .arg(&config_path)

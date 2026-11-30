@@ -17,7 +17,7 @@ use rustix::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub(super) const STORE: &str = "scion-v1";
+pub(crate) const STORE: &str = "scion-v1";
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -27,7 +27,7 @@ pub(super) fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub(super) fn open_root(path: &Path) -> io::Result<File> {
+pub(crate) fn open_root(path: &Path) -> io::Result<File> {
     let start = if path.is_absolute() { "/" } else { "." };
     let mut dir = File::from(openat(CWD, start, DIRECTORY_FLAGS, Mode::empty())?);
     for component in path.components() {
@@ -46,7 +46,7 @@ pub(super) fn open_root(path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
-fn directory(parent: impl AsFd, name: &str, create: bool) -> rustix::io::Result<File> {
+pub(super) fn directory(parent: impl AsFd, name: &str, create: bool) -> rustix::io::Result<File> {
     if create {
         match mkdirat(&parent, name, Mode::RWXU) {
             Ok(()) | Err(Errno::EXIST) => {}
@@ -96,29 +96,31 @@ pub(crate) fn git_ref_directory_conflict(
     Ok(false)
 }
 
-pub(super) fn snapshot_directory(root: &Path) -> io::Result<File> {
-    Ok(directory(open_root(root)?, STORE, true)?)
-}
-
 pub(super) fn init(root: &File) -> io::Result<()> {
     directory(root, STORE, true)?;
     Ok(())
+}
+
+/// Keep lock files in place so every opener locks the same inode. NFS
+/// requires a writable descriptor for exclusive flock.
+pub(super) fn open_lock_file(parent: &File, name: &str) -> io::Result<File> {
+    let lock = File::from(openat(
+        parent,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    if !lock.metadata()?.is_file() {
+        return Err(io::Error::other("Scion lock is not a regular file"));
+    }
+    Ok(lock)
 }
 
 /// A permanent lock file shared by publishers using this storage root.
 pub(super) fn try_quota_lock(root: &File, organization: Uuid) -> io::Result<Option<File>> {
     let locks = directory(root, "locks", true)?;
     let quotas = directory(&locks, "scion-quota", true)?;
-    // NFS requires a writable descriptor for an exclusive flock.
-    let lock = File::from(openat(
-        &quotas,
-        format!("{}.lock", organization.simple()),
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    if !lock.metadata()?.is_file() {
-        return Err(io::Error::other("Scion quota lock is not a regular file"));
-    }
+    let lock = open_lock_file(&quotas, &format!("{}.lock", organization.simple()))?;
     match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(Some(lock)),
         Err(Errno::WOULDBLOCK) => Ok(None),
@@ -133,10 +135,10 @@ pub(super) enum LockMode {
     Sweep,
 }
 
-/// The repository directory is permanent and is its own lock inode.
 pub(super) struct RepositoryDir {
     dir: File,
     store: File,
+    _lock: File,
 }
 
 pub(super) enum Lock {
@@ -147,22 +149,30 @@ pub(super) enum Lock {
 
 pub(super) fn lock(root: &File, repository: Uuid, mode: LockMode) -> io::Result<Lock> {
     let create = matches!(mode, LockMode::Publish);
+    let name = repository.simple().to_string();
     let opened = (|| {
         let store = directory(root, STORE, create)?;
-        let dir = directory(&store, &repository.simple().to_string(), create)?;
-        Ok(RepositoryDir { dir, store })
+        let dir = directory(&store, &name, create)?;
+        Ok((dir, store))
     })();
-    let opened = match opened {
+    let (dir, store) = match opened {
         Ok(opened) => opened,
         Err(Errno::NOENT) if !create => return Ok(Lock::Missing),
         Err(error) => return Err(error.into()),
     };
+    let locks = directory(root, "locks", true)?;
+    let repositories = directory(&locks, "scion-repositories", true)?;
+    let lock = open_lock_file(&repositories, &name)?;
     let operation = match mode {
         LockMode::Read => FlockOperation::NonBlockingLockShared,
         LockMode::Publish | LockMode::Sweep => FlockOperation::NonBlockingLockExclusive,
     };
-    match flock(&opened.dir, operation) {
-        Ok(()) => Ok(Lock::Acquired(opened)),
+    match flock(&lock, operation) {
+        Ok(()) => Ok(Lock::Acquired(RepositoryDir {
+            dir,
+            store,
+            _lock: lock,
+        })),
         Err(Errno::WOULDBLOCK) => Ok(Lock::Busy),
         Err(error) => Err(error.into()),
     }
