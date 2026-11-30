@@ -831,6 +831,9 @@ async fn archive_unarchive() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn delete_204_dir_gone_name_reusable() {
+    use githearth_server::workflows::{self as ci, Dispatch, Event, ExecutionOutcome};
+    use std::time::Duration;
+
     let (app, pool, storage_root, _, org_slug) = setup().await;
     let owner_id = sqlx::query_scalar("SELECT account_id FROM memberships WHERE organization_id=(SELECT id FROM organizations WHERE slug=$1) LIMIT 1")
         .bind(&org_slug)
@@ -846,7 +849,44 @@ async fn delete_204_dir_gone_name_reusable() {
         json!({"name": "delete-me"}),
     )
     .await;
-    let _id = body["id"].as_str().unwrap().to_owned();
+    let repository = body["id"].as_str().unwrap().parse().unwrap();
+    let organization = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+        .bind(&org_slug)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (_, credential) = ci::enroll(&pool, organization, owner_id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let workflow = ci::parse(include_str!("fixtures/workflows/manual.yaml"), &[]).unwrap();
+    let dispatch = |id| Dispatch {
+        id,
+        repository_id: repository,
+        triggered_by: owner_id,
+        event: Event::WorkflowDispatch,
+        commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        branch: "main",
+        pull_request_id: None,
+        delay: Duration::ZERO,
+    };
+    let failed = Uuid::new_v4();
+    assert!(
+        ci::dispatch(&pool, dispatch(failed), &workflow)
+            .await
+            .unwrap()
+    );
+    let claim = ci::claim(&pool, &credential).await.unwrap().unwrap();
+    assert!(
+        ci::finish(&pool, &credential, &claim, ExecutionOutcome::Failed)
+            .await
+            .unwrap()
+    );
+    assert!(
+        ci::dispatch(&pool, dispatch(Uuid::new_v4()), &workflow)
+            .await
+            .unwrap()
+    );
+    let active = ci::claim(&pool, &credential).await.unwrap().unwrap();
 
     let (status, _) = request(
         &app,
@@ -858,6 +898,30 @@ async fn delete_204_dir_gone_name_reusable() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+
+    assert!(!ci::renew(&pool, &credential, &active).await.unwrap());
+    assert!(
+        !ci::finish(&pool, &credential, &active, ExecutionOutcome::Succeeded)
+            .await
+            .unwrap()
+    );
+    assert!(ci::claim(&pool, &credential).await.unwrap().is_none());
+    assert!(
+        !ci::retry_failed(&pool, organization, failed, &claim.name)
+            .await
+            .unwrap()
+    );
+    let cancelled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ci_runs r JOIN ci_workflow_jobs w ON w.run_id = r.id
+         JOIN jobs j ON j.id = w.job_id WHERE r.id IN ($1, $2) AND r.status = 'cancelled'
+         AND j.state = 'dead' AND j.lease_holder IS NULL AND j.lease_expires_at IS NULL",
+    )
+    .bind(failed)
+    .bind(active.run_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cancelled, 2);
 
     // Reuse name
     let (status, body) = request(

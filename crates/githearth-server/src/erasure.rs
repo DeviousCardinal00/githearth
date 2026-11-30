@@ -209,7 +209,8 @@ async fn delete_account(
         .bind(&addresses)
         .execute(&mut *tx)
         .await?;
-        cancel_runs(&mut tx, "triggered_by", id).await?;
+        crate::workflows::invalidate_runs(&mut tx, crate::workflows::RemovedScope::Account, id)
+            .await?;
         remove_envelopes(&mut tx, "account", id).await?;
         event_with_audit_metadata(
             &mut tx,
@@ -251,8 +252,12 @@ async fn delete_organization(
         // The lifecycle rows are kept because historical pushes, reviews and
         // audit records still refer to them. All public paths stop resolving.
         sqlx::query(
-            "UPDATE repositories SET status = 'deleted', deleted_at = COALESCE(deleted_at, now()),
-             updated_at = now() WHERE organization_id = $1 AND status <> 'deleted'",
+            "WITH locked AS MATERIALIZED (
+                 SELECT id FROM repositories WHERE organization_id = $1 AND status <> 'deleted'
+                 ORDER BY id FOR NO KEY UPDATE
+             )
+             UPDATE repositories r SET status = 'deleted', deleted_at = COALESCE(r.deleted_at, now()),
+             updated_at = now() FROM locked WHERE r.id = locked.id",
         )
         .bind(id)
         .execute(&mut *tx)
@@ -287,7 +292,19 @@ async fn delete_organization(
             .execute(&mut *tx)
             .await?;
         }
-        cancel_runs(&mut tx, "organization_id", id).await?;
+        sqlx::query(
+            "UPDATE ci_runners SET revoked_at = clock_timestamp()
+             WHERE organization_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        crate::workflows::invalidate_runs(
+            &mut tx,
+            crate::workflows::RemovedScope::Organization,
+            id,
+        )
+        .await?;
         remove_envelopes(&mut tx, "organization", id).await?;
         event_with(
             &mut tx,
@@ -312,23 +329,6 @@ async fn require_current_administrator(
     if !crate::lookup_session(conn, credential).await?.0.is_admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "not permitted"));
     }
-    Ok(())
-}
-
-async fn cancel_runs(conn: &mut sqlx::PgConnection, column: &str, id: Uuid) -> sqlx::Result<()> {
-    sqlx::query(&format!(
-        "UPDATE ci_runs SET status = 'cancelled', ended_at = clock_timestamp()
-         WHERE {column} = $1 AND status = 'running'"
-    ))
-    .bind(id)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(&format!(
-        "DELETE FROM access_tokens WHERE run_id IN (SELECT id FROM ci_runs WHERE {column} = $1)"
-    ))
-    .bind(id)
-    .execute(conn)
-    .await?;
     Ok(())
 }
 

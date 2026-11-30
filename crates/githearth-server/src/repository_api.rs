@@ -1282,6 +1282,11 @@ pub(crate) async fn delete(
                 was_failed = loaded.repo.status == RepositoryStatus::Failed;
 
                 let mut tx = state.pool.begin().await?;
+                if !repositories::lock_live_organizations(&mut tx, loaded.org_id, loaded.org_id)
+                    .await?
+                {
+                    return Err(not_found());
+                }
                 lock_requested_repository(&mut tx, &loaded, true).await?;
                 if !repositories::set_status(
                     &mut tx,
@@ -1295,6 +1300,16 @@ pub(crate) async fn delete(
                     authorize_name_conflict(state, actor, auth_age, loaded.org_id, name).await?;
                     return Err(not_active());
                 }
+                if state.scion.is_some() {
+                    // Scion also closes the source pulls in this transaction.
+                    repositories::lock_source_fork_pulls(&mut tx, loaded.repo.id).await?;
+                }
+                crate::workflows::invalidate_runs(
+                    &mut tx,
+                    crate::workflows::RemovedScope::Repository,
+                    loaded.repo.id,
+                )
+                .await?;
                 if !idem
                     .record_operation(&mut tx, loaded.repo.operation_id)
                     .await?

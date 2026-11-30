@@ -247,6 +247,24 @@ pub async fn finish_delete(
     Ok(true)
 }
 
+/// Lock source pulls before taking run locks during repository deletion.
+pub(crate) async fn lock_source_fork_pulls(
+    conn: &mut PgConnection,
+    source_repository_id: Uuid,
+) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    // Lock the affected pulls in the same order as transfer and ref replay.
+    // Read their target organizations for the close audit events.
+    sqlx::query_as(
+        "SELECT pr.id, r.organization_id FROM pull_requests pr \
+         JOIN repositories r ON r.id = pr.repository_id \
+         WHERE pr.source_repository_id = $1 AND pr.state = 'open' \
+         ORDER BY pr.id FOR NO KEY UPDATE OF pr",
+    )
+    .bind(source_repository_id)
+    .fetch_all(conn)
+    .await
+}
+
 /// Closes every open pull request whose head lives in `source_repository_id`,
 /// recording `reason`, emitting a `pull_request.closed` audit event per pull and
 /// cancelling any queued or validating merge intents, so a system close leaves
@@ -258,17 +276,7 @@ pub async fn close_fork_pull_requests(
     actor: Uuid,
     reason: &str,
 ) -> Result<u64, sqlx::Error> {
-    // Lock the affected pulls in the same order as transfer and ref replay.
-    // Read their target organizations for the close audit events.
-    let targets: Vec<(Uuid, Uuid)> = sqlx::query_as::<_, (Uuid, Uuid)>(
-        "SELECT pr.id, r.organization_id FROM pull_requests pr \
-         JOIN repositories r ON r.id = pr.repository_id \
-         WHERE pr.source_repository_id = $1 AND pr.state = 'open' \
-         ORDER BY pr.id FOR NO KEY UPDATE OF pr",
-    )
-    .bind(source_repository_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let targets = lock_source_fork_pulls(tx, source_repository_id).await?;
 
     for &(pull_id, organization_id) in &targets {
         crate::event(
@@ -574,6 +582,23 @@ pub(crate) async fn commit_with_repository_lock(
         )
     })??;
     Ok(())
+}
+
+/// Lock organization lifecycles before taking repository row locks.
+pub(crate) async fn lock_live_organizations(
+    conn: &mut PgConnection,
+    first: Uuid,
+    second: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let locked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM organizations WHERE id IN ($1, $2) AND deleted_at IS NULL
+         ORDER BY id FOR SHARE",
+    )
+    .bind(first)
+    .bind(second)
+    .fetch_all(conn)
+    .await?;
+    Ok(locked.len() == if first == second { 1 } else { 2 })
 }
 
 /// Locks the row if it is `active`, so a concurrent delete (which updates the

@@ -226,6 +226,9 @@ pub(crate) async fn run(
             }
 
             let mut tx = state.pool.begin().await?;
+            if !repositories::lock_live_organizations(&mut tx, loaded.org_id, target_org).await? {
+                return Err(not_found());
+            }
             // Whether the target already holds the name, decided before the
             // claim so a collision is refused without waiting on the claim's
             // upsert. This is the refusal U07 and ADR 0003 require.

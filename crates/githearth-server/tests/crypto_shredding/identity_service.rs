@@ -1587,7 +1587,7 @@ async fn account_erasure_permanently_blocks_workflow_retries() {
             .await
             .unwrap()
     );
-    assert!(ci::cancel(&pool, org, cancelled).await.unwrap());
+    let active = ci::claim(&pool, &credential).await.unwrap().unwrap();
 
     api(
         &app,
@@ -1598,14 +1598,36 @@ async fn account_erasure_permanently_blocks_workflow_retries() {
         StatusCode::NO_CONTENT,
     )
     .await;
+    let delayed = Uuid::new_v4();
+    let delayed_dispatch = Dispatch {
+        event: Event::Schedule,
+        delay: Duration::from_secs(1),
+        ..dispatch(delayed)
+    };
+    let schedule = ci::parse(
+        &include_str!("../fixtures/workflows/manual.yaml").replace("workflow_dispatch", "schedule"),
+        &[],
+    )
+    .unwrap();
+    assert!(matches!(
+        ci::dispatch(&pool, delayed_dispatch, &schedule).await,
+        Err(ci::Error::Refused(error)) if error.reason == "account_unavailable"
+    ));
+    assert!(!ci::renew(&pool, &credential, &active).await.unwrap());
+    assert!(
+        !ci::finish(&pool, &credential, &active, ExecutionOutcome::Succeeded)
+            .await
+            .unwrap()
+    );
     for (run, expected) in [(failed, "failed"), (cancelled, "cancelled")] {
         assert!(
             !ci::retry_failed(&pool, org, run, &claim.name)
                 .await
                 .unwrap()
         );
-        let (status, job): (String, String) = sqlx::query_as(
-            "SELECT r.status, j.state FROM ci_runs r
+        let (status, job, lease_cleared): (String, String, bool) = sqlx::query_as(
+            "SELECT r.status, j.state, j.lease_holder IS NULL AND j.lease_expires_at IS NULL
+             FROM ci_runs r
              JOIN ci_workflow_jobs w ON w.run_id = r.id JOIN jobs j ON j.id = w.job_id
              WHERE r.id = $1",
         )
@@ -1615,8 +1637,119 @@ async fn account_erasure_permanently_blocks_workflow_retries() {
         .unwrap();
         assert_eq!(status, expected);
         assert_eq!(job, "dead");
+        assert!(lease_cleared);
     }
     assert!(ci::claim(&pool, &credential).await.unwrap().is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn organization_erasure_fences_workflows_and_revokes_runners() {
+    use githearth_server::workflows::{self as ci, Dispatch, Event, ExecutionOutcome};
+    use std::time::Duration;
+
+    let installation = Installation::new("org-workflow-erasure").await;
+    let pool = installation.pool().await;
+    let (state, admin, admin_id) = admin(&installation, &pool).await;
+    let app = router(state);
+    let organization = org(&app, &admin, "org-workflow-erasure").await;
+    let repository = repo(&app, &admin, "org-workflow-erasure", "target").await;
+    let (runner, credential) = ci::enroll(&pool, organization, admin_id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let workflow = ci::parse(
+        concat!(
+            include_str!("../fixtures/workflows/manual.yaml"),
+            "  downstream:\n    needs: [check]\n    runs-on: dedicated\n    steps:\n      - run: echo downstream\n"
+        ),
+        &[],
+    )
+    .unwrap();
+    let dispatch = |id| Dispatch {
+        id,
+        repository_id: repository,
+        triggered_by: admin_id,
+        event: Event::WorkflowDispatch,
+        commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        branch: "main",
+        pull_request_id: None,
+        delay: Duration::ZERO,
+    };
+
+    let failed = Uuid::new_v4();
+    assert!(
+        ci::dispatch(&pool, dispatch(failed), &workflow)
+            .await
+            .unwrap()
+    );
+    let claim = ci::claim(&pool, &credential).await.unwrap().unwrap();
+    assert!(
+        ci::finish(&pool, &credential, &claim, ExecutionOutcome::Failed)
+            .await
+            .unwrap()
+    );
+    let leased = Uuid::new_v4();
+    assert!(
+        ci::dispatch(&pool, dispatch(leased), &workflow)
+            .await
+            .unwrap()
+    );
+    let active = ci::claim(&pool, &credential).await.unwrap().unwrap();
+    let queued = Uuid::new_v4();
+    assert!(
+        ci::dispatch(&pool, dispatch(queued), &workflow)
+            .await
+            .unwrap()
+    );
+
+    api(
+        &app,
+        "DELETE",
+        &format!("/api/v1/organizations/{organization}"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+
+    assert!(
+        !ci::retry_failed(&pool, organization, failed, &claim.name)
+            .await
+            .unwrap()
+    );
+    assert!(ci::claim(&pool, &credential).await.unwrap().is_none());
+    assert!(!ci::renew(&pool, &credential, &active).await.unwrap());
+    assert!(
+        !ci::finish(&pool, &credential, &active, ExecutionOutcome::Succeeded)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        ci::dispatch(&pool, dispatch(Uuid::new_v4()), &workflow).await,
+        Err(ci::Error::Refused(error)) if error.reason == "repository_unavailable"
+    ));
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM ci_runners WHERE id = $1")
+            .bind(runner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(revoked);
+    let cancelled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ci_runs r JOIN ci_workflow_jobs w ON w.run_id = r.id
+         JOIN jobs j ON j.id = w.job_id
+         WHERE ((r.id IN ($1, $2) AND r.status = 'cancelled')
+                OR (r.id = $3 AND r.status = 'failed' AND w.name = 'downstream'))
+           AND j.state = 'dead' AND j.last_error = 'cancelled'
+           AND j.lease_holder IS NULL AND j.lease_expires_at IS NULL",
+    )
+    .bind(leased)
+    .bind(queued)
+    .bind(failed)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cancelled, 5);
 }
 
 #[tokio::test]

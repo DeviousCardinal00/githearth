@@ -116,15 +116,102 @@ async fn is_owner(
     .await
 }
 
-async fn lock_repository_org(conn: &mut PgConnection, repository: Uuid) -> Result<Uuid, Error> {
-    sqlx::query_scalar(
-        "SELECT organization_id FROM repositories WHERE id = $1 AND status = 'active' AND NOT archived
-         FOR SHARE",
+async fn lock_account(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query("SELECT 1 FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR SHARE")
+            .bind(account)
+            .fetch_optional(conn)
+            .await?
+            .is_some(),
+    )
+}
+
+/// Match erasure's order: account, organizations in UUID order, repositories,
+/// then pulls, runs and jobs. Lock the target before its source fork, as
+/// transfer locks a repository before its children.
+async fn lock_workflow_repositories(
+    conn: &mut PgConnection,
+    repository: Uuid,
+    source: Uuid,
+    dispatch: bool,
+) -> sqlx::Result<Option<Uuid>> {
+    let organizations: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT p.organization_id, s.organization_id
+         FROM repositories p, repositories s WHERE p.id = $1 AND s.id = $2",
     )
     .bind(repository)
-    .fetch_optional(conn)
+    .bind(source)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((organization, source_org)) = organizations else {
+        return Ok(None);
+    };
+    if !crate::repositories::lock_live_organizations(conn, organization, source_org).await? {
+        return Ok(None);
+    }
+    let available = sqlx::query(
+        "SELECT 1 FROM repositories WHERE id = $1 AND organization_id = $2
+         AND status = 'active' AND (NOT $3 OR NOT archived) FOR SHARE",
+    )
+    .bind(repository)
+    .bind(organization)
+    .bind(dispatch)
+    .fetch_optional(&mut *conn)
     .await?
-    .ok_or_else(|| refuse("repository_unavailable", repository.to_string()).into())
+    .is_some();
+    if !available {
+        return Ok(None);
+    }
+    if source != repository
+        && sqlx::query(
+            "SELECT 1 FROM repositories WHERE id = $1 AND organization_id = $2
+             AND status = 'active' FOR SHARE",
+        )
+        .bind(source)
+        .bind(source_org)
+        .fetch_optional(conn)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(organization))
+}
+
+#[derive(sqlx::FromRow)]
+struct RunScope {
+    triggered_by: Uuid,
+    repository_id: Uuid,
+    source_repository_id: Uuid,
+}
+
+impl RunScope {
+    async fn load(
+        conn: &mut PgConnection,
+        organization: Uuid,
+        run: Uuid,
+    ) -> sqlx::Result<Option<Self>> {
+        sqlx::query_as(
+            "SELECT r.triggered_by, w.repository_id, w.source_repository_id
+             FROM ci_runs r JOIN ci_workflow_runs w ON w.run_id = r.id
+             WHERE r.id = $1 AND r.organization_id = $2",
+        )
+        .bind(run)
+        .bind(organization)
+        .fetch_optional(conn)
+        .await
+    }
+
+    async fn lock(&self, conn: &mut PgConnection, organization: Uuid) -> sqlx::Result<bool> {
+        if !lock_account(conn, self.triggered_by).await? {
+            return Ok(false);
+        }
+        Ok(
+            lock_workflow_repositories(conn, self.repository_id, self.source_repository_id, false)
+                .await?
+                == Some(organization),
+        )
+    }
 }
 
 fn check_commit(commit: &str) -> Result<(), Refusal> {
@@ -144,7 +231,12 @@ pub async fn approve_fork(
 ) -> Result<(), Error> {
     check_commit(commit)?;
     let mut tx = pool.begin().await?;
-    let organization = lock_repository_org(&mut tx, repository).await?;
+    if !lock_account(&mut tx, actor).await? {
+        return Err(refuse("approval_denied", "target organization owner required").into());
+    }
+    let organization = lock_workflow_repositories(&mut tx, repository, repository, true)
+        .await?
+        .ok_or_else(|| refuse("repository_unavailable", repository.to_string()))?;
     if !is_owner(&mut tx, organization, actor).await? {
         return Err(refuse("approval_denied", "target organization owner required").into());
     }
@@ -188,7 +280,23 @@ pub async fn dispatch(
         return Err(refuse("invalid_dispatch", "event, pull request or delay").into());
     }
     let mut tx = pool.begin().await?;
-    let organization = lock_repository_org(&mut tx, input.repository_id).await?;
+    if !lock_account(&mut tx, input.triggered_by).await? {
+        return Err(refuse("account_unavailable", input.triggered_by.to_string()).into());
+    }
+    let source = match input.pull_request_id {
+        Some(pull_id) => sqlx::query_scalar(
+            "SELECT source_repository_id FROM pull_requests WHERE id = $1 AND repository_id = $2",
+        )
+        .bind(pull_id)
+        .bind(input.repository_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| refuse("pull_request_unavailable", pull_id.to_string()))?,
+        None => input.repository_id,
+    };
+    let organization = lock_workflow_repositories(&mut tx, input.repository_id, source, true)
+        .await?
+        .ok_or_else(|| refuse("repository_unavailable", input.repository_id.to_string()))?;
     let pull = if let Some(pull_id) = input.pull_request_id {
         Some(lock_pull(&mut tx, input.repository_id, pull_id, input.commit).await?)
     } else {
@@ -200,9 +308,11 @@ pub async fn dispatch(
     if !workflow.matches(input.event, branch) {
         return Ok(false);
     }
-    let source = pull
-        .as_ref()
-        .map_or(input.repository_id, |(p, _)| p.source_repository_id);
+    if let Some((pull, _)) = &pull
+        && pull.source_repository_id != source
+    {
+        return Err(refuse("pull_request_unavailable", "pull source changed").into());
+    }
     let untrusted = source != input.repository_id;
     let fork_generation = pull.filter(|_| untrusted).map(|(_, generation)| generation);
     if let Some(generation) = fork_generation {
@@ -307,15 +417,68 @@ async fn cancel_locked(conn: &mut PgConnection, run: Uuid) -> Result<(), sqlx::E
     .bind(run)
     .execute(&mut *conn)
     .await?;
+    cancel_jobs(conn, &[run]).await
+}
+
+async fn cancel_jobs(conn: &mut PgConnection, runs: &[Uuid]) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE jobs j SET state = 'dead', last_error = 'cancelled', lease_holder = NULL,
          lease_expires_at = NULL, updated_at = clock_timestamp()
-         FROM ci_workflow_jobs w WHERE w.run_id = $1 AND w.job_id = j.id
+         FROM ci_workflow_jobs w WHERE w.run_id = ANY($1) AND w.job_id = j.id
            AND j.state IN ('pending', 'running')",
     )
-    .bind(run)
+    .bind(runs)
     .execute(conn)
     .await?;
+    Ok(())
+}
+
+pub(crate) enum RemovedScope {
+    Account,
+    Organization,
+    Repository,
+}
+
+/// Call while holding the lifecycle write lock. Failed workflows can have
+/// pending descendants, and a repository restore must also fence their retry.
+pub(crate) async fn invalidate_runs(
+    conn: &mut PgConnection,
+    scope: RemovedScope,
+    id: Uuid,
+) -> sqlx::Result<()> {
+    let predicate = match scope {
+        RemovedScope::Account => "r.triggered_by = $1",
+        RemovedScope::Organization => {
+            "r.organization_id = $1 OR EXISTS (
+                SELECT 1 FROM ci_workflow_runs w JOIN repositories s ON s.id = w.source_repository_id
+                WHERE w.run_id = r.id AND s.organization_id = $1
+            )"
+        }
+        RemovedScope::Repository => {
+            "EXISTS (SELECT 1 FROM ci_workflow_runs w WHERE w.run_id = r.id
+                AND (w.repository_id = $1 OR w.source_repository_id = $1))"
+        }
+    };
+    let runs: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT r.id FROM ci_runs r WHERE ({predicate})
+         ORDER BY r.id FOR NO KEY UPDATE",
+    ))
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE ci_runs SET status = 'cancelled', ended_at = COALESCE(ended_at, clock_timestamp())
+         WHERE id = ANY($1) AND (status = 'running' OR ($2 AND status = 'failed'))",
+    )
+    .bind(&runs)
+    .bind(matches!(scope, RemovedScope::Repository))
+    .execute(&mut *conn)
+    .await?;
+    cancel_jobs(conn, &runs).await?;
+    sqlx::query("DELETE FROM access_tokens WHERE run_id = ANY($1)")
+        .bind(&runs)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -415,32 +578,10 @@ pub async fn retry_failed(
     name: &str,
 ) -> Result<bool, Error> {
     let mut tx = pool.begin().await?;
-    // Serialize with account erasure before taking repository or run locks.
-    // A tombstone permanently prevents retries, including for older runs.
-    if sqlx::query(
-        "SELECT a.id FROM ci_runs r JOIN accounts a ON a.id = r.triggered_by
-         WHERE r.id = $1 AND r.organization_id = $2 AND a.deleted_at IS NULL FOR SHARE OF a",
-    )
-    .bind(run)
-    .bind(organization)
-    .fetch_optional(&mut *tx)
-    .await?
-    .is_none()
-    {
+    let Some(scope) = RunScope::load(&mut tx, organization, run).await? else {
         return Ok(false);
-    }
-    // A failed run can be revived by retry, so acquire the ownership lock
-    // before looking at the run status or locking its pull.
-    let owns_repository = sqlx::query(
-        "SELECT p.id FROM ci_workflow_runs w JOIN repositories p ON p.id = w.repository_id
-         WHERE w.run_id = $1 AND p.organization_id = $2 FOR SHARE OF p",
-    )
-    .bind(run)
-    .bind(organization)
-    .fetch_optional(&mut *tx)
-    .await?
-    .is_some();
-    if !owns_repository {
+    };
+    if !scope.lock(&mut tx, organization).await? {
         return Ok(false);
     }
     // Serialize a fork retry with source updates before taking the run lock.
