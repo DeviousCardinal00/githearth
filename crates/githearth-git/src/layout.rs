@@ -140,7 +140,11 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 /// storage opened read-only (the `githearth check` CLI) can still be locked
 /// if a caller needs to.
 #[cfg(unix)]
-fn lock_file(root: &Path, repository: Uuid) -> io::Result<fs::File> {
+fn lock_file(
+    root: &Path,
+    repository: Uuid,
+    is_cancelled: Option<&dyn Fn() -> bool>,
+) -> io::Result<fs::File> {
     let dir = root.join("locks");
     fs::create_dir_all(&dir)?;
     let file = fs::OpenOptions::new()
@@ -149,13 +153,13 @@ fn lock_file(root: &Path, repository: Uuid) -> io::Result<fs::File> {
         .read(true)
         .write(true)
         .open(dir.join(simple(repository)))?;
-    loop {
-        match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
-            Ok(()) => return Ok(file),
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
+    let operation = if is_cancelled.is_some() {
+        rustix::fs::FlockOperation::NonBlockingLockExclusive
+    } else {
+        rustix::fs::FlockOperation::LockExclusive
+    };
+    crate::flock(&file, operation, is_cancelled)?;
+    Ok(file)
 }
 
 #[cfg(not(unix))]
@@ -323,14 +327,37 @@ impl Storage {
     /// As with [`Storage::repository_lock`], acquire this **before** any
     /// database pool connection.
     pub async fn lock_repository(&self, repository: Uuid) -> Result<RepositoryGuard, StorageError> {
+        self.lock_repository_inner(repository, false).await
+    }
+
+    /// Takes the repository lock, cancelling a worker's lock wait if the
+    /// startup future is dropped.
+    pub async fn lock_repository_for_startup(
+        &self,
+        repository: Uuid,
+    ) -> Result<RepositoryGuard, StorageError> {
+        self.lock_repository_inner(repository, true).await
+    }
+
+    async fn lock_repository_inner(
+        &self,
+        repository: Uuid,
+        cancel_on_drop: bool,
+    ) -> Result<RepositoryGuard, StorageError> {
         let mutex = self.repository_lock(repository).lock_owned().await;
         #[cfg(unix)]
         {
             let root = self.root.clone();
+            let (waiter, _cancel_on_drop) = cancel_on_drop
+                .then(tokio::sync::oneshot::channel::<()>)
+                .unzip();
             tokio::task::spawn_blocking(move || {
-                // Keep ownership in the worker if a deadline cancels the
-                // caller while the file lock is held by another process.
-                let file = lock_file(&root, repository)?;
+                let is_cancelled = || waiter.as_ref().is_some_and(|sender| sender.is_closed());
+                let file = lock_file(
+                    &root,
+                    repository,
+                    cancel_on_drop.then_some(&is_cancelled as &dyn Fn() -> bool),
+                )?;
                 Ok(RepositoryGuard {
                     _mutex: mutex,
                     _file: file,
@@ -341,6 +368,7 @@ impl Storage {
         }
         #[cfg(not(unix))]
         {
+            let _ = cancel_on_drop;
             Ok(RepositoryGuard { _mutex: mutex })
         }
     }

@@ -7,6 +7,7 @@ use crate::AppState;
 use crate::pushes::ReplayError;
 use crate::storage_quota;
 use githearth_git::journal::{Frame, Journal, JournalError, Kind, Record, Update};
+use githearth_git::layout::RepositoryGuard;
 use serde::{Deserialize, Serialize};
 use sqlx::{Executor, PgConnection, PgPool, Postgres, pool::PoolConnection};
 use std::collections::HashMap;
@@ -708,7 +709,12 @@ pub async fn anchor_legacy_journals(
     .fetch_all(&state.pool)
     .await?;
     for repository in ids {
-        let _guard = state.storage.lock_repository(repository).await?;
+        let guard = Arc::new(
+            state
+                .storage
+                .lock_repository_for_startup(repository)
+                .await?,
+        );
         let path = state.storage.repository_path(repository);
         let path = if path.is_dir() {
             Some(path)
@@ -735,7 +741,10 @@ pub async fn anchor_legacy_journals(
             if uninitialized {
                 let path = path.context("cannot initialize journal quota: storage missing")?;
                 let checkpoint = head.checkpoint()?;
+                let write_guard = guard.clone();
                 let (journal, bytes) = tokio::task::spawn_blocking(move || {
+                    // A shutdown can drop the caller while this write finishes.
+                    let _guard = write_guard;
                     repair_snapshot_and_measure(&path, repository, &head, checkpoint)
                 })
                 .await??;
@@ -764,7 +773,7 @@ pub async fn anchor_legacy_journals(
             anyhow::bail!("cannot re-anchor active repository {repository}: storage missing");
         }
         if let Some(path) = path {
-            anchor_legacy(&mut tx, path, repository, applied, max_push)
+            anchor_legacy(&mut tx, path, repository, applied, max_push, guard.clone())
                 .await
                 .map_err(|error| {
                     anyhow::anyhow!("cannot re-anchor repository {repository}: {error}")
@@ -784,8 +793,10 @@ async fn anchor_legacy(
     repository: Uuid,
     applied: i64,
     max_push: i64,
+    write_guard: Arc<RepositoryGuard>,
 ) -> Result<(), ReplayError> {
     let (journal, sequences, digests, checkpoint, bytes) = tokio::task::spawn_blocking(move || {
+        let _guard = write_guard;
         let mut journal = Journal::inspect(&path, true)?;
         let first = journal
             .live_frames()

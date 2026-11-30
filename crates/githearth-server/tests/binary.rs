@@ -1026,6 +1026,87 @@ fn serve_stops_gracefully_on_sigint() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+fn serve_stops_on_sigterm_while_waiting_for_tenant_quota() {
+    use githearth_server::config::InstallationMode;
+    use rustix::fs::{FlockOperation, flock};
+
+    let database = Database::new();
+    let migrated = migrate(&database);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+
+    for (mode, command_name) in [
+        (InstallationMode::ScionOnly, "serve-scion-preview"),
+        (InstallationMode::Hybrid, "serve"),
+    ] {
+        let storage = StorageGuard::new();
+        if mode == InstallationMode::ScionOnly {
+            fs::write(
+                storage.path().join(".githearth-installation-mode"),
+                "scion_only\n",
+            )
+            .unwrap();
+        }
+        let config = Config {
+            installation_mode: mode,
+            storage_root: storage.path().canonicalize().unwrap(),
+            database_url: database.url().to_owned(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let config_path = storage.path().join("server.toml");
+        fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+
+        let tenant = Uuid::new_v4().simple();
+        let objects = storage.path().join("objects");
+        let locks = objects.join("locks");
+        fs::create_dir_all(objects.join("data").join(tenant.to_string())).unwrap();
+        fs::create_dir_all(&locks).unwrap();
+        let quota = fs::File::create(locks.join(format!("quota-{tenant}"))).unwrap();
+        flock(&quota, FlockOperation::LockExclusive).unwrap();
+
+        let mut command = server();
+        command.arg("--config").arg(&config_path).arg(command_name);
+        let mut child = ChildGuard::new(command);
+        // Reconciliation takes the gate before waiting for the held quota lock.
+        let gate = locks.join(format!("gate-{tenant}"));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(gate) = fs::File::open(&gate) {
+                match flock(&gate, FlockOperation::NonBlockingLockExclusive) {
+                    Err(rustix::io::Errno::WOULDBLOCK) => break,
+                    result => result.unwrap(),
+                }
+            }
+            if let Some(status) = child.child.try_wait().unwrap() {
+                panic!("{command_name} exited with {status}: {}", child.stderr());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{command_name} never took the gate"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        send_signal(child.pid(), "TERM");
+        let status = child
+            .wait_for_exit(Duration::from_secs(3))
+            .unwrap_or_else(|| panic!("{command_name} did not exit while the quota lock was held"));
+        assert!(
+            status.success(),
+            "{command_name} exited with {status}: {}",
+            child.stderr()
+        );
+        flock(
+            fs::File::open(gate).unwrap(),
+            FlockOperation::NonBlockingLockExclusive,
+        )
+        .unwrap();
+        drop(quota);
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn serve_reports_bind_failure() {
     let database = Database::new();
     let storage = StorageGuard::new();

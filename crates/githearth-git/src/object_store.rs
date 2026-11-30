@@ -539,7 +539,23 @@ impl FsObjectStore {
         root: impl AsRef<Path>,
         options: ObjectStoreOptions,
     ) -> Result<Self, ObjectStoreError> {
-        let root = root.as_ref();
+        Self::open_inner(root.as_ref(), options, None)
+    }
+
+    /// Opens the store with a cancellable wait for each tenant's quota locks.
+    pub fn open_with_cancellation(
+        root: impl AsRef<Path>,
+        options: ObjectStoreOptions,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Self, ObjectStoreError> {
+        Self::open_inner(root.as_ref(), options, Some(&is_cancelled))
+    }
+
+    fn open_inner(
+        root: &Path,
+        options: ObjectStoreOptions,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Self, ObjectStoreError> {
         for sub in ["data", "meta", "uploads", "usage", "tmp", "locks"] {
             ensure_dir(&root.join(sub))?;
         }
@@ -550,7 +566,7 @@ impl FsObjectStore {
         // A crash can interrupt a write after its payload and sidecar are
         // durable but before the quota counter is updated. No writer is
         // running yet, so one scan makes every counter exact again.
-        store.reconcile_usage()?;
+        store.reconcile_usage_inner(is_cancelled)?;
         Ok(store)
     }
 
@@ -619,19 +635,23 @@ impl FsObjectStore {
         name: &str,
         operation: rustix::fs::FlockOperation,
     ) -> Result<KeyGuard, ObjectStoreError> {
+        self.flock_file_inner(name, operation, None)
+    }
+
+    fn flock_file_inner(
+        &self,
+        name: &str,
+        operation: rustix::fs::FlockOperation,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<KeyGuard, ObjectStoreError> {
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(self.root.join("locks").join(name))?;
-        loop {
-            match rustix::fs::flock(&file, operation) {
-                Ok(()) => return Ok(KeyGuard { _file: file }),
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(error) => return Err(ObjectStoreError::Io(error.into())),
-            }
-        }
+        crate::flock(&file, operation, is_cancelled)?;
+        Ok(KeyGuard { _file: file })
     }
 
     fn lock_key(&self, tenant: TenantId, key: &ObjectKey) -> Result<KeyGuard, ObjectStoreError> {
@@ -1805,19 +1825,7 @@ impl ObjectStore for FsObjectStore {
     }
 
     fn reconcile_usage(&self) -> Result<(), ObjectStoreError> {
-        if self.options.quota_bytes == 0 {
-            return Ok(());
-        }
-        for tenant in self.known_tenants()? {
-            let _gate = self.flock_file(
-                &format!("gate-{}", tenant.simple()),
-                rustix::fs::FlockOperation::LockExclusive,
-            )?;
-            let _quota = self.quota_lock(tenant)?;
-            let bytes = self.usage(tenant)?.bytes;
-            self.write_usage_counter(tenant, bytes)?;
-        }
-        Ok(())
+        self.reconcile_usage_inner(None)
     }
 
     fn cleanup_abandoned(
@@ -1909,6 +1917,35 @@ impl ObjectStore for FsObjectStore {
 }
 
 impl FsObjectStore {
+    fn reconcile_usage_inner(
+        &self,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), ObjectStoreError> {
+        if self.options.quota_bytes == 0 {
+            return Ok(());
+        }
+        for tenant in self.known_tenants()? {
+            let operation = if is_cancelled.is_some() {
+                rustix::fs::FlockOperation::NonBlockingLockExclusive
+            } else {
+                rustix::fs::FlockOperation::LockExclusive
+            };
+            let _gate = self.flock_file_inner(
+                &format!("gate-{}", tenant.simple()),
+                operation,
+                is_cancelled,
+            )?;
+            let _quota = self.flock_file_inner(
+                &format!("quota-{}", tenant.simple()),
+                operation,
+                is_cancelled,
+            )?;
+            let bytes = self.usage(tenant)?.bytes;
+            self.write_usage_counter(tenant, bytes)?;
+        }
+        Ok(())
+    }
+
     /// Every tenant that has data, an upload or a usage counter.
     fn known_tenants(&self) -> Result<Vec<TenantId>, ObjectStoreError> {
         let mut tenants = HashSet::new();

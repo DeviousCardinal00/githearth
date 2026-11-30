@@ -424,56 +424,27 @@ async fn run(args: Args) -> Result<()> {
         }
         return Ok(());
     }
-    if matches!(
-        args.command,
-        Command::ServeScionPreview | Command::RebuildScionIndex { .. }
-    ) {
+    if let Command::ServeScionPreview = args.command {
+        let config = Config::load_scion_preview(args.config.as_deref())?;
+        return serve_scion_preview(config).await;
+    }
+    if let Command::RebuildScionIndex { repository } = args.command {
         let config = Config::load_scion_preview(args.config.as_deref())?;
         let pool = connect_scion_preview(&config).await?;
         if let Err(message) = doctor::schema_check(&pool).await {
             bail!("database schema does not match this binary: {message}");
         }
-        if let Command::RebuildScionIndex { repository } = args.command {
-            let _lock = githearth_server::changesets::operations::command_lock(
-                &config.storage_root,
-                false,
-            )?;
-            let store = githearth_server::changesets::ChangesetStore::open(
-                pool,
-                config.installation_mode,
-                &config.storage_root,
-            )?;
-            let revisions = store.rebuild_index(repository).await.map_err(|error| {
-                anyhow::anyhow!("Scion index rebuild failed ({})", error.status_code())
-            })?;
-            println!("rebuilt {revisions} Scion revisions in {repository}");
-            return Ok(());
-        }
-        let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
-        githearth_server::secrets::startup_with_data_keys(
-            &pool,
-            keys.as_ref(),
-            Some(&config.data_key_directory()),
-            githearth_server::secrets::BACKFILL_BATCH,
-        )
-        .await?;
-        let shutdown = shutdown_signal()?;
-        let listener = tokio::net::TcpListener::bind(config.bind).await?;
-        let state = AppState::for_scion_preview(pool, config).await?;
-        let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
-        let housekeeping = githearth_server::housekeeping::spawn_scion(
-            state.clone(),
-            housekeeping_shutdown.clone(),
-        );
-        let result = axum::serve(
-            listener,
-            router(state).into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown)
-        .await;
-        housekeeping_shutdown.cancel();
-        housekeeping.await?;
-        result?;
+        let _lock =
+            githearth_server::changesets::operations::command_lock(&config.storage_root, false)?;
+        let store = githearth_server::changesets::ChangesetStore::open(
+            pool,
+            config.installation_mode,
+            &config.storage_root,
+        )?;
+        let revisions = store.rebuild_index(repository).await.map_err(|error| {
+            anyhow::anyhow!("Scion index rebuild failed ({})", error.status_code())
+        })?;
+        println!("rebuilt {revisions} Scion revisions in {repository}");
         return Ok(());
     }
     let config = if matches!(
@@ -545,6 +516,12 @@ async fn run(args: Args) -> Result<()> {
             ),
         }
         return Ok(());
+    }
+    if let Command::Serve {
+        legacy_writers_stopped,
+    } = args.command
+    {
+        return serve(config, legacy_writers_stopped).await;
     }
     let scion_reset = matches!(args.command, Command::ResetAdmin { .. })
         && config.installation_mode == githearth_server::config::InstallationMode::ScionOnly;
@@ -654,106 +631,7 @@ async fn run(args: Args) -> Result<()> {
             }
         }
         Command::SshKeygen => unreachable!("handled above"),
-        Command::Serve {
-            legacy_writers_stopped,
-        } => {
-            if let Err(message) = doctor::schema_check(&pool).await {
-                bail!("database schema does not match this binary: {message}");
-            }
-            // A wrong or missing installation key must stop start-up here,
-            // before a listener accepts a request: starting with unreadable
-            // secrets would be silent data loss. A fresh installation with no
-            // secrets may start without a key; the first secret write then
-            // fails rather than storing plaintext.
-            let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
-            let secrets = githearth_server::secrets::startup_with_data_keys(
-                &pool,
-                keys.as_ref(),
-                Some(&config.data_key_directory()),
-                githearth_server::secrets::BACKFILL_BATCH,
-            )
-            .await?;
-            if secrets.backfilled > 0 {
-                tracing::info!(
-                    backfilled = secrets.backfilled,
-                    "encrypted existing plaintext audit IP keys"
-                );
-            }
-            githearth_server::journal_auth::require_legacy_cutover(
-                &pool,
-                &config.storage_root,
-                legacy_writers_stopped,
-            )
-            .await?;
-            let mut state = AppState::new(pool, config.clone())
-                .await
-                .context("cannot initialize authentication")?;
-            githearth_server::journal_auth::anchor_legacy_journals(&state, legacy_writers_stopped)
-                .await
-                .context("cannot initialize journal checkpoints")?;
-            // The one pin 0046 cannot write (a base is not stored in
-            // PostgreSQL) is backfilled before any housekeeping run can be
-            // scheduled, so no prune ever races it.
-            if let Err(error) = githearth_server::housekeeping::backfill_bases(&state).await {
-                tracing::warn!(error = %error, "pull-request base pin backfill failed; will retry on the next start");
-            }
-            let _reconciler = reconcile::spawn(state.clone());
-            let _merge_worker = githearth_server::merge_worker::spawn(state.clone());
-            // The outbox consumers are registered before the relay starts, so
-            // every event the relay sees has a registration position.
-            if let Err(error) = githearth_server::outbox::register_builtin(&state).await {
-                tracing::warn!(error = %error, "outbox consumer registration failed; will retry on the next start");
-            }
-            // Handlers are registered by their owners (ADR 0006).
-            let jobs_shutdown = tokio_util::sync::CancellationToken::new();
-            let mut registry = jobs::Registry::new();
-            githearth_server::notifications::register(&mut registry);
-            registry.mark_outbox_delivery(githearth_server::notifications::OUTBOX_JOB_KIND);
-            githearth_server::codeowners::register(&mut registry);
-            githearth_server::housekeeping::register(&mut registry, &config);
-            // `/metrics` labels a job only by a kind this runner registered, so
-            // the endpoint never grows a series for a row left by an older
-            // binary.
-            state.record_job_kinds(&registry.kinds());
-            let _housekeeping = githearth_server::housekeeping::spawn(state.clone());
-            let _outbox = githearth_server::outbox::spawn(state.clone(), jobs_shutdown.clone());
-            let jobs = jobs::spawn(state.clone(), registry, jobs_shutdown.clone());
-            let ci_reaper = githearth_server::workflows::spawn_reaper(
-                state.pool.clone(),
-                jobs_shutdown.clone(),
-            );
-            let shutdown = shutdown_signal()?;
-            let listener = tokio::net::TcpListener::bind(config.bind)
-                .await
-                .context("cannot bind HTTP listener")?;
-            let _ssh = if config.ssh_enabled {
-                ssh::load_host_key(&config.ssh_host_key_path)?;
-                let authenticate = githearth_server::ssh_keys::authenticator(state.pool.clone());
-                let (handle, port_rx) = ssh::spawn(state.clone(), authenticate);
-                // Wait until SSH has bound or failed before clients discover transports.
-                let _ = port_rx.await;
-                Some(handle)
-            } else {
-                None
-            };
-            tracing::info!(bind = %config.bind, "HTTP server listening; use loopback or a trusted TLS proxy");
-            if config.metrics_enabled {
-                tracing::info!(
-                    non_loopback = config.metrics_allow_non_loopback,
-                    "metrics endpoint enabled"
-                );
-            }
-            axum::serve(
-                listener,
-                router(state).into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown)
-            .await
-            .context("HTTP server failed")?;
-            // Let in-flight jobs finish and release their leases (ADR 0006).
-            jobs_shutdown.cancel();
-            let _ = tokio::join!(jobs, ci_reaper);
-        }
+        Command::Serve { .. } => unreachable!("handled above"),
         // Handled in `main` before any configuration is loaded.
         Command::GitHook { .. } => unreachable!("git-hook is dispatched in main"),
         Command::Housekeeping { repository } => {
@@ -1040,6 +918,154 @@ async fn run(args: Args) -> Result<()> {
             }
         },
     }
+    Ok(())
+}
+
+async fn serve_scion_preview(config: Config) -> Result<()> {
+    let mut shutdown = Box::pin(shutdown_signal()?);
+    let initialize = async {
+        let pool = connect_scion_preview(&config).await?;
+        if let Err(message) = doctor::schema_check(&pool).await {
+            bail!("database schema does not match this binary: {message}");
+        }
+        let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
+        githearth_server::secrets::startup_with_data_keys(
+            &pool,
+            keys.as_ref(),
+            Some(&config.data_key_directory()),
+            githearth_server::secrets::BACKFILL_BATCH,
+        )
+        .await?;
+        let bind = config.bind;
+        let state = AppState::for_scion_preview(pool, config).await?;
+        let listener = tokio::net::TcpListener::bind(bind).await?;
+        Ok((state, listener))
+    };
+    let (state, listener) = tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(()),
+        result = initialize => result?,
+    };
+    let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
+    let housekeeping =
+        githearth_server::housekeeping::spawn_scion(state.clone(), housekeeping_shutdown.clone());
+    let result = axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await;
+    housekeeping_shutdown.cancel();
+    housekeeping.await?;
+    result?;
+    Ok(())
+}
+
+async fn serve(config: Config, legacy_writers_stopped: bool) -> Result<()> {
+    let mut shutdown = Box::pin(shutdown_signal()?);
+    let initialize = async {
+        config.check_storage_mode()?;
+        let pool = connect(&config).await?;
+        if let Err(message) = doctor::schema_check(&pool).await {
+            bail!("database schema does not match this binary: {message}");
+        }
+        // A wrong or missing installation key must stop start-up here,
+        // before a listener accepts a request: starting with unreadable
+        // secrets would be silent data loss. A fresh installation with no
+        // secrets may start without a key; the first secret write then
+        // fails rather than storing plaintext.
+        let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
+        let secrets = githearth_server::secrets::startup_with_data_keys(
+            &pool,
+            keys.as_ref(),
+            Some(&config.data_key_directory()),
+            githearth_server::secrets::BACKFILL_BATCH,
+        )
+        .await?;
+        if secrets.backfilled > 0 {
+            tracing::info!(
+                backfilled = secrets.backfilled,
+                "encrypted existing plaintext audit IP keys"
+            );
+        }
+        githearth_server::journal_auth::require_legacy_cutover(
+            &pool,
+            &config.storage_root,
+            legacy_writers_stopped,
+        )
+        .await?;
+        let state = AppState::new(pool, config.clone())
+            .await
+            .context("cannot initialize authentication")?;
+        githearth_server::journal_auth::anchor_legacy_journals(&state, legacy_writers_stopped)
+            .await
+            .context("cannot initialize journal checkpoints")?;
+        // The one pin 0046 cannot write (a base is not stored in
+        // PostgreSQL) is backfilled before any housekeeping run can be
+        // scheduled, so no prune ever races it.
+        if let Err(error) = githearth_server::housekeeping::backfill_bases(&state).await {
+            tracing::warn!(error = %error, "pull-request base pin backfill failed; will retry on the next start");
+        }
+        // The outbox consumers are registered before the relay starts, so
+        // every event the relay sees has a registration position.
+        if let Err(error) = githearth_server::outbox::register_builtin(&state).await {
+            tracing::warn!(error = %error, "outbox consumer registration failed; will retry on the next start");
+        }
+        let listener = tokio::net::TcpListener::bind(config.bind)
+            .await
+            .context("cannot bind HTTP listener")?;
+        let ssh = if config.ssh_enabled {
+            ssh::load_host_key(&config.ssh_host_key_path)?;
+            let authenticate = githearth_server::ssh_keys::authenticator(state.pool.clone());
+            let (handle, port_rx) = ssh::spawn(state.clone(), authenticate);
+            // Wait until SSH has bound or failed before clients discover transports.
+            let _ = port_rx.await;
+            Some(handle)
+        } else {
+            None
+        };
+        Ok((state, listener, ssh))
+    };
+    let (mut state, listener, _ssh) = tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(()),
+        result = initialize => result?,
+    };
+    let _reconciler = reconcile::spawn(state.clone());
+    let _merge_worker = githearth_server::merge_worker::spawn(state.clone());
+    // Handlers are registered by their owners (ADR 0006).
+    let jobs_shutdown = tokio_util::sync::CancellationToken::new();
+    let mut registry = jobs::Registry::new();
+    githearth_server::notifications::register(&mut registry);
+    registry.mark_outbox_delivery(githearth_server::notifications::OUTBOX_JOB_KIND);
+    githearth_server::codeowners::register(&mut registry);
+    githearth_server::housekeeping::register(&mut registry, &config);
+    // `/metrics` labels a job only by a kind this runner registered, so
+    // the endpoint never grows a series for a row left by an older
+    // binary.
+    state.record_job_kinds(&registry.kinds());
+    let _housekeeping = githearth_server::housekeeping::spawn(state.clone());
+    let _outbox = githearth_server::outbox::spawn(state.clone(), jobs_shutdown.clone());
+    let jobs = jobs::spawn(state.clone(), registry, jobs_shutdown.clone());
+    let ci_reaper =
+        githearth_server::workflows::spawn_reaper(state.pool.clone(), jobs_shutdown.clone());
+    tracing::info!(bind = %config.bind, "HTTP server listening; use loopback or a trusted TLS proxy");
+    if config.metrics_enabled {
+        tracing::info!(
+            non_loopback = config.metrics_allow_non_loopback,
+            "metrics endpoint enabled"
+        );
+    }
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .context("HTTP server failed")?;
+    // Let in-flight jobs finish and release their leases (ADR 0006).
+    jobs_shutdown.cancel();
+    let _ = tokio::join!(jobs, ci_reaper);
     Ok(())
 }
 
