@@ -889,7 +889,6 @@ pub(crate) async fn confirm_recovery_inner(
     )
     .bind(account_id)
     .bind(&email)
-    .bind(account_id)
     .fetch_optional(&mut *tx)
     .await?;
     if owner.is_none() {

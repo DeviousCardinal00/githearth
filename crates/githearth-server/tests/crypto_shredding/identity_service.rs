@@ -1543,6 +1543,83 @@ async fn account_erasure_scrubs_superseded_unverified_invitation_addresses() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn account_erasure_permanently_blocks_workflow_retries() {
+    use githearth_server::workflows::{self as ci, Dispatch, Event, ExecutionOutcome};
+    use std::time::Duration;
+
+    let installation = Installation::new("workflow-erasure").await;
+    let pool = installation.pool().await;
+    let (state, admin, admin_id) = admin(&installation, &pool).await;
+    let app = router(state);
+    let account = insert_account(&pool, "workflow-author", "workflow-author@example.com").await;
+    let org = org(&app, &admin, "workflow-erasure").await;
+    let repository = repo(&app, &admin, "workflow-erasure", "target").await;
+    let (_, credential) = ci::enroll(&pool, org, admin_id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let workflow = ci::parse(include_str!("../fixtures/workflows/manual.yaml"), &[]).unwrap();
+    let dispatch = |id| Dispatch {
+        id,
+        repository_id: repository,
+        triggered_by: account,
+        event: Event::WorkflowDispatch,
+        commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        branch: "main",
+        pull_request_id: None,
+        delay: Duration::ZERO,
+    };
+    let failed = Uuid::new_v4();
+    assert!(
+        ci::dispatch(&pool, dispatch(failed), &workflow)
+            .await
+            .unwrap()
+    );
+    let claim = ci::claim(&pool, &credential).await.unwrap().unwrap();
+    assert!(
+        ci::finish(&pool, &credential, &claim, ExecutionOutcome::Failed)
+            .await
+            .unwrap()
+    );
+    let cancelled = Uuid::new_v4();
+    assert!(
+        ci::dispatch(&pool, dispatch(cancelled), &workflow)
+            .await
+            .unwrap()
+    );
+    assert!(ci::cancel(&pool, org, cancelled).await.unwrap());
+
+    api(
+        &app,
+        "DELETE",
+        &format!("/api/v1/admin/accounts/{account}"),
+        Some(&admin),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    for (run, expected) in [(failed, "failed"), (cancelled, "cancelled")] {
+        assert!(
+            !ci::retry_failed(&pool, org, run, &claim.name)
+                .await
+                .unwrap()
+        );
+        let (status, job): (String, String) = sqlx::query_as(
+            "SELECT r.status, j.state FROM ci_runs r
+             JOIN ci_workflow_jobs w ON w.run_id = r.id JOIN jobs j ON j.id = w.job_id
+             WHERE r.id = $1",
+        )
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, expected);
+        assert_eq!(job, "dead");
+    }
+    assert!(ci::claim(&pool, &credential).await.unwrap().is_none());
+}
+
+#[tokio::test]
 #[ignore = "requires Docker PostgreSQL, git, ssh and backup programs"]
 async fn account_erasure_keeps_an_auditable_tombstone_and_shreds_the_older_backup() {
     let installation = Installation::new("identity-account").await;

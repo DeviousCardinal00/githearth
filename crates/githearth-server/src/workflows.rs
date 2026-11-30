@@ -415,6 +415,20 @@ pub async fn retry_failed(
     name: &str,
 ) -> Result<bool, Error> {
     let mut tx = pool.begin().await?;
+    // Serialize with account erasure before taking repository or run locks.
+    // A tombstone permanently prevents retries, including for older runs.
+    if sqlx::query(
+        "SELECT a.id FROM ci_runs r JOIN accounts a ON a.id = r.triggered_by
+         WHERE r.id = $1 AND r.organization_id = $2 AND a.deleted_at IS NULL FOR SHARE OF a",
+    )
+    .bind(run)
+    .bind(organization)
+    .fetch_optional(&mut *tx)
+    .await?
+    .is_none()
+    {
+        return Ok(false);
+    }
     // A failed run can be revived by retry, so acquire the ownership lock
     // before looking at the run status or locking its pull.
     let owns_repository = sqlx::query(

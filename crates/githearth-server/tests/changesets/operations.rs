@@ -445,6 +445,136 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn scion_admin_restores_an_ordinary_users_access() {
+    use githearth_server::{backup, bootstrap_admin, config::Config, reset_admin};
+    use serde_json::json;
+
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let pool = &f.db.pool;
+    let user = f.actor.account_id().unwrap();
+    let password = "fixture administrator password";
+    let admin = bootstrap_admin(pool, "local-admin", password.to_owned())
+        .await
+        .unwrap();
+    // Restore installs this marker in the destination database.
+    sqlx::query("INSERT INTO restore_access_pending VALUES (true)")
+        .execute(pool)
+        .await
+        .unwrap();
+    backup::recover_restored_access(pool).await.unwrap();
+    let reset = reset_admin(pool, "local-admin").await.unwrap();
+    let http = Http::start_with_config(
+        Config {
+            database_url: f.db.url.clone(),
+            storage_root: f.root.path().into(),
+            installation_mode: InstallationMode::ScionOnly,
+            ssh_enabled: false,
+            ..Config::default()
+        },
+        &f,
+    )
+    .await;
+    let (status, body, _, _) = http
+        .request(
+            "POST",
+            "/api/v1/password-reset/redeem",
+            "",
+            Some(json!({"username":"local-admin","code":reset.code,"new_password":password})),
+            None,
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let (status, body, _, _) = http
+        .request(
+            "POST",
+            "/api/v1/login",
+            "",
+            Some(json!({"username":"local-admin","password":password})),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let token = body["token"].as_str().unwrap();
+    let (status, accounts, _, _) = http
+        .request("GET", "/api/v1/admin/accounts", token, None, None)
+        .await;
+    assert_eq!(status, 200, "{accounts}");
+    let restored_user = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["username"] == "owner")
+        .unwrap();
+    assert_eq!(restored_user["suspended"], true);
+    let account = format!(
+        "/api/v1/admin/accounts/{}",
+        restored_user["id"].as_str().unwrap()
+    );
+    let (status, enabled, _, _) = http
+        .request("POST", &format!("{account}/enable"), token, None, None)
+        .await;
+    assert_eq!(status, 200, "{enabled}");
+    assert_eq!(enabled["suspended"], false);
+    assert_eq!(enabled["must_change_password"], true);
+    let (status, code, _, _) = http
+        .request(
+            "POST",
+            &format!("{account}/password-reset"),
+            token,
+            Some(json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{code}");
+    let new_password = "fixture recovered user password";
+    let (status, body, _, _) = http
+        .request(
+            "POST",
+            "/api/v1/password-reset/redeem",
+            "",
+            Some(json!({"username":"owner","code":code["code"],"new_password":new_password})),
+            None,
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let (status, body, _, _) = http
+        .request(
+            "POST",
+            "/api/v1/login",
+            "",
+            Some(json!({"username":"owner","password":new_password})),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, identity, _, _) = http
+        .request(
+            "GET",
+            "/api/v1/me",
+            body["token"].as_str().unwrap(),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{identity}");
+    assert_eq!(identity["is_admin"], false);
+    assert_eq!(identity["id"], user.to_string());
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT a.kind FROM audit_events a JOIN outbox_events o ON o.id = a.id
+         WHERE a.actor_id = $1 AND o.payload->>'account_id' = $2
+           AND a.kind IN ('account.enabled', 'account.password_reset') ORDER BY a.kind",
+    )
+    .bind(admin)
+    .bind(user.to_string())
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(events, ["account.enabled", "account.password_reset"]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn scion_deleted_fork_keeps_pinned_history_until_expiry_or_release() {
     let f = Fixture::new().await;
     f.mark("scion_only");

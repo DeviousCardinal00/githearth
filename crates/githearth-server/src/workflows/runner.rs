@@ -78,9 +78,11 @@ async fn lock_runner(
     }
     // A concurrent revoke must serialize with the runner write. Expiry is
     // checked again in the fenced update in case time passed acquiring locks.
+    // Recovery clears the marker and revokes restored credentials atomically.
     sqlx::query_as(
         "SELECT id, organization_id FROM ci_runners WHERE credential_hash = $1
-         AND revoked_at IS NULL AND expires_at > clock_timestamp() FOR SHARE",
+         AND revoked_at IS NULL AND expires_at > clock_timestamp()
+         AND NOT EXISTS (SELECT 1 FROM restore_access_pending) FOR SHARE",
     )
     .bind(&Sha256::digest(credential.as_bytes())[..])
     .fetch_optional(conn)

@@ -216,6 +216,51 @@ fn reason(error: Error) -> &'static str {
 
 #[tokio::test]
 #[ignore = "requires GITHEARTH_TEST_DATABASE_URL"]
+async fn restored_runner_cannot_claim_renew_or_finish_before_recovery() {
+    let (_db, pool, tenant) = setup().await;
+    let (runner, credential) = tenant.enroll(&pool).await;
+    let workflow = ci::parse(MANUAL, &[]).unwrap();
+    let active = tenant.dispatch(Event::WorkflowDispatch);
+    assert!(ci::dispatch(&pool, active, &workflow).await.unwrap());
+    let claim = ci::claim(&pool, &credential).await.unwrap().unwrap();
+    assert!(ci::renew(&pool, &credential, &claim).await.unwrap());
+    let queued = tenant.dispatch(Event::WorkflowDispatch);
+    assert!(ci::dispatch(&pool, queued, &workflow).await.unwrap());
+    sqlx::query("INSERT INTO restore_access_pending VALUES (true)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert!(ci::claim(&pool, &credential).await.unwrap().is_none());
+    assert!(!ci::renew(&pool, &credential, &claim).await.unwrap());
+    assert!(
+        !ci::finish(&pool, &credential, &claim, SUCCEEDED)
+            .await
+            .unwrap()
+    );
+    assert_eq!(job_state(&pool, claim.job_id).await.0, "running");
+
+    githearth_server::backup::recover_restored_access(&pool)
+        .await
+        .unwrap();
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM ci_runners WHERE id = $1")
+            .bind(runner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(revoked);
+    assert!(ci::claim(&pool, &credential).await.unwrap().is_none());
+    assert!(!ci::renew(&pool, &credential, &claim).await.unwrap());
+    assert!(
+        !ci::finish(&pool, &credential, &claim, SUCCEEDED)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires GITHEARTH_TEST_DATABASE_URL"]
 async fn dispatch_schedule_and_reusable_action_run_through_executor_seam() {
     let (_db, pool, tenant) = setup().await;
     let (_runner, credential) = tenant.enroll(&pool).await;

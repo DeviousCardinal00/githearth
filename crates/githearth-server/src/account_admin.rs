@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    routing::post,
+    routing::{get, post},
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -35,20 +35,23 @@ type ApiResult<T> = Result<T, ApiError>;
 /// Administrator-only endpoints plus the account owner's own password change.
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
-        .route(
-            "/api/v1/admin/accounts",
-            post(create_account).get(list_accounts),
-        )
+        .route("/api/v1/admin/accounts", post(create_account))
         .route("/api/v1/admin/accounts/{id}/disable", post(disable_account))
-        .route("/api/v1/admin/accounts/{id}/enable", post(enable_account))
         .route("/api/v1/admin/accounts/{id}/promote", post(promote_account))
         .route("/api/v1/admin/accounts/{id}/demote", post(demote_account))
+        .route("/api/v1/me/reauthenticate", post(reauthenticate))
+        .route("/api/v1/user/password", post(change_own_password))
+}
+
+pub(crate) fn recovery_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/admin/accounts", get(list_accounts))
+        .route("/api/v1/admin/accounts/{id}/enable", post(enable_account))
         .route(
             "/api/v1/admin/accounts/{id}/password-reset",
             post(reset_password),
         )
-        .route("/api/v1/me/reauthenticate", post(reauthenticate))
-        .route("/api/v1/user/password", post(change_own_password))
+        .route("/api/v1/password-reset/redeem", post(redeem_password_reset))
 }
 
 /// A site-wide serializer for the last-enabled-administrator rule. Every

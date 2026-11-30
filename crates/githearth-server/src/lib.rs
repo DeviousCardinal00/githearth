@@ -533,10 +533,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/me", get(me))
-        .route(
-            "/api/v1/password-reset/redeem",
-            post(account_admin::redeem_password_reset),
-        )
+        .merge(account_admin::recovery_router())
         .merge(browse::router())
         .merge(tokens::router());
     let json = if preview {

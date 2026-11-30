@@ -442,6 +442,19 @@ async fn browser_recovery_revokes_the_previous_session_and_consumes_the_link() {
         .unwrap();
     assert_eq!(sessions, 0);
 
+    let (status, _, text) = json_call(
+        &f.app,
+        "POST",
+        "/api/v1/login",
+        None,
+        Some(&json!({
+            "username": owner.username,
+            "password": "fixture-password-for-browser-reset",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "recovered account login: {text}");
+
     finish(f).await;
 }
 
