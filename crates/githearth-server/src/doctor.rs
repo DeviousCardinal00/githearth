@@ -777,7 +777,7 @@ async fn jobs_check(pool: &PgPool, timeout_seconds: u64, outbox_kinds: &[String]
          count(*) FILTER (WHERE state = 'pending' AND not_before < now() - interval '60 seconds' \
                             AND NOT (kind = ANY($2))), \
          count(*) FILTER (WHERE state = 'running' AND lease_expires_at < now() - make_interval(secs => $1)) \
-         FROM jobs",
+         FROM jobs WHERE kind <> 'ci.workflow'",
     )
     .bind((2 * timeout_seconds) as f64)
     .bind(outbox_kinds)
@@ -935,6 +935,12 @@ pub async fn run(config: &Config) -> i32 {
     println!("profile: {profile} ({})", mode.as_str());
     println!("required services and tools: {services}");
     println!("supported protocols: {protocols}");
+    let workflow_scheduling = if mode.supports_workflow_scheduling() {
+        "supported"
+    } else {
+        "unavailable"
+    };
+    println!("workflow scheduling: {workflow_scheduling}");
     let checks = report(config).await;
     let mut failed = 0usize;
     let mut warnings = 0usize;

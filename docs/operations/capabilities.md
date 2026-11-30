@@ -10,7 +10,8 @@ name. A Hybrid installation with a running SSH listener returns this JSON.
   "revision_formats": [
     { "format": "git", "algorithms": ["sha1", "sha256"] }
   ],
-  "transports": ["git-smart-http", "git-ssh"]
+  "transports": ["git-smart-http", "git-ssh"],
+  "workflow_scheduling": true
 }
 ```
 
@@ -24,6 +25,8 @@ name. A Hybrid installation with a running SSH listener returns this JSON.
   HTTP(S) origin. `git-ssh` appears only when the embedded SSH listener is
   enabled and bound. The transport list describes server support. Routing
   through a proxy or firewall and repository permissions still apply.
+- `workflow_scheduling` reports whether the installation profile supports
+  workflow scheduling. Hybrid supports it and Scion only reports `false`.
 
 A Scion only installation advertises native typed revisions and its sparse
 HTTP API.
@@ -34,7 +37,8 @@ HTTP API.
   "revision_formats": [
     { "format": "scion", "algorithms": ["sha256"] }
   ],
-  "transports": ["scion-source-api-v1"]
+  "transports": ["scion-source-api-v1"],
+  "workflow_scheduling": false
 }
 ```
 

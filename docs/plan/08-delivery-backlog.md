@@ -540,7 +540,7 @@ The U39 candidate gate, required-check producer binding and cross-client verific
 | 13.1.b | Exercise leases and enrollment | A revoked or expired runner cannot claim or publish a winning result. |
 | 13.1.c | Define event and workflow compatibility | The fixture matrix covers reusable actions, supported events, fork approvals and cancellation. `pull_request_target` and `workflow_run` return a named unsupported-event refusal. |
 
-**Task is finished when** supported workflows run in their documented isolation boundary and stale workers cannot win.
+**Task is finished when** supported workflows run in their documented isolation boundary and stale workers cannot win. See the [workflow compatibility matrix and qualification boundary](../operations/workflows.md).
 
 <a id="task-13-2"></a>
 ### 13.2 Bind checks, logs and artifacts

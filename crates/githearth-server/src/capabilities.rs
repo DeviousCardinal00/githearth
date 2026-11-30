@@ -9,6 +9,7 @@ struct Capabilities {
     installation_mode: InstallationMode,
     revision_formats: &'static [RevisionFormat],
     transports: &'static [&'static str],
+    workflow_scheduling: bool,
 }
 
 #[derive(Serialize)]
@@ -44,6 +45,7 @@ pub(crate) async fn discover(State(state): State<AppState>) -> impl IntoResponse
             installation_mode,
             revision_formats,
             transports: transports(installation_mode, ssh),
+            workflow_scheduling: installation_mode.supports_workflow_scheduling(),
         }),
     )
 }
@@ -103,7 +105,8 @@ ssh_enabled = false"#,
             json!({
                 "installation_mode": "hybrid",
                 "revision_formats": [{"format": "git", "algorithms": ["sha1", "sha256"]}],
-                "transports": ["git-smart-http"]
+                "transports": ["git-smart-http"],
+                "workflow_scheduling": true
             })
         );
     }

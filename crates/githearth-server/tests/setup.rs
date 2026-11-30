@@ -233,8 +233,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// The HTTP status for `path`, or `None` when the listener is not answering yet.
-fn http_status(port: u16, path: &str) -> Option<u16> {
+fn http_response(port: u16, path: &str) -> Option<String> {
     let address: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
@@ -245,13 +244,25 @@ fn http_status(port: u16, path: &str) -> Option<u16> {
     .ok()?;
     let mut response = String::new();
     stream.read_to_string(&mut response).ok()?;
-    response
+    Some(response)
+}
+
+/// The HTTP status for `path`, or `None` when the listener is not answering yet.
+fn http_status(port: u16, path: &str) -> Option<u16> {
+    http_response(port, path)?
         .lines()
         .next()?
         .split_whitespace()
         .nth(1)?
         .parse()
         .ok()
+}
+
+fn discovered_workflow_scheduling(port: u16) -> Option<bool> {
+    let response = http_response(port, "/api/v1/capabilities")?;
+    let (_, body) = response.split_once("\r\n\r\n")?;
+    let capabilities: serde_json::Value = serde_json::from_str(body).ok()?;
+    capabilities["workflow_scheduling"].as_bool()
 }
 
 /// Waits for `GET /health/ready` to return 200, giving up early if `serve`
@@ -750,6 +761,10 @@ fn clean_host_reaches_a_doctor_clean_running_installation() {
     let report = stdout(&doctor);
     assert!(report.contains("profile: Hybrid (hybrid)"), "{report}");
     assert!(
+        report.contains("workflow scheduling: supported"),
+        "{report}"
+    );
+    assert!(
         report.contains("required services and tools: PostgreSQL, Git >= 2.40"),
         "{report}"
     );
@@ -789,12 +804,14 @@ fn clean_host_reaches_a_doctor_clean_running_installation() {
         .stderr(Stdio::null());
     let mut child = serve.spawn().unwrap();
     let ready = wait_for_ready(&mut child, port);
+    let workflow_scheduling = discovered_workflow_scheduling(port);
     let ssh_address: SocketAddr = format!("127.0.0.1:{}", installation.ssh_port)
         .parse()
         .unwrap();
     let banner = ssh_banner(ssh_address);
     let stopped = shutdown::terminate(&mut child).unwrap();
     assert!(ready, "GET /health/ready never returned 200 on {port}");
+    assert_eq!(workflow_scheduling, Some(true));
     assert!(
         banner
             .as_deref()
@@ -851,6 +868,7 @@ fn scion_only_setup_and_serve_work_without_git_or_ssh() {
         "profile: Scion only (scion_only)",
         "required services and tools: PostgreSQL",
         "supported protocols: scion-source-api-v1",
+        "workflow scheduling: unavailable",
         "8 checks, 0 failed",
     ] {
         assert!(
@@ -884,8 +902,10 @@ fn scion_only_setup_and_serve_work_without_git_or_ssh() {
         .stdout(Stdio::null());
     let mut child = serve.spawn().unwrap();
     let ready = wait_for_ready(&mut child, installation.http_port);
+    let workflow_scheduling = discovered_workflow_scheduling(installation.http_port);
     let stopped = shutdown::terminate(&mut child).unwrap();
     assert!(ready, "Scion readiness never returned 200");
+    assert_eq!(workflow_scheduling, Some(false));
     assert!(stopped.success(), "serve shut down with {stopped}");
     for git_directory in ["repositories", "tmp", "trash", "orphans", "hooks", "locks"] {
         assert!(!storage.join(git_directory).exists(), "{git_directory}");

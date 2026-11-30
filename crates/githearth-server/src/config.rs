@@ -30,6 +30,10 @@ impl InstallationMode {
         }
     }
 
+    pub fn supports_workflow_scheduling(self) -> bool {
+        self == Self::Hybrid
+    }
+
     pub(crate) fn require_supported(self) -> Result<()> {
         if self == Self::ScionOnly {
             bail!("this command requires installation_mode = \"hybrid\"");
