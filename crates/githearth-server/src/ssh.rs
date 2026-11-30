@@ -363,27 +363,10 @@ impl russh::server::Handler for SshHandler {
             None
         };
 
-        let (mut cmd, use_v2) = match build_git_cmd(&state, repo_id, want, git_protocol.as_deref())
-        {
+        let cmd = match build_git_cmd(&state, repo_id, want, git_protocol.as_deref()) {
             Ok(c) => c,
             Err(msg) => {
                 return refuse(session, channel, format!("{msg}\n").as_bytes());
-            }
-        };
-
-        let candidate_file = match crate::git_fetch::protect_recovery(
-            &state,
-            &mut cmd,
-            &admitted.repository,
-            Some(&admitted.facts),
-            use_v2,
-        )
-        .await
-        {
-            Ok(file) => file,
-            Err(e) => {
-                tracing::error!(repository_id = %repo_id, error = %e, "cannot configure Git fetch access");
-                return refuse(session, channel, b"githearth: service unavailable\n");
             }
         };
 
@@ -447,6 +430,10 @@ impl russh::server::Handler for SshHandler {
         if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
             hook_cmd.env("LLVM_PROFILE_FILE", profile);
         }
+        if let Some(ref proto) = git_protocol {
+            hook_cmd.env("GIT_PROTOCOL", proto);
+        }
+
         let kill_on_drop = want != Want::Push;
 
         if let Some(op_id) = operation {
@@ -527,7 +514,6 @@ impl russh::server::Handler for SshHandler {
             tokio::spawn(async move {
                 // The hook token must outlive git, which runs the hooks.
                 let _token_guard = token_guard;
-                let _candidate_file = candidate_file;
                 let _maintenance_permit = maintenance_permit;
                 let exit_code = stream_git_io(
                     channel,
@@ -714,7 +700,7 @@ fn build_git_cmd(
     repo_id: Uuid,
     want: Want,
     git_protocol: Option<&str>,
-) -> Result<(std::process::Command, bool), String> {
+) -> Result<std::process::Command, String> {
     let session = githearth_git::layout::PackMode::Session;
     let built = if want == Want::Fetch {
         state.storage.upload_pack(repo_id, session, git_protocol)
@@ -723,7 +709,6 @@ fn build_git_cmd(
         state
             .storage
             .receive_pack(repo_id, session, git_protocol, &hooks_dir)
-            .map(|cmd| (cmd, false))
     };
     built.map_err(|e| {
         tracing::error!(category = "git", repository_id = %repo_id, "storage error: {e}");

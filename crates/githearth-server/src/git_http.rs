@@ -123,7 +123,7 @@ async fn info_refs(
     let is_fetch = want == git_admission::Want::Fetch;
     let git_protocol = is_fetch.then(|| extract_git_protocol(&headers)).flatten();
 
-    let (cmd, use_v2) = if is_fetch {
+    let cmd = if is_fetch {
         state.storage.upload_pack(
             repo_id,
             githearth_git::layout::PackMode::Advertise,
@@ -131,15 +131,12 @@ async fn info_refs(
         )
     } else {
         let hooks_dir = state.config.storage_root.join("hooks");
-        state
-            .storage
-            .receive_pack(
-                repo_id,
-                githearth_git::layout::PackMode::Advertise,
-                None,
-                &hooks_dir,
-            )
-            .map(|cmd| (cmd, false))
+        state.storage.receive_pack(
+            repo_id,
+            githearth_git::layout::PackMode::Advertise,
+            None,
+            &hooks_dir,
+        )
     }
     .map_err(|e| {
         tracing::error!(
@@ -168,6 +165,7 @@ async fn info_refs(
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
 
+    let use_v2 = is_fetch && is_protocol_v2(git_protocol.as_deref());
     let prefix: Vec<u8> = if use_v2 {
         Vec::new()
     } else {
@@ -249,7 +247,7 @@ async fn upload_pack(
 
     let git_protocol = extract_git_protocol(&headers);
 
-    let (mut cmd, use_v2) = state
+    let cmd = state
         .storage
         .upload_pack(
             repo_id,
@@ -264,19 +262,6 @@ async fn upload_pack(
             );
             GitHttpError::ServerError
         })?;
-
-    let candidate_file = crate::git_fetch::protect_recovery(
-        &state,
-        &mut cmd,
-        &admission.repository,
-        admission.facts.as_ref(),
-        use_v2,
-    )
-    .await
-    .map_err(|e| {
-        tracing::error!(repository_id = %repo_id, error = %e, "cannot configure Git fetch access");
-        GitHttpError::ServerError
-    })?;
 
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
@@ -366,10 +351,7 @@ async fn upload_pack(
     if decode_failed.load(Ordering::SeqCst) {
         return Err(GitHttpError::BadRequest("invalid git request body"));
     }
-    let body = Body::from_stream(output.map(move |item| {
-        let _keep_candidate_file = &candidate_file;
-        item
-    }));
+    let body = Body::from_stream(output);
 
     let mut response = Response::new(body);
     response.headers_mut().insert(
@@ -1250,6 +1232,10 @@ fn extract_git_protocol(headers: &HeaderMap) -> Option<String> {
     Some(value.to_owned())
 }
 
+fn is_protocol_v2(protocol: Option<&str>) -> bool {
+    protocol.is_some_and(|p| p.split(':').any(|part| part == "version=2"))
+}
+
 // ---------------------------------------------------------------------------
 // Stdin feeders — cancellable via CancellationToken
 // ---------------------------------------------------------------------------
@@ -1707,6 +1693,16 @@ mod tests {
             parse_hook_updates("").unwrap_err(),
             "no ref updates in the hook request"
         );
+    }
+
+    #[test]
+    fn protocol_v2_detection_by_component() {
+        assert!(is_protocol_v2(Some("version=2")));
+        assert!(is_protocol_v2(Some("version=1:version=2")));
+        assert!(is_protocol_v2(Some("version=2:version=1")));
+        assert!(!is_protocol_v2(Some("version=1")));
+        assert!(!is_protocol_v2(Some("version=0")));
+        assert!(!is_protocol_v2(None));
     }
 
     #[tokio::test]

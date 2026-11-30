@@ -117,6 +117,11 @@ that disappears from the snapshot therefore refuses the backup even when no
 journal record names it (a pre-0005 ref, an import or a fork). An archive
 written before `refs_digest` existed is verified against the journal only.
 
+For a [cutover rehearsal](scion-cutover.md), the storage snapshot includes the
+independent Git side store inside each live or retained repository. Both Hybrid
+and Scion backups carry those refs and objects, including detached history
+needed for reversal.
+
 The archive is encrypted with AES-256-GCM under an Argon2id-derived key
 (64 MiB of memory, 3 iterations, a fresh salt and nonce per archive). The
 manifest records the key id, `AES-256-GCM`, the Argon2id parameters and the

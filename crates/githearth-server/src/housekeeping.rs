@@ -286,21 +286,25 @@ async fn run(
     // leftover and is removed instead of deferring the run forever.
     let quarantine_max_age =
         Duration::from_secs(state.config.git_timeout_seconds.saturating_mul(2));
-    let plan = Plan::new(Duration::from_secs(state.config.housekeeping_grace_seconds))
+    let base_plan = Plan::new(Duration::from_secs(state.config.housekeeping_grace_seconds))
         .with_timeout(timeout)
-        .with_keep(keep)
         .with_quarantine_max_age(quarantine_max_age)
-        .with_max_live_output(state.config.housekeeping_max_live_set_bytes)
-        .with_faults(Faults {
-            crash_at: interruption.crash_at,
-            slow: interruption.slow,
-            slow_repack: None,
-            scan_budget: interruption.scan_budget,
-        });
+        .with_max_live_output(state.config.housekeeping_max_live_set_bytes);
+    let plan = base_plan.clone().with_keep(keep).with_faults(Faults {
+        crash_at: interruption.crash_at,
+        slow: interruption.slow,
+        slow_repack: None,
+        scan_budget: interruption.scan_budget,
+    });
 
     let result = tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        maintenance::run(&repo_path, &plan)
+        let report = maintenance::run(&repo_path, &plan)?;
+        if let Some(side) = githearth_git::layout::existing_cutover_path(&repo_path)? {
+            // The side store's recovery refs define its live set.
+            maintenance::run(&side, &base_plan)?;
+        }
+        Ok(report)
     })
     .await
     .map_err(|e| HousekeepingError::Join(e.to_string()))?;

@@ -11,12 +11,13 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 pub(super) struct Repository<'a> {
     path: &'a Path,
+    projection_source: Option<PathBuf>,
     protect_paths: bool,
 }
 
@@ -36,13 +37,10 @@ pub(crate) fn validate_edit(
     let scratch = tempfile::tempdir().map_err(|error| unavailable(error.into()))?;
     let repo = Repository {
         path: scratch.path(),
+        projection_source: None,
         protect_paths: true,
     };
-    repo.run(
-        &["init", "--bare", "--template=", "--object-format=sha1"],
-        b"",
-    )
-    .map_err(unavailable)?;
+    repo.init(layout::ObjectFormat::Sha1).map_err(unavailable)?;
     let invalid = |_| {
         ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -90,7 +88,30 @@ impl<'a> Repository<'a> {
     pub fn new(path: &'a Path) -> Self {
         Self {
             path,
+            projection_source: None,
             protect_paths: false,
+        }
+    }
+
+    pub fn init(&self, format: layout::ObjectFormat) -> Result<()> {
+        self.run(
+            &[
+                "init",
+                "--bare",
+                "--template=",
+                &format!("--object-format={}", format.as_str()),
+            ],
+            b"",
+        )?;
+        Ok(())
+    }
+
+    /// Combine the retained history and current Git history for projection.
+    /// Only the offline side-store reader uses this temporary alternate.
+    pub fn projection(&self, served: &Self) -> Self {
+        Self {
+            projection_source: Some(served.path.to_owned()),
+            ..Self::new(self.path)
         }
     }
 
@@ -109,6 +130,11 @@ impl<'a> Repository<'a> {
             .args(["-c", "core.fsync=all", "-c", "core.hooksPath=/dev/null"]);
         if self.protect_paths {
             command.args(["-c", "core.protectHFS=true", "-c", "core.protectNTFS=true"]);
+        }
+        if let Some(served) = &self.projection_source {
+            command
+                .current_dir(served)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", "objects");
         }
         command
     }
@@ -138,6 +164,66 @@ impl<'a> Repository<'a> {
 
     pub fn verify(&self) -> Result<()> {
         self.run(&["fsck", "--full", "--no-reflogs", "--no-dangling"], b"")?;
+        Ok(())
+    }
+
+    /// Transfer complete object closures without fetch negotiation or ref writes.
+    pub fn copy_from<'b>(
+        &self,
+        source: &Self,
+        roots: impl IntoIterator<Item = &'b str>,
+        previous: Option<&str>,
+    ) -> Result<()> {
+        let mut input = Vec::new();
+        for oid in roots {
+            ensure!(crate::pushes::valid_oid(oid), "invalid Git object ID");
+            writeln!(input, "{oid}")?;
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+        let checked = self.run(&["cat-file", "--batch-check=%(objectname)"], &input)?;
+        input.clear();
+        for line in std::str::from_utf8(&checked)?.lines() {
+            if let Some(oid) = line.strip_suffix(" missing") {
+                writeln!(input, "{oid}")?;
+            }
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+        if let Some(oid) = previous {
+            writeln!(input, "^{oid}")?;
+        }
+
+        let mut roots = tempfile::tempfile()?;
+        roots.write_all(&input)?;
+        roots.rewind()?;
+        let mut pack = tempfile::tempfile()?;
+        let output = source
+            .command()
+            .args(["pack-objects", "--stdout", "--revs"])
+            .stdin(roots)
+            .stdout(pack.try_clone()?)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "cannot pack Git objects from {}: {}",
+            source.path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        pack.rewind()?;
+        let indexed = self
+            .command()
+            .args(["index-pack", "--stdin"])
+            .stdin(pack)
+            .output()?;
+        ensure!(
+            indexed.status.success(),
+            "cannot store Git objects in {}: {}",
+            self.path.display(),
+            String::from_utf8_lossy(&indexed.stderr)
+        );
         Ok(())
     }
 
@@ -378,6 +464,7 @@ impl<'a> Repository<'a> {
     pub fn retain<'b>(
         &self,
         revisions: impl IntoIterator<Item = (&'b str, &'b str)>,
+        signed_tags: impl IntoIterator<Item = &'b str>,
     ) -> Result<()> {
         let mut updates = Vec::new();
         for (revision, oid) in revisions {
@@ -386,6 +473,9 @@ impl<'a> Repository<'a> {
                 "update {}{revision} {oid}",
                 layout::CUTOVER_REF_PREFIX
             )?;
+        }
+        for oid in signed_tags {
+            writeln!(updates, "update refs/githearth/signed-tags/{oid} {oid}")?;
         }
         if !updates.is_empty() {
             self.run(&["update-ref", "--stdin"], &updates)?;

@@ -240,7 +240,6 @@ async fn admit_actor(
 pub struct FetchAdmission {
     pub repository: RepositoryRow,
     pub account: Option<Uuid>,
-    pub(crate) facts: Option<crate::facts::Facts>,
 }
 
 pub async fn admit_fetch(
@@ -255,7 +254,6 @@ pub async fn admit_fetch(
             .map(|a| FetchAdmission {
                 repository: a.repository,
                 account: Some(a.account),
-                facts: Some(a.facts),
             })
     } else {
         admit_anonymous(state, org_slug, repo_name)
@@ -263,7 +261,6 @@ pub async fn admit_fetch(
             .map(|repository| FetchAdmission {
                 repository,
                 account: None,
-                facts: None,
             })
     }
 }

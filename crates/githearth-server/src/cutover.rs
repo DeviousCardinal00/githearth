@@ -560,13 +560,22 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                 position.journal_applied == position.journal_position,
                 "repository {repository} has unapplied journal records; reconcile and retry"
             );
+            let format = githearth_git::layout::detect_object_format(&path)?;
             ensure!(
-                githearth_git::layout::detect_object_format(&path)?.as_str()
-                    == position.object_format,
+                format.as_str() == position.object_format,
                 "Git object format mismatch for repository {repository}"
             );
             let repo = git::Repository::new(&path);
             repo.verify()?;
+            let mut side_path = githearth_git::layout::existing_cutover_path(&path)?;
+            if scratch.is_none() {
+                let side_path =
+                    side_path.get_or_insert_with(|| githearth_git::layout::cutover_path(&path));
+                git::Repository::new(side_path).init(format)?;
+                storage.remove_stale_locks_at(side_path)?;
+            }
+            let side = side_path.as_deref().map(git::Repository::new);
+            let projection = side.as_ref().map(|side| side.projection(&repo));
             let refs = repo.refs()?;
             if position.journal_position > 0 {
                 crate::backup::verify_journaled_refs(&position, &path, &refs)?;
@@ -579,17 +588,33 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                 &mut tx,
                 payload_root,
                 &repo,
+                projection.as_ref().unwrap_or(&repo),
                 links,
                 &mut item,
                 scratch.as_ref().map(|_| &mut projected),
             )
             .await?;
-            if report.action != Action::DryRun {
-                repo.retain(
+            if let Some(side) = side.filter(|_| scratch.is_none()) {
+                let signed_tags = item
+                    .signed_git_objects
+                    .keys()
+                    .filter(|oid| !item.revisions.contains_key(*oid))
+                    .map(String::as_str);
+                side.copy_from(
+                    &repo,
+                    item.revisions
+                        .keys()
+                        .map(String::as_str)
+                        .chain(signed_tags.clone()),
+                    None,
+                )?;
+                side.retain(
                     item.revisions
                         .iter()
                         .map(|(oid, revision)| (revision.as_str(), oid.as_str())),
+                    signed_tags,
                 )?;
+                side.verify()?;
                 update_scion_refs(&mut tx, &item).await?;
             }
         } else {
@@ -653,7 +678,8 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
 async fn import_repository(
     conn: &mut PgConnection,
     root: &Path,
-    repo: &git::Repository<'_>,
+    served: &git::Repository<'_>,
+    projection_repo: &git::Repository<'_>,
     links: BTreeMap<String, bool>,
     item: &mut RepositoryReport,
     mut projection: Option<&mut BTreeSet<(Uuid, String)>>,
@@ -662,14 +688,15 @@ async fn import_repository(
         BTreeMap::<String, BTreeMap<String, crate::changesets::FileEntry>>::new();
     let mut tips = BTreeSet::new();
     for (name, oid) in &item.git_refs {
-        if let Some(commit) = repo.peel(oid, &mut item.signed_git_objects)? {
+        if let Some(commit) = served.peel(oid, &mut item.signed_git_objects)? {
             tips.insert(commit);
         } else {
             ensure!(!name.starts_with("refs/heads/"), "non-commit branch {name}");
         }
     }
     for (oid, required) in links {
-        if repo.has_commit(&oid)? {
+        let source = if required { served } else { projection_repo };
+        if source.has_commit(&oid)? {
             tips.insert(oid);
         } else {
             ensure!(
@@ -683,8 +710,8 @@ async fn import_repository(
     tips.extend(revisions.keys().cloned());
     let payloads = native::Payloads::open(root, item.repository)?;
     let mut blobs = BTreeMap::new();
-    for oid in repo.ancestry(&tips)? {
-        let commit = repo.commit(&oid)?;
+    for oid in projection_repo.ancestry(&tips)? {
+        let commit = projection_repo.commit(&oid)?;
         if let Some(digest) = commit.signature_digest {
             item.signed_git_objects.insert(oid.clone(), digest);
         }
@@ -699,7 +726,7 @@ async fn import_repository(
                         .context("missing converted parent")
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let files = repo.snapshot(&oid, &payloads, &mut blobs)?;
+            let files = projection_repo.snapshot(&oid, &payloads, &mut blobs)?;
             let base = match parents.first() {
                 Some(parent) => match projected_files.get(parent) {
                     Some(files) => files.clone(),
@@ -871,7 +898,11 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
             // The exclusive cutover lease rules out any surviving Git writer.
             storage.remove_stale_locks_at(&path)?;
             storage.prune_empty_ref_dirs_at(&path)?;
-            let repo = git::Repository::new(&path);
+            git::Repository::new(&path).verify()?;
+            let side_path = githearth_git::layout::existing_cutover_path(&path)?
+                .with_context(|| format!("missing cutover store for repository {repository}"))?;
+            storage.remove_stale_locks_at(&side_path)?;
+            let repo = git::Repository::new(&side_path);
             for (oid, expected) in &item.signed_git_objects {
                 ensure!(
                     repo.object_digest(oid)? == *expected,
@@ -924,19 +955,6 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         (item.anchors, item.historical_links_without_revision) =
             report_anchors(anchors, &anchor_revisions);
         verified.push((item, replay));
-    }
-
-    // Reassert every recovery root before publishing any branch tips.
-    // Detached review and publication history must survive future GC.
-    for (item, replay) in &verified {
-        if let Some(replay) = replay {
-            let repo = git::Repository::new(&replay.path);
-            repo.retain(
-                item.revisions
-                    .iter()
-                    .map(|(oid, revision)| (revision.as_str(), oid.as_str())),
-            )?;
-        }
     }
 
     for (mut item, replay) in verified {
@@ -1091,6 +1109,12 @@ async fn write_revisions(
         item.replayed_revisions
             .insert(revision.clone(), oid.clone());
     }
+    repo.retain(
+        existing
+            .iter()
+            .map(|(revision, oid)| (revision.as_str(), oid.as_str())),
+        [],
+    )?;
     repo.verify()
         .with_context(|| format!("validate replayed Git objects for repository {repository}"))?;
     item.revisions = existing
@@ -1114,6 +1138,8 @@ async fn replay_branches(
     // CAS took effect or it did not; ordinary Git journal replay decides.
     crate::pushes::replay_metadata_at(pool, path, config, repository).await?;
     let repo = git::Repository::new(path);
+    let side_path = githearth_git::layout::cutover_path(path);
+    let side = git::Repository::new(&side_path);
     let mut tips: BTreeMap<_, _> = repo
         .refs()?
         .into_iter()
@@ -1171,6 +1197,8 @@ async fn replay_branches(
             }
         };
         let principal = publication.principal()?;
+        // Only a named publication's reachable closure belongs in served Git.
+        repo.copy_from(&side, [new.as_str()], current.map(String::as_str))?;
         let operation = Uuid::new_v4();
         let mut journal = Journal::open(path)?;
         journal.append_prepared_as(

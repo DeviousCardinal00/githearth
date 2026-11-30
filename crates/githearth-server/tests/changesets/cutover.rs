@@ -1,5 +1,5 @@
 use super::*;
-use githearth_git::layout::{CUTOVER_REF_PREFIX, ObjectFormat, Storage};
+use githearth_git::layout::{CUTOVER_REF_PREFIX, ObjectFormat, Storage, cutover_path};
 use githearth_server::{backup, config::Config, maintenance};
 use serde_json::{Value, json};
 use std::{
@@ -37,7 +37,7 @@ fn oid(root: &Path, reference: &str) -> String {
 
 fn strand_recovery_lock(repo: &Path, revision: &Value) -> PathBuf {
     let revision = revision.as_str().unwrap();
-    let lock = repo.join(format!("{CUTOVER_REF_PREFIX}{revision}.lock"));
+    let lock = cutover_path(repo).join(format!("{CUTOVER_REF_PREFIX}{revision}.lock"));
     fs::create_dir_all(lock.parent().unwrap()).unwrap();
     fs::write(&lock, b"interrupted update-ref").unwrap();
     lock
@@ -558,9 +558,9 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     let retained = storage.trash(deleted).unwrap();
     let locks = [
         bare.join(format!("{MAIN}.lock")),
-        bare.join(format!("{CUTOVER_REF_PREFIX}{later}.lock")),
+        cutover_path(&bare).join(format!("{CUTOVER_REF_PREFIX}{later}.lock")),
         retained.join(format!("{MAIN}.lock")),
-        retained.join(format!("{CUTOVER_REF_PREFIX}{revision}.lock")),
+        cutover_path(&retained).join(format!("{CUTOVER_REF_PREFIX}{revision}.lock")),
         retained.join("packed-refs.lock"),
     ];
     for seam in ["CUTOVER_REVERSE_PREPARED", "CUTOVER_REVERSE_REF"] {
@@ -608,7 +608,35 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     let detached_revision = detached.revision.to_string();
     let detached_id = detached_revision.strip_prefix("scion:sha256:").unwrap();
     let recovered = format!("{CUTOVER_REF_PREFIX}{detached_id}:detached");
-    assert_eq!(git(&bare, &["show", &recovered]), b"kept");
+    assert_eq!(git(&cutover_path(&bare), &["show", &recovered]), b"kept");
+    let detached_git = replay["replayed_revisions"][detached_id].as_str().unwrap();
+    assert!(
+        !storage
+            .repository_has_object(f.repository, detached_git)
+            .unwrap()
+    );
+    let side = cutover_path(&bare);
+    let garbage = work.path().join("unreachable-side-blob");
+    fs::write(&garbage, b"unreachable cutover scratch").unwrap();
+    let garbage_oid = String::from_utf8(git(
+        &side,
+        &["hash-object", "-w", garbage.to_str().unwrap()],
+    ))
+    .unwrap();
+    let mut gc = hybrid.clone();
+    gc.housekeeping_grace_seconds = 0;
+    let state = githearth_server::AppState::new(f.db.pool.clone(), gc)
+        .await
+        .unwrap();
+    assert!(matches!(
+        githearth_server::housekeeping::run_repository_now(&state, f.repository)
+            .await
+            .unwrap(),
+        githearth_server::housekeeping::Outcome::Completed(_)
+    ));
+    assert_eq!(git(&side, &["show", &recovered]), b"kept");
+    let (fanout, object) = garbage_oid.trim().split_at(2);
+    assert!(!side.join("objects").join(fanout).join(object).exists());
     assert_eq!(
         git(&bare, &["cat-file", "commit", &baseline]),
         original_commit
@@ -1079,14 +1107,34 @@ async fn cutover_keeps_private_fork_recovery_roots_out_of_git_fetch() {
     let ssh = ssh_client(&f, &mut hybrid, work.path(), reader).await;
     let hybrid_path = work.path().join("hybrid.toml");
     fs::write(&hybrid_path, toml::to_string(&hybrid).unwrap()).unwrap();
+    let served_objects = storage_snapshot(&bare.join("objects"));
     let caught_up = report(&hybrid_path, "catch-up").await;
     let revision = item(&caught_up, f.repository)["revisions"][&private_commit]
         .as_str()
         .unwrap();
     let recovery_ref = format!("{CUTOVER_REF_PREFIX}{revision}");
-    assert_eq!(oid(&bare, &recovery_ref), private_commit);
-    git(&bare, &["pack-refs", "--all"]);
-    assert!(!bare.join(&recovery_ref).exists());
+    let side = cutover_path(&bare);
+    assert_eq!(storage_snapshot(&bare.join("objects")), served_objects);
+    assert_eq!(oid(&side, &recovery_ref), private_commit);
+    assert!(!bare.join("objects/info/alternates").exists());
+    git(&side, &["pack-refs", "--all"]);
+    assert!(!side.join(&recovery_ref).exists());
+    // Once the original pin expires, served Git can prune its copy. Only the
+    // independent recovery store should keep the private object closure.
+    sqlx::query("UPDATE pinned_commits SET retain_until=now() WHERE repository_id=$1")
+        .bind(f.repository)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    git(&bare, &["gc", "--prune=now"]);
+    for oid in [&private_commit, &private_tree, &private_blob] {
+        assert!(!storage.repository_has_object(f.repository, oid).unwrap());
+    }
+    let dry = report(&hybrid_path, "dry-run").await;
+    assert_eq!(
+        item(&dry, f.repository)["revisions"][&private_commit],
+        revision
+    );
 
     let scion_path = work.path().join("scion.toml");
     let scion = config(&f, InstallationMode::ScionOnly, free_port());
@@ -1097,14 +1145,14 @@ async fn cutover_keeps_private_fork_recovery_roots_out_of_git_fetch() {
             report(&hybrid_path, "switch").await;
             // The mapping must restore a missing retention ref while the
             // original review objects are still available.
-            git(&bare, &["update-ref", "-d", &recovery_ref]);
+            git(&side, &["update-ref", "-d", &recovery_ref]);
             report(&scion_path, "fence").await;
             let reversed = report(&scion_path, "reverse").await;
             assert_eq!(
                 item(&reversed, f.repository)["revisions"][&private_commit],
                 revision
             );
-            assert_eq!(oid(&bare, &recovery_ref), private_commit);
+            assert_eq!(oid(&side, &recovery_ref), private_commit);
         }
         let hybrid_server = start(&hybrid_path, "serve", hybrid.bind, None).await;
         assert_eq!(
@@ -1125,7 +1173,11 @@ async fn cutover_keeps_private_fork_recovery_roots_out_of_git_fetch() {
             format!("ssh://git@{}/preview", hybrid.ssh_bind),
         ] {
             let target = format!("{remote}/first.git");
-            for version in ["protocol.version=0", "protocol.version=2"] {
+            for version in [
+                "protocol.version=0",
+                "protocol.version=1",
+                "protocol.version=2",
+            ] {
                 let client = tempfile::tempdir().unwrap();
                 git(client.path(), &["init"]);
                 let run = |args: &[&str]| {
@@ -1175,14 +1227,21 @@ async fn cutover_keeps_private_fork_recovery_roots_out_of_git_fetch() {
                     .unwrap();
                 assert!(fetch.status.success(), "{target}: {:?}", fetch.stderr);
                 assert_eq!(oid(client.path(), "FETCH_HEAD"), baseline);
-                assert!(
-                    !run(&["cat-file", "-e", &private_commit])
-                        .output()
-                        .await
-                        .unwrap()
-                        .status
-                        .success()
-                );
+                let fetch = run(&["fetch", "--unshallow", &target, MAIN])
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(fetch.status.success(), "{target}: {:?}", fetch.stderr);
+                for oid in [&private_commit, &private_tree, &private_blob] {
+                    assert!(
+                        !run(&["cat-file", "-e", oid])
+                            .output()
+                            .await
+                            .unwrap()
+                            .status
+                            .success()
+                    );
+                }
             }
         }
         stop(hybrid_server).await;

@@ -23,8 +23,6 @@ pub mod facts;
 pub mod fairness;
 pub mod forks;
 pub mod git_admission;
-#[doc(hidden)]
-pub mod git_fetch;
 pub mod git_hooks;
 pub mod git_http;
 pub mod housekeeping;
@@ -451,14 +449,9 @@ impl AppState {
 fn write_hooks(hooks_dir: &std::path::Path, program: &std::path::Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(hooks_dir)?;
     let program = program.display().to_string().replace('\'', "'\\''");
-    for name in ["pre-receive", "reference-transaction", "pack-objects"] {
+    for name in ["pre-receive", "reference-transaction"] {
         let path = hooks_dir.join(name);
-        let invocation = if name == "pack-objects" {
-            "git-pack-objects".to_owned()
-        } else {
-            format!("git-hook {name}")
-        };
-        let script = format!("#!/bin/sh\nexec '{program}' {invocation} \"$@\"\n");
+        let script = format!("#!/bin/sh\nexec '{program}' git-hook {name} \"$@\"\n");
         std::fs::write(&path, script)?;
         #[cfg(unix)]
         {

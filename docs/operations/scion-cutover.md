@@ -7,9 +7,9 @@ IDs, credentials, permissions, forks, pull requests, reviews, and audit history.
 Git history stays on disk with its original object IDs. Scion serves a projection
 of the commit graph with repository-scoped revision IDs.
 
-Run the rehearsal on a disposable restore of an encrypted Hybrid backup. Use
-the current server binary for both modes and apply all migrations with
-`migrate` before starting. Use local storage and run service and cutover commands
+Run the rehearsal on a disposable restore of an encrypted Hybrid backup taken
+before cutover. Use the current server binary for both modes and apply all
+migrations with `migrate` before starting. Use local storage and run service and cutover commands
 as the same service account. Use the canonical absolute storage path in both
 configurations. Keep direct Git filesystem writers, direct
 database writers, other deployments, and older binaries out of the rehearsal.
@@ -35,8 +35,13 @@ a cutover action.
    commits. It refreshes Scion branch tips from Git each time, including after
    a ref moves or disappears. A tip force-pushed away between catch-ups is
    omitted unless a scanned ref, pin, or retained review anchor still resolves
-   to it or a descendant. Previously imported tips remain mapped. Hybrid remains
-   the writer until the marker flips.
+   to it or a descendant. Previously imported tips remain mapped. Each
+   repository's independent `githearth-cutover.git` bare store holds the
+   recovery refs, their object closures, and signed tag evidence. It travels
+   with its owning repository through backup, restore, and trash. Hybrid
+   housekeeping maintains its objects using its own refs as roots. HTTP and
+   SSH use only the served Git object database. Hybrid remains the writer until
+   the marker flips.
 3. Investigate a failed Git integrity check, missing live pin, unreconciled
    journal, or unrepresentable tree before proceeding. Scion v1 supports regular
    files, their executable bit, and ordered commit parents. Symlinks, gitlinks,
@@ -90,16 +95,15 @@ a cutover action.
    recovery resolves interrupted ref updates and applies Hybrid auto-merge
    rules. Native receipts and audit records remain in PostgreSQL across handoffs.
 3. Compare the final Scion refs and receipt IDs against the replay mappings.
-   For a detached publication, verify the Git commit at
-   `refs/githearth/cutover/<raw-scion-revision>`. Reversal reasserts recovery
-   refs for all mapped revisions, including superseded publications. HTTP
-   and SSH hide the recovery refs. In repositories that contain them, protocol
-   v2 checks each requested pack root against advertised history and the
-   current merge candidates the authenticated caller may read. A deletion
-   during the Scion window stays deleted. Reversal updates the branch tips
-   before moving the repository to Hybrid trash, where undelete can recover
-   them. Scion housekeeping keeps deleted history for converted installations
-   so it remains available for reversal.
+   For a detached publication, inspect
+   `refs/githearth/cutover/<raw-scion-revision>` in `githearth-cutover.git`.
+   Reversal rebuilds recovery refs there for all mapped revisions and copies
+   the objects needed for each journaled branch publication into served Git.
+   Existing Hybrid candidates remain fetchable from their original repository.
+   A deletion during the Scion window stays deleted. Reversal updates the
+   branch tips before moving the repository to Hybrid trash, where undelete
+   can recover them. Scion housekeeping keeps deleted history for converted
+   installations so it remains available for reversal.
 4. Start Hybrid only after the reverse command succeeds. Verify the Git branch
    tips, a checkout of the test edit, and the fork review links, then restore
    Hybrid client routing. Retain the reports and both encrypted backups.
