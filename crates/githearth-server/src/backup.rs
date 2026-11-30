@@ -1684,20 +1684,11 @@ pub async fn run_backup(
     passphrase: &[u8],
     output: &Path,
 ) -> Result<BackupReport> {
-    config.validate_operations()?;
-    let scion_mode = config.installation_mode == InstallationMode::ScionOnly;
-    if !scion_mode {
-        config.check_storage_mode()?;
-    }
     if passphrase.is_empty() {
         return Err(ArchiveError::MissingKey.into());
     }
-
-    let pool = if scion_mode {
-        crate::connect_scion_preview(config).await?
-    } else {
-        crate::connect(config).await?
-    };
+    let pool = crate::connect_operations(config).await?;
+    let _lease = crate::cutover::command_lease(config, &pool).await?;
 
     // A backup publishes a database dump. Encrypt any plaintext audit IP key
     // first, and refuse when the configured installation key cannot unwrap the

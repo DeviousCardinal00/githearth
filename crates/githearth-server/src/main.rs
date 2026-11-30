@@ -4,8 +4,7 @@ use githearth_server::audit_retention::{self, DEFAULT_BATCH_SIZE};
 use githearth_server::{
     AppState, bootstrap_admin,
     config::{Config, InstallationMode},
-    connect, connect_scion_preview, doctor, installation, jobs, reconcile, reset_admin, router,
-    setup, ssh, workflows,
+    doctor, installation, jobs, reconcile, reset_admin, router, setup, ssh, workflows,
 };
 use std::{
     io::{self, BufRead, IsTerminal, Read},
@@ -435,17 +434,20 @@ async fn run(args: Args) -> Result<()> {
         args.command,
         Command::ServeScionPreview | Command::RebuildScionIndex { .. }
     ) {
-        let config = Config::load_scion_preview(args.config.as_deref())?;
-        let pool = connect_scion_preview(&config).await?;
+        let config = Config::load_operations(args.config.as_deref())?;
+        anyhow::ensure!(
+            config.installation_mode == InstallationMode::ScionOnly,
+            "Scion preview requires installation_mode = \"scion_only\""
+        );
+        let pool = githearth_server::connect_operations(&config).await?;
         if let Err(message) = doctor::schema_check(&pool).await {
             bail!("database schema does not match this binary: {message}");
         }
         if let Command::RebuildScionIndex { repository } = args.command {
-            let _lease = githearth_server::cutover::command_lease(&config)?;
+            let _lease = githearth_server::cutover::command_lease(&config, &pool).await?;
             if githearth_server::cutover::require_unfenced(&config).is_err() {
                 githearth_server::maintenance::prove(&config).await?;
             }
-            installation::verify(&pool, &config).await?;
             let _lock = githearth_server::changesets::operations::command_lock(
                 &config.storage_root,
                 false,
@@ -494,7 +496,6 @@ async fn run(args: Args) -> Result<()> {
         key_stdin,
     } = args.command
     {
-        let _lease = githearth_server::cutover::command_lease(&config)?;
         return run_backup(args.config, config, output, key_file, key_stdin).await;
     }
     if let Command::Doctor = args.command {
@@ -509,22 +510,19 @@ async fn run(args: Args) -> Result<()> {
         // Its errors already name the path and the reason.
         return ssh::generate_host_key(&config.ssh_host_key_path);
     }
+    let pool = githearth_server::connect_operations(&config).await?;
     if let Command::Maintenance { action } = args.command {
-        let _lease = githearth_server::cutover::command_lease(&config)?;
-        if config.installation_mode == githearth_server::config::InstallationMode::Hybrid {
-            config.check_storage_mode()?;
-        }
+        let _lease = githearth_server::cutover::command_lease(&config, &pool).await?;
         return run_maintenance(&config, action).await;
     }
-    let _command_lease;
-    if !matches!(args.command, Command::Serve) {
-        _command_lease = githearth_server::cutover::mutation_lease(&config)?;
-    }
+    let _command_lease = if matches!(args.command, Command::Serve | Command::Migrate { .. }) {
+        None
+    } else {
+        Some(githearth_server::cutover::mutation_lease(&config, &pool).await?)
+    };
     if let Command::Housekeeping { repository } = args.command
         && config.installation_mode == githearth_server::config::InstallationMode::ScionOnly
     {
-        let pool = connect_scion_preview(&config).await?;
-        installation::verify(&pool, &config).await?;
         let _lock =
             githearth_server::changesets::operations::command_lock(&config.storage_root, false)?;
         let store = githearth_server::changesets::ChangesetStore::open(
@@ -551,12 +549,6 @@ async fn run(args: Args) -> Result<()> {
         bail!("workflow scheduling requires a Hybrid installation");
     }
     let scion = config.installation_mode == InstallationMode::ScionOnly;
-    let pool = if scion {
-        connect_scion_preview(&config).await?
-    } else {
-        config.check_storage_mode()?;
-        connect(&config).await?
-    };
     match args.command {
         Command::Doctor | Command::ServeScionPreview | Command::RebuildScionIndex { .. } => {
             unreachable!("handled above")
@@ -576,6 +568,7 @@ async fn run(args: Args) -> Result<()> {
             } else {
                 installation::migrate(&pool, &config, |_| Ok(())).await?;
             }
+            let _lease = githearth_server::cutover::command_lease(&config, &pool).await?;
             // 0059 repairs 0045's fixed 30-day backfill with the documented
             // default; this raises it further if the operator configured a
             // longer retention. A SQL migration cannot read the config file.

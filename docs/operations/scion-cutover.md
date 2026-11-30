@@ -44,8 +44,8 @@ a cutover action.
    writable authority lock file. Cutover syncs the store and its parent directory
    before committing revision mappings. Hybrid
    housekeeping maintains its objects using its own refs as roots. HTTP and
-   SSH use only the served Git object database. Hybrid remains the writer until
-   the marker flips.
+   SSH use only the served Git object database. Hybrid remains authoritative
+   through catch-up.
 3. Investigate a failed Git integrity check, missing live pin, unreconciled
    journal, or unrepresentable tree before proceeding. Scion v1 supports regular
    files, their executable bit, and ordered commit parents. Symlinks, gitlinks,
@@ -73,14 +73,12 @@ a cutover action.
    interrupted repository lifecycle operations under the fence, replays pending
    Git journals, and captures the final journal positions and refs. It records
    the current Scion publication sequence as the replay baseline, verifies
-   native content, persists the report, commits the Scion profile to PostgreSQL,
-   and replaces the storage mode marker. The storage identity stays the same.
-   If switch or reverse stops between the profile commit and marker update,
-   rerun the same command with the source configuration to finish the handoff.
-   Both configurations fail startup until the marker matches the committed
-   profile. Start Scion with
-   its configuration, update routing, and verify a sparse read at a mapped
-   revision before directing writers there.
+   native content, and persists the report. It commits the Scion profile and
+   pending handoff to PostgreSQL, replaces the storage mode marker, and
+   finalizes the handoff in PostgreSQL.
+   The storage identity stays the same. Start Scion with its configuration,
+   update routing, and verify a sparse read at a mapped revision before
+   directing writers there.
 4. Publish a test edit in Scion and save its operation ID and revision. Scion
    preview supports its current sparse and edit APIs. In a converted site,
    new branch names must support replay into Git and cannot overlap an existing
@@ -124,14 +122,15 @@ a cutover action.
    tips, a checkout of the test edit, and the fork review links, then restore
    Hybrid client routing. Retain the reports and both encrypted backups.
 
-The storage mode marker is the authority after a crash. A failed handoff leaves
-the old mode fenced if its marker is still present. Resolve the reported
-failure and rerun the same action, keeping the service stopped. If the marker
-already changed, use the report stored in the root and start the corresponding
-mode. To abandon a forward rehearsal before the marker changes, stop the
-service and preserve the evidence before removing
-`.githearth-cutover-fence` and restarting Hybrid. During an interrupted
-reversal, finish the replay before starting Hybrid.
+After an interrupted handoff, keep the service stopped and the cutover fence
+in place. Resolve the reported failure and rerun `cutover switch` with the
+Hybrid configuration or `cutover reverse` with the Scion configuration, using
+the same command and source configuration as before. While PostgreSQL records
+a pending handoff, the retry uses the persisted report to finish marker
+publication and finalize the handoff. Both configurations refuse startup,
+offline writes, and backups while the handoff is pending. If the process
+exited after finalizing, use `doctor` with the destination configuration to
+verify the installation identity and recover the saved report from storage.
 
 ## JSON report version 1
 

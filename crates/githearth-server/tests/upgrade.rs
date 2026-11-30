@@ -475,13 +475,13 @@ async fn verify_previous_schema_upgrade(scion: bool) {
     );
     assert!(serve_stderr.contains("pending"), "stderr: {serve_stderr}");
 
-    // doctor reports fail schema: 1 pending migrations
+    // Doctor reports both the identity binding and cutover handoff migrations.
     let mut doctor_cmd = command();
     doctor_cmd.arg("doctor");
     let doctor_output = run(doctor_cmd);
     let doctor_out = stdout(&doctor_output);
     assert!(
-        doctor_out.contains("fail schema: 1 pending migrations"),
+        doctor_out.contains("fail schema: 2 pending migrations"),
         "doctor stdout: {doctor_out}"
     );
 

@@ -343,7 +343,7 @@ ok   email: not configured (smtp_host is empty); no mail is sent
 ok   email DNS: not configured; no SPF, DKIM or DMARC record is required until SMTP is enabled
 ok   limits: per-address budgets use the connection peer; no reverse proxy is configured
 ok   database: connected
-ok   schema: latest v79
+ok   schema: latest v81
 ok   installation identity: database and storage match
 ok   tokens: no legacy tokens; legacy repo:read/repo:write tokens are refused from the day after 2027-06-30
 ok   installation key: sha256:…, 1 secret(s), rotation complete

@@ -23,6 +23,7 @@ struct Identity {
     profile: String,
     storage_id: Uuid,
     pending_root: Option<String>,
+    cutover_source: Option<String>,
 }
 
 async fn has_table(conn: &mut PgConnection, table: &str) -> Result<bool> {
@@ -39,10 +40,14 @@ async fn database_identity(conn: &mut PgConnection) -> Result<Option<Identity>> 
     if !has_table(conn, "installation_identity").await? {
         return Ok(None);
     }
-    sqlx::query_as("SELECT profile, storage_id, pending_root FROM installation_identity")
-        .fetch_optional(conn)
-        .await
-        .context("cannot read database installation identity")
+    // Older archives and installations may still have the 0079 table shape.
+    sqlx::query_as(
+        "SELECT profile, storage_id, pending_root, to_jsonb(i)->>'cutover_source' AS cutover_source
+         FROM installation_identity i",
+    )
+    .fetch_optional(conn)
+    .await
+    .context("cannot read database installation identity")
 }
 
 fn storage_identity(directory: &File) -> Result<Option<Uuid>> {
@@ -158,7 +163,11 @@ fn storage_subdirectory(root: &Path, name: &str) -> Result<bool> {
     }
 }
 
-fn git_repository_inventory(root: &Path, repositories: &BTreeMap<Uuid, String>) -> Result<()> {
+fn git_repository_inventory(
+    root: &Path,
+    repositories: &BTreeMap<Uuid, String>,
+    allow_deleted_live: bool,
+) -> Result<()> {
     let mut live = BTreeSet::new();
     let has_live = storage_subdirectory(root, "repositories")?;
     let has_trash = storage_subdirectory(root, "trash")?;
@@ -178,7 +187,7 @@ fn git_repository_inventory(root: &Path, repositories: &BTreeMap<Uuid, String>) 
                 ensure!(
                     repositories
                         .get(&id)
-                        .is_some_and(|status| status != "deleted"),
+                        .is_some_and(|status| allow_deleted_live || status != "deleted"),
                     "Git storage contains repository {id} without a live database row; use the original storage and database"
                 );
             }
@@ -272,18 +281,46 @@ async fn check_legacy(
         BTreeMap::new()
     };
     let root = &config.storage_root;
+    let has_scion_storage = storage_subdirectory(root, crate::changesets::ROOT_DIR)?;
     if config.installation_mode == InstallationMode::Hybrid {
+        let projected = marked
+            && (has_scion_storage || !history.is_empty())
+            && has_table(conn, "cutover_revisions").await?
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM cutover_revisions)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM scion_changesets c
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM cutover_revisions m
+                            WHERE m.repository_id = c.repository_id AND m.scion_revision = c.revision
+                        )
+                    )",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
         ensure!(
-            history.is_empty(),
+            projected || history.is_empty(),
             "database contains Scion history; use its Scion storage or follow the installation conversion path"
         );
-        for name in [crate::changesets::ROOT_DIR, "changesets"] {
-            ensure!(
-                !storage_subdirectory(root, name)?,
-                "storage contains Scion data; use a matching installation profile"
-            );
+        ensure!(
+            (projected || !has_scion_storage) && !storage_subdirectory(root, "changesets")?,
+            "storage contains Scion data; use a matching installation profile"
+        );
+        if projected {
+            check_scion_inventory(directory, has_scion_storage, &repositories, &history)?;
         }
-        return git_repository_inventory(root, &repositories);
+        return git_repository_inventory(root, &repositories, false);
+    }
+
+    if marked
+        && has_table(conn, "cutover_site").await?
+        && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM cutover_site)")
+            .fetch_one(&mut *conn)
+            .await?
+        && crate::cutover::switch_evidence(root)?.is_some()
+    {
+        git_repository_inventory(root, &repositories, true)?;
+        return check_scion_inventory(directory, has_scion_storage, &repositories, &history);
     }
 
     ensure!(
@@ -292,15 +329,13 @@ async fn check_legacy(
     );
     let confirmed = matches!(binding, Binding::ConfirmScionPreview);
     let legacy_database = has_repositories || has_table(conn, "_sqlx_migrations").await?;
-    if !legacy_database && !confirmed && !storage_subdirectory(root, crate::changesets::ROOT_DIR)? {
+    if !legacy_database && !confirmed && !has_scion_storage {
         return Ok(());
     }
     ensure!(
         marked && (scion_schema || !legacy_database) && (!confirmed || legacy_database),
         "existing database or storage has no Scion installation identity; use the original preview database and storage"
     );
-    let directory = directory.context("Scion preview storage is missing")?;
-    let inventory = scion_repository_inventory(directory)?;
     if has_table(conn, "repository_pushes").await? {
         ensure!(
             !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM repository_pushes)")
@@ -310,18 +345,7 @@ async fn check_legacy(
             "database contains Git activity; use its Git storage or follow the installation conversion path"
         );
     }
-    for id in &inventory {
-        ensure!(
-            repositories.contains_key(id),
-            "Scion storage contains repository {id} without a database row; use the original storage and database"
-        );
-    }
-    for id in &history {
-        ensure!(
-            inventory.contains(id),
-            "database repository {id} is missing from legacy Scion storage; use the original storage and database"
-        );
-    }
+    check_scion_inventory(directory, true, &repositories, &history)?;
     ensure!(
         confirmed
             || repositories
@@ -329,6 +353,33 @@ async fn check_legacy(
                 .all(|(id, status)| status == "deleted" || history.contains(id)),
         "legacy repositories without Scion history require offline verification; see the upgrade guide for `migrate --confirm-original-scion-preview-pairing`"
     );
+    Ok(())
+}
+
+fn check_scion_inventory(
+    directory: Option<&File>,
+    has_scion_storage: bool,
+    repositories: &BTreeMap<Uuid, String>,
+    history: &BTreeSet<Uuid>,
+) -> Result<()> {
+    let directory = directory.context("Scion preview storage is missing")?;
+    let inventory = if has_scion_storage {
+        scion_repository_inventory(directory)?
+    } else {
+        BTreeSet::new()
+    };
+    for id in &inventory {
+        ensure!(
+            repositories.contains_key(id),
+            "Scion storage contains repository {id} without a database row; use the original storage and database"
+        );
+    }
+    for id in history {
+        ensure!(
+            inventory.contains(id),
+            "database repository {id} is missing from legacy Scion storage; use the original storage and database"
+        );
+    }
     Ok(())
 }
 
@@ -340,6 +391,17 @@ async fn check(
 ) -> Result<Option<Identity>> {
     let allow_pending = !matches!(binding, Binding::Verify);
     let identity = database_identity(conn).await?;
+    if let Some(source) = identity
+        .as_ref()
+        .and_then(|id| id.cutover_source.as_deref())
+    {
+        let action = if source == "hybrid" {
+            "switch"
+        } else {
+            "reverse"
+        };
+        bail!("resume cutover with `cutover {action}` using the {source} configuration");
+    }
     let root = &config.storage_root;
     let (marked, storage_id) = match directory {
         Some(directory) => (
@@ -457,8 +519,8 @@ impl CutoverBinding {
         })
     }
 
-    /// Return true if PostgreSQL committed the destination profile and the
-    /// caller needs to finish publishing its mode marker.
+    /// Return true when the profile commit is durable and marker publication
+    /// or transition finalization still needs to finish.
     pub(crate) async fn verify_source(
         &mut self,
         config: &Config,
@@ -467,21 +529,32 @@ impl CutoverBinding {
         let identity = database_identity(&mut self.conn).await?.context(
             "database has no installation identity; run migrate with its original storage root",
         )?;
+        let source = config.installation_mode;
+        let marker = InstallationMode::read_storage_at(&self.directory, &config.storage_root)?;
         ensure!(
-            config
-                .installation_mode
-                .check_storage_at(&self.directory, &config.storage_root)?
-                && storage_identity(&self.directory)? == Some(identity.storage_id),
+            storage_identity(&self.directory)? == Some(identity.storage_id),
             "database and storage installation identities differ; use the matching storage root"
         );
         ensure!(
             identity.pending_root.is_none(),
             "installation identity is pending; finish setup or run migrate"
         );
-        if destination.is_some_and(|mode| identity.profile == mode.as_str()) {
+        if let Some(recorded_source) = identity.cutover_source {
+            ensure!(
+                recorded_source == source.as_str()
+                    && destination.is_some_and(|target| {
+                        identity.profile == target.as_str()
+                            && (marker == Some(source) || marker == Some(target))
+                    }),
+                "resume cutover using the recorded {recorded_source} source configuration and matching storage"
+            );
             return Ok(true);
         }
         check_profile(config, &identity.profile)?;
+        ensure!(
+            marker == Some(source),
+            "database and storage installation modes differ"
+        );
         Ok(false)
     }
 
@@ -495,8 +568,8 @@ impl CutoverBinding {
             .execute(&mut *tx)
             .await?;
         let changed = sqlx::query(
-            "UPDATE installation_identity SET profile = $1
-             WHERE profile = $2 AND pending_root IS NULL",
+            "UPDATE installation_identity SET profile = $1, cutover_source = $2
+             WHERE profile = $2 AND pending_root IS NULL AND cutover_source IS NULL",
         )
         .bind(destination.as_str())
         .bind(source.as_str())
@@ -510,14 +583,29 @@ impl CutoverBinding {
         Ok(())
     }
 
-    pub(crate) async fn verify_destination(&mut self, config: &Config) -> Result<()> {
-        check(
-            &mut self.conn,
-            config,
-            Some(&self.directory),
-            Binding::Verify,
+    pub(crate) async fn finish_transition(
+        &mut self,
+        config: &Config,
+        source: InstallationMode,
+    ) -> Result<()> {
+        let mut tx = self.conn.begin().await?;
+        sqlx::query("SET LOCAL synchronous_commit = on")
+            .execute(&mut *tx)
+            .await?;
+        let cleared = sqlx::query(
+            "UPDATE installation_identity SET cutover_source = NULL
+             WHERE profile = $1 AND cutover_source = $2",
         )
+        .bind(config.installation_mode.as_str())
+        .bind(source.as_str())
+        .execute(&mut *tx)
         .await?;
+        ensure!(
+            cleared.rows_affected() == 1,
+            "installation profile changed during cutover"
+        );
+        check(&mut tx, config, Some(&self.directory), Binding::Verify).await?;
+        tx.commit().await?;
         Ok(())
     }
 }
@@ -543,6 +631,7 @@ async fn reserve_binding(
         profile: profile.into(),
         storage_id: id,
         pending_root: Some(root),
+        cutover_source: None,
     })
 }
 
@@ -594,6 +683,7 @@ async fn migrate_with_binding(
     prepare: impl FnOnce(bool) -> Result<()>,
     binding: Binding,
 ) -> Result<()> {
+    let _lease = crate::cutover::binding_lease(config)?;
     let mut conn = lock_database(pool).await?;
     let root = &config.storage_root;
     let (directory, created) = match open_root(config)? {
@@ -616,8 +706,7 @@ async fn migrate_with_binding(
     }
     let _storage_lock = lock_storage_for_binding(&directory).await?;
     let identity = check(&mut conn, config, Some(&directory), binding).await?;
-    if config.installation_mode == InstallationMode::ScionOnly
-        && identity.as_ref().is_none_or(|id| id.pending_root.is_some())
+    if identity.as_ref().is_none_or(|id| id.pending_root.is_some())
         && has_table(&mut conn, "scion_changesets").await?
     {
         let expected = scion::inventory(&mut conn)

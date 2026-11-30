@@ -58,6 +58,29 @@ impl InstallationMode {
         marker: &Path,
         root: &Path,
     ) -> Result<bool> {
+        let Some(found) = Self::read_storage_from(directory, marker, root)? else {
+            return Ok(false);
+        };
+        if found != self {
+            bail!(
+                "storage {} records installation mode {}, but this operation requires {}; use a compatible storage directory",
+                root.display(),
+                found.as_str(),
+                self.as_str()
+            );
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn read_storage_at(directory: &fs::File, root: &Path) -> Result<Option<Self>> {
+        Self::read_storage_from(directory, Path::new(Self::STORAGE_MARKER), root)
+    }
+
+    fn read_storage_from(
+        directory: impl std::os::fd::AsFd,
+        marker: &Path,
+        root: &Path,
+    ) -> Result<Option<Self>> {
         use rustix::fs::{Mode, OFlags, openat};
 
         let path = root.join(Self::STORAGE_MARKER);
@@ -68,7 +91,7 @@ impl InstallationMode {
             Mode::empty(),
         ) {
             Ok(fd) => fs::File::from(fd),
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(false),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(None),
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!(
@@ -91,15 +114,7 @@ impl InstallationMode {
             b"scion_only\n" => Self::ScionOnly,
             _ => bail!("unrecognized installation mode marker {}", path.display()),
         };
-        if found != self {
-            bail!(
-                "storage {} records installation mode {}, but this operation requires {}; use a compatible storage directory",
-                root.display(),
-                found.as_str(),
-                self.as_str()
-            );
-        }
-        Ok(true)
+        Ok(Some(found))
     }
 
     /// Publish a marker without replacing one installed by a concurrent process.
@@ -900,7 +915,7 @@ impl Config {
     pub(crate) fn validate_operations(&self) -> Result<()> {
         match self.installation_mode {
             InstallationMode::Hybrid => self.validate(),
-            InstallationMode::ScionOnly => self.validate_scion_preview(),
+            InstallationMode::ScionOnly => self.validate_scion_settings(),
         }
     }
 
@@ -911,11 +926,15 @@ impl Config {
     }
 
     pub(crate) fn validate_scion_preview(&self) -> Result<()> {
+        self.validate_scion_settings()?;
+        self.check_storage_mode()
+    }
+
+    fn validate_scion_settings(&self) -> Result<()> {
         anyhow::ensure!(
             self.installation_mode == InstallationMode::ScionOnly,
             "Scion preview requires installation_mode = \"scion_only\""
         );
-        self.check_storage_mode()?;
         self.validate_setup()
     }
 

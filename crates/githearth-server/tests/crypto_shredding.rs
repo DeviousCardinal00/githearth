@@ -11,7 +11,7 @@ mod database;
 use database::DisposableDatabase as Database;
 
 use githearth_server::{
-    MIGRATOR, audit,
+    audit,
     backup::{self, RestoreOptions},
     config::Config,
     connect, data_keys, hash_password, secrets, ssh,
@@ -121,7 +121,9 @@ impl Installation {
 
     async fn pool(&self) -> PgPool {
         let pool = connect(&self.config).await.unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
+        githearth_server::installation::migrate(&pool, &self.config, |_| Ok(()))
+            .await
+            .unwrap();
         pool
     }
 

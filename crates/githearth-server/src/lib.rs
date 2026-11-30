@@ -509,6 +509,11 @@ pub async fn connect_scion_preview(config: &Config) -> anyhow::Result<PgPool> {
     connect_validated(config).await
 }
 
+pub async fn connect_operations(config: &Config) -> anyhow::Result<PgPool> {
+    config.validate_operations()?;
+    connect_validated(config).await
+}
+
 pub(crate) async fn connect_validated(config: &Config) -> anyhow::Result<PgPool> {
     let options = PgConnectOptions::from_str(&config.database_url)
         .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection URL"))?

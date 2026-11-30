@@ -20,6 +20,13 @@ and database history, and verifies the digest of every blob referenced by a
 manifest. A missing blob or mismatch stops migration before it records an
 identity or applies schema changes.
 
+For a cutover rehearsal at schema 0078, run `migrate` with the configuration
+that matches the storage mode marker. Hybrid can retain a verified Scion
+projection after catch-up or reversal. Scion can retain Git repositories
+when PostgreSQL has the switch baseline and storage has the switch report.
+If a 0079 handoff is interrupted, resume it with the binary that started it
+before upgrading. See the [cutover runbook](scion-cutover.md) for recovery.
+
 Scion preview repositories with no published edits may have no storage
 directory. Use the [offline binding procedure](#bind-a-preview-with-empty-repositories)
 for these installations. A service that used `serve-scion-preview` can use

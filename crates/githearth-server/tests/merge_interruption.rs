@@ -129,6 +129,9 @@ impl Fixture {
             ssh_enabled: false,
             ..Config::default()
         };
+        githearth_server::installation::migrate(&db.pool, &config, |_| Ok(()))
+            .await
+            .unwrap();
         let state = AppState::new(db.pool.clone(), config.clone())
             .await
             .unwrap();

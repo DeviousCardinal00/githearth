@@ -141,37 +141,43 @@ fn inherit_lease<const N: usize>(files: [File; N]) -> Result<Arc<[File]>> {
     Ok(Arc::from(files))
 }
 
-/// Take a shared lease before inspecting the mode marker. Mode transitions
-/// require the exclusive lease, including when the old daemon restarts.
-pub fn command_lease(config: &Config) -> Result<Arc<[File]>> {
+async fn verified_authority_lock(config: &Config, pool: &PgPool) -> Result<File> {
+    // Verify before creating a lease file and again under the lease.
+    installation::verify(pool, config).await?;
     let lease = authority_lock(&config.storage_root, false)?;
-    config
-        .installation_mode
-        .check_storage(&config.storage_root)?;
-    inherit_lease([lease])
+    installation::verify(pool, config).await?;
+    Ok(lease)
 }
 
-pub fn mutation_lease(config: &Config) -> Result<Option<Arc<[File]>>> {
-    // Setup and migration may be validating a new or mismatched root. Only
-    // serving and cutover initialize the authority lease.
-    let lease = match config.storage_root.join(AUTHORITY).symlink_metadata() {
-        Ok(_) => Some(command_lease(config)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
+/// Keep the verified profile and mode stable while the command runs.
+pub async fn command_lease(config: &Config, pool: &PgPool) -> Result<Arc<[File]>> {
+    inherit_lease([verified_authority_lock(config, pool).await?])
+}
+
+pub async fn mutation_lease(config: &Config, pool: &PgPool) -> Result<Arc<[File]>> {
+    let lease = command_lease(config, pool).await?;
     require_unfenced(config)?;
     Ok(lease)
 }
 
+/// Setup and migration can be preparing an unbound root. Serialize with
+/// cutover when the authority lease already exists.
+pub(crate) fn binding_lease(config: &Config) -> Result<Option<Arc<[File]>>> {
+    match config.storage_root.join(AUTHORITY).symlink_metadata() {
+        Ok(_) => Ok(Some(inherit_lease([authority_lock(
+            &config.storage_root,
+            false,
+        )?])?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub async fn serve_lease(config: &Config, pool: &PgPool) -> Result<Arc<[File]>> {
-    // Check the pairing before creating any files, then check again while
-    // holding the authority lease in case cutover started during preflight.
-    installation::verify(pool, config).await?;
-    let lease = authority_lock(&config.storage_root, false)?;
-    installation::verify(pool, config).await?;
+    let authority = verified_authority_lock(config, pool).await?;
     let server = exclusive_file_lock(&config.storage_root, SERVER)
         .context("another server or its Git subprocess still owns this installation")?;
-    inherit_lease([lease, server])
+    inherit_lease([authority, server])
 }
 
 pub fn fenced(config: &Config) -> Result<bool> {
@@ -247,10 +253,9 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         repositories: Vec::new(),
     };
     if action == Action::Fence {
-        let _lease = command_lease(config)?;
+        let pool = crate::connect_operations(config).await?;
+        let _lease = command_lease(config, &pool).await?;
         let _command = exclusive_file_lock(root, COMMAND)?;
-        let pool = crate::connect_validated(config).await?;
-        installation::verify(&pool, config).await?;
         let fence = arm(config).await?;
         report.late_write_handling = match fence {
             Fence::NotRunning { .. } => "listeners stopped; next startup remains fenced",
@@ -261,7 +266,6 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
     }
 
     let _lease = inherit_lease([authority_lock(root, true)?])?;
-    mode.check_storage(root)?;
     ensure!(
         matches!(maintenance::prove(config).await?, Fence::NotRunning { .. }),
         "stop the entire source service after draining it"
@@ -280,17 +284,10 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         _ => None,
     };
     if transition.is_some() {
-        ensure!(
-            fenced(config)?,
-            "run cutover fence before changing authority"
-        );
         report.late_write_handling =
             "source fenced and stopped; previous mode refused at startup after handoff".into();
     }
-    let pool = match mode {
-        Mode::Hybrid => crate::connect(config).await?,
-        Mode::ScionOnly => crate::connect_scion_preview(config).await?,
-    };
+    let pool = crate::connect_operations(config).await?;
     crate::doctor::schema_check(&pool)
         .await
         .map_err(|error| anyhow::anyhow!("database schema does not match: {error}"))?;
@@ -312,6 +309,12 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         );
         publish_mode(config, &mut binding, target).await?;
         return Ok(report);
+    }
+    if transition.is_some() {
+        ensure!(
+            fenced(config)?,
+            "run cutover fence before changing authority"
+        );
     }
     if action == Action::Switch {
         let storage = Arc::new(Storage::open_with(
@@ -350,11 +353,15 @@ async fn publish_mode(config: &Config, binding: &mut CutoverBinding, mode: Mode)
         Mode::STORAGE_MARKER,
         marker.as_bytes(),
     )?;
+    crate::testseam::hold("CUTOVER_MODE_PUBLISHED").await;
     binding
-        .verify_destination(&Config {
-            installation_mode: mode,
-            ..config.clone()
-        })
+        .finish_transition(
+            &Config {
+                installation_mode: mode,
+                ..config.clone()
+            },
+            config.installation_mode,
+        )
         .await
 }
 
