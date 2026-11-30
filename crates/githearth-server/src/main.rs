@@ -708,7 +708,6 @@ async fn run(args: Args) -> Result<()> {
             let _outbox = githearth_server::outbox::spawn(state.clone(), jobs_shutdown.clone());
             let jobs = jobs::spawn(state.clone(), registry, jobs_shutdown.clone());
             let ci_reaper = workflows::spawn_reaper(state.pool.clone(), jobs_shutdown.clone());
-            let socket = bind_http(config.bind)?;
             let _ssh = if config.ssh_enabled {
                 ssh::load_host_key(&config.ssh_host_key_path)?;
                 let authenticate = githearth_server::ssh_keys::authenticator(state.pool.clone());
@@ -720,7 +719,7 @@ async fn run(args: Args) -> Result<()> {
                 None
             };
             let service = router(state).into_make_service_with_connect_info::<SocketAddr>();
-            let (listener, shutdown) = listen_http(socket)?;
+            let (listener, shutdown) = listen_http(config.bind).await?;
             tracing::info!(bind = %config.bind, "HTTP server listening; use loopback or a trusted TLS proxy");
             if config.metrics_enabled {
                 tracing::info!(
@@ -1034,13 +1033,13 @@ async fn serve_scion(config: Config, pool: sqlx::PgPool) -> Result<()> {
         githearth_server::secrets::BACKFILL_BATCH,
     )
     .await?;
-    let socket = bind_http(config.bind)?;
+    let bind = config.bind;
     let state = AppState::for_scion_preview(pool, config).await?;
     let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
     let housekeeping =
         githearth_server::housekeeping::spawn_scion(state.clone(), housekeeping_shutdown.clone());
     let service = router(state).into_make_service_with_connect_info::<SocketAddr>();
-    let (listener, shutdown) = listen_http(socket)?;
+    let (listener, shutdown) = listen_http(bind).await?;
     let result = axum::serve(listener, service)
         .with_graceful_shutdown(shutdown)
         .await;
@@ -1511,28 +1510,15 @@ async fn run_maintenance(config: &Config, action: MaintenanceCommand) -> Result<
     Ok(())
 }
 
-fn bind_http(bind: SocketAddr) -> Result<tokio::net::TcpSocket> {
-    let bind_socket = || -> std::io::Result<_> {
-        let socket = if bind.is_ipv4() {
-            tokio::net::TcpSocket::new_v4()?
-        } else {
-            tokio::net::TcpSocket::new_v6()?
-        };
-        #[cfg(not(windows))]
-        socket.set_reuseaddr(true)?;
-        socket.bind(bind)?;
-        Ok(socket)
-    };
-    bind_socket().context("cannot bind HTTP listener")
-}
-
-fn listen_http(
-    socket: tokio::net::TcpSocket,
+async fn listen_http(
+    bind: SocketAddr,
 ) -> Result<(tokio::net::TcpListener, impl Future<Output = ()>)> {
     // Startup keeps the default signal disposition until initialization is
     // complete. Register before listening so a TCP probe cannot race it.
     let shutdown = shutdown_signal()?;
-    let listener = socket.listen(128).context("cannot listen for HTTP")?;
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .context("cannot bind HTTP listener")?;
     Ok((listener, shutdown))
 }
 

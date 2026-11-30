@@ -5,7 +5,7 @@ mod database;
 mod migrated_database;
 use migrated_database::TestDb;
 
-use githearth_git::object_store::{ObjectKey, ObjectStoreError, TenantId};
+use githearth_git::object_store::{ObjectKey, ObjectStoreError, TenantId, UploadId};
 use githearth_server::config::Config;
 use githearth_server::reconcile::{self, Summary};
 use githearth_server::{AppState, repositories};
@@ -176,37 +176,73 @@ fn repo_path(storage_root: &Path, id: Uuid) -> PathBuf {
 async fn periodic_reconciliation_reclaims_an_abandoned_upload() {
     let env = setup(30).await;
     let config = Config {
-        object_upload_deadline_seconds: 60,
+        object_upload_deadline_seconds: 86_400,
         reconcile_interval_seconds: 5,
         ..test_config_with_pool(&env.db.url, &env.storage_root, 30, 4)
     };
     let state = AppState::new(env.pool.clone(), config).await.unwrap();
     let tenant = TenantId::new(env.org);
     let key = ObjectKey::parse("ci/unfinished").unwrap();
-    let created_at = std::time::Instant::now();
-    let upload = state.objects.create_multipart(tenant, &key).unwrap();
-    state
-        .objects
-        .upload_part(tenant, &key, &upload, 1, b"unfinished")
-        .unwrap();
+    let create_upload = || {
+        let upload = state.objects.create_multipart(tenant, &key).unwrap();
+        state
+            .objects
+            .upload_part(tenant, &key, &upload, 1, b"unfinished")
+            .unwrap();
+        upload
+    };
+    let upload = create_upload();
     assert_eq!(state.objects.usage(tenant).unwrap().upload_bytes, 10);
+    assert_eq!(
+        reconcile::reconcile_once(&state, &mut HashMap::new())
+            .await
+            .unwrap()
+            .uploads_cleaned,
+        0,
+        "a live upload must survive reconciliation"
+    );
+    assert_eq!(state.objects.usage(tenant).unwrap().upload_bytes, 10);
+
+    // The sweeper uses the persisted wall-clock timestamp. Age it directly
+    // so the result does not depend on how a monotonic timer tracks it.
+    let expire = |upload: &UploadId| {
+        let manifest = env
+            .storage_root
+            .join("objects/uploads")
+            .join(env.org.simple().to_string())
+            .join(key.as_str())
+            .join(upload.to_string())
+            .join("upload.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        data["created_unix_seconds"] = 0.into();
+        data["updated_unix_seconds"] = 0.into();
+        let updated = tempfile::NamedTempFile::new_in(manifest.parent().unwrap()).unwrap();
+        serde_json::to_writer(updated.as_file(), &data).unwrap();
+        updated.persist(manifest).unwrap();
+    };
+    expire(&upload);
     let handle = reconcile::spawn(state.clone());
 
-    tokio::time::timeout(Duration::from_secs(90), async {
-        while state.objects.usage(tenant).unwrap().upload_bytes != 0 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    })
-    .await
-    .expect("the running reconciler must release the abandoned part's quota");
-    assert!(
-        created_at.elapsed() >= Duration::from_secs(60),
-        "a live upload was reclaimed early"
-    );
-    assert!(matches!(
-        state.objects.list_parts(tenant, &key, &upload),
-        Err(ObjectStoreError::InvalidUpload(_))
-    ));
+    let wait_for_cleanup = async |upload: &UploadId| {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while state.objects.usage(tenant).unwrap().upload_bytes != 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the running reconciler must release the abandoned part's quota");
+        assert!(matches!(
+            state.objects.list_parts(tenant, &key, upload),
+            Err(ObjectStoreError::InvalidUpload(_))
+        ));
+    };
+    wait_for_cleanup(&upload).await;
+
+    // Create another upload after startup cleanup to exercise a later tick.
+    let upload = create_upload();
+    expire(&upload);
+    wait_for_cleanup(&upload).await;
     handle.abort();
     let _ = handle.await;
     drop(state);

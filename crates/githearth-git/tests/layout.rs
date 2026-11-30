@@ -1,6 +1,7 @@
 use githearth_git::StorageError;
 use githearth_git::layout::{
     ObjectFormat, Storage, StorageOptions, check_git_version, detect_object_format, parse_version,
+    permanent_objects_size,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -61,6 +62,18 @@ fn repo_dir(root: &Path, id: Uuid) -> PathBuf {
 
 fn tmp_dir(root: &Path, op: Uuid) -> PathBuf {
     root.join("tmp").join(op.simple().to_string())
+}
+
+#[test]
+fn permanent_quota_excludes_quarantine_directories_but_counts_regular_files() {
+    let fixture = Fixture::new();
+    let objects = fixture.0.join("objects");
+    fs::create_dir_all(objects.join("tmp_objdir-incoming-live/ab")).unwrap();
+    fs::create_dir_all(objects.join("ab")).unwrap();
+    fs::write(objects.join("tmp_objdir-incoming-live/ab/object"), [0; 21]).unwrap();
+    fs::write(objects.join("tmp_objdir-incoming-file"), [0; 5]).unwrap();
+    fs::write(objects.join("ab/object"), [0; 7]).unwrap();
+    assert_eq!(permanent_objects_size(&objects).unwrap(), 12);
 }
 
 #[test]

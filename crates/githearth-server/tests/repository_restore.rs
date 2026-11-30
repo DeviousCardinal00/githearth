@@ -115,7 +115,7 @@ async fn fixture_session(pool: &PgPool, account: Uuid) -> String {
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     sqlx::query(
         "INSERT INTO sessions (token_hash,account_id,expires_at) \
-         VALUES (sha256($1::bytea),$2,clock_timestamp() + interval '1 hour')",
+         VALUES (sha256($1::bytea),$2,clock_timestamp() + interval '4 hours')",
     )
     .bind(&token)
     .bind(account)
@@ -175,7 +175,14 @@ async fn setup_with(ssh_enabled: bool) -> Env {
     fixture_org_grant(&pool, org_id, owner, "owner").await;
     let owner_token = fixture_session(&pool, owner).await;
 
-    let state = AppState::new(pool.clone(), config).await.unwrap();
+    let mut state = AppState::new(pool.clone(), config).await.unwrap();
+    // These fixtures stay fresh through setup and Git subprocesses under load.
+    // The stale-session cases explicitly backdate authentication by a day.
+    state.authz = Arc::new(
+        githearth_authz::Engine::new()
+            .unwrap()
+            .with_fresh_auth(Duration::from_secs(4 * 60 * 60)),
+    );
     let app = router(state.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

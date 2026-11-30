@@ -1350,6 +1350,277 @@ pub fn update_ref_expected(
 mod tests {
     use super::*;
 
+    async fn fixture() -> (
+        crate::test_database::TestDb,
+        tempfile::TempDir,
+        AppState,
+        Uuid,
+        Uuid,
+        Uuid,
+    ) {
+        let db = crate::test_database::TestDb::new().await;
+        let directory = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            database_url: db.url.clone(),
+            storage_root: directory.path().to_owned(),
+            repository_quota_bytes: 0,
+            organization_quota_bytes: 1024 * 1024,
+            ..Default::default()
+        };
+        let state = AppState::new(db.pool.clone(), config).await.unwrap();
+        let owner = sqlx::query_scalar(
+            "INSERT INTO accounts (id, username, password_hash)
+             VALUES (gen_random_uuid(), 'owner', 'unused') RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let organization = sqlx::query_scalar(
+            "INSERT INTO organizations (id, slug, name)
+             VALUES (gen_random_uuid(), 'org', 'Organization') RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let repository = sqlx::query_scalar(
+            "INSERT INTO repositories (id, organization_id, name, created_by, operation_id, status, visibility)
+             VALUES (gen_random_uuid(), $1, 'repo', $2, gen_random_uuid(), 'active', 'private') RETURNING id",
+        )
+        .bind(organization)
+        .bind(owner)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        (db, directory, state, owner, organization, repository)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+    async fn cutover_fences_legacy_hooks_and_authenticates_quota_backfill() {
+        let (db, directory, state, owner, _, repository) = fixture().await;
+        let legacy_socket = directory.path().join("run/hook-fixture.sock");
+        let hook = tokio::net::UnixListener::bind(&legacy_socket).unwrap();
+        let error = require_legacy_cutover(&db.pool, directory.path(), true)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot fence legacy hook service")
+        );
+        drop(hook);
+
+        sqlx::query("UPDATE repository_journal_heads SET legacy = true WHERE repository_id = $1")
+            .bind(repository)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let error = anchor_legacy_journals(&state, false).await.unwrap_err();
+        assert!(error.to_string().contains("offline cutover"));
+        let error = anchor_legacy_journals(&state, true).await.unwrap_err();
+        assert!(error.to_string().contains("storage missing"));
+
+        let path = state
+            .storage
+            .create(
+                repository,
+                Uuid::new_v4(),
+                githearth_git::layout::ObjectFormat::Sha1,
+            )
+            .unwrap();
+        let update = Update {
+            old: "0".repeat(40),
+            new: "1".repeat(40),
+            reference: "refs/heads/main".into(),
+        };
+        let mut journal = Journal::open(&path).unwrap();
+        let operation = Uuid::new_v4();
+        journal
+            .append_prepared(operation, Some(owner), vec![update], None)
+            .unwrap();
+        journal.append_marker(operation, Kind::Committed).unwrap();
+        let prepared = journal.live_frames()[0].bytes().to_vec();
+        // Leave the live file intact as if the legacy writer stopped during rotation.
+        let overlap = path.join("githearth/journal.1");
+        std::fs::write(&overlap, &prepared[..prepared.len() / 2]).unwrap();
+        anchor_legacy_journals(&state, true).await.unwrap();
+        assert!(!overlap.exists());
+
+        let log = path.join("githearth/journal");
+        let complete = std::fs::read(&log).unwrap();
+        let quota = || {
+            sqlx::query_as::<_, (bool, i64, Option<i64>, i64)>(
+                "SELECT legacy, sequence, journal_bytes, reserved_bytes
+                 FROM repository_journal_heads WHERE repository_id = $1",
+            )
+            .bind(repository)
+            .fetch_one(&db.pool)
+        };
+        assert_eq!(
+            quota().await.unwrap(),
+            (false, 2, Some(complete.len() as i64), 0)
+        );
+
+        // Simulate an authenticated head from before quota accounting and a
+        // publication whose final frame only made it to PostgreSQL.
+        sqlx::query(
+            "UPDATE repository_journal_heads SET journal_bytes = NULL WHERE repository_id = $1",
+        )
+        .bind(repository)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let torn = &complete[..complete.len() - 1];
+        std::fs::write(&log, []).unwrap();
+        let error = anchor_legacy_journals(&state, false).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(JournalError::Unauthenticated { sequence: 2 })
+        ));
+        assert_eq!(quota().await.unwrap(), (false, 2, None, 0));
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+
+        std::fs::write(&log, torn).unwrap();
+        anchor_legacy_journals(&state, false).await.unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), complete);
+        assert_eq!(
+            quota().await.unwrap(),
+            (false, 2, Some(complete.len() as i64), 0)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+    async fn expired_quota_cannot_advance_a_checkpoint_and_retry_releases_unused_bytes() {
+        let (db, _directory, state, owner, organization, repository) = fixture().await;
+        let path = state
+            .storage
+            .create(
+                repository,
+                Uuid::new_v4(),
+                githearth_git::layout::ObjectFormat::Sha1,
+            )
+            .unwrap();
+        let _guard = state.storage.lock_repository(repository).await.unwrap();
+        let updates = ["first", "second"].map(|name| Update {
+            old: "0".repeat(40),
+            new: "1".repeat(40),
+            reference: format!("refs/heads/{name}"),
+        });
+        let reservations = updates.clone().map(|update| (update, true));
+        let register = || {
+            Publication::register(
+                &state,
+                repository,
+                Uuid::new_v4(),
+                owner,
+                None,
+                None,
+                Arc::new(()),
+            )
+        };
+        let (_token, publication) = register();
+        let duplicate = [reservations[0].clone(), reservations[0].clone()];
+        assert!(
+            publication
+                .reserve_receive(&state, organization, 20, 10, &duplicate)
+                .await
+                .unwrap_err()
+                .contains("duplicate ref updates")
+        );
+        publication
+            .reserve_receive(&state, organization, 20, 10, &reservations)
+            .await
+            .unwrap();
+        let changed = Update {
+            new: "2".repeat(40),
+            ..updates[0].clone()
+        };
+        assert!(
+            publication
+                .journal(&state, Kind::Prepared, vec![changed])
+                .await
+                .unwrap_err()
+                .contains("does not match its quota reservation")
+        );
+        sqlx::query(
+            "UPDATE repository_quota_reservations SET expires_at = now() - interval '1 day'
+             WHERE repository_id = $1",
+        )
+        .bind(repository)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(
+            publication
+                .journal(&state, Kind::Prepared, vec![updates[0].clone()])
+                .await
+                .unwrap_err()
+                .contains("expired or insufficient quota reservation")
+        );
+        let journal_state = || {
+            sqlx::query_as::<_, (i64, i64, i64, i64)>(
+                "SELECT sequence, journal_bytes, reserved_bytes,
+                    (SELECT count(*) FROM repository_journal_prefixes WHERE repository_id = $1)
+                 FROM repository_journal_heads WHERE repository_id = $1",
+            )
+            .bind(repository)
+            .fetch_one(&db.pool)
+        };
+        assert_eq!(journal_state().await.unwrap(), (0, 0, 0, 0));
+        assert_eq!(Journal::open(&path).unwrap().last_sequence(), 0);
+        assert!(matches!(
+            publication.close().await,
+            PublicationFinish::Drained(Some(ReplayError::Invalid(_)))
+        ));
+
+        let (_retry_token, retry) = register();
+        retry
+            .reserve_receive(&state, organization, 20, 10, &reservations)
+            .await
+            .unwrap();
+        retry
+            .journal(&state, Kind::Prepared, vec![updates[0].clone()])
+            .await
+            .unwrap();
+        let (projected, remaining): (Option<i64>, i64) = sqlx::query_as(
+            "SELECT object_bytes, journal_bytes FROM repository_quota_reservations WHERE repository_id = $1",
+        )
+        .bind(repository)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(projected, None);
+        assert!(remaining > OUTCOME_RESERVE_BYTES);
+        let (_, bytes, reserved, prefixes) = journal_state().await.unwrap();
+        assert!(bytes > 0);
+        assert_eq!((reserved, prefixes), (OUTCOME_RESERVE_BYTES, 1));
+        retry
+            .journal(&state, Kind::Aborted, vec![updates[0].clone()])
+            .await
+            .unwrap();
+        assert!(matches!(
+            retry.close().await,
+            PublicationFinish::Drained(None)
+        ));
+        let reservation_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM repository_quota_reservations WHERE repository_id = $1)",
+        )
+        .bind(repository)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(!reservation_exists);
+        let journal = Journal::open(&path).unwrap();
+        assert_eq!(journal.last_sequence(), 2);
+        let bytes = journal
+            .live_frames()
+            .iter()
+            .map(|frame| frame.bytes().len() as i64)
+            .sum();
+        assert_eq!(journal_state().await.unwrap(), (2, bytes, 0, 2));
+    }
+
     #[test]
     fn snapshot_repair_requires_an_authenticated_final_frame() {
         let directory = tempfile::tempdir().unwrap();

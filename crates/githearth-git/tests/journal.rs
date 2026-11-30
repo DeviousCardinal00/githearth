@@ -523,6 +523,51 @@ fn rotation_rewrites_an_archive_left_by_a_crashed_rotation() {
 }
 
 #[test]
+fn interrupted_rotation_only_trusts_an_archive_matching_the_live_prefix() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let mut journal = Journal::open(&repo).unwrap();
+    for new in ["a".repeat(40), "b".repeat(40)] {
+        journal
+            .append_prepared(
+                Uuid::new_v4(),
+                None,
+                vec![update(&"0".repeat(40), &new, "refs/heads/main")],
+                None,
+            )
+            .unwrap();
+    }
+    let dir = repo.join("githearth");
+    let archive = dir.join("journal.1");
+    let first = &journal.live_frames()[0];
+    fs::write(&archive, first.bytes()).unwrap();
+    assert!(journal.all_archived_frames().unwrap().is_empty());
+
+    let mut record = first.record().clone();
+    record.updates[0].new = "c".repeat(40);
+    let substituted = Frame::encode(record).unwrap();
+    fs::write(&archive, substituted.bytes()).unwrap();
+    assert!(matches!(
+        journal.all_archived_frames(),
+        Err(JournalError::Unauthenticated { sequence: 1 })
+    ));
+    assert!(matches!(
+        journal.recover_legacy_archives(),
+        Err(JournalError::Unauthenticated { sequence: 1 })
+    ));
+    assert_eq!(fs::read(&archive).unwrap(), substituted.bytes());
+
+    // An archive can never consume the final live frame.
+    let full = journal_bytes(&repo);
+    fs::write(&archive, &full).unwrap();
+    assert!(matches!(
+        journal.recover_legacy_archives(),
+        Err(JournalError::Unauthenticated { sequence: 1 })
+    ));
+    assert_eq!(journal_bytes(&repo), full);
+}
+
+#[test]
 fn classify_covers_every_outcome() {
     let prepared = |updates: Vec<Update>| Record {
         sequence: 0,
