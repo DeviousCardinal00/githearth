@@ -4,6 +4,7 @@
 mod database;
 use database::DisposableDatabase;
 
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::{
     fs,
@@ -104,7 +105,7 @@ async fn migrate_before_installation_identity(pool: &PgPool) {
     previous.run(pool).await.unwrap();
 }
 
-async fn insert_repository(pool: &PgPool, admin: Uuid) -> Uuid {
+async fn insert_repository(pool: &PgPool, admin: Uuid, status: &str) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query(
         "WITH org AS (
@@ -112,11 +113,12 @@ async fn insert_repository(pool: &PgPool, admin: Uuid) -> Uuid {
              RETURNING id
          )
          INSERT INTO repositories (id, organization_id, name, status, operation_id, created_by)
-         SELECT $1, id, 'fixture', 'active', gen_random_uuid(), $3 FROM org",
+         SELECT $1, id, 'fixture', $4, gen_random_uuid(), $3 FROM org",
     )
     .bind(id)
     .bind(format!("org-{}", id.simple()))
     .bind(admin)
+    .bind(status)
     .execute(pool)
     .await
     .unwrap();
@@ -164,7 +166,7 @@ async fn legacy_hybrid_rejects_swapped_roots_without_binding_or_moving_repositor
         ("second", &second, &second_pool),
     ] {
         migrate_before_installation_identity(pool).await;
-        let id = insert_repository(pool, bootstrap_admin(pool).await).await;
+        let id = insert_repository(pool, bootstrap_admin(pool).await, "active").await;
         let root = temp.path().join(name);
         let storage = githearth_git::layout::Storage::open(&root).unwrap();
         let repository = storage
@@ -231,6 +233,170 @@ async fn legacy_hybrid_rejects_swapped_roots_without_binding_or_moving_repositor
     }
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn legacy_hybrid_accepts_unpublished_lifecycle_rows_but_rejects_foreign_trash() {
+    let database = DisposableDatabase::fresh("githearth_tupg_lifecycle").await;
+    let pool = PgPool::connect(&database.url).await.unwrap();
+    migrate_before_installation_identity(&pool).await;
+    let admin = bootstrap_admin(&pool).await;
+    let root = tempfile::tempdir().unwrap();
+    let storage = githearth_git::layout::Storage::open(root.path()).unwrap();
+    let active = insert_repository(&pool, admin, "active").await;
+    for status in ["creating", "failed", "deleting", "restoring", "deleted"] {
+        let id = insert_repository(&pool, admin, status).await;
+        assert!(!storage.has_repository(id));
+    }
+    let foreign = Uuid::new_v4();
+    for id in [active, foreign] {
+        storage
+            .create(id, Uuid::new_v4(), githearth_core::GitObjectFormat::Sha1)
+            .unwrap();
+    }
+    let trash = storage.trash(foreign).unwrap();
+    let migrate = || {
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", &database.url)
+            .env("GITHEARTH_STORAGE_ROOT", root.path())
+            .arg("migrate");
+        run(command)
+    };
+    let rejected = migrate();
+    assert!(!rejected.status.success());
+    assert!(
+        stderr(&rejected).contains(&format!("Git trash contains repository {foreign}")),
+        "{}",
+        stderr(&rejected)
+    );
+    assert_unbound(&pool).await;
+    assert!(!root.path().join(".githearth-storage-id").exists());
+
+    fs::remove_dir_all(trash).unwrap();
+    let accepted = migrate();
+    assert!(accepted.status.success(), "{}", stderr(&accepted));
+    assert!(root.path().join(".githearth-storage-id").is_file());
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn legacy_scion_checks_published_blobs_before_binding() {
+    let database = DisposableDatabase::fresh("githearth_tupg_scion_blobs").await;
+    let pool = PgPool::connect(&database.url).await.unwrap();
+    migrate_before_installation_identity(&pool).await;
+    let repository = insert_repository(&pool, bootstrap_admin(&pool).await, "active").await;
+    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let original = temp.path().join("original");
+    let stale = temp.path().join("stale");
+    let objects =
+        |root: &std::path::Path| root.join("scion-v1").join(repository.simple().to_string());
+    for root in [&original, &stale] {
+        fs::create_dir_all(objects(root)).unwrap();
+        fs::write(root.join(".githearth-installation-mode"), "scion_only\n").unwrap();
+    }
+
+    let mut parents = Vec::new();
+    let mut latest_digest = String::new();
+    for (bytes, copy_to_stale) in [("original text", true), ("later edit", false)] {
+        let digest = hex::encode(Sha256::digest(bytes));
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "repository": repository,
+            "parents": parents,
+            "changes": { "readme": [&digest, false] },
+        }))
+        .unwrap();
+        let revision = hex::encode(Sha256::digest(&manifest));
+        sqlx::query(
+            "INSERT INTO scion_changesets (repository_id, revision, manifest) VALUES ($1, $2, $3)",
+        )
+        .bind(repository)
+        .bind(&revision)
+        .bind(&manifest)
+        .execute(&pool)
+        .await
+        .unwrap();
+        fs::write(objects(&original).join(&digest), bytes).unwrap();
+        if copy_to_stale {
+            fs::copy(
+                objects(&original).join(&digest),
+                objects(&stale).join(&digest),
+            )
+            .unwrap();
+        }
+        parents = vec![revision];
+        latest_digest = digest;
+    }
+    sqlx::query(
+        "INSERT INTO scion_refs (repository_id, name, revision) VALUES ($1, 'refs/heads/main', $2)",
+    )
+    .bind(repository)
+    .bind(&parents[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let config_path = temp.path().join("scion.toml");
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let migrate = |root: &std::path::Path, confirm: bool| {
+        fs::write(
+            &config_path,
+            format!(
+                "database_url = {:?}\nstorage_root = {:?}\ninstallation_mode = \"scion_only\"\n",
+                database.url, root
+            ),
+        )
+        .unwrap();
+        let mut command = server();
+        command
+            .arg("--config")
+            .arg(&config_path)
+            .env("GITHEARTH_BIND", address.to_string())
+            .arg("migrate");
+        if confirm {
+            command.arg("--confirm-original-scion-preview-pairing");
+        }
+        run(command)
+    };
+    for confirm in [false, true] {
+        let missing = migrate(&stale, confirm);
+        assert!(!missing.status.success());
+        assert!(
+            stderr(&missing).contains(&latest_digest),
+            "{}",
+            stderr(&missing)
+        );
+        assert_unbound(&pool).await;
+    }
+    fs::write(objects(&stale).join(&latest_digest), "wrong bytes").unwrap();
+    for confirm in [false, true] {
+        let corrupt = migrate(&stale, confirm);
+        assert!(!corrupt.status.success());
+        assert!(
+            stderr(&corrupt).contains("Scion file digest mismatch"),
+            "{}",
+            stderr(&corrupt)
+        );
+        assert_unbound(&pool).await;
+    }
+    assert!(!stale.join(".githearth-storage-id").exists());
+    let accepted = migrate(&original, false);
+    assert!(accepted.status.success(), "{}", stderr(&accepted));
+    let (id, pending): (Uuid, Option<String>) =
+        sqlx::query_as("SELECT storage_id, pending_root FROM installation_identity")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(pending.is_none());
+    assert_eq!(
+        fs::read_to_string(original.join(".githearth-storage-id")).unwrap(),
+        format!("{id}\n")
+    );
+}
+
 async fn verify_previous_schema_upgrade(scion: bool) {
     let database = DisposableDatabase::fresh("githearth_tupg_prev").await;
     let database_url = database.url.clone();
@@ -281,7 +447,7 @@ async fn verify_previous_schema_upgrade(scion: bool) {
     let admin = bootstrap_admin(&pool).await;
     assert_eq!(query_admin_count(&pool).await, 1);
     let empty_repository = if scion {
-        Some(insert_repository(&pool, admin).await)
+        Some(insert_repository(&pool, admin, "active").await)
     } else {
         None
     };

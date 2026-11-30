@@ -1,6 +1,7 @@
 //! Binds a database and storage tree before either can be used by a server.
 use crate::{
     MIGRATOR,
+    changesets::operations as scion,
     config::{Config, InstallationMode},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -131,7 +132,6 @@ fn storage_subdirectory(root: &Path, name: &str) -> Result<bool> {
 
 fn git_repository_inventory(root: &Path, repositories: &BTreeMap<Uuid, String>) -> Result<()> {
     let mut live = BTreeSet::new();
-    let mut trash = BTreeSet::new();
     let has_live = storage_subdirectory(root, "repositories")?;
     let has_trash = storage_subdirectory(root, "trash")?;
     if has_live || has_trash {
@@ -162,15 +162,14 @@ fn git_repository_inventory(root: &Path, repositories: &BTreeMap<Uuid, String>) 
                     repositories.contains_key(&id),
                     "Git trash contains repository {id} without a database row; use the original storage and database"
                 );
-                trash.insert(id);
             }
         }
     }
     for (id, status) in repositories {
+        // Startup can resume interrupted operations or honor a failed or
+        // deleted row even when neither a live nor a trashed directory exists.
         ensure!(
-            status == "deleted"
-                || live.contains(id)
-                || (matches!(status.as_str(), "deleting" | "restoring") && trash.contains(id)),
+            status != "active" || live.contains(id),
             "database repository {id} is missing from legacy Git storage; use the original storage and database"
         );
     }
@@ -272,8 +271,8 @@ async fn check_legacy(
         marked && (scion_schema || !legacy_database) && (!confirmed || legacy_database),
         "existing database or storage has no Scion installation identity; use the original preview database and storage"
     );
-    let inventory =
-        scion_repository_inventory(directory.context("Scion preview storage is missing")?)?;
+    let directory = directory.context("Scion preview storage is missing")?;
+    let inventory = scion_repository_inventory(directory)?;
     if has_table(conn, "repository_pushes").await? {
         ensure!(
             !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM repository_pushes)")
@@ -494,6 +493,18 @@ async fn migrate_with_binding(
     };
     directory.lock()?;
     let identity = check(&mut conn, config, Some(&directory), binding).await?;
+    if config.installation_mode == InstallationMode::ScionOnly
+        && identity.as_ref().is_none_or(|id| id.pending_root.is_some())
+        && has_table(&mut conn, "scion_changesets").await?
+    {
+        let expected = scion::inventory(&mut conn)
+            .await
+            .context("cannot read Scion manifest inventory")?;
+        let directory = directory.try_clone()?;
+        tokio::task::spawn_blocking(move || scion::verify_objects_at(&directory, &expected))
+            .await?
+            .context("cannot verify Scion blobs; use the original storage and database")?;
+    }
     // Setup supplies its config and keys only after the locked check.
     prepare(created)?;
     config

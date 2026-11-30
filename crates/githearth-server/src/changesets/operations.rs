@@ -85,7 +85,11 @@ pub(crate) fn payload_path(repository: Uuid, digest: &str) -> String {
 }
 
 pub(crate) fn verify_objects(root: &Path, expected: &Inventory) -> Result<()> {
-    visit_objects(root, &expected.objects, None)
+    verify_objects_at(&contents::open_root(root)?, expected)
+}
+
+pub(crate) fn verify_objects_at(directory: &File, expected: &Inventory) -> Result<()> {
+    visit_objects_at(directory, &expected.objects, None)
 }
 
 pub(crate) fn visit_objects(
@@ -94,6 +98,14 @@ pub(crate) fn visit_objects(
     destination: Option<&Path>,
 ) -> Result<()> {
     let directory = contents::open_root(root)?;
+    visit_objects_at(&directory, objects, destination)
+}
+
+fn visit_objects_at(
+    directory: &File,
+    objects: &BTreeSet<(Uuid, String)>,
+    destination: Option<&Path>,
+) -> Result<()> {
     let target = destination.map(|path| path.join(contents::STORE));
     if let Some(target) = &target {
         fs::create_dir(target)?;
@@ -106,7 +118,7 @@ pub(crate) fn visit_objects(
             .map_err(|_| anyhow::anyhow!("invalid Scion file digest"))?;
         if current.as_ref().is_none_or(|(id, _)| id != repository) {
             let contents::Lock::Acquired(guard) =
-                contents::lock(&directory, *repository, contents::LockMode::Read)?
+                contents::lock(directory, *repository, contents::LockMode::Read)?
             else {
                 bail!(
                     "cannot open Scion objects for repository {repository}; quiesce writers and check storage"

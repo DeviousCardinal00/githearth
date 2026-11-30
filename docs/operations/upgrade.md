@@ -14,9 +14,11 @@ Scion only upgrades in place with the original preview storage, database,
 configuration and installation key. Scion preflight skips SMTP checks.
 Before writing the binding, migration checks repository IDs against the
 storage inventory in both directions. Hybrid checks the Git repository
-directories and trash. Scion checks the preview mode marker, native
-repository directories and database history. A mismatched inventory stops
-migration before it records an identity or applies schema changes.
+directories and trash, and requires a published directory for each active
+repository. Scion checks the preview mode marker, native repository directories
+and database history, and verifies the digest of every blob referenced by a
+manifest. A missing blob or mismatch stops migration before it records an
+identity or applies schema changes.
 
 Scion preview repositories with no published edits may have no storage
 directory. Use the [offline binding procedure](#bind-a-preview-with-empty-repositories)
@@ -100,8 +102,9 @@ own qualification gate. [Phase 12.2](../plan/08-delivery-backlog.md#task-12-2)
 
    The confirmation supplies provenance for repositories without history.
    The command still checks for Git push history, rejects unknown on-disk
-   Scion IDs, and requires a storage directory for every repository with
-   Scion history. It records the shared identity without creating changesets.
+   Scion IDs, requires a storage directory for every repository with Scion
+   history, and verifies every manifest-referenced blob. It records the shared
+   identity without creating changesets.
    Rerun `doctor` with the same configuration before starting `serve`.
 
 ## Rollback
