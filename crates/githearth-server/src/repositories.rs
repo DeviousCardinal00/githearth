@@ -258,18 +258,19 @@ pub async fn close_fork_pull_requests(
     actor: Uuid,
     reason: &str,
 ) -> Result<u64, sqlx::Error> {
-    // The target repository and organization of each affected pull, so every
-    // close is audited under the repository the pull request belongs to.
+    // Lock the affected pulls in the same order as transfer and ref replay.
+    // Read their target organizations for the close audit events.
     let targets: Vec<(Uuid, Uuid)> = sqlx::query_as::<_, (Uuid, Uuid)>(
         "SELECT pr.id, r.organization_id FROM pull_requests pr \
          JOIN repositories r ON r.id = pr.repository_id \
-         WHERE pr.source_repository_id = $1 AND pr.state = 'open'",
+         WHERE pr.source_repository_id = $1 AND pr.state = 'open' \
+         ORDER BY pr.id FOR NO KEY UPDATE OF pr",
     )
     .bind(source_repository_id)
     .fetch_all(&mut **tx)
     .await?;
 
-    for (pull_id, organization_id) in targets {
+    for &(pull_id, organization_id) in &targets {
         crate::event(
             &mut *tx,
             Some(organization_id),
@@ -286,13 +287,14 @@ pub async fn close_fork_pull_requests(
         .await?;
     }
 
+    let pull_ids: Vec<Uuid> = targets.into_iter().map(|(id, _)| id).collect();
     let result = sqlx::query(
         "UPDATE pull_requests SET state = 'closed', closed_at = now(), \
          closed_reason = $1, updated_at = now() \
-         WHERE source_repository_id = $2 AND state = 'open'",
+         WHERE id = ANY($2)",
     )
     .bind(reason)
-    .bind(source_repository_id)
+    .bind(&pull_ids)
     .execute(&mut **tx)
     .await?;
     Ok(result.rows_affected())
@@ -833,6 +835,7 @@ impl TransferRows {
         .bind(self.repository_id)
         .execute(&mut **tx)
         .await?;
+        crate::workflows::repository_transferred(tx, self.repository_id).await?;
         // Every repository-scoped grant on the moved repository is revoked: a
         // grant's subject must belong to the organization that owns the
         // repository (ADR 0002), and after the move the source subjects no
@@ -880,20 +883,26 @@ impl TransferRows {
 pub struct OpenPull {
     pub id: Uuid,
     pub number: i32,
-    pub source_repository_id: Uuid,
     pub organization_id: Uuid,
 }
 
-/// Every open pull request on the repository: same-repository ones (their head
-/// is the repository's own branch) and cross-repository ones from a fork.
-pub async fn open_pulls(
+/// Lock incoming open or approved fork pulls in UUID order. Transfer closes
+/// open pulls and removes approvals even for pulls that have since closed.
+pub(crate) async fn lock_open_fork_pulls(
     conn: &mut PgConnection,
     repository_id: Uuid,
 ) -> Result<Vec<OpenPull>, sqlx::Error> {
     sqlx::query_as::<_, OpenPull>(
-        "SELECT pr.id, pr.number, pr.source_repository_id, r.organization_id \
-         FROM pull_requests pr JOIN repositories r ON r.id = pr.repository_id \
-         WHERE pr.repository_id = $1 AND pr.state = 'open' ORDER BY pr.number",
+        "WITH locked AS MATERIALIZED (
+             SELECT pr.id, pr.number, r.organization_id, pr.state
+             FROM pull_requests pr JOIN repositories r ON r.id = pr.repository_id
+             WHERE pr.repository_id = $1 AND pr.source_repository_id <> pr.repository_id
+               AND (pr.state = 'open' OR EXISTS (
+                   SELECT 1 FROM ci_fork_approvals WHERE pull_request_id = pr.id
+               ))
+             ORDER BY pr.id FOR NO KEY UPDATE OF pr
+         )
+         SELECT id, number, organization_id FROM locked WHERE state = 'open' ORDER BY id",
     )
     .bind(repository_id)
     .fetch_all(conn)

@@ -344,6 +344,18 @@ fn check_disk(config: &Config, checks: &mut Vec<Check>) {
         .ancestors()
         .find(|p| p.exists())
         .unwrap_or(Path::new("."));
+    #[cfg(target_os = "linux")]
+    if config.installation_mode == crate::config::InstallationMode::ScionOnly
+        && rustix::fs::statfs(path).is_ok_and(|stat| stat.f_type == rustix::fs::NFS_SUPER_MAGIC)
+    {
+        checks.push(Check::warn(
+            "storage",
+            format_args!(
+                "{} is on NFS. Run Scion writers on one host only.",
+                path.display()
+            ),
+        ));
+    }
     checks.push(match rustix::fs::statvfs(path) {
         Ok(stat) => {
             let (warn, free) = disk_status(
@@ -734,7 +746,7 @@ async fn jobs_check(pool: &PgPool, timeout_seconds: u64, outbox_kinds: &[String]
          count(*) FILTER (WHERE state = 'pending' AND not_before < now() - interval '60 seconds' \
                             AND NOT (kind = ANY($2))), \
          count(*) FILTER (WHERE state = 'running' AND lease_expires_at < now() - make_interval(secs => $1)) \
-         FROM jobs",
+         FROM jobs WHERE kind <> 'ci.workflow'",
     )
     .bind((2 * timeout_seconds) as f64)
     .bind(outbox_kinds)

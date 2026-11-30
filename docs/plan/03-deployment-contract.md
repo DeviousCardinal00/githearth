@@ -64,6 +64,10 @@ Metadata status may temporarily lag the committed Git result. A reconciler reads
 
 ## Scion only writes and recovery
 
+Run Scion writers on one host. Multiple writer hosts sharing a storage mount
+are unsupported until qualified in [Phase 14](08-delivery-backlog.md#phase-14--single-region-distributed-operation).
+See the [Scion quota locking requirements](../operations/quota.md#scion-only-preview).
+
 An immutable changeset references durable contents and ordered parents. Once the content is durable, a metadata transaction records the changeset, any conditional ref update, its operation outcome, audit and outbox. Orphan collection protects unpublished in-flight contents. Recovery verifies the entire reference graph. Before a whole-installation cutover, rehearse a fork and a cross-repository review, drain writes, compare both sides at the same position and transfer authority once. Reversal must account for every write acknowledged after cutover. [Conversion and recovery gate](08-delivery-backlog.md#delivery-12)
 
 ## Expansion without replacing the product

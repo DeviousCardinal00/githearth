@@ -256,8 +256,20 @@ pub(crate) async fn run(
                 return Err(repository_api::target_refusal(access));
             }
 
+            // Fork deletion locks its repository before closing its pulls.
+            // Lock children before pulls so detaching them cannot invert that order.
+            sqlx::query(
+                "SELECT id FROM repositories WHERE parent_repository_id = $1
+                 ORDER BY id FOR NO KEY UPDATE",
+            )
+            .bind(repo_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            // Both deletion and transfer lock pulls before their merge intents.
+            let fork_pulls = repositories::lock_open_fork_pulls(&mut tx, repo_id).await?;
+
             // An in-flight merge must finish before the repository changes
-            // hands. Lock every live intent first: the merge worker commits
+            // hands. Lock every live intent before checking: the merge worker commits
             // `validating`, then `executing`, on another connection, so a bare
             // existence check could miss the transition and the cancel below
             // (which only covers queued/validating) would let the move commit
@@ -284,11 +296,6 @@ pub(crate) async fn run(
 
             // Fork pull requests: closed under the chosen policy, or refused.
             // Same-repository pulls are not touched either way.
-            let pulls = repositories::open_pulls(&mut tx, repo_id).await?;
-            let fork_pulls: Vec<_> = pulls
-                .iter()
-                .filter(|p| p.source_repository_id != repo_id)
-                .collect();
             let mut closed = 0_i64;
             if !fork_pulls.is_empty() {
                 match fork_policy {

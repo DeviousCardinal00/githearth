@@ -163,7 +163,7 @@ pub async fn admit(
     // The same throttled sign-in as the API and the browser form (M4.1
     // U03); the resolved client address comes from the client-IP
     // middleware, which wraps this route too.
-    let Some((account_id, fingerprint)) = crate::sign_in_with_password_fingerprint(
+    let Some(verified) = crate::sign_in(
         state,
         &username,
         &password,
@@ -187,9 +187,9 @@ pub async fn admit(
 
     admit_account(
         state,
-        account_id,
+        verified.id,
         false,
-        CredentialRef::VerifiedPassword(fingerprint),
+        CredentialRef::VerifiedPassword(verified.fingerprint()),
         org_slug,
         repo_name,
         want,

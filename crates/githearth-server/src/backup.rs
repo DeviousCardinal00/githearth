@@ -14,7 +14,10 @@
 //! the configuration and the host key. A refusal or failure removes whatever
 //! staging it created and leaves the destination untouched.
 
-use crate::config::{Config, InstallationMode};
+use crate::{
+    changesets::operations as scion,
+    config::{Config, InstallationMode},
+};
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit},
@@ -152,6 +155,8 @@ pub struct Manifest {
     pub snapshot: Option<SnapshotRecord>,
     pub postgres: PostgresPosition,
     pub repositories: Vec<RepositoryPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scion: Option<scion::Inventory>,
     /// Every stored object's key, checksum and size (ADR 0014 §1). Empty for
     /// an archive taken before the object store existed.
     #[serde(default)]
@@ -1677,13 +1682,20 @@ pub async fn run_backup(
     passphrase: &[u8],
     output: &Path,
 ) -> Result<BackupReport> {
-    config.validate()?;
-    config.check_storage_mode()?;
+    config.validate_operations()?;
+    let scion_mode = config.installation_mode == InstallationMode::ScionOnly;
+    if !scion_mode {
+        config.check_storage_mode()?;
+    }
     if passphrase.is_empty() {
         return Err(ArchiveError::MissingKey.into());
     }
 
-    let pool = crate::connect(config).await?;
+    let pool = if scion_mode {
+        crate::connect_scion_preview(config).await?
+    } else {
+        crate::connect(config).await?
+    };
 
     // A backup publishes a database dump. Encrypt any plaintext audit IP key
     // first, and refuse when the configured installation key cannot unwrap the
@@ -1827,6 +1839,10 @@ async fn build_backup(
     gate: &mut Option<crate::maintenance::OnlineGate>,
 ) -> Result<BackupReport> {
     config.check_private_paths_outside_storage()?;
+    let scion_mode = config.installation_mode == InstallationMode::ScionOnly;
+    let mut command_lock = scion_mode
+        .then(|| scion::command_lock(&config.storage_root, true))
+        .transpose()?;
 
     // The metadata position and the storage snapshot are taken together: a
     // repeatable-read transaction exports a snapshot for `pg_dump`, records
@@ -1852,13 +1868,19 @@ async fn build_backup(
         exported_snapshot: Some(exported.clone()),
     };
 
-    let before_snapshot = repository_positions(config, &mut conn).await?;
+    let before_snapshot = if scion_mode {
+        Vec::new()
+    } else {
+        repository_positions(config, &mut conn).await?
+    };
     // The ref digest is read from the live root now, while the gate (or the
     // fence) still holds writers, so it is the expected ref set of everything
     // that follows: the clone, the archive and the restore. It covers a ref
     // that has no journal record, which the journal replay cannot see.
     let mut recorded = before_snapshot.clone();
-    record_ref_digests(&config.storage_root, &mut recorded)?;
+    if !scion_mode {
+        record_ref_digests(&config.storage_root, &mut recorded)?;
+    }
     let objects_before = object_positions(&config.storage_root)?;
 
     // Take the storage snapshot. The online path clones the included subtrees
@@ -1884,7 +1906,11 @@ async fn build_backup(
         crate::testseam::hold("BACKUP_AFTER_SNAPSHOT").await;
     }
 
-    let after_snapshot = repository_positions(config, &mut conn).await?;
+    let after_snapshot = if scion_mode {
+        Vec::new()
+    } else {
+        repository_positions(config, &mut conn).await?
+    };
     let objects_after = object_positions(&snapshot_root)?;
     if before_snapshot != after_snapshot {
         let changed = before_snapshot
@@ -1907,12 +1933,19 @@ async fn build_backup(
 
     // The snapshot must carry every repository's client-visible refs at the
     // recorded journal position, not just a set of files that happen to exist.
-    verify_snapshot_refs(&snapshot_root, &recorded)?;
-    let refs_verified = recorded
-        .iter()
-        .all(|position| position.refs_digest.is_some());
+    if !scion_mode {
+        verify_snapshot_refs(&snapshot_root, &recorded)?;
+    }
+    let refs_verified = !scion_mode
+        && recorded
+            .iter()
+            .all(|position| position.refs_digest.is_some());
     let repositories = recorded;
     let objects = objects_after;
+
+    if online {
+        drop(command_lock.take());
+    }
 
     // Release the brief gate now. The dump and everything after it run with
     // writers active; they are after the recorded position by construction.
@@ -1943,6 +1976,11 @@ async fn build_backup(
          to publish a dump that may carry a plaintext secret",
     )?;
 
+    let scion = if scion_mode {
+        Some(scion::inventory(&mut conn).await?)
+    } else {
+        None
+    };
     dump_database(
         &config.database_url,
         &staging.join("database.dump"),
@@ -1965,6 +2003,7 @@ async fn build_backup(
         create_fenced_storage_tar(&staging.join("storage.tar"), &config.storage_root)?;
     }
     drop(snapshot_tree);
+    drop(command_lock);
 
     // The effective configuration is the one this backup was taken under.
     let config_text = toml::to_string(config)?;
@@ -2030,6 +2069,11 @@ async fn build_backup(
         refs_verified,
     });
 
+    let storage_note = if scion_mode {
+        "The dump uses the exported repeatable-read snapshot. The recorded Scion inventory binds its canonical manifest IDs to the file payloads verified in the cloned or fenced storage tree."
+    } else {
+        "The PostgreSQL position is the exported repeatable-read snapshot that pg_dump used; the dump is exactly that position. Database-to-storage consistency is additionally proved by the per-repository journal positions, and every repository's client-visible refs at those positions were verified inside the storage snapshot against a SHA-256 digest of the live ref set recorded before the snapshot and against the journal replay."
+    };
     let material = key_material(passphrase)?;
     let owner_data_keys = crate::data_keys::records(&config.data_key_directory())?;
     let manifest = Manifest {
@@ -2043,6 +2087,7 @@ async fn build_backup(
         snapshot,
         postgres,
         repositories,
+        scion,
         objects,
         config: config_part,
         ssh_host_key: host_key_part,
@@ -2069,13 +2114,7 @@ async fn build_backup(
              SHA-256. It does not cover itself (the outer AES-256-GCM tag authenticates it) and \
              it deliberately does not contain the encryption key."
                 .into(),
-            "The PostgreSQL position is the exported repeatable-read snapshot that pg_dump used; \
-             the dump is exactly that position. Database-to-storage consistency is additionally \
-             proved by the per-repository journal positions, and every repository's \
-             client-visible refs at those positions were verified inside the storage snapshot \
-             against a SHA-256 digest of the live ref set recorded before the snapshot and against \
-             the journal replay."
-                .into(),
+            storage_note.into(),
             "The manifest records the installation key id, algorithm and wrap method only. The \
              installation key itself is never written to the database or the archive; without it \
              the stored secret columns stay unreadable by design."
@@ -2130,7 +2169,12 @@ async fn build_backup(
         snapshot,
         output: output.to_path_buf(),
         bytes,
-        repositories: manifest.repositories.len(),
+        repositories: manifest
+            .scion
+            .as_ref()
+            .map_or(manifest.repositories.len(), |scion| {
+                scion.repositories as usize
+            }),
         postgres_lsn: manifest.postgres.dump_lsn,
         key_id: manifest.encryption.key_id,
     })
@@ -2161,6 +2205,10 @@ fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> 
     let storage_dir = verify.join("storage");
     extract_tar(&root.join("storage.tar"), &storage_dir)?;
     archived_configuration(&root, &storage_dir, &manifest)?;
+    if let Some(inventory) = &manifest.scion {
+        verify_objects(&storage_dir, &manifest.objects)?;
+        return scion::verify_objects(&storage_dir.canonicalize()?, inventory);
+    }
     let storage = Storage::open_existing(&storage_dir)?;
     verify_objects(&storage_dir, &manifest.objects)?;
     verify_snapshot_refs(&storage_dir, &manifest.repositories)?;
@@ -2185,8 +2233,13 @@ fn archived_configuration(root: &Path, storage: &Path, manifest: &Manifest) -> R
     if archived.installation_mode != manifest.installation_mode.unwrap_or_default() {
         bail!("the archive manifest and configuration disagree on the installation mode");
     }
-    archived.installation_mode.require_supported()?;
-    archived.installation_mode.check_storage(storage)?;
+    let marked = archived.installation_mode.check_storage(storage)?;
+    match archived.installation_mode {
+        InstallationMode::Hybrid if manifest.scion.is_none() => {}
+        InstallationMode::ScionOnly
+            if marked && manifest.scion.is_some() && manifest.repositories.is_empty() => {}
+        _ => bail!("the archive is missing a matching installation marker or history inventory"),
+    }
     Ok(archived)
 }
 
@@ -2421,6 +2474,7 @@ pub async fn recover_restored_access(pool: &PgPool) -> Result<()> {
         "DELETE FROM sessions;
          UPDATE access_tokens SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
          UPDATE ssh_keys SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
+         UPDATE ci_runners SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
          UPDATE service_accounts SET disabled_at = clock_timestamp() WHERE disabled_at IS NULL;
          UPDATE accounts SET suspended = true, must_change_password = true WHERE deleted_at IS NULL;
          INSERT INTO restored_email_history (account_id, email)
@@ -2483,7 +2537,12 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
     extract_tar(&root.join("storage.tar"), &staging.path.join("storage"))?;
     let staged_storage = staging.path.join("storage");
     let archived = archived_configuration(&root, &staged_storage, &manifest)?;
-    let storage = Storage::open_existing(&staged_storage)?;
+    let git_storage = if let Some(inventory) = &manifest.scion {
+        scion::verify_objects(&staged_storage.canonicalize()?, inventory)?;
+        None
+    } else {
+        Some(Storage::open_existing(&staged_storage)?)
+    };
     let installation_keys = restored_installation_keys(&archived)?;
     let data_key_directory = restored_data_key_directory(&archived);
     let pre_key_archive = manifest.format_version >= 3 && manifest.data_keys.is_empty();
@@ -2561,7 +2620,22 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
         .execute(&pool)
         .await
         .context("cannot isolate the restored database")?;
-        let verification = verify_restored(&pool, &storage, &manifest).await;
+        let verification = if let Some(expected) = &manifest.scion {
+            let mut conn = pool.acquire().await?;
+            let actual = scion::inventory(&mut conn).await?;
+            anyhow::ensure!(
+                expected == &actual,
+                "restored Scion history disagrees with the snapshot inventory"
+            );
+            Ok(())
+        } else {
+            verify_restored(
+                &pool,
+                git_storage.as_ref().expect("Hybrid storage"),
+                &manifest,
+            )
+            .await
+        };
         let verification = match verification {
             Ok(()) => {
                 // The restored database must be readable with the installation
@@ -2611,7 +2685,9 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
         // Every object's recorded checksum, and the manifest's inventory,
         // before the storage tree is published to the destination.
         verify_objects(&staged_storage, &manifest.objects)?;
-        verify_snapshot_refs(&staged_storage, &manifest.repositories)?;
+        if manifest.scion.is_none() {
+            verify_snapshot_refs(&staged_storage, &manifest.repositories)?;
+        }
 
         archived
             .installation_mode
@@ -2670,7 +2746,12 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
         database,
         storage_root: destination_storage,
         config_path: options.config_path.clone(),
-        repositories: manifest.repositories.len(),
+        repositories: manifest
+            .scion
+            .as_ref()
+            .map_or(manifest.repositories.len(), |scion| {
+                scion.repositories as usize
+            }),
         key_id: manifest.encryption.key_id,
         shredded_data_keys,
         pre_key_archive,
@@ -2805,7 +2886,7 @@ fn rewrite_configuration(
     let config: Config = toml::from_str(&rendered)
         .map_err(|_| anyhow::anyhow!("the restored configuration does not parse"))?;
     config
-        .validate()
+        .validate_operations()
         .map_err(|error| anyhow::anyhow!("the restored configuration is not usable: {error}"))?;
     Ok(rendered)
 }
@@ -3193,6 +3274,7 @@ esac > "$archive"
                 exported_snapshot: None,
             },
             repositories: Vec::new(),
+            scion: None,
             objects: Vec::new(),
             config: ConfigPart {
                 source: None,

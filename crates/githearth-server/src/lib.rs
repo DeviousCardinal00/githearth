@@ -76,6 +76,7 @@ mod tokens;
 pub mod transfer;
 mod transfer_ui;
 pub mod ui;
+pub mod workflows;
 
 use anyhow::Context;
 use argon2::{
@@ -244,7 +245,11 @@ impl AppState {
             pool.clone(),
             config.installation_mode,
             &config.storage_root,
-        )?;
+        )?
+        .with_quotas(
+            config.repository_quota_bytes,
+            config.organization_quota_bytes,
+        );
         Self::build_with_store(pool, config, true, Some(Arc::new(store))).await
     }
 
@@ -528,10 +533,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/me", get(me))
+        .route(
+            "/api/v1/password-reset/redeem",
+            post(account_admin::redeem_password_reset),
+        )
         .merge(browse::router())
         .merge(tokens::router());
     let json = if preview {
-        base
+        base.route(
+            "/api/v1/organizations/{org}/repositories/{name}",
+            delete(repository_api::delete),
+        )
     } else {
         base.route("/health/live", get(|| async { StatusCode::OK }))
             .route("/health/ready", get(ready))
@@ -1153,11 +1165,12 @@ pub async fn reset_admin(pool: &PgPool, username: &str) -> anyhow::Result<ResetC
         .execute(&mut *tx)
         .await?;
     account_admin::lock_enabled_admins(&mut tx).await?;
-    let id: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM accounts WHERE username = $1 FOR UPDATE")
-            .bind(username)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE username = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
+    )
+    .bind(username)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some(id) = id else {
         anyhow::bail!("no account named `{username}`; create one with bootstrap-admin first");
     };
@@ -1251,7 +1264,18 @@ pub(crate) async fn verify_password(
     let permit = acquire_auth_slot(state).await?;
     Ok(verify_password_with(state, username, password, permit)
         .await?
-        .map(|(id, _)| id))
+        .map(|verified| verified.id))
+}
+
+pub(crate) struct VerifiedPassword {
+    pub(crate) id: Uuid,
+    hash: String,
+}
+
+impl VerifiedPassword {
+    fn fingerprint(&self) -> [u8; 32] {
+        Sha256::digest(self.hash.as_bytes()).into()
+    }
 }
 
 /// Verifies a password while holding a caller-supplied authentication slot.
@@ -1262,7 +1286,7 @@ async fn verify_password_with(
     username: &str,
     password: &str,
     permit: OwnedSemaphorePermit,
-) -> ApiResult<Option<(Uuid, [u8; 32])>> {
+) -> ApiResult<Option<VerifiedPassword>> {
     if !valid_username(username) || password.len() > 1024 {
         return Ok(None);
     }
@@ -1283,18 +1307,20 @@ async fn verify_password_with(
         .as_ref()
         .map(|r| r.get::<String, _>("password_hash"))
         .unwrap_or_else(|| state.dummy_hash.to_string());
-    let fingerprint = Sha256::digest(hash.as_bytes()).into();
     let password_owned = password.to_owned();
-    let valid = password_work(permit, move || {
-        PasswordHash::new(&hash).is_ok_and(|parsed| {
+    let verified_hash = password_work(permit, move || {
+        let valid = PasswordHash::new(&hash).is_ok_and(|parsed| {
             password_hasher()
                 .verify_password(password_owned.as_bytes(), &parsed)
                 .is_ok()
-        })
+        });
+        valid.then_some(hash)
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "authentication failed"))?;
-    Ok(id.filter(|_| valid).map(|id| (id, fingerprint)))
+    Ok(id
+        .zip(verified_hash)
+        .map(|(id, hash)| VerifiedPassword { id, hash }))
 }
 
 /// The throttled sign-in decision (M4.1 U03): shared by the JSON login, the
@@ -1306,20 +1332,7 @@ pub(crate) async fn sign_in(
     username: &str,
     password: &str,
     request: login_throttle::Request,
-) -> ApiResult<Option<Uuid>> {
-    Ok(
-        sign_in_with_password_fingerprint(state, username, password, request)
-            .await?
-            .map(|(id, _)| id),
-    )
-}
-
-async fn sign_in_with_password_fingerprint(
-    state: &AppState,
-    username: &str,
-    password: &str,
-    request: login_throttle::Request,
-) -> ApiResult<Option<(Uuid, [u8; 32])>> {
+) -> ApiResult<Option<VerifiedPassword>> {
     // The anonymous login ceiling (ADR 0014 §5): before the failure throttle
     // and before Argon2. It is per client address, so a public login form
     // cannot be used to saturate the hashing pool. Sign-in is the only routed
@@ -1347,9 +1360,9 @@ async fn sign_in_with_password_fingerprint(
         None => acquire_auth_slot(state).await?,
     };
     match verify_password_with(state, username, password, permit).await {
-        Ok(Some(id)) => {
+        Ok(Some(verified)) => {
             login_throttle::succeeded(&state.pool, username).await?;
-            Ok(Some(id))
+            Ok(Some(verified))
         }
         Ok(None) => {
             login_throttle::failed(&state.pool, request, username).await?;
@@ -1359,20 +1372,45 @@ async fn sign_in_with_password_fingerprint(
     }
 }
 
-async fn login(State(state): State<AppState>, Json(input): Json<Login>) -> ApiResult<Json<Token>> {
-    let request = login_throttle::Request::from_current();
-    let id = sign_in(&state, &input.username, &input.password, request)
-        .await?
-        .ok_or_else(unauthorized)?;
+/// Creates a session only if the verified hash is still current. The account
+/// lock serializes insertion with password replacement and session revocation,
+/// while remaining compatible with the audit foreign key's KEY SHARE lock.
+pub(crate) async fn create_session(
+    state: &AppState,
+    verified: VerifiedPassword,
+) -> ApiResult<Option<String>> {
+    let mut tx = state.pool.begin().await?;
+    let current: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE id = $1 AND password_hash = $2 \
+         AND NOT suspended AND NOT must_change_password FOR NO KEY UPDATE",
+    )
+    .bind(verified.id)
+    .bind(&verified.hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(id) = current else {
+        return Ok(None);
+    };
+
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     let token = hex::encode(bytes);
     let token_hash = Sha256::digest(token.as_bytes()).to_vec();
-    let mut tx = state.pool.begin().await?;
     sqlx::query("INSERT INTO sessions (token_hash, account_id, expires_at) VALUES ($1,$2,clock_timestamp() + $3 * interval '1 second')")
         .bind(token_hash).bind(id).bind(state.config.token_ttl_seconds as f64).execute(&mut *tx).await?;
     event(&mut tx, None, id, "session.created").await?;
     tx.commit().await?;
+    Ok(Some(token))
+}
+
+async fn login(State(state): State<AppState>, Json(input): Json<Login>) -> ApiResult<Json<Token>> {
+    let request = login_throttle::Request::from_current();
+    let verified = sign_in(&state, &input.username, &input.password, request)
+        .await?
+        .ok_or_else(unauthorized)?;
+    let token = create_session(&state, verified)
+        .await?
+        .ok_or_else(unauthorized)?;
     Ok(Json(Token {
         token,
         token_type: "Bearer",

@@ -1023,6 +1023,21 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let repo = installation.create_org_and_repo();
     let repo_id: Uuid = repo["id"].as_str().unwrap().parse().unwrap();
     let token = installation.login();
+    runtime().block_on(async {
+        let pool = sqlx::PgPool::connect(&installation.database.url)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO ci_runners (id, organization_id, credential_hash, expires_at)
+             SELECT $1, id, sha256('runner credential'::bytea), now() + interval '1 hour'
+             FROM organizations WHERE slug = 'acme'",
+        )
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    });
     let (status, body) = installation.http(
         "POST",
         "/api/v1/organizations/acme/repositories/widget/issues",
@@ -1104,7 +1119,19 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let blocked = run(blocked);
     assert!(!blocked.status.success());
     assert!(both(&blocked).contains("restored installation is isolated"));
+    let mut runner = server();
+    runner
+        .arg("--config")
+        .arg(&restored_config)
+        .args(["workflow", "work-once"]);
+    let runner = run(runner);
+    assert!(!runner.status.success());
+    assert!(both(&runner).contains("restored installation is isolated"));
     let code = recover_access(&restored_config);
+    assert_eq!(
+        destination.database_scalar("SELECT count(*) FROM ci_runners WHERE revoked_at IS NOT NULL"),
+        1
+    );
 
     // Start the restored installation and read the relationships back. The
     // restored configuration already names the restored database and storage;

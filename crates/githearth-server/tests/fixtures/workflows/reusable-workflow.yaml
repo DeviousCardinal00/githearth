@@ -1,0 +1,5 @@
+version: 1
+on: workflow_dispatch
+jobs:
+  check:
+    uses: tools/verify/.github/workflows/check.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

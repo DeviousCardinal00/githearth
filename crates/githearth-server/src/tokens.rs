@@ -188,10 +188,14 @@ async fn resolve_subject(
             })
         }
         SubjectInput::Run { id } => {
+            // Workflow credentials belong to the execution boundary. Keep the
+            // existing token endpoint for independently managed run subjects.
             let row: Option<(Uuid, String, bool)> = sqlx::query_as(
                 "SELECT r.organization_id, r.status, (r.ended_at IS NOT NULL) \
                  FROM ci_runs r JOIN organizations o ON o.id = r.organization_id
-                 WHERE r.id = $1 AND r.triggered_by = $2 AND NOT o.suspended FOR SHARE OF r, o",
+                 WHERE r.id = $1 AND r.triggered_by = $2 AND NOT o.suspended
+                   AND NOT EXISTS (SELECT 1 FROM ci_workflow_runs WHERE run_id = r.id)
+                 FOR SHARE OF r, o",
             )
             .bind(id)
             .bind(caller)

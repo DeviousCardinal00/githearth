@@ -48,7 +48,6 @@ pub(crate) fn router() -> Router<AppState> {
             post(reset_password),
         )
         .route("/api/v1/me/reauthenticate", post(reauthenticate))
-        .route("/api/v1/password-reset/redeem", post(redeem_password_reset))
         .route("/api/v1/user/password", post(change_own_password))
 }
 
@@ -805,10 +804,9 @@ async fn revoke_credentials(
 }
 
 /// Stores a new hash, clears `must_change_password`, revokes every credential
-/// of the account except `keep` and clears its failed-sign-in counter, all in
-/// the caller's transaction. The counter is keyed by a hash of the username,
-/// which this reads inside the transaction so the cleared rows match
-/// [`login_throttle`].
+/// of the account except `keep`, retires all outstanding password resets
+/// and clears its failed-sign-in counter in the caller's transaction. The
+/// counter uses the hash of the current username, as in [`login_throttle`].
 pub(crate) async fn replace_password(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     account_id: Uuid,
@@ -825,6 +823,13 @@ pub(crate) async fn replace_password(
     .await?
     .ok_or_else(not_found)?;
     let revoked = revoke_credentials(tx, account_id, keep).await?;
+    sqlx::query(
+        "UPDATE password_reset_tokens SET used_at = clock_timestamp() \
+         WHERE account_id = $1 AND used_at IS NULL",
+    )
+    .bind(account_id)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query("DELETE FROM login_attempts WHERE scope = 'username' AND subject = $1")
         .bind(login_throttle::subject_username(&username))
         .execute(&mut **tx)
@@ -852,7 +857,7 @@ pub async fn reset_password_inner(state: &AppState, actor: Uuid, id: Uuid) -> Ap
     let mut tx = state.pool.begin().await?;
     lock_enabled_admins(&mut tx).await?;
     let username: Option<String> = sqlx::query_scalar(
-        "SELECT username FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+        "SELECT username FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -902,7 +907,7 @@ pub struct RedeemReset {
 /// The only action a `must_change_password` account may take: redeem its
 /// administrator-issued code and store a new password. The code is single-use
 /// and expiring, and the plaintext is only ever held in memory.
-async fn redeem_password_reset(
+pub(crate) async fn redeem_password_reset(
     State(state): State<AppState>,
     Json(input): Json<RedeemReset>,
 ) -> ApiResult<StatusCode> {
@@ -916,23 +921,21 @@ pub async fn redeem_password_reset_inner(
     code: &str,
     new_password: Secret,
 ) -> ApiResult<()> {
+    let refused = || ApiError(StatusCode::UNAUTHORIZED, "invalid or expired reset code");
     check_password(new_password.expose())?;
     if !crate::valid_username(username)
         || code.len() != 64
         || !code.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "invalid or expired reset code",
-        ));
+        return Err(refused());
     }
     let token_hash = Sha256::digest(code.as_bytes()).to_vec();
     // Validate the code before hashing. This public endpoint has no throttle,
     // so a wrong code must cost one indexed read-only SELECT, not an Argon2
     // hash that would hold an authentication slot: otherwise one
     // unauthenticated client could starve every password path.
-    let live: Option<Uuid> = sqlx::query_scalar(
-        "SELECT t.id FROM password_reset_tokens t JOIN accounts a ON a.id = t.account_id \
+    let account_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT a.id FROM password_reset_tokens t JOIN accounts a ON a.id = t.account_id \
          WHERE a.username = $1 AND t.token_hash = $2 AND t.used_at IS NULL \
          AND t.expires_at > clock_timestamp() AND t.purpose = 'administrator'",
     )
@@ -940,49 +943,36 @@ pub async fn redeem_password_reset_inner(
     .bind(&token_hash)
     .fetch_optional(&state.pool)
     .await?;
-    if live.is_none() {
-        return Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "invalid or expired reset code",
-        ));
-    }
+    let Some(account_id) = account_id else {
+        return Err(refused());
+    };
     // Only a live code pays for the hash.
     let hash = hash_password_async(state, new_password).await?;
     let mut tx = state.pool.begin().await?;
-    // Re-check and claim under the row lock: two concurrent redemptions of the
-    // same code produce exactly one success.
-    let token_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT t.id FROM password_reset_tokens t JOIN accounts a ON a.id = t.account_id \
-         WHERE a.username = $1 AND t.token_hash = $2 AND t.used_at IS NULL \
-         AND t.expires_at > clock_timestamp() AND t.purpose = 'administrator' \
-         FOR UPDATE OF t",
+    // Issuance and suspension lock the account before retiring reset codes.
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE id = $1 AND username = $2 FOR NO KEY UPDATE",
     )
+    .bind(account_id)
     .bind(username)
-    .bind(&token_hash)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(token_id) = token_id else {
-        return Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "invalid or expired reset code",
-        ));
-    };
-    let account_id: Uuid = sqlx::query_scalar(
+    if owner.is_none() {
+        return Err(refused());
+    }
+    let claimed = sqlx::query(
         "UPDATE password_reset_tokens SET used_at = clock_timestamp() \
-         WHERE id = $1 RETURNING account_id",
+         WHERE token_hash = $1 AND account_id = $2 AND purpose = 'administrator' \
+           AND used_at IS NULL AND expires_at > clock_timestamp()",
     )
-    .bind(token_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let revoked = replace_password(&mut tx, account_id, &hash, None).await?;
-    // One code is enough: retire every other outstanding code for the account.
-    sqlx::query(
-        "UPDATE password_reset_tokens SET used_at = clock_timestamp() \
-         WHERE account_id = $1 AND used_at IS NULL",
-    )
+    .bind(&token_hash)
     .bind(account_id)
     .execute(&mut *tx)
     .await?;
+    if claimed.rows_affected() != 1 {
+        return Err(refused());
+    }
+    let revoked = replace_password(&mut tx, account_id, &hash, None).await?;
     event_with(
         &mut tx,
         None,

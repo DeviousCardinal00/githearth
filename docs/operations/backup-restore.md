@@ -294,18 +294,20 @@ githearth-server --config /etc/githearth/config.toml reset-admin --username VERI
 
 The recovery command atomically invalidates all restored sessions, API tokens
 (including service and run tokens), password reset codes, email challenges and
-pending invitations as it clears the gate. It revokes restored SSH keys, disables
-restored service accounts and suspends restored user accounts pending password
-reset and access review. Re-enroll validated SSH keys and issue new credentials.
+pending invitations as it clears the gate. It revokes restored SSH keys and
+workflow runner credentials, disables restored service accounts and suspends
+restored user accounts pending password reset and access review. Re-enroll
+validated SSH keys and issue new credentials.
 Create replacement service accounts and grant only their verified permissions.
-Select a verified administrator for `reset-admin`, then start `serve` on the
-isolated host and redeem the new single-use credential. Enable other accounts
-and issue password resets after verifying their identities and permissions.
+Select a verified administrator for `reset-admin`, then start `serve` for
+Hybrid or `serve-scion-preview` for Scion-only on the isolated host. Redeem the
+new single-use credential. Enable other accounts and issue password resets
+after verifying their identities and permissions.
 
 Before exposing the host to clients, confirm that old credentials are refused
-and perform a representative clone with newly issued credentials. The
-reconciler replays journal records newer than the metadata position.
-Repositories created after the backup appear under `orphans/`.
+and use newly issued credentials to clone a Hybrid repository or read a Scion
+revision. The Hybrid reconciler replays journal records newer than the metadata
+position. Repositories created after the backup appear under `orphans/`.
 
 ## Off-host copy
 
@@ -399,9 +401,42 @@ The manual `pg_dump` / `tar` / `SHA256SUMS` / `rsync` procedure in older
 releases did not fence writers. Do not combine it with these commands; use
 `backup` and `restore`.
 
+## Scion-only preview
+
+Use the same `backup`, `maintenance` and `restore` commands against an
+explicitly marked preview installation. Configure a loopback `bind` and
+`ssh_enabled = false` for the sparse preview. Complete the
+[access recovery steps](#recover-access-before-serving) before starting
+`serve-scion-preview` with the restored configuration. Redeem the reset
+credential through `POST /api/v1/password-reset/redeem`.
+
+The online gate drains sparse writes and scheduled sweeps before exporting
+the PostgreSQL snapshot and cloning storage. The archive checks the
+repository-bound manifest hashes and each SHA-256 file payload named by
+canonical Scion manifests. `scion` in the backup manifest records this
+inventory and the digest of the ordered revision IDs. Branch tips, operation
+receipts, permissions, protection rules, fork relationships, review rows and
+pins come from the same database snapshot. Restore checks the inventory
+against the restored database and staged files before publishing the
+destination. This works even when a committed rebuild marker fences a
+derived index. Resume that rebuild with `rebuild-scion-index`.
+
+The offline rebuild and housekeeping commands share a filesystem lock with
+backup. If one is running when backup tries to capture the position, retry
+after it finishes. Later edits, deletions and reclamation on the running
+installation do not change the cloned snapshot. The
+[online integration drill](../../crates/githearth-server/tests/changesets/operations.rs)
+holds the gate open to test refusal, then applies an edit and reclaims a fork
+before the dump. Restore recovers the earlier fork, its detached reviewed
+bytes and the original permissions and protection rules.
+
+Use [portable export and import](interchange-fidelity.md) when the recipient
+needs the portable data contract.
+
 ## Portable export and import
 
-Use `githearth-server export --archive EXPORT_DIR` for a portable snapshot.
+Use `githearth-server export --archive EXPORT_DIR` for a portable v3 snapshot
+in either installation mode.
 If the source has historical username reservations, export also requires
 `--reservation-key-file NEW_PRIVATE_FILE`. The exporter creates that file
 with mode 0600 at a new path outside the archive. Keep it in separate
@@ -412,8 +447,9 @@ Use `githearth-server import --archive EXPORT_DIR --storage-root STORAGE_DIR`
 with `GITHEARTH_DATABASE_URL` set to the fresh destination. Supply the matching
 `--reservation-key-file PRIVATE_FILE` when the archive records historical
 reservations. A missing or mismatched key stops import before it creates
-the database or storage. Regenerate any pre-release v3 archive with the
-updated exporter.
+the database or storage. Regenerate pre-release Hybrid v3 archives with the
+updated exporter. Earlier Scion v3 archives carry native history and the
+identity records available when they were exported.
 
 V3 preserves required federation. Import also suspends those organizations
 pending administrator review because this release cannot admit federated

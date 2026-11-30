@@ -80,9 +80,15 @@ period permits immediate removal. The sweep syncs the directory after deletion.
 An interrupted attempt can reuse an old file safely while holding the lock,
 or recreate it after a sweep. A successful publication makes its contents
 reachable before the next sweep can classify them. This protocol covers one
-local filesystem plus its PostgreSQL database. Retention of published
-revisions, quotas, backup and restore, and distributed durability have
-separate qualification gates. [Phase 12](../plan/08-delivery-backlog.md#delivery-12)
+local filesystem plus its PostgreSQL database. Phase 12.1 uses the existing
+maintenance gate for encrypted snapshots, with canonical Scion manifests
+and their file digests as the history inventory. It also enforces the
+configured repository and organization quotas before object publication and
+expires the native history of tombstoned repositories before unlinking its
+payloads. The portable export retains native history and supports import
+with a derived index rebuild. See the [source interchange matrix](../operations/interchange-fidelity.md)
+and [Phase 12](../plan/08-delivery-backlog.md#delivery-12) for the remaining
+conversion and deployment qualification.
 
 ## Derived source index and staging reconstruction
 

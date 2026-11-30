@@ -116,7 +116,7 @@ async fn request_for_account(
 }
 
 /// Shared by the owner and administrator paths. `actor` is who asked; the link
-/// is addressed to `accounts.email` only after it has been verified.
+/// is sent to the pending address to prove ownership.
 async fn request_inner(
     state: &AppState,
     actor: Uuid,
@@ -130,7 +130,7 @@ async fn request_inner(
     let mut tx = state.pool.begin().await?;
     let row: Option<(Option<String>, bool, bool)> = sqlx::query_as(
         "SELECT email, email_verified_at IS NOT NULL, suspended FROM accounts \
-         WHERE id = $1 FOR UPDATE",
+         WHERE id = $1 FOR NO KEY UPDATE",
     )
     .bind(account_id)
     .fetch_optional(&mut *tx)
@@ -149,7 +149,7 @@ async fn request_inner(
         } else {
             ApiError(
                 StatusCode::CONFLICT,
-                "changing a verified email address is not supported yet",
+                "use the change-of-address flow for a verified email address",
             )
         });
     }
@@ -336,33 +336,35 @@ pub(crate) async fn redeem_inner(state: &AppState, token: &str) -> ApiResult<()>
     }
     let hash = token_hash(token);
     let mut tx = state.pool.begin().await?;
-    let live: Option<(Uuid, Uuid, String)> = sqlx::query_as(
-        "SELECT ev.id, ev.account_id, ev.email FROM email_verifications ev \
+    // The request path locks the account before superseding old links. Lock it
+    // first here too, then claim only if the token still matches its address.
+    let owner: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT a.id, a.email FROM email_verifications ev \
          JOIN accounts a ON a.id = ev.account_id \
          WHERE ev.token_hash = $1 AND ev.used_at IS NULL \
            AND ev.expires_at > clock_timestamp() AND a.email = ev.email \
-           AND NOT a.suspended \
-         FOR UPDATE OF ev",
+           AND a.email_verified_at IS NULL AND NOT a.suspended \
+         FOR NO KEY UPDATE OF a",
     )
     .bind(&hash)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((verification_id, account_id, email)) = live else {
+    let Some((account_id, email)) = owner else {
         return Err(refused());
     };
-    // The lookup above is the single-use guard: `used_at IS NULL` plus
-    // `FOR UPDATE OF ev` means a concurrent replay waits on the row and then
-    // re-reads the predicate against the committed `used_at`, so it is not
-    // found. This write records the use; it deliberately carries no second
-    // `used_at IS NULL` guard, so the lookup is the one place the rule lives.
-    let claimed =
-        sqlx::query("UPDATE email_verifications SET used_at = clock_timestamp() WHERE id = $1")
-            .bind(verification_id)
-            .execute(&mut *tx)
-            .await?;
-    if claimed.rows_affected() != 1 {
+    let verification_id: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE email_verifications SET used_at = clock_timestamp() \
+         WHERE token_hash = $1 AND account_id = $2 AND email = $3 \
+           AND used_at IS NULL AND expires_at > clock_timestamp() RETURNING id",
+    )
+    .bind(&hash)
+    .bind(account_id)
+    .bind(&email)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(verification_id) = verification_id else {
         return Err(refused());
-    }
+    };
     let verified = sqlx::query(
         "UPDATE accounts SET email_verified_at = clock_timestamp() \
          WHERE id = $1 AND email = $2 AND email_verified_at IS NULL",
