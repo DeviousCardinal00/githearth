@@ -2,7 +2,8 @@
 //! stay in place; only the authoritative source backend changes.
 
 mod git;
-pub(crate) use git::validate_edit;
+
+pub(crate) use git::{validate_edit, verify_recovery_store};
 
 use crate::{
     changesets::{cutover as native, operations},
@@ -504,6 +505,41 @@ fn anchors_match(report: &Report) -> bool {
         .all(|item| item.historical_links_without_revision.is_empty())
 }
 
+// The exclusive cutover lease covers both the served and side repositories.
+fn clean_side_locks(storage: &Storage, side: &Path) -> Result<()> {
+    storage.remove_stale_locks_at(side)?;
+    match fs::remove_file(side.join("config.lock")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn prepare_side_repository(
+    storage: &Storage,
+    path: &Path,
+    format: githearth_git::layout::ObjectFormat,
+) -> Result<PathBuf> {
+    if let Some(side) = githearth_git::layout::existing_cutover_path(path)? {
+        // A previous in-place init may have left an incomplete repository.
+        clean_side_locks(storage, &side)?;
+        git::Repository::new(&side).init(format)?;
+        return Ok(side);
+    }
+
+    let staged = path.join(".githearth-cutover-init");
+    match fs::remove_dir_all(&staged) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::create_dir(&staged)?;
+    git::Repository::new(&staged).init(format)?;
+    let side = githearth_git::layout::cutover_path(path);
+    fs::rename(staged, &side)?;
+    Ok(side)
+}
+
 async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<()> {
     let root = &config.storage_root;
     let storage = Storage::open_existing(root)?;
@@ -567,13 +603,11 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
             );
             let repo = git::Repository::new(&path);
             repo.verify()?;
-            let mut side_path = githearth_git::layout::existing_cutover_path(&path)?;
-            if scratch.is_none() {
-                let side_path =
-                    side_path.get_or_insert_with(|| githearth_git::layout::cutover_path(&path));
-                git::Repository::new(side_path).init(format)?;
-                storage.remove_stale_locks_at(side_path)?;
-            }
+            let side_path = if scratch.is_some() {
+                githearth_git::layout::existing_cutover_path(&path)?
+            } else {
+                Some(prepare_side_repository(&storage, &path, format)?)
+            };
             let side = side_path.as_deref().map(git::Repository::new);
             let projection = side.as_ref().map(|side| side.projection(&repo));
             let refs = repo.refs()?;
@@ -615,6 +649,7 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
                     signed_tags,
                 )?;
                 side.verify()?;
+                side.sync()?;
                 update_scion_refs(&mut tx, &item).await?;
             }
         } else {
@@ -901,7 +936,7 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
             git::Repository::new(&path).verify()?;
             let side_path = githearth_git::layout::existing_cutover_path(&path)?
                 .with_context(|| format!("missing cutover store for repository {repository}"))?;
-            storage.remove_stale_locks_at(&side_path)?;
+            clean_side_locks(&storage, &side_path)?;
             let repo = git::Repository::new(&side_path);
             for (oid, expected) in &item.signed_git_objects {
                 ensure!(
@@ -1117,6 +1152,7 @@ async fn write_revisions(
     )?;
     repo.verify()
         .with_context(|| format!("validate replayed Git objects for repository {repository}"))?;
+    repo.sync()?;
     item.revisions = existing
         .into_iter()
         .map(|(scion, git)| (git, scion))

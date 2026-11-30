@@ -308,8 +308,22 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     assert_eq!(f.counts().await.0, 0);
     assert!(!f.dir().exists());
     let lock = strand_recovery_lock(&bare, original_revision);
+    let side = cutover_path(&bare);
+    let config_lock = side.join("config.lock");
+    let packed_refs_lock = side.join("packed-refs.lock");
+    fs::write(&config_lock, b"interrupted init").unwrap();
+    fs::write(&packed_refs_lock, b"interrupted pack-refs").unwrap();
+    let fork_path = storage.read_path(fork).unwrap();
+    let staged = fork_path.join(".githearth-cutover-init");
+    fs::create_dir(&staged).unwrap();
+    fs::write(staged.join("config.lock"), b"interrupted staged init").unwrap();
     let caught_up = report(&hybrid_path, "catch-up").await;
-    assert!(!lock.exists());
+    assert!(
+        [&lock, &config_lock, &packed_refs_lock, &staged]
+            .into_iter()
+            .all(|path| !path.exists())
+    );
+    assert!(cutover_path(&fork_path).join("config").is_file());
     assert_eq!(item(&caught_up, f.repository)["imported"], 1);
     assert_eq!(
         dry["scion_revisions_sha256"],
@@ -1719,6 +1733,45 @@ fn scion_tip(report: &Value, repository: Uuid, branch: &str) -> RevisionId {
         .as_str()
         .unwrap();
     format!("scion:sha256:{raw}").parse().unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_backup_rejects_missing_recovery_store_and_mapped_commit() {
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (_, bare, baseline) = seeded_repository(&f, work.path());
+    let (hybrid_path, _) = mode_configs(&f, work.path());
+    report(&hybrid_path, "fence").await;
+    report(&hybrid_path, "switch").await;
+
+    let mut scion = config(&f, InstallationMode::ScionOnly, free_port());
+    scion.backup_snapshot_mode = "fence".into();
+    let archive = work.path().canonicalize().unwrap().join("recovery.backup");
+    let side = cutover_path(&bare);
+    fs::remove_dir_all(&side).unwrap();
+    let key = b"cutover backup recovery test key";
+    let error = backup::run_backup(&scion, None, key, &archive)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("missing its cutover store"),
+        "{error:#}"
+    );
+    assert!(!archive.exists());
+
+    fs::create_dir(&side).unwrap();
+    git(&side, &["init", "--bare"]);
+    let error = backup::run_backup(&scion, None, key, &archive)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains(&format!("mapped Git commit {baseline} is missing")),
+        "{error:#}"
+    );
+    assert!(!archive.exists());
 }
 
 #[tokio::test]

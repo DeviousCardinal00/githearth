@@ -1978,10 +1978,13 @@ async fn build_backup(
          to publish a dump that may carry a plaintext secret",
     )?;
 
-    let scion = if scion_mode {
-        Some(scion::inventory(&mut conn).await?)
+    let (scion, recovery_mappings) = if scion_mode {
+        (
+            Some(scion::inventory(&mut conn).await?),
+            recovery_mappings(&mut conn).await?,
+        )
     } else {
-        None
+        (None, Vec::new())
     };
     dump_database(
         &config.database_url,
@@ -2148,7 +2151,7 @@ async fn build_backup(
     // the backup happens: read the written archive back, verify every part,
     // extract the storage snapshot and run the same check `restore` runs.
     // Only then is the operator's output path published.
-    if let Err(error) = verify_written_archive(&archive, passphrase, staging) {
+    if let Err(error) = verify_written_archive(&archive, passphrase, staging, &recovery_mappings) {
         let _ = fs::remove_file(&archive);
         return Err(error);
     }
@@ -2185,7 +2188,12 @@ async fn build_backup(
 /// Re-reads the archive this command just wrote and refuses to publish it if
 /// it is not decryptable, checksums do not match, or the storage snapshot does
 /// not pass `Storage::check`.
-fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> Result<()> {
+fn verify_written_archive(
+    archive: &Path,
+    passphrase: &[u8],
+    staging: &Path,
+    recovery_mappings: &[RecoveryMapping],
+) -> Result<()> {
     let verify = staging.join("verify");
     fs::create_dir_all(&verify)?;
     let payload = verify.join("payload.tar");
@@ -2209,7 +2217,8 @@ fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> 
     archived_configuration(&root, &storage_dir, &manifest)?;
     if let Some(inventory) = &manifest.scion {
         verify_objects(&storage_dir, &manifest.objects)?;
-        return scion::verify_objects(&storage_dir.canonicalize()?, inventory);
+        scion::verify_objects(&storage_dir.canonicalize()?, inventory)?;
+        return verify_recovery_stores(&storage_dir, recovery_mappings);
     }
     let storage = Storage::open_existing(&storage_dir)?;
     verify_objects(&storage_dir, &manifest.objects)?;
@@ -2222,6 +2231,52 @@ fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> 
             first.subject,
             first.message
         );
+    }
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct RecoveryMapping {
+    repository_id: Uuid,
+    status: String,
+    git_oids: Vec<String>,
+}
+
+async fn recovery_mappings(conn: &mut sqlx::PgConnection) -> Result<Vec<RecoveryMapping>> {
+    // A restored dump can predate the cutover schema.
+    let has_mappings: bool =
+        sqlx::query_scalar("SELECT to_regclass('cutover_revisions') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await?;
+    if !has_mappings {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(
+        "SELECT r.id AS repository_id, r.status, array_agg(m.git_oid) AS git_oids
+         FROM cutover_revisions m JOIN repositories r ON r.id = m.repository_id
+         GROUP BY r.id",
+    )
+    .fetch_all(conn)
+    .await?)
+}
+
+fn verify_recovery_stores(root: &Path, mappings: &[RecoveryMapping]) -> Result<()> {
+    if mappings.is_empty() {
+        return Ok(());
+    }
+    let storage = Storage::open_existing(root)?;
+    for mapping in mappings {
+        let id = mapping.repository_id;
+        let path = repository_git_path(&storage, id, &mapping.status)?;
+        // A purged Hybrid trash entry retains metadata and mappings only.
+        let path = match path {
+            Some(path) => path,
+            None if mapping.status == "deleted" => continue,
+            None => bail!("repository {id} is missing its retained Git directory"),
+        };
+        let side = githearth_git::layout::existing_cutover_path(&path)?
+            .with_context(|| format!("repository {id} is missing its cutover store"))?;
+        crate::cutover::verify_recovery_store(&side, &mapping.git_oids)?;
     }
     Ok(())
 }
@@ -2609,7 +2664,8 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
                 expected == &actual,
                 "restored Scion history disagrees with the snapshot inventory"
             );
-            Ok(())
+            let mappings = recovery_mappings(&mut conn).await?;
+            verify_recovery_stores(&staged_storage, &mappings)
         } else {
             verify_restored(
                 &pool,
@@ -3309,6 +3365,7 @@ esac > "$archive"
             &archive,
             b"storage-check",
             &directory.path().join("staging"),
+            &[],
         )
         .unwrap_err()
         .to_string();

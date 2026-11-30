@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
+    fs::{self, File},
     io::{Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -19,6 +20,58 @@ pub(super) struct Repository<'a> {
     path: &'a Path,
     projection_source: Option<PathBuf>,
     protect_paths: bool,
+}
+
+pub(crate) fn verify_recovery_store(path: &Path, oids: &[String]) -> Result<()> {
+    ensure!(
+        !path.join("objects/info/alternates").try_exists()?,
+        "cutover store {} uses an alternate object database",
+        path.display()
+    );
+    let repo = Repository::new(path);
+    repo.verify()?;
+    let mut input = Vec::new();
+    for oid in oids {
+        ensure!(
+            crate::pushes::valid_oid(oid),
+            "invalid mapped Git object ID"
+        );
+        writeln!(input, "{oid}")?;
+    }
+    let output = repo.run(
+        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        &input,
+    )?;
+    let mut lines = std::str::from_utf8(&output)?.lines();
+    for oid in oids {
+        let found = lines.next().and_then(|line| line.split_once(' '));
+        ensure!(
+            found == Some((oid.as_str(), "commit")),
+            "mapped Git commit {oid} is missing from {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn sync_repository_tree(path: &Path) -> Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            sync_repository_tree(&path)?;
+        } else {
+            ensure!(
+                kind.is_file(),
+                "invalid cutover storage entry {}",
+                path.display()
+            );
+            File::open(path)?.sync_all()?;
+        }
+    }
+    File::open(path)?.sync_all()?;
+    Ok(())
 }
 
 pub(crate) fn validate_edit(
@@ -165,6 +218,20 @@ impl<'a> Repository<'a> {
     pub fn verify(&self) -> Result<()> {
         self.run(&["fsck", "--full", "--no-reflogs", "--no-dangling"], b"")?;
         Ok(())
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        let sync = || -> Result<()> {
+            sync_repository_tree(self.path)?;
+            File::open(
+                self.path
+                    .parent()
+                    .context("side repository has no parent")?,
+            )?
+            .sync_all()?;
+            Ok(())
+        };
+        sync().with_context(|| format!("cannot sync cutover store {}", self.path.display()))
     }
 
     /// Transfer complete object closures without fetch negotiation or ref writes.

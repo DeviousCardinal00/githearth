@@ -38,7 +38,10 @@ a cutover action.
    to it or a descendant. Previously imported tips remain mapped. Each
    repository's independent `githearth-cutover.git` bare store holds the
    recovery refs, their object closures, and signed tag evidence. It travels
-   with its owning repository through backup, restore, and trash. Hybrid
+   with its owning repository through backup, restore, and trash. Cutover
+   initializes the store in a staging directory and renames it into place.
+   Retries clear stale Git locks under the exclusive lease, and cutover syncs
+   the store and its parent directory before committing revision mappings. Hybrid
    housekeeping maintains its objects using its own refs as roots. HTTP and
    SSH use only the served Git object database. Hybrid remains the writer until
    the marker flips.
@@ -84,6 +87,8 @@ a cutover action.
 
 1. Run `cutover fence` with the Scion configuration. Verify a late write is
    refused, stop Scion, and take an encrypted Scion backup before reversal.
+   Backup and restore check the recovery stores and mapped Git commits for
+   live repositories and retained trash.
 2. Run `cutover reverse` with the Scion configuration. It verifies the native
    manifests and payloads, checks the retained signed Git objects, then replays
    Scion changesets as Git commits with ordered parents and equivalent trees.
