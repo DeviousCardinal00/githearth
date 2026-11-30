@@ -19,7 +19,7 @@ const MARKER: &str = ".githearth-storage-id";
 pub(crate) const STORAGE_LOCK: &str = ".githearth-installation.lock";
 const DATABASE_LOCK: i64 = 0x4748_5052_4f46_494c;
 #[derive(sqlx::FromRow)]
-struct Identity {
+pub(crate) struct Identity {
     profile: String,
     storage_id: Uuid,
     pending_root: Option<String>,
@@ -35,7 +35,7 @@ async fn has_table(conn: &mut PgConnection, table: &str) -> Result<bool> {
     .context("cannot inspect installation schema")
 }
 
-async fn database_identity(conn: &mut PgConnection) -> Result<Option<Identity>> {
+pub(crate) async fn database_identity(conn: &mut PgConnection) -> Result<Option<Identity>> {
     if !has_table(conn, "installation_identity").await? {
         return Ok(None);
     }
@@ -400,8 +400,27 @@ async fn check(
     directory: Option<&File>,
     binding: Binding,
 ) -> Result<Option<Identity>> {
-    let allow_pending = !matches!(binding, Binding::Verify);
     let identity = database_identity(conn).await?;
+    let marked = check_identity(identity.as_ref(), config, directory, binding)?;
+    if identity.is_none() {
+        check_legacy(conn, config, directory, marked, binding).await?;
+    }
+    Ok(identity)
+}
+
+pub(crate) fn verify_archived_identity(identity: Option<&Identity>, config: &Config) -> Result<()> {
+    let directory = open_root(config)?.context("archive has no storage root")?;
+    check_identity(identity, config, Some(&directory), Binding::Archive)?;
+    Ok(())
+}
+
+fn check_identity(
+    identity: Option<&Identity>,
+    config: &Config,
+    directory: Option<&File>,
+    binding: Binding,
+) -> Result<bool> {
+    let allow_pending = !matches!(binding, Binding::Verify);
     let root = &config.storage_root;
     let (marked, storage_id) = match directory {
         Some(directory) => (
@@ -410,23 +429,23 @@ async fn check(
         ),
         None => (false, None),
     };
-    match &identity {
-        Some(binding) => {
-            check_profile(config, &binding.profile)?;
+    match identity {
+        Some(identity) => {
+            check_profile(config, &identity.profile)?;
             if allow_pending
                 && storage_id.is_none()
                 && marked
-                && let (Some(pending), Some(directory)) = (&binding.pending_root, directory)
+                && let (Some(pending), Some(directory)) = (&identity.pending_root, directory)
                 && *pending == root_fingerprint(directory, root)?
             {
-                return Ok(identity);
+                return Ok(marked);
             }
             ensure!(
-                marked && storage_id == Some(binding.storage_id),
+                marked && storage_id == Some(identity.storage_id),
                 "database and storage installation identities differ; use the matching storage root"
             );
             ensure!(
-                allow_pending || binding.pending_root.is_none(),
+                allow_pending || identity.pending_root.is_none(),
                 "installation identity is pending; finish setup or run migrate"
             );
         }
@@ -439,10 +458,9 @@ async fn check(
                 storage_id.is_none(),
                 "storage belongs to a different database installation"
             );
-            check_legacy(conn, config, directory, marked, binding).await?;
         }
     }
-    Ok(identity)
+    Ok(marked)
 }
 
 pub async fn verify(pool: &PgPool, config: &Config) -> Result<()> {

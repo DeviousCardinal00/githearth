@@ -17,6 +17,7 @@
 use crate::{
     changesets::operations as scion,
     config::{Config, InstallationMode},
+    installation,
 };
 use aes_gcm::{
     Aes256Gcm, Nonce,
@@ -1861,6 +1862,7 @@ async fn build_backup(
     .fetch_one(&mut *conn)
     .await
     .context("cannot record the PostgreSQL position and export its snapshot")?;
+    let identity = installation::database_identity(&mut conn).await?;
     let postgres = PostgresPosition {
         database,
         server_version: version,
@@ -2146,7 +2148,7 @@ async fn build_backup(
     // the backup happens: read the written archive back, verify every part,
     // extract the storage snapshot and run the same check `restore` runs.
     // Only then is the operator's output path published.
-    if let Err(error) = verify_written_archive(&archive, passphrase, staging) {
+    if let Err(error) = verify_written_archive(&archive, passphrase, staging, identity.as_ref()) {
         let _ = fs::remove_file(&archive);
         return Err(error);
     }
@@ -2180,10 +2182,14 @@ async fn build_backup(
     })
 }
 
-/// Re-reads the archive this command just wrote and refuses to publish it if
-/// it is not decryptable, checksums do not match, or the storage snapshot does
-/// not pass `Storage::check`.
-fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> Result<()> {
+/// Re-reads the archive and verifies its checksums, storage integrity, and
+/// pairing with the exported database snapshot before publication.
+fn verify_written_archive(
+    archive: &Path,
+    passphrase: &[u8],
+    staging: &Path,
+    identity: Option<&installation::Identity>,
+) -> Result<()> {
     let verify = staging.join("verify");
     fs::create_dir_all(&verify)?;
     let payload = verify.join("payload.tar");
@@ -2204,7 +2210,9 @@ fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> 
     verify_parts(&root, &manifest)?;
     let storage_dir = verify.join("storage");
     extract_tar(&root.join("storage.tar"), &storage_dir)?;
-    archived_configuration(&root, &storage_dir, &manifest)?;
+    let mut archived = archived_configuration(&root, &storage_dir, &manifest)?;
+    archived.storage_root = storage_dir.clone();
+    installation::verify_archived_identity(identity, &archived)?;
     if let Some(inventory) = &manifest.scion {
         verify_objects(&storage_dir, &manifest.objects)?;
         return scion::verify_objects(&storage_dir.canonicalize()?, inventory);
@@ -3331,6 +3339,7 @@ esac > "$archive"
             &archive,
             b"storage-check",
             &directory.path().join("staging"),
+            None,
         )
         .unwrap_err()
         .to_string();

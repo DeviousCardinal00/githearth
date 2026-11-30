@@ -1124,6 +1124,25 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
         original_storage_id
     );
 
+    let stale_archive = destination.path.join("stale-storage.ghbackup");
+    let mut stale_backup = server();
+    stale_backup
+        .arg("--config")
+        .arg(&restored_config)
+        .env("GITHEARTH_STORAGE_ROOT", installation.storage())
+        .args(["backup", "--output"])
+        .arg(&stale_archive)
+        .arg("--key-file")
+        .arg(&key);
+    let rejected = run(stale_backup);
+    assert!(!rejected.status.success(), "{}", both(&rejected));
+    assert!(
+        both(&rejected).contains("database and storage installation identities differ"),
+        "{}",
+        both(&rejected)
+    );
+    assert!(!stale_archive.exists());
+
     let mut stale_recovery = server();
     stale_recovery
         .arg("--config")
