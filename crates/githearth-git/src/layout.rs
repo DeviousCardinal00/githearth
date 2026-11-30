@@ -2,6 +2,7 @@
 
 use crate::{StorageError, checked, git, journal};
 use githearth_core::{GitRef, ObjectId, RepositoryId, RepositoryReader};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -974,8 +975,11 @@ impl Storage {
             let _lease = if candidate.name.starts_with(SCRATCH_PREFIX)
                 || candidate.name.starts_with("githearth-objects-")
             {
-                let Some(lease) =
-                    tmp_lease(&path, rustix::fs::FlockOperation::NonBlockingLockExclusive)?
+                let Some(lease) = tmp_lease(
+                    &self.root,
+                    &candidate.name,
+                    rustix::fs::FlockOperation::NonBlockingLockExclusive,
+                )?
                 else {
                     continue;
                 };
@@ -998,7 +1002,17 @@ impl Storage {
 
     /// Create leased scratch for read-only commands (e.g. compare's merge-tree).
     pub fn scratch_dir(&self) -> Result<ScratchDir, StorageError> {
-        let (path, lease) = leased_tmp_dir(&self.root.join("tmp"), SCRATCH_PREFIX)?;
+        use std::os::unix::fs::DirBuilderExt;
+
+        let name = format!("{SCRATCH_PREFIX}{}", Uuid::new_v4());
+        let path = self.root.join("tmp").join(&name);
+        let lease = tmp_lease(
+            &self.root,
+            &name,
+            rustix::fs::FlockOperation::NonBlockingLockShared,
+        )?
+        .ok_or(StorageError::Timeout)?;
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(ScratchDir {
             path,
             _lease: lease,
@@ -1009,34 +1023,35 @@ impl Storage {
 const SCRATCH_PREFIX: &str = "githearth-scratch-";
 
 fn tmp_lease(
-    path: &Path,
+    root: &Path,
+    name: &str,
     operation: rustix::fs::FlockOperation,
 ) -> Result<Option<fs::File>, StorageError> {
     use rustix::fs::{CWD, Mode, OFlags, flock, openat};
     use rustix::io::Errno;
 
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let file = match openat(CWD, path, flags, Mode::empty()) {
-        Ok(file) => file,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(io::Error::from(error).into()),
-    };
+    // Use a bounded set of permanent files so cleanup can remove scratch
+    // directories without unlinking a held lock or leaking one file per use.
+    let shard = Sha256::digest(name.as_bytes())[0];
+    let locks = root.join("locks");
+    fs::create_dir_all(&locks)?;
+    let file = fs::File::from(
+        openat(
+            CWD,
+            locks.join(format!("scratch-{shard:02x}")),
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io::Error::from)?,
+    );
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("scratch lease is not a regular file").into());
+    }
     match flock(&file, operation) {
-        Ok(()) if path.is_dir() => Ok(Some(file.into())),
-        Ok(()) | Err(Errno::WOULDBLOCK) => Ok(None),
+        Ok(()) => Ok(Some(file)),
+        Err(Errno::WOULDBLOCK) => Ok(None),
         Err(error) => Err(io::Error::from(error).into()),
     }
-}
-
-fn leased_tmp_dir(root: &Path, prefix: &str) -> Result<(PathBuf, fs::File), StorageError> {
-    use std::os::unix::fs::DirBuilderExt;
-
-    let path = root.join(format!("{prefix}{}", Uuid::new_v4()));
-    fs::DirBuilder::new().mode(0o700).create(&path)?;
-    // Reconciliation can win the race between mkdir and flock.
-    let lease = tmp_lease(&path, rustix::fs::FlockOperation::NonBlockingLockShared)?
-        .ok_or(StorageError::Timeout)?;
-    Ok((path, lease))
 }
 
 /// A fresh scratch directory under `<root>/tmp/`; removed on drop.

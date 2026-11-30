@@ -792,7 +792,7 @@ impl ChangesetStore {
         } else {
             return Ok(Sweep::Removed(0));
         };
-        // Both paths retain the directory flock across commit and removal.
+        // Both paths retain the repository lock across commit and removal.
         let tx = if repo.status == RepositoryStatus::Deleted {
             repositories::commit_with_repository_lock(tx, guard.clone()).await?;
             None

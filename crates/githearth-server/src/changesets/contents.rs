@@ -46,7 +46,7 @@ pub(crate) fn open_root(path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
-fn directory(parent: impl AsFd, name: &str, create: bool) -> rustix::io::Result<File> {
+pub(super) fn directory(parent: impl AsFd, name: &str, create: bool) -> rustix::io::Result<File> {
     if create {
         match mkdirat(&parent, name, Mode::RWXU) {
             Ok(()) | Err(Errno::EXIST) => {}
@@ -61,20 +61,26 @@ pub(super) fn init(root: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// A permanent lock file shared by publishers using this storage root.
-pub(super) fn try_quota_lock(root: &File, organization: Uuid) -> io::Result<Option<File>> {
-    let locks = directory(root, "locks", true)?;
-    let quotas = directory(&locks, "scion-quota", true)?;
-    // NFS requires a writable descriptor for an exclusive flock.
+/// Keep lock files in place so every opener locks the same inode. NFS
+/// requires a writable descriptor for exclusive flock.
+pub(super) fn open_lock_file(parent: &File, name: &str) -> io::Result<File> {
     let lock = File::from(openat(
-        &quotas,
-        format!("{}.lock", organization.simple()),
+        parent,
+        name,
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )?);
     if !lock.metadata()?.is_file() {
-        return Err(io::Error::other("Scion quota lock is not a regular file"));
+        return Err(io::Error::other("Scion lock is not a regular file"));
     }
+    Ok(lock)
+}
+
+/// A permanent lock file shared by publishers using this storage root.
+pub(super) fn try_quota_lock(root: &File, organization: Uuid) -> io::Result<Option<File>> {
+    let locks = directory(root, "locks", true)?;
+    let quotas = directory(&locks, "scion-quota", true)?;
+    let lock = open_lock_file(&quotas, &format!("{}.lock", organization.simple()))?;
     match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(Some(lock)),
         Err(Errno::WOULDBLOCK) => Ok(None),
@@ -89,10 +95,10 @@ pub(super) enum LockMode {
     Sweep,
 }
 
-/// The repository directory is permanent and is its own lock inode.
 pub(super) struct RepositoryDir {
     dir: File,
     store: File,
+    _lock: File,
 }
 
 pub(super) enum Lock {
@@ -103,22 +109,30 @@ pub(super) enum Lock {
 
 pub(super) fn lock(root: &File, repository: Uuid, mode: LockMode) -> io::Result<Lock> {
     let create = matches!(mode, LockMode::Publish);
+    let name = repository.simple().to_string();
     let opened = (|| {
         let store = directory(root, STORE, create)?;
-        let dir = directory(&store, &repository.simple().to_string(), create)?;
-        Ok(RepositoryDir { dir, store })
+        let dir = directory(&store, &name, create)?;
+        Ok((dir, store))
     })();
-    let opened = match opened {
+    let (dir, store) = match opened {
         Ok(opened) => opened,
         Err(Errno::NOENT) if !create => return Ok(Lock::Missing),
         Err(error) => return Err(error.into()),
     };
+    let locks = directory(root, "locks", true)?;
+    let repositories = directory(&locks, "scion-repositories", true)?;
+    let lock = open_lock_file(&repositories, &name)?;
     let operation = match mode {
         LockMode::Read => FlockOperation::NonBlockingLockShared,
         LockMode::Publish | LockMode::Sweep => FlockOperation::NonBlockingLockExclusive,
     };
-    match flock(&opened.dir, operation) {
-        Ok(()) => Ok(Lock::Acquired(opened)),
+    match flock(&lock, operation) {
+        Ok(()) => Ok(Lock::Acquired(RepositoryDir {
+            dir,
+            store,
+            _lock: lock,
+        })),
         Err(Errno::WOULDBLOCK) => Ok(Lock::Busy),
         Err(error) => Err(error.into()),
     }

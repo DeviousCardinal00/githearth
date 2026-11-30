@@ -28,14 +28,16 @@ pub struct Inventory {
 #[doc(hidden)]
 pub fn command_lock(root: &Path, snapshot: bool) -> Result<File> {
     let directory = contents::open_root(root)?;
+    let locks = contents::directory(&directory, "locks", true)?;
+    let lock = contents::open_lock_file(&locks, "scion-snapshot.lock")
+        .context("cannot open the Scion snapshot lock")?;
     let operation = if snapshot {
         FlockOperation::NonBlockingLockExclusive
     } else {
         FlockOperation::NonBlockingLockShared
     };
-    flock(&directory, operation)
-        .context("another Scion storage operation holds the snapshot lock")?;
-    Ok(directory)
+    flock(&lock, operation).context("another Scion storage operation holds the snapshot lock")?;
+    Ok(lock)
 }
 
 pub(crate) async fn inventory(conn: &mut PgConnection) -> Result<Inventory> {
@@ -147,4 +149,37 @@ fn visit_objects_at(
             .with_context(|| format!("invalid Scion object {repository}/{digest}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::{fs::OFlags, io::Errno};
+
+    #[test]
+    fn snapshot_and_offline_commands_serialize_independent_openers() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let snapshot = command_lock(&root, true).unwrap();
+        assert!(snapshot.metadata().unwrap().is_file());
+        assert!(
+            rustix::fs::fcntl_getfl(&snapshot)
+                .unwrap()
+                .contains(OFlags::RDWR)
+        );
+
+        for snapshot_mode in [true, false] {
+            let error = command_lock(&root, snapshot_mode).unwrap_err();
+            assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::WOULDBLOCK));
+        }
+        drop(snapshot);
+
+        let first = command_lock(&root, false).unwrap();
+        let second = command_lock(&root, false).unwrap();
+        drop(first);
+        let error = command_lock(&root, true).unwrap_err();
+        assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::WOULDBLOCK));
+        drop(second);
+        command_lock(&root, true).unwrap();
+    }
 }
