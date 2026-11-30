@@ -1,4 +1,4 @@
-use crate::config::{Config, SmtpTls};
+use crate::config::{Config, InstallationMode, SmtpTls};
 use sqlx::PgPool;
 use std::path::Path;
 use uuid::Uuid;
@@ -46,8 +46,8 @@ impl Check {
             detail: s,
         }
     }
-    fn skip(name: &str) -> Self {
-        let s = format!("{SKIP} {name}: database unavailable");
+    fn skip(name: &str, reason: &str) -> Self {
+        let s = format!("{SKIP} {name}: {reason}");
         Self {
             status: Status::Skip,
             name: name.into(),
@@ -104,63 +104,86 @@ async fn legacy_tokens_check(pool: &PgPool, config: &Config) -> Check {
 pub async fn report(config: &Config) -> Vec<Check> {
     let mut checks = Vec::new();
 
-    check_git(&mut checks);
+    let hybrid = config.installation_mode == InstallationMode::Hybrid;
+    if hybrid {
+        check_git(&mut checks);
+    }
 
     check_storage(config, &mut checks);
 
     check_disk(config, &mut checks);
 
-    check_email(config, &mut checks);
-
-    check_email_dns(config, &crate::dns::SystemResolver, &mut checks);
+    if hybrid {
+        check_email(config, &mut checks);
+        check_email_dns(config, &crate::dns::SystemResolver, &mut checks);
+    }
 
     check_limits(config, &mut checks);
 
     match db_connect(config).await {
         Ok(pool) => {
             checks.push(Check::ok("database", "connected"));
-            let schema = schema_check(&pool).await;
-            checks.push(match schema {
-                Ok(d) => Check::ok("schema", d),
-                Err(d) => Check::fail("schema", d),
-            });
+            match schema_check(&pool).await {
+                Ok(detail) => {
+                    checks.push(Check::ok("schema", detail));
+                    checks.push(match crate::installation::verify(&pool, config).await {
+                        Ok(()) => Check::ok("installation identity", "database and storage match"),
+                        Err(error) => Check::fail("installation identity", error),
+                    });
+                }
+                Err(detail) => {
+                    checks.push(Check::fail("schema", detail));
+                    checks.push(Check::skip(
+                        "installation identity",
+                        "schema validation failed",
+                    ));
+                }
+            }
             checks.push(legacy_tokens_check(&pool, config).await);
             checks.push(installation_key_check(config, &pool).await);
-            checks.push(
-                match lifecycle_check(&pool, config.reconcile_grace_seconds).await {
-                    Ok(0) => Check::ok("lifecycle", "no stuck repositories"),
-                    Ok(n) => Check::warn(
-                        "lifecycle",
-                        format_args!("reconciler will retry {} repo(s)", n),
-                    ),
-                    Err(d) => Check::fail("lifecycle", d),
-                },
-            );
-            // Kinds the outbox relay owns. `jobs` and `outbox` are separate
-            // checks because a dead delivery is an outbox problem with its own
-            // command (`jobs requeue`), not a stuck runner.
-            let outbox_kinds = vec![crate::notifications::OUTBOX_JOB_KIND.to_string()];
-            checks.push(jobs_check(&pool, config.job_timeout_seconds, &outbox_kinds).await);
-            checks.push(outbox_check(&pool).await);
-            checks.push(housekeeping_check(&pool, config).await);
-            // Only reported when it has something to report: a clean install
-            // has no skipped request. So `doctor` runs fourteen checks there
-            // and fifteen on an install whose base backfill warned, which is
-            // what `docs/operations/install.md` documents.
-            if let Some(check) = base_backfill_check(&pool).await {
-                checks.push(check);
+            if hybrid {
+                checks.push(
+                    match lifecycle_check(&pool, config.reconcile_grace_seconds).await {
+                        Ok(0) => Check::ok("lifecycle", "no stuck repositories"),
+                        Ok(n) => Check::warn(
+                            "lifecycle",
+                            format_args!("reconciler will retry {} repo(s)", n),
+                        ),
+                        Err(d) => Check::fail("lifecycle", d),
+                    },
+                );
+                // Kinds the outbox relay owns. `jobs` and `outbox` are separate
+                // checks because a dead delivery is an outbox problem with its own
+                // command (`jobs requeue`), not a stuck runner.
+                let outbox_kinds = vec![crate::notifications::OUTBOX_JOB_KIND.to_string()];
+                checks.push(jobs_check(&pool, config.job_timeout_seconds, &outbox_kinds).await);
+                checks.push(outbox_check(&pool).await);
+                checks.push(housekeeping_check(&pool, config).await);
+                // Only reported when it has something to report: a clean install
+                // has no skipped request. So `doctor` runs fifteen checks there
+                // and sixteen on an install whose base backfill warned, which is
+                // what `docs/operations/install.md` documents.
+                if let Some(check) = base_backfill_check(&pool).await {
+                    checks.push(check);
+                }
             }
             pool.close().await;
         }
         Err(e) => {
             checks.push(Check::fail("database", e));
-            checks.push(Check::skip("schema"));
-            checks.push(Check::skip("tokens"));
-            checks.push(Check::skip("installation key"));
-            checks.push(Check::skip("lifecycle"));
-            checks.push(Check::skip("jobs"));
-            checks.push(Check::skip("outbox"));
-            checks.push(Check::skip("housekeeping"));
+            let skip = |name| Check::skip(name, "database unavailable");
+            checks.extend(
+                [
+                    "schema",
+                    "installation identity",
+                    "tokens",
+                    "installation key",
+                ]
+                .map(skip),
+            );
+            if hybrid {
+                checks.extend(["lifecycle", "jobs", "outbox", "housekeeping"].map(skip));
+            }
         }
     }
 
@@ -277,7 +300,7 @@ fn check_storage(config: &Config, checks: &mut Vec<Check>) {
     checks.push(match std::fs::symlink_metadata(root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Check::warn(
             "storage",
-            format_args!("{shown} does not exist; will be created by serve"),
+            format_args!("{shown} does not exist; run setup or migrate to create it"),
         ),
         Err(e) => Check::fail("storage", format_args!("{shown}: {e}")),
         Ok(m) if m.file_type().is_symlink() => {
@@ -303,7 +326,11 @@ fn check_storage(config: &Config, checks: &mut Vec<Check>) {
     });
 
     // serve creates these subdirectories; when the root exists, check each that also exists.
-    for sub in ["repositories", "tmp", "trash", "orphans"] {
+    let subdirectories: &[&str] = match config.installation_mode {
+        InstallationMode::Hybrid => &["repositories", "tmp", "trash", "orphans"],
+        InstallationMode::ScionOnly => &[crate::changesets::ROOT_DIR],
+    };
+    for sub in subdirectories {
         let subpath = root.join(sub);
         let shown = subpath.display();
         let check = match std::fs::symlink_metadata(&subpath) {
@@ -363,7 +390,10 @@ fn check_disk(config: &Config, checks: &mut Vec<Check>) {
                 stat.f_bsize,
                 stat.f_bavail,
                 stat.f_blocks,
-                config.git_push_limit_bytes as u64,
+                match config.installation_mode {
+                    InstallationMode::Hybrid => config.git_push_limit_bytes as u64,
+                    InstallationMode::ScionOnly => config.body_limit_bytes as u64,
+                },
             );
             let free_gib = format!("{:.2} GiB free", free as f64 / f64::from(1u32 << 30));
             if warn {
@@ -654,7 +684,8 @@ async fn db_connect(config: &Config) -> anyhow::Result<PgPool> {
     let mut c = config.clone();
     c.database_max_connections = 1;
     c.database_timeout_seconds = c.database_timeout_seconds.min(5);
-    crate::connect(&c).await
+    c.validate_setup()?;
+    crate::connect_validated(&c).await
 }
 
 pub async fn schema_check(pool: &PgPool) -> Result<String, String> {
@@ -892,6 +923,24 @@ async fn base_backfill_check(pool: &PgPool) -> Option<Check> {
 }
 
 pub async fn run(config: &Config) -> i32 {
+    let mode = config.installation_mode;
+    let (profile, services) = match mode {
+        InstallationMode::Hybrid => ("Hybrid", "PostgreSQL, Git >= 2.40"),
+        InstallationMode::ScionOnly => ("Scion only", "PostgreSQL"),
+    };
+    let mut protocols = crate::capabilities::transports(mode, config.ssh_enabled).join(", ");
+    if mode == InstallationMode::Hybrid {
+        protocols.push_str(", git-source-api-v1");
+    }
+    println!("profile: {profile} ({})", mode.as_str());
+    println!("required services and tools: {services}");
+    println!("supported protocols: {protocols}");
+    let workflow_scheduling = if mode.supports_workflow_scheduling() {
+        "supported"
+    } else {
+        "unavailable"
+    };
+    println!("workflow scheduling: {workflow_scheduling}");
     let checks = report(config).await;
     let mut failed = 0usize;
     let mut warnings = 0usize;
@@ -1206,7 +1255,7 @@ mod tests {
         assert!(
             checks[0]
                 .detail
-                .contains("does not exist; will be created by serve")
+                .contains("does not exist; run setup or migrate to create it")
         );
     }
 

@@ -690,6 +690,9 @@ pub(crate) async fn create(
     {
         return Err(invalid());
     }
+    if state.scion.is_some() && input.object_format.is_some() {
+        return Err(invalid());
+    }
     let (actor, auth_age) = authenticate(&state.pool, &headers).await?;
     let actor = &actor;
 
@@ -809,10 +812,34 @@ pub(crate) async fn create(
                     }
                 }
             };
+            if state.scion.is_some() {
+                // Native storage is allocated by the first edit. Activate the
+                // repository before taking the audit-chain lock.
+                repositories::set_status(
+                    &mut tx,
+                    repo.id,
+                    RepositoryStatus::Creating,
+                    RepositoryStatus::Active,
+                )
+                .await?;
+            }
             // Only the first attempt emits repository.created; a resume reuses
             // the already-committed row and must not replay the event.
             if idem.prior_operation_id.is_none() {
                 event(&mut tx, Some(org_id), actor.id, "repository.created").await?;
+            }
+            if state.scion.is_some() {
+                // Publish the empty repository and receipt in one commit.
+                let row = repositories::get(&mut tx, repo.id)
+                    .await?
+                    .ok_or_else(not_found)?;
+                let status = StatusCode::CREATED;
+                let body = serde_json::to_value(RepositoryJson::from(&row)).unwrap();
+                if !idem.store(&mut tx, status, &body).await? {
+                    return Err(idempotency::claim_lost());
+                }
+                tx.commit().await?;
+                return Ok((status, body));
             }
             let operation_id = repo.operation_id;
             tx.commit().await?;

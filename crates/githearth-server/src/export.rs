@@ -1448,6 +1448,12 @@ async fn import_into(
     )?;
 
     let result = async {
+        let identity_config = Config {
+            installation_mode: inspected.manifest.installation_mode.unwrap_or_default(),
+            storage_root: staging.to_path_buf(),
+            ..config
+        };
+        crate::installation::bind_archive(&pool, &identity_config).await?;
         let repositories = scion::repositories(&inspected.records);
         if let Some(history) = &inspected.scion {
             history.stage(archive, staging, &repositories)?;

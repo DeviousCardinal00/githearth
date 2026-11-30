@@ -1,8 +1,23 @@
 # Installation
 
+## Choose an installation profile
+
+| Profile | Required on the app host | Client protocols | Setup |
+| --- | --- | --- | --- |
+| Hybrid | GitHearth server, Git ≥ 2.40, access to PostgreSQL 17 | Git Smart HTTP(S), Git SSH when enabled, Git source API v1 | `setup --installation-mode hybrid` (default) or the Compose quick start |
+| Scion only | GitHearth server and access to PostgreSQL 17 | Scion source API v1 over HTTP(S), including sparse reads and edits | `setup --installation-mode scion_only` |
+| Git baseline | M4.2 GitHearth server, Git ≥ 2.40, access to PostgreSQL 17 | Git Smart HTTP(S) and optional Git SSH | Historical release at `c47fae32`, with its own `setup` and `doctor` |
+
+SMTP is optional in Hybrid. Scion only skips SMTP delivery and mail checks. Backup and restore require PostgreSQL 17 client tools on
+the app host. Install `openssh-client` when using SSH-signed Git commit
+verification. The embedded Git SSH listener needs its host key when enabled.
+Hybrid and Scion only share the [upgrade runbook](upgrade.md). The
+[profile verification report](../verification/installation-profiles.md)
+records the Git baseline comparison.
+
 ## Install
 
-### Docker Compose (recommended for a first install)
+### Docker Compose (Hybrid)
 
 Follow the repository [quick start](../../README.md#quick-start-docker-compose).
 It generates `.env`, starts PostgreSQL, creates the installation key, migrates, generates the SSH host key,
@@ -14,33 +29,31 @@ the [key custody rules](secrets-at-rest.md) to every retained copy.
 
 ### Direct binary on Linux
 
-Prerequisites: a Linux host, **Git ≥ 2.40**, `curl`, `openssl`, Python 3,
-`openssh-client` (for SSH-signed commit verification), and a local PostgreSQL 17
-(or a reachable server). Install the PostgreSQL 17 client tools on the app
-host for backup and restore. The Docker image includes them alongside Git
-and `openssh-client`.
+Create a PostgreSQL database and login role for the installation. Install
+`githearth-server` on the app host and run it as the account that will own the
+configuration and storage. The commands below use Bash.
 
 #### One command: `setup`
 
 `githearth-server setup` takes a clean host with a reachable PostgreSQL to a
 `doctor`-clean installation. It performs the manual steps below in one run:
 
-1. checks the storage directory for compatibility with the installation
-   mode. On a fresh installation, connects to PostgreSQL with the supplied URL,
-   then writes the configuration file (mode `0600`) from its flags and safe
-   defaults. An existing file must be a regular file owned by the current user,
-   with access restricted to the owner;
-2. generates the installation key (mode `0600`, default
-   `<config dir>/installation.key`) when it is absent; every stored secret is
-   wrapped by it, and it is kept outside `storage_root` so a storage backup
-   never carries it;
-3. creates the storage root and the host key's directory (mode `0700`), refusing
-   a path that is group- or world-writable or owned by another user. Records the
-   mode in `.githearth-installation-mode` at the storage root;
-4. generates the SSH host key (Ed25519, mode `0600`) when it is absent;
-5. runs migrations;
-6. creates the first administrator, `admin`;
-7. runs the `doctor` checks and exits non-zero if any fails.
+1. Connects to PostgreSQL and checks the database and storage for
+   compatibility with the requested profile before creating installation
+   files.
+2. Creates the storage root with mode `0700` if needed. Setup requires that
+   the current user own the root and that group and others lack write access.
+3. Writes the configuration and installation key with mode `0600` when
+   absent. Existing configuration files must be regular files owned by the
+   current user with access restricted to that user. The installation key
+   defaults to `<config dir>/installation.key` and stays outside
+   `storage_root`.
+4. Creates the SSH host key directory with mode `0700` and generates an
+   Ed25519 host key with mode `0600` if SSH is enabled and no key exists.
+5. Records the profile in `.githearth-installation-mode`, runs migrations and
+   records the database profile and shared storage UUID.
+6. Creates the first administrator, `admin`.
+7. Runs `doctor` and exits non-zero if any check fails.
 
 ```bash
 # The database URL is never a command argument. Put it in the environment
@@ -49,7 +62,22 @@ and `openssh-client`.
 # would echo what is typed. Piped input is not printed.
 export GITHEARTH_DATABASE_URL='postgres://githearth:PASSWORD@127.0.0.1:5432/githearth'
 read -r -s -p 'New administrator password (12+ bytes): ' ADMIN_PASSWORD; echo
-printf '%s' "$ADMIN_PASSWORD" | githearth-server setup --config-path /etc/githearth/config.toml
+printf '%s' "$ADMIN_PASSWORD" | githearth-server setup --installation-mode hybrid --config-path /etc/githearth/config.toml
+unset ADMIN_PASSWORD
+
+githearth-server serve --config /etc/githearth/config.toml
+curl --fail http://127.0.0.1:8080/health/ready
+```
+
+For **Scion only**, use a fresh database and dedicated storage root. The
+HTTP readiness command is the same. Setup writes `ssh_enabled = false`
+and skips host key generation.
+
+```bash
+export GITHEARTH_DATABASE_URL='postgres://githearth:PASSWORD@127.0.0.1:5432/githearth'
+read -r -s -p 'New administrator password (12+ bytes): ' ADMIN_PASSWORD; echo
+printf '%s' "$ADMIN_PASSWORD" | githearth-server setup --installation-mode scion_only \
+  --config-path /etc/githearth/config.toml --storage-root /var/lib/githearth/scion
 unset ADMIN_PASSWORD
 
 githearth-server serve --config /etc/githearth/config.toml
@@ -61,11 +89,12 @@ Flags:
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--config-path PATH` | `/etc/githearth/config.toml` | configuration file to write; the global `--config PATH` is accepted too, but not together with this flag |
-| `--storage-root PATH` | `/var/lib/githearth/repositories` | Git storage root, created mode `0700` |
+| `--installation-mode MODE` | `hybrid` | fresh installation profile, either `hybrid` or `scion_only` |
+| `--storage-root PATH` | `/var/lib/githearth/repositories` | storage root, created mode `0700` |
 | `--http-port PORT` | `8080` | HTTP listener port on `127.0.0.1` |
 | `--ssh-port PORT` | `2222` | SSH listener port on `127.0.0.1`, recorded as `ssh_bind` |
 | `--ssh-host-key-path PATH` | `<config dir>/ssh_host_key` | host key file and its directory |
-| `--no-ssh` | off | install without the embedded SSH server |
+| `--no-ssh` | off | disable the embedded SSH server in Hybrid. Scion only always skips SSH |
 
 `--http-port` and `--ssh-port` must differ; `setup` refuses a configuration
 whose `bind` and `ssh_bind` share a port, both on a first install and when it
@@ -74,8 +103,10 @@ interfaces on the same port are refused as well.
 
 Relative `--config-path`, `--storage-root` and `--ssh-host-key-path` values
 resolve against the working directory where `setup` runs and are written to the
-configuration as absolute paths. Symlinks are not followed, and `serve` and
-`doctor` therefore work from any directory afterwards.
+configuration as absolute paths so `serve` and `doctor` work from any
+directory afterwards. Scion only requires a storage path whose components
+are real directories. Use the physical path, for example `/private/tmp`
+instead of the `/tmp` symlink on macOS.
 
 Re-running `setup` is safe and is the documented way to finish an interrupted
 run: every step detects completed work, prints `created`, `unchanged` or
@@ -85,13 +116,13 @@ configuration uses the recorded URL. Supply the password if the administrator
 still needs to be created. A run that fails names the step that stopped it and
 lists the steps already completed.
 
-New configurations record `installation_mode = "hybrid"` for the whole
-installation. An existing configuration without the field uses Hybrid, and a
-setup rerun records it in storage while preserving the configuration file.
-Setup checks the recorded storage path and refuses an incompatible directory
-before writing configuration, keys or database state. A top-level `changesets`
-entry is incompatible with Hybrid setup. Scion only is reserved for a later
-release.
+The configuration, database and storage mode marker record the profile
+for the whole installation. The database and `.githearth-storage-id`
+also identify the paired storage tree. Keep these markers when moving storage.
+An existing configuration without the profile field uses Hybrid.
+An explicitly requested profile must match the recorded configuration. A root carrying `changesets` or `scion-v1` is incompatible
+with Hybrid setup. Use separate storage and databases for different
+installations. Whole-site conversion is tracked in [Phase 12.2](../plan/08-delivery-backlog.md#task-12-2).
 
 On a fresh host, a database connection failure leaves the configuration, keys
 and storage uncreated. Restore database availability or supply a corrected URL
@@ -115,16 +146,16 @@ back, so a loopback-only development install that browses the UI over
 `http://127.0.0.1:8080` must set `secure_cookies = false` in the file after
 `setup` (as Compose does) or terminate TLS at a proxy ([tls.md](tls.md)).
 
-The secrets the server needs are two files `setup` generates: the SSH host key,
-and the installation key that wraps every stored secret (both mode `0600`; the
-installation key is kept outside `storage_root` and out of backups). The
+Setup generates the installation key that wraps stored secrets, and a host
+key when SSH is enabled. Both files use mode `0600`. The installation key
+lives outside `storage_root` and out of backups. The
 per-deployment rows it creates on first use in PostgreSQL (session tokens,
 personal access tokens, and the audit IP-retention keys) never appear in
 configuration; the keys protecting those rows are themselves wrapped by the
 installation key. The database password belongs to PostgreSQL: create the role
 and its database first, as in the manual path below.
 
-#### Manual steps (what `setup` automates)
+#### Manual Hybrid steps
 
 1. Install `githearth-server` somewhere on `PATH` and make it executable.
 2. Create a dedicated database and role, and note the connection URL.
@@ -166,6 +197,90 @@ See [accounts.md](accounts.md) for account administration,
 [housekeeping.md](housekeeping.md) for scheduled repacking and pruning, and
 [hardware.md](hardware.md) for the measured minimum and recommended hardware.
 
+## First client round trip
+
+The examples use loopback HTTP, Bash, `curl` and `jq`. Use your HTTPS origin
+and trusted certificate for a remote installation. Set the same origin in
+`public_url` when deploying behind a proxy.
+
+Create an organization and a private repository using an administrator
+session. Use a new name if these already exist. Enter the password from setup.
+
+```bash
+ORIGIN=http://127.0.0.1:8080
+curl -fsS "$ORIGIN/api/v1/capabilities"
+read -r -s -p 'Administrator password: ' ADMIN_PASSWORD; echo
+SESSION=$(printf '%s' "$ADMIN_PASSWORD" | jq -Rs '{username:"admin",password:.}' |
+  curl -fsS -H 'Content-Type: application/json' --data-binary @- "$ORIGIN/api/v1/login" |
+  jq -er .token)
+unset ADMIN_PASSWORD
+
+api() {
+  local path=$1
+  shift
+  printf 'Authorization: Bearer %s\n' "$SESSION" |
+    curl -fsS --header @- -H 'Content-Type: application/json' "$@" "$ORIGIN$path"
+}
+api /api/v1/organizations --data-binary '{"slug":"demo","name":"Demo"}'
+REPO_ID=$(api /api/v1/organizations/demo/repositories --data-binary '{"name":"first"}' |
+  jq -er .id)
+```
+
+For **Hybrid**, create a repository-scoped Git token. Use `admin` and the token
+when Git prompts for credentials. Store the token in your Git credential
+manager if you need it across commands.
+
+```bash
+GIT_TOKEN=$(api /api/v1/user/tokens --data-binary "$(
+  jq -nc --arg id "$REPO_ID" '{name:"first Git round trip",scopes:["repo:write"],
+    resource_set:[{type:"repository",id:$id}],audience:["git"],expires_in_seconds:3600}'
+)" | jq -er .token)
+# Read the token in this shell and paste it at the Git password prompt.
+printf '%s\n' "$GIT_TOKEN"
+git init -b main first-writer
+printf 'hello\n' >first-writer/hello.txt
+git -C first-writer add hello.txt
+git -C first-writer commit -m 'Add hello.txt'
+git -C first-writer push "$ORIGIN/demo/first.git" HEAD:refs/heads/main
+git clone --branch main "$ORIGIN/demo/first.git" first-reader
+cat first-reader/hello.txt
+unset GIT_TOKEN
+```
+
+Use your usual Git author configuration before committing. With SSH
+enabled, add a public key to your account and use
+`ssh://git@127.0.0.1:2222/demo/first.git`; verify the server's host key
+fingerprint before trusting it. [SSH setup and key registration](../foundation.md#ssh-keys)
+
+For **Scion only**, put the `githearth` CLI on the client. Create an
+API-scoped token and publish the first native revision. A fresh UUID
+identifies each intended edit. Reuse the UUID and identical JSON when
+retrying the same edit. Use the returned revision as both `base` and
+`expected_target` for the next edit on `main`.
+
+```bash
+GITHEARTH_TOKEN=$(api /api/v1/user/tokens --data-binary "$(
+  jq -nc --arg id "$REPO_ID" '{name:"first Scion round trip",scopes:["repo:write"],
+    resource_set:[{type:"repository",id:$id}],audience:["api"],expires_in_seconds:3600}'
+)" | jq -er .token)
+export GITHEARTH_TOKEN
+export GITHEARTH_ALLOW_LOOPBACK_HTTP=1  # Only for the loopback HTTP example.
+
+cat >first-edit.json <<'JSON'
+{"base":null,"expected_target":null,"target_ref":"refs/heads/main",
+ "message":"Add hello.txt","edits":[{"op":"add","path":"hello.txt","content":"aGVsbG8K"}]}
+JSON
+OPERATION=$(uuidgen | tr '[:upper:]' '[:lower:]')
+REVISION=$(githearth remote edit "$ORIGIN" demo/first "$OPERATION" first-edit.json)
+githearth remote read "$ORIGIN" demo/first "$REVISION" hello.txt
+unset GITHEARTH_TOKEN GITHEARTH_ALLOW_LOOPBACK_HTTP
+```
+
+The CLI prints a typed `scion:sha256:…` revision for the edit and a file
+header followed by the original `hello.txt` bytes for the read. Scion only
+exposes an HTTP API for login, provisioning and sparse source operations.
+See [compatibility discovery](capabilities.md) for machine-readable support.
+
 ## Preflight check
 
 Before running `githearth-server serve`, validate your setup:
@@ -174,13 +289,15 @@ Before running `githearth-server serve`, validate your setup:
 githearth-server doctor --config /path/to/config.toml
 ```
 
-An invalid configuration file makes the command exit 1 with the validation error
-before any check runs. One such error: `storage_root` must be short enough (at most
-84 bytes) for the hook socket `<storage_root>/run/hook-XXXXXXXX.sock` to fit the
-107-byte Unix socket path limit. The checks below are only reached when the configuration
-is valid.
+Doctor prints the effective profile, required services and tools, and
+supported client protocols. SSH in this report follows the configuration.
+Check the live capabilities endpoint to confirm a listener bound successfully.
 
-This runs fourteen read-only checks:
+Invalid configuration exits 1 before the checks. Hybrid limits
+`storage_root` to 84 bytes for the hook admission socket. Scion only validates
+its storage marker and runs the storage, disk, limits, database, schema,
+installation identity, tokens and installation key checks. Hybrid runs the
+following fifteen read-only checks:
 
 - **git** — verifies Git ≥ 2.40 is available
 - **storage** — checks the storage root exists, is a writable directory, is not a symlink, is not world-writable, and every subdirectory (`repositories/`, `tmp/`, `trash/`, `orphans/`) that already exists is a real writable directory
@@ -190,6 +307,7 @@ This runs fourteen read-only checks:
 - **limits** — checks the trusted-proxy prerequisite for the per-address budgets. With `trusted_proxies` set it reports how many proxy addresses are trusted. With none set it is `ok` when `public_url` is loopback (the local profile reads the connection peer) and warns when `public_url` is public, because a reverse proxy would make every per-address budget share the proxy's address (see [limits](limits.md))
 - **database** — connects to PostgreSQL and verifies connectivity
 - **schema** — compares applied migrations against the binary; detects pending, failed, or tampered migrations
+- **installation identity** — after schema validation passes, checks that the configured profile and storage UUID match the database binding and that the binding is complete
 - **tokens** — reports how many legacy `repo:read`/`repo:write` tokens remain and the enforced cutoff (the UTC midnight after `legacy_token_deprecation_date`, default 2027-06-30; see [tokens](tokens.md))
 - **installation key** — reports the installation key id, the number of stored secrets and whether rotation is complete; fails when secrets exist and the key is missing or wrong, or when a plaintext audit IP key remains. It prints no key material
 - **lifecycle** — warns about repositories stuck in `creating` or `deleting` past the reconcile grace period (the reconciler retries them)
@@ -197,17 +315,17 @@ This runs fourteen read-only checks:
 - **outbox** — warns when an outbox delivery is `dead` (names `jobs requeue`, see [outbox.md](outbox.md)); warns when a registered consumer has no handler; otherwise reports the pending, delivering and delivered counts
 - **housekeeping** — warns when an active repository has never run housekeeping or is more than two `housekeeping_interval_seconds` overdue (the scheduler has stopped), or when a repository's last run failed or was deferred; reports ok when housekeeping is disabled by configuration
 
-A fifteenth **base backfill** check appears only when a pull request's base could
+A sixteenth **base backfill** check appears only when a pull request's base could
 not be reconstructed because its target branch was deleted before the upgrade;
 it is a warning naming the affected requests. A clean install therefore prints
-`14 checks`, and an installation with a recorded base backfill prints
-`15 checks` (one warning). Skips replace checks rather than adding one: an
-unreachable database still prints fourteen lines.
+`15 checks`, and an installation with a recorded base backfill prints
+`16 checks` (one warning). Skips replace checks rather than adding one: an
+unreachable database still prints fifteen lines.
 
-When the database cannot be reached the `schema`, `tokens`, `installation key`,
+When the database cannot be reached the `schema`, `installation identity`, `tokens`, `installation key`,
 `lifecycle`, `jobs`, `outbox` and `housekeeping` checks are skipped
 (`skip <name>: database unavailable`) rather than counted
-as failures, so one outage counts as one failure, not eight.
+as failures, so one outage counts as one failure.
 
 Exit code is 0 when all checks pass (warnings and skips are allowed), 1 otherwise.
 The last line prints a summary: `N checks, F failed, W warnings, S skipped`.
@@ -215,6 +333,9 @@ The last line prints a summary: `N checks, F failed, W warnings, S skipped`.
 ### Example output
 
 ```
+profile: Hybrid (hybrid)
+required services and tools: PostgreSQL, Git >= 2.40
+supported protocols: git-smart-http, git-ssh, git-source-api-v1
 ok   git: 2.50
 ok   storage: /data/githearth/repositories writable
 ok   disk: 47.82 GiB free
@@ -222,12 +343,13 @@ ok   email: not configured (smtp_host is empty); no mail is sent
 ok   email DNS: not configured; no SPF, DKIM or DMARC record is required until SMTP is enabled
 ok   limits: per-address budgets use the connection peer; no reverse proxy is configured
 ok   database: connected
-ok   schema: latest v56
+ok   schema: latest v79
+ok   installation identity: database and storage match
 ok   tokens: no legacy tokens; legacy repo:read/repo:write tokens are refused from the day after 2027-06-30
 ok   installation key: sha256:…, 1 secret(s), rotation complete
 ok   lifecycle: no stuck repositories
 ok   jobs: no dead, late or stuck jobs
 ok   outbox: 0 pending, 0 delivering, 0 delivered delivery(ies)
 ok   housekeeping: repositories are up to date
-14 checks, 0 failed, 0 warnings, 0 skipped
+15 checks, 0 failed, 0 warnings, 0 skipped
 ```

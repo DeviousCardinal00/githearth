@@ -324,17 +324,17 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
     let pool = githearth_server::connect_scion_preview(&restored)
         .await
         .unwrap();
-    let refused = tokio::time::timeout(
-        Duration::from_secs(10),
-        server_command(&restored_config)
-            .arg("serve-scion-preview")
-            .output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("recover-restored-access"));
+    for command in ["serve", "serve-scion-preview"] {
+        let refused = tokio::time::timeout(
+            Duration::from_secs(10),
+            server_command(&restored_config).arg(command).output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("recover-restored-access"));
+    }
     for (table, expected) in metadata.into_iter().zip(&expected) {
         let actual: String = sqlx::query_scalar(&snapshot(table))
             .fetch_one(&pool)
@@ -735,6 +735,7 @@ async fn scion_quota_lock_survives_a_slow_write_and_transaction_timeout() {
         organization_quota_bytes: QUOTA as u64,
         ..Config::default()
     };
+    f.bind_installation().await;
     let config_path = client.path().join("slow_writer.toml");
     fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
     let marker = client.path().join("slow_write.marker");
@@ -884,6 +885,7 @@ async fn scion_quotas_count_unique_objects_and_serialize_tenant_writes() {
             .unwrap(),
         Sweep::Removed(0)
     );
+    f.bind_installation().await;
     let mut cli = server_command(&config);
     let output = cli
         .arg("housekeeping")

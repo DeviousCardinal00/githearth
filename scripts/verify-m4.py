@@ -1248,10 +1248,8 @@ class M4Harness(_m2.Harness):
 
         pg_name = "githearth-m4-pgdf-" + uuid.uuid4().hex[:8]
         srv_name = "githearth-m4-srvdf-" + uuid.uuid4().hex[:8]
-        vol_name = "githearth-m4-dfvol-" + uuid.uuid4().hex[:8]
         self._s8_pg = pg_name
         self._s8_srv = srv_name
-        self._s8_vol = vol_name
 
         net = getattr(self, "_s7_net", None)
         if net is None:
@@ -1285,22 +1283,9 @@ class M4Harness(_m2.Harness):
         sp = self.free_port()
         db_url = "postgres://githearth:" + self.db_password + "@" + pg_name + ":5432/githearth"
 
-        # migrate and bootstrap-admin need only the database. Storage is a small tmpfs
-        # inside the server container: never fill a docker volume, which lives on the host disk.
+        # Bind the installation to the same size-capped tmpfs that serve will use.
         subprocess.run([
-            "docker", "run", "--rm", "--network", net,
-            "-e", "GITHEARTH_DATABASE_URL=" + db_url,
-            img, "migrate",
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        subprocess.run([
-            "docker", "run", "--rm", "--network", net, "-i",
-            "-e", "GITHEARTH_DATABASE_URL=" + db_url,
-            img, "bootstrap-admin", "--username", self.admin_username,
-        ], input=self.admin_password, text=True,
-           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        # Start serve
-        subprocess.run([
-            "docker", "run", "--detach", "--rm", "--name", srv_name,
+            "docker", "run", "--detach", "--name", srv_name,
             "--network", net,
             "--tmpfs", "/var/lib/githearth:size=32m,uid=10001,gid=10001,mode=0700",
             "--entrypoint", "sh",
@@ -1315,6 +1300,7 @@ class M4Harness(_m2.Harness):
             "-e", "GITHEARTH_SECURE_COOKIES=false",
             "-e", "GITHEARTH_INSTALLATION_KEY_FILE=/var/lib/githearth-keys/installation.key",
             img, "-ec", 'githearth-server secrets keygen --output "$GITHEARTH_INSTALLATION_KEY_FILE"\n'
+                        'githearth-server migrate\n'
                         'githearth-server ssh-keygen\nexec githearth-server serve',
         ], check=True, stdout=subprocess.DEVNULL, timeout=30)
 
@@ -1326,10 +1312,20 @@ class M4Harness(_m2.Harness):
                     break
             except (OSError, urllib.error.URLError):
                 pass
+            if subprocess.run(
+                ["docker", "inspect", srv_name, "--format", "{{.State.Status}}"],
+                capture_output=True, text=True,
+            ).stdout.strip() != "running":
+                raise HarnessError("s8 server stopped during startup")
             time.sleep(0.1)
         else:
             raise HarnessError("s8 server readiness timed out")
 
+        subprocess.run([
+            "docker", "exec", "-i", srv_name, "githearth-server",
+            "bootstrap-admin", "--username", self.admin_username,
+        ], input=self.admin_password, text=True,
+           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         tok = self.api_session(self.admin_username, self.admin_password, base=base)
         st, org = self.api_json(
             "POST", "/api/v1/organizations",

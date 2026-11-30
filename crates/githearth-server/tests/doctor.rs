@@ -12,6 +12,16 @@ mod database;
 mod migrated_database;
 use migrated_database::TestDb;
 
+async fn bind(db: &TestDb, storage_root: &std::path::Path) {
+    let config = githearth_server::config::Config {
+        storage_root: storage_root.to_path_buf(),
+        ..Default::default()
+    };
+    githearth_server::installation::migrate(&db.pool, &config, |_| Ok(()))
+        .await
+        .unwrap();
+}
+
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn nonce() -> usize {
@@ -86,7 +96,7 @@ fn doctor_with_missing_storage_root_warns_but_fails_from_unreachable_db() {
     let output = run(command);
     let out = stdout(&output);
     assert!(
-        out.contains("does not exist; will be created by serve"),
+        out.contains("does not exist; run setup or migrate to create it"),
         "{out}"
     );
     // Database is unreachable -> fail database; schema/lifecycle skipped
@@ -109,6 +119,7 @@ async fn doctor_with_fresh_database_reports_all_ok() {
     let db = TestDb::new().await;
     let root = self_storage_root();
     fs::create_dir_all(&root).unwrap();
+    bind(&db, &root).await;
     let config_path = temp_file("doctor-fresh.toml");
     let config_content = format!(
         "database_url = \"{}\"\nstorage_root = \"{}\"\ndatabase_timeout_seconds = 5\n",
@@ -134,6 +145,10 @@ async fn doctor_with_fresh_database_reports_all_ok() {
     assert!(out.contains("ok   database:"), "{out}");
     assert!(out.contains("ok   schema:"), "{out}");
     assert!(
+        out.contains("ok   installation identity: database and storage match"),
+        "{out}"
+    );
+    assert!(
         out.contains("ok   limits: per-address budgets trust 2 proxy address(es)"),
         "{out}"
     );
@@ -144,6 +159,38 @@ async fn doctor_with_fresh_database_reports_all_ok() {
     assert!(out.contains("0 failed"), "{out}");
     let _ = fs::remove_file(&config_path);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn doctor_refuses_swapped_same_profile_roots() {
+    let first = TestDb::new().await;
+    let second = TestDb::new().await;
+    let first_root = tempfile::tempdir().unwrap();
+    let second_root = tempfile::tempdir().unwrap();
+    bind(&first, first_root.path()).await;
+    bind(&second, second_root.path()).await;
+
+    for (db, other_root) in [(&first, &second_root), (&second, &first_root)] {
+        let marker = other_root.path().join(".githearth-storage-id");
+        let original = fs::read(&marker).unwrap();
+        let mut command = server();
+        command
+            .env("GITHEARTH_DATABASE_URL", &db.url)
+            .env("GITHEARTH_STORAGE_ROOT", other_root.path())
+            .arg("doctor");
+        let output = run(command);
+        let report = stdout(&output);
+        assert_eq!(output.status.code(), Some(1), "{report}");
+        assert!(report.contains("ok   schema:"), "{report}");
+        assert!(
+            report.contains(
+                "fail installation identity: database and storage installation identities differ"
+            ),
+            "{report}"
+        );
+        assert_eq!(fs::read(&marker).unwrap(), original);
+    }
 }
 
 #[tokio::test]
@@ -275,6 +322,7 @@ async fn doctor_names_a_missing_installation_key_and_misplaced_storage_file() {
 async fn doctor_distinguishes_expired_legacy_tokens_from_a_database_without_them() {
     let db = TestDb::new().await;
     let root = tempfile::tempdir().unwrap();
+    bind(&db, root.path()).await;
     sqlx::raw_sql(
         "WITH operator AS (
              INSERT INTO accounts (id, username, password_hash)
@@ -317,6 +365,7 @@ async fn doctor_distinguishes_expired_legacy_tokens_from_a_database_without_them
 async fn doctor_checks_smtp_modes_without_consuming_its_stdin_credential() {
     let db = TestDb::new().await;
     let root = tempfile::tempdir().unwrap();
+    bind(&db, root.path()).await;
     let run_doctor = |tls: &str, port: &str, credential: Option<&str>| {
         let mut command = server();
         command

@@ -10,7 +10,8 @@ name. A Hybrid installation with a running SSH listener returns this JSON.
   "revision_formats": [
     { "format": "git", "algorithms": ["sha1", "sha256"] }
   ],
-  "transports": ["git-smart-http", "git-ssh"]
+  "transports": ["git-smart-http", "git-ssh"],
+  "workflow_scheduling": true
 }
 ```
 
@@ -24,6 +25,26 @@ name. A Hybrid installation with a running SSH listener returns this JSON.
   HTTP(S) origin. `git-ssh` appears only when the embedded SSH listener is
   enabled and bound. The transport list describes server support. Routing
   through a proxy or firewall and repository permissions still apply.
+- `workflow_scheduling` reports whether the installation profile supports
+  workflow scheduling. Hybrid supports it and Scion only reports `false`.
+
+A Scion only installation advertises native typed revisions and its sparse
+HTTP API.
+
+```json
+{
+  "installation_mode": "scion_only",
+  "revision_formats": [
+    { "format": "scion", "algorithms": ["sha256"] }
+  ],
+  "transports": ["scion-source-api-v1"],
+  "workflow_scheduling": false
+}
+```
+
+Pass the complete `scion:sha256:<id>` revision to the source API and
+`githearth remote read`. For a write, pass the typed base and expected branch
+tip to `githearth remote edit`. [Scion client setup](install.md#first-client-round-trip)
 
 The response carries `Cache-Control: no-store` because transport availability
 can change. It contains installation-wide capabilities only.

@@ -30,9 +30,13 @@ impl InstallationMode {
         }
     }
 
+    pub fn supports_workflow_scheduling(self) -> bool {
+        self == Self::Hybrid
+    }
+
     pub(crate) fn require_supported(self) -> Result<()> {
         if self == Self::ScionOnly {
-            bail!("installation_mode = \"scion_only\" is unavailable in this release");
+            bail!("this command requires installation_mode = \"hybrid\"");
         }
         Ok(())
     }
@@ -103,11 +107,13 @@ impl InstallationMode {
         if self.check_storage(root)? {
             return Ok(());
         }
-        // Serialize publication on filesystems without an exclusive rename.
-        // Lock the directory itself so there is no extra persistent lock file.
         let directory = fs::File::open(root)?;
-        directory.lock()?;
-        if self.check_storage(root)? {
+        let _storage_lock = crate::installation::lock_storage(&directory)?;
+        self.record_in_locked_storage(root, &directory)
+    }
+
+    pub(crate) fn record_in_locked_storage(self, root: &Path, directory: &fs::File) -> Result<()> {
+        if self.check_storage_at(directory, root)? {
             return Ok(());
         }
         let temporary_name = format!(
@@ -129,9 +135,9 @@ impl InstallationMode {
             file.sync_all()?;
             #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
             let renamed = match rustix::fs::renameat_with(
-                &directory,
+                directory,
                 temporary_name.as_str(),
-                &directory,
+                directory,
                 Self::STORAGE_MARKER,
                 rustix::fs::RenameFlags::NOREPLACE,
             ) {
@@ -860,8 +866,21 @@ impl Config {
     /// Checks the installation marker at the effective storage root without
     /// creating or modifying storage.
     pub fn check_storage_mode(&self) -> Result<()> {
-        self.installation_mode.require_supported()?;
-        self.installation_mode.check_storage(&self.storage_root)?;
+        if self.installation_mode == InstallationMode::ScionOnly {
+            let root = &self.storage_root;
+            let directory = crate::changesets::open_storage_root(root).with_context(|| {
+                format!(
+                    "cannot open Scion storage {}; use a path with no symlink components",
+                    root.display()
+                )
+            })?;
+            anyhow::ensure!(
+                self.installation_mode.check_storage_at(&directory, root)?,
+                "Scion-only storage requires an installation marker"
+            );
+        } else {
+            self.installation_mode.check_storage(&self.storage_root)?;
+        }
         Ok(())
     }
 
@@ -895,11 +914,8 @@ impl Config {
             self.installation_mode == InstallationMode::ScionOnly,
             "Scion preview requires installation_mode = \"scion_only\""
         );
-        anyhow::ensure!(
-            self.installation_mode.check_storage(&self.storage_root)?,
-            "Scion-only storage requires an installation marker"
-        );
-        self.validate_values()
+        self.check_storage_mode()?;
+        self.validate_setup()
     }
 
     fn read(path: Option<&Path>) -> Result<Self> {
@@ -1230,10 +1246,15 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.installation_mode.require_supported()?;
-        self.validate_values()
+        self.validate_setup()
     }
 
-    fn validate_values(&self) -> Result<()> {
+    // Setup validates before it can publish the storage marker.
+    pub(crate) fn validate_setup(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.installation_mode == InstallationMode::Hybrid || !self.ssh_enabled,
+            "ssh_enabled must be false for installation_mode = \"scion_only\""
+        );
         let housekeeping_budget = self.housekeeping_job_timeout_seconds();
         if !(self.database_url.starts_with("postgres://")
             || self.database_url.starts_with("postgresql://"))
@@ -1289,8 +1310,9 @@ impl Config {
             || !(1..=1_000_000).contains(&self.email_security_per_address)
             || !(1..=1_000_000).contains(&self.signup_velocity_per_address)
             || !(1..=86_400).contains(&self.signup_velocity_window_seconds)
-            || self.smtp_dkim_selector.len() > 255
-            || self.smtp_dkim_selector.contains(char::is_whitespace)
+            || (self.installation_mode == InstallationMode::Hybrid
+                && (self.smtp_dkim_selector.len() > 255
+                    || self.smtp_dkim_selector.contains(char::is_whitespace)))
             || !(60..=2_592_000).contains(&self.object_upload_deadline_seconds)
             || !(1..=64).contains(&self.job_concurrency)
             || !(1..=3600).contains(&self.job_timeout_seconds)
@@ -1347,7 +1369,7 @@ impl Config {
         // The hook admission socket is <storage_root>/run/hook-XXXXXXXX.sock, and a
         // Unix socket path must fit sun_path (108 bytes with its NUL on Linux).
         let socket_len = self.storage_root.as_os_str().len() + HOOK_SOCKET_SUFFIX_LEN;
-        if socket_len > MAX_SOCKET_PATH_LEN {
+        if self.installation_mode == InstallationMode::Hybrid && socket_len > MAX_SOCKET_PATH_LEN {
             bail!(
                 "storage_root is too long: the hook socket path would be {socket_len} bytes, \
                  the Unix limit is {MAX_SOCKET_PATH_LEN}; use a shorter storage_root"
@@ -1398,7 +1420,7 @@ impl Config {
         {
             bail!("public_url must be an http:// or https:// URL without spaces or control bytes");
         }
-        if !self.smtp_host.is_empty() {
+        if self.installation_mode == InstallationMode::Hybrid && !self.smtp_host.is_empty() {
             if self.smtp_port == 0 {
                 bail!("smtp_port must be between 1 and 65535");
             }

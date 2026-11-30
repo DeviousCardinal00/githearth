@@ -299,10 +299,9 @@ workflow runner credentials, disables restored service accounts and suspends
 restored user accounts pending password reset and access review. Re-enroll
 validated SSH keys and issue new credentials.
 Create replacement service accounts and grant only their verified permissions.
-Select a verified administrator for `reset-admin`, then start `serve` for
-Hybrid or `serve-scion-preview` for Scion-only on the isolated host. Redeem the
-new single-use credential. Enable other accounts and issue password resets
-after verifying their identities and permissions.
+Select a verified administrator for `reset-admin`, then start `serve` on
+the isolated host. Redeem the new single-use credential. Enable other accounts
+and issue password resets after verifying their identities and permissions.
 
 Before exposing the host to clients, confirm that old credentials are refused
 and use newly issued credentials to clone a Hybrid repository or read a Scion
@@ -404,11 +403,11 @@ releases did not fence writers. Do not combine it with these commands; use
 ## Scion-only preview
 
 Use the same `backup`, `maintenance` and `restore` commands against an
-explicitly marked preview installation. Configure a loopback `bind` and
-`ssh_enabled = false` for the sparse preview. Complete the
+explicitly marked Scion-only installation. Configure a loopback `bind` and
+`ssh_enabled = false`. Complete the
 [access recovery steps](#recover-access-before-serving) before starting
-`serve-scion-preview` with the restored configuration. Redeem the reset
-credential through `POST /api/v1/password-reset/redeem`.
+`serve` with the restored configuration. Redeem the reset credential through
+`POST /api/v1/password-reset/redeem`.
 
 The online gate drains sparse writes and scheduled sweeps before exporting
 the PostgreSQL snapshot and cloning storage. The archive checks the
