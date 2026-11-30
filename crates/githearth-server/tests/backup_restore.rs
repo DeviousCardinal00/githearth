@@ -2336,6 +2336,56 @@ fn a_fence_lifted_between_the_dump_and_the_snapshot_aborts_the_backup() {
     );
 }
 
+#[test]
+fn a_journal_changed_after_the_dump_aborts_the_fenced_backup() {
+    let mut source = Installation::new("latejournal");
+    source.setup();
+    source.append_config("backup_snapshot_mode = \"fence\"");
+    source.start();
+    let repo = source.create_org_and_repo();
+    let id = repo["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    commit_push(&work, "checkpointed before the backup", &source.url());
+    wait_push_count(&source, 1);
+    source.stop();
+
+    let key = key_file(&source.path, "late.key", "late-journal-passphrase");
+    let archive = source.path.join("late.ghbackup");
+    let marker = source.path.join("dump.marker");
+    let child = source
+        .backup_held_at_dump(&archive, &key, &marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_marker(&marker);
+
+    // Leave a structurally valid journal missing only its final frame.
+    let bare = repo_path(&source.storage(), id);
+    let journal = githearth_git::journal::Journal::inspect(&bare, false).unwrap();
+    let last = journal.live_frames().last().unwrap();
+    let path = bare.join("githearth/journal");
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, &original[..original.len() - last.bytes().len()]).unwrap();
+    release(&marker);
+
+    let output = child.wait_with_output().unwrap();
+    let diagnostic = both(&output);
+    assert!(!output.status.success(), "{diagnostic}");
+    assert!(
+        diagnostic.contains("journal in the snapshot does not verify"),
+        "{diagnostic}"
+    );
+    assert!(!archive.exists());
+
+    fs::write(path, original).unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+    assert!(archive.is_file());
+}
+
 fn repo_path(storage: &Path, id: Uuid) -> PathBuf {
     let simple = id.simple().to_string();
     storage

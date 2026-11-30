@@ -1,5 +1,54 @@
 use super::*;
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL and pg_dump"]
+async fn fenced_backup_supports_both_installation_modes() {
+    use githearth_git::layout::{ObjectFormat, Storage};
+    use githearth_server::{backup, config::Config};
+
+    let client = tempfile::tempdir().unwrap();
+    // Each storage root and database belong to an installation with one mode.
+    for mode in [InstallationMode::ScionOnly, InstallationMode::Hybrid] {
+        let f = Fixture::new().await;
+        f.mark(mode.as_str());
+        match mode {
+            InstallationMode::ScionOnly => {
+                f.open()
+                    .publish(
+                        &f.actor,
+                        f.repository,
+                        change(Some(MAIN), None, &[], "file", b"Scion payload"),
+                    )
+                    .await
+                    .unwrap();
+                assert!(!f.root.path().join("repositories").exists());
+            }
+            InstallationMode::Hybrid => {
+                Storage::open(f.root.path())
+                    .unwrap()
+                    .create(f.repository, f.organization, ObjectFormat::Sha1)
+                    .unwrap();
+            }
+        }
+
+        let config = Config {
+            database_url: f.db.url.clone(),
+            storage_root: f.root.path().into(),
+            installation_mode: mode,
+            ssh_enabled: false,
+            installation_key_file: f.keys.path().join("key"),
+            backup_snapshot_mode: "fence".into(),
+            ..Config::default()
+        };
+        let archive = client.path().join(format!("{}.ghbackup", mode.as_str()));
+        let report = backup::run_backup(&config, None, b"backup test key", &archive)
+            .await
+            .unwrap_or_else(|error| panic!("{} backup failed: {error:#}", mode.as_str()));
+        assert_eq!(report.repositories, 1);
+        assert!(archive.is_file());
+    }
+}
+
 fn reserved_database(label: &str) -> database::DisposableDatabase {
     database::DisposableDatabase::reserve(
         &std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap(),

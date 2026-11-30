@@ -2053,13 +2053,8 @@ async fn build_backup(
     conn.rollback().await?;
     drop(exporter);
 
-    // Full-history hashing can take longer than the exporter's idle timeout.
-    // The dump has already imported the snapshot and released the exporter.
-    // The snapshot must carry every repository's client-visible refs at the
-    // recorded journal position, not just a set of files that happen to exist.
-    if !scion_mode {
-        verify_snapshot_refs(&snapshot_root, &recorded)?;
-    }
+    // The archive readback below verifies the recorded ref digests and
+    // PostgreSQL checkpoints against the bytes captured in storage.tar.
     let refs_verified = !scion_mode
         && recorded
             .iter()
@@ -2258,9 +2253,10 @@ async fn build_backup(
     })
 }
 
-/// Re-reads the archive this command just wrote and refuses to publish it if
-/// it is not decryptable, checksums do not match, or the storage snapshot does
-/// not pass `Storage::check`.
+/// Verifies the written archive before publication. For Hybrid storage, the
+/// extracted journal (including archived segments) must match the checkpoint
+/// captured in the exported PostgreSQL snapshot, and the extracted refs must
+/// match the recorded ref digest and journal replay.
 fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> Result<()> {
     let verify = staging.join("verify");
     fs::create_dir_all(&verify)?;
