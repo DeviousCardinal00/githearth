@@ -18,7 +18,8 @@ directories and trash, and requires a published directory for each active
 repository. Scion checks the preview mode marker, native repository directories
 and database history, and verifies the digest of every blob referenced by a
 manifest. A missing blob or mismatch stops migration before it records an
-identity or applies schema changes.
+identity or applies schema changes. Empty Git directories from preview
+startup can remain in place.
 
 Scion preview repositories with no published edits may have no storage
 directory. Use the [offline binding procedure](#bind-a-preview-with-empty-repositories)
@@ -111,8 +112,51 @@ own qualification gate. [Phase 12.2](../plan/08-delivery-backlog.md#task-12-2)
 
 Migrations cannot be reversed, and the old binary refuses to start against the
 migrated database (`database schema does not match this binary: ... newer than
-this binary`). Roll back by restoring the pre-upgrade backup
-([backup-restore.md](backup-restore.md)) and running the old binary on it.
+this binary`).
+
+1. Stop every server and worker that could use the rollback destination, and
+   isolate the rollback host from client networks, including HTTP and SSH.
+   Use the current `restore` command with the
+   [pre-upgrade backup and fresh destinations](backup-restore.md#restore-on-a-fresh-host).
+   Preserve the restored schema for the rollback binary.
+2. While isolated, reconcile post-snapshot revocations, erasures,
+   permissions and visibility as described in
+   [Recover access before serving](backup-restore.md#recover-access-before-serving).
+   A pre-gate binary can accept restored credentials even while
+   `restore_access_pending` is set. Keep every server and worker stopped
+   until credential invalidation commits.
+3. If the rollback binary supports the gate and recovery command, use that
+   binary to run `recover-restored-access --confirm-access-reviewed` against
+   the restored pair. For the pre-gate 0079 schema from `57dfee1`, run the
+   following transaction against the restored database with
+   `psql -X -v ON_ERROR_STOP=1`. Verify the effective database and storage
+   paths before proceeding. For other pre-gate schemas, keep the host
+   isolated until a schema-appropriate invalidation has been verified.
+
+   ```sql
+   BEGIN;
+   UPDATE accounts SET suspended = true, must_change_password = true;
+   UPDATE service_accounts SET disabled_at = clock_timestamp() WHERE disabled_at IS NULL;
+   DELETE FROM sessions;
+   UPDATE access_tokens SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
+   UPDATE ssh_keys SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
+   UPDATE ci_runners SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
+   DELETE FROM password_reset_tokens;
+   DELETE FROM email_verifications;
+   DELETE FROM email_changes;
+   DELETE FROM email_intents;
+   UPDATE invitations SET expires_at = statement_timestamp()
+     WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > statement_timestamp();
+   DELETE FROM restore_access_pending;
+   COMMIT;
+   ```
+
+4. After successful invalidation, use the rollback binary's
+   `reset-admin --username VERIFIED_ADMIN` with the restored configuration.
+   Start the rollback binary while still isolated and redeem the new
+   single-use credential. Confirm that restored credentials are refused and
+   that the new administrator can access the intended repositories before
+   reconnecting the host. Reissue credentials only for verified identities.
 
 ## Not covered
 

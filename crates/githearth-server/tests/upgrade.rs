@@ -282,6 +282,82 @@ async fn legacy_hybrid_accepts_unpublished_lifecycle_rows_but_rejects_foreign_tr
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn legacy_hybrid_reconciles_pending_organization_erasure_after_binding() {
+    let database = DisposableDatabase::fresh("githearth_tupg_erasure").await;
+    let pool = PgPool::connect(&database.url).await.unwrap();
+    migrate_before_installation_identity(&pool).await;
+    let repository = insert_repository(&pool, bootstrap_admin(&pool).await, "active").await;
+    // This fixture uses the same UUID for the repository and organization.
+    let organization = repository;
+    let root = tempfile::tempdir().unwrap();
+    let storage = githearth_git::layout::Storage::open(root.path()).unwrap();
+    let foreign = Uuid::new_v4();
+    for id in [repository, foreign] {
+        storage
+            .create(id, Uuid::new_v4(), githearth_core::GitObjectFormat::Sha1)
+            .unwrap();
+    }
+
+    // Model the committed tombstones before physical storage cleanup.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE organizations SET deleted_at = now(), suspended = true WHERE id = $1")
+        .bind(organization)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE repositories SET status = 'deleted', deleted_at = now() WHERE id = $1")
+        .bind(repository)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let config = githearth_server::config::Config {
+        database_url: database.url.clone(),
+        storage_root: root.path().to_path_buf(),
+        ssh_enabled: false,
+        ..Default::default()
+    };
+    let rejected = githearth_server::installation::migrate(&pool, &config, |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(
+        rejected
+            .to_string()
+            .contains(&format!("repository {foreign}"))
+    );
+    assert_unbound(&pool).await;
+    fs::remove_dir_all(storage.repository_path(foreign)).unwrap();
+
+    githearth_server::installation::migrate(&pool, &config, |_| Ok(()))
+        .await
+        .unwrap();
+    githearth_server::installation::verify(&pool, &config)
+        .await
+        .unwrap();
+    assert!(storage.has_repository(repository));
+
+    let state = githearth_server::AppState::for_command(pool.clone(), config)
+        .await
+        .unwrap();
+    let pass = githearth_server::reconcile::reconcile_once(&state, &mut Default::default())
+        .await
+        .unwrap();
+    assert_eq!(pass.errors, 0);
+    assert!(!storage.repository_path(repository).exists());
+    assert!(storage.find_trash(repository).unwrap().is_none());
+    let completed: bool = sqlx::query_scalar(
+        "SELECT erasure_completed_at IS NOT NULL FROM organizations WHERE id = $1",
+    )
+    .bind(organization)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(completed);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn legacy_scion_checks_published_blobs_before_binding() {
     let database = DisposableDatabase::fresh("githearth_tupg_scion_blobs").await;
     let pool = PgPool::connect(&database.url).await.unwrap();
@@ -294,6 +370,7 @@ async fn legacy_scion_checks_published_blobs_before_binding() {
         |root: &std::path::Path| root.join("scion-v1").join(repository.simple().to_string());
     for root in [&original, &stale] {
         fs::create_dir_all(objects(root)).unwrap();
+        githearth_git::layout::Storage::open(root).unwrap();
         fs::write(root.join(".githearth-installation-mode"), "scion_only\n").unwrap();
     }
 
@@ -409,7 +486,7 @@ async fn verify_previous_schema_upgrade(scion: bool) {
 
     let config_path = temp_file("prev.toml");
     write_config(&config_path, &database_url, root_str);
-    if scion {
+    let legacy_git = if scion {
         use std::io::Write;
         fs::OpenOptions::new()
             .append(true)
@@ -427,7 +504,11 @@ async fn verify_previous_schema_upgrade(scion: bool) {
             "scion_only\n",
         )
         .unwrap();
-    }
+        // The preview startup initialized Git storage even in Scion mode.
+        Some(githearth_git::layout::Storage::open(&storage_root).unwrap())
+    } else {
+        None
+    };
     let preview_listener = scion.then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
     let preview_bind = preview_listener
         .as_ref()
@@ -496,7 +577,7 @@ async fn verify_previous_schema_upgrade(scion: bool) {
     }
 
     assert!(doctor_out.contains("skip installation identity: schema validation failed"));
-    if let Some(empty_repository) = empty_repository {
+    if let (Some(empty_repository), Some(legacy_git)) = (empty_repository, legacy_git) {
         let preview = storage_root.join("scion-v1");
         let plain_migrate = run({
             let mut cmd = command();
@@ -514,6 +595,41 @@ async fn verify_previous_schema_upgrade(scion: bool) {
         let running = run(confirmed_migrate());
         assert!(!running.status.success());
         drop(preview_listener);
+
+        legacy_git
+            .create(
+                empty_repository,
+                Uuid::new_v4(),
+                githearth_core::GitObjectFormat::Sha1,
+            )
+            .unwrap();
+        let reject_git = |directory: &str| {
+            let result = run(confirmed_migrate());
+            assert!(!result.status.success());
+            assert!(
+                stderr(&result).contains(&format!("Git repository layout in {directory}/")),
+                "{}",
+                stderr(&result)
+            );
+        };
+        reject_git("repositories");
+        let trashed = legacy_git.trash(empty_repository).unwrap();
+        // Git storage's repository fan-out directories are also inventory.
+        // Restore the original preview layout before testing the empty roots.
+        fs::remove_dir_all(storage_root.join("repositories")).unwrap();
+        fs::create_dir(storage_root.join("repositories")).unwrap();
+        reject_git("trash");
+        let orphaned = storage_root
+            .join("orphans")
+            .join(trashed.file_name().unwrap());
+        fs::rename(trashed, &orphaned).unwrap();
+        reject_git("orphans");
+        let staged = storage_root
+            .join("tmp")
+            .join(Uuid::new_v4().simple().to_string());
+        fs::rename(orphaned, &staged).unwrap();
+        reject_git("tmp");
+        fs::remove_dir_all(staged).unwrap();
 
         let foreign = preview.join(Uuid::new_v4().simple().to_string());
         fs::create_dir(&foreign).unwrap();

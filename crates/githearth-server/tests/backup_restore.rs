@@ -1067,6 +1067,8 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let commit = commit_push(&work, "restore-me", &installation.url());
 
     let original_host_key = fs::read(installation.host_key()).unwrap();
+    let original_storage_id =
+        fs::read_to_string(installation.storage().join(".githearth-storage-id")).unwrap();
     let operator_file = ".githearth-mode-operator-note";
     fs::write(
         installation.storage().join(operator_file),
@@ -1113,7 +1115,32 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
         fs::read(restored_storage.join(operator_file)).unwrap(),
         b"operator data\n"
     );
+    assert_ne!(
+        fs::read_to_string(restored_storage.join(".githearth-storage-id")).unwrap(),
+        original_storage_id
+    );
+    assert_eq!(
+        fs::read_to_string(installation.storage().join(".githearth-storage-id")).unwrap(),
+        original_storage_id
+    );
 
+    let mut stale_recovery = server();
+    stale_recovery
+        .arg("--config")
+        .arg(&restored_config)
+        .env("GITHEARTH_STORAGE_ROOT", installation.storage())
+        .args(["recover-restored-access", "--confirm-access-reviewed"]);
+    let rejected = run(stale_recovery);
+    assert!(!rejected.status.success());
+    assert!(
+        both(&rejected).contains("database and storage installation identities differ"),
+        "{}",
+        both(&rejected)
+    );
+    assert_eq!(
+        destination.database_scalar("SELECT count(*) FROM restore_access_pending"),
+        1
+    );
     let mut blocked = server();
     blocked.arg("--config").arg(&restored_config).arg("serve");
     let blocked = run(blocked);

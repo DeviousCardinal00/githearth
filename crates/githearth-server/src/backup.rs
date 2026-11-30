@@ -2638,6 +2638,10 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
         };
         let verification = match verification {
             Ok(()) => {
+                verify_objects(&staged_storage, &manifest.objects)?;
+                if manifest.scion.is_none() {
+                    verify_snapshot_refs(&staged_storage, &manifest.repositories)?;
+                }
                 let identity_config = Config {
                     storage_root: staged_storage.canonicalize()?,
                     ..archived.clone()
@@ -2687,12 +2691,6 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
         };
         pool.close().await;
         verification?;
-        // Every object's recorded checksum, and the manifest's inventory,
-        // before the storage tree is published to the destination.
-        verify_objects(&staged_storage, &manifest.objects)?;
-        if manifest.scion.is_none() {
-            verify_snapshot_refs(&staged_storage, &manifest.repositories)?;
-        }
 
         archived
             .installation_mode
