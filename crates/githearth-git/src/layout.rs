@@ -829,6 +829,8 @@ impl Storage {
             "uploadpack.allowReachableSHA1InWant=false",
             "-c",
             "uploadpack.allowAnySHA1InWant=false",
+            "-c",
+            "transfer.advertiseObjectInfo=false",
         ]);
         cmd.arg("upload-pack").arg("--strict");
         mode.args(&mut cmd);

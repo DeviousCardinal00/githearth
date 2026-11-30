@@ -91,8 +91,8 @@ a cutover action.
    rules. Native receipts and audit records remain in PostgreSQL across handoffs.
 3. Compare the final Scion refs and receipt IDs against the replay mappings.
    For a detached publication, verify the Git commit at
-   `refs/githearth/cutover/<raw-scion-revision>`. The replay retains these
-   recovery refs even when a later publication superseded the revision. HTTP
+   `refs/githearth/cutover/<raw-scion-revision>`. Reversal reasserts recovery
+   refs for all mapped revisions, including superseded publications. HTTP
    and SSH hide the recovery refs. In repositories that contain them, protocol
    v2 checks each requested pack root against advertised history and the
    current merge candidates the authenticated caller may read. A deletion

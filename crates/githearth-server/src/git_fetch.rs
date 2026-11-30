@@ -31,7 +31,9 @@ pub(crate) async fn protect_recovery(
         return Ok(None);
     }
 
-    let hook = state.config.storage_root.join("hooks/pack-objects");
+    // upload-pack runs the hook from the bare repository.
+    let storage_root = std::path::absolute(&state.config.storage_root)?;
+    let hook = storage_root.join("hooks/pack-objects");
     let hook = hook.to_str().context("pack hook path must be UTF-8")?;
     cmd.env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "uploadpack.packObjectsHook")
@@ -56,7 +58,7 @@ pub(crate) async fn protect_recovery(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let mut file = NamedTempFile::new_in(state.config.storage_root.join("run"))?;
+    let mut file = NamedTempFile::new_in(storage_root.join("run"))?;
     for (oid, pull, author, branch) in candidates {
         if crate::pulls::pull_allowed_with_facts(
             state,

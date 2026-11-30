@@ -85,7 +85,7 @@ impl Installation {
 
         let directory = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
+            .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
             .unwrap();
         let http_port = free_port();
         let mut ssh_port = free_port();
@@ -1269,6 +1269,27 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
         status, 403,
         "an SSH round merge without approval must be refused: {body}"
     );
+    let (status, candidate) = api(
+        &server,
+        "POST",
+        &format!("{pulls}/{number}/merge_candidate"),
+        Some(&alice),
+        Some(json!({
+            "method": "merge",
+            "expected_head_oid": head_id,
+            "expected_target_oid": pull["base_id"],
+        })),
+    );
+    assert_eq!(status, 201, "prepare the SSH candidate: {candidate}");
+    let candidate_oid = candidate["candidate_oid"].as_str().unwrap();
+    check_candidate(
+        &work.join("ci-ssh-after-catch-up"),
+        &ssh_url,
+        None,
+        Some((&bob_key, server.ssh_port)),
+        candidate_oid,
+        "ssh-feature.txt",
+    );
     cutover(&installation.config(), "fence");
     let stopped = shutdown::terminate(&mut server.child).unwrap();
     assert!(stopped.success(), "serve shut down with {stopped}");
@@ -1289,24 +1310,20 @@ fn two_new_accounts_complete_the_journey_on_both_transports_without_sql() {
     assert_eq!(reversed["metadata_matches"], true);
     server = start_server(&installation, sink.port);
 
-    let (status, candidate) = api(
-        &server,
-        "POST",
-        &format!("{pulls}/{number}/merge_candidate"),
-        Some(&alice),
-        Some(json!({
-            "method": "merge",
-            "expected_head_oid": head_id,
-            "expected_target_oid": pull["base_id"],
-        })),
-    );
-    assert_eq!(status, 201, "prepare the SSH candidate: {candidate}");
     check_candidate(
         &work.join("ci-ssh"),
         &ssh_url,
         None,
         Some((&bob_key, server.ssh_port)),
-        candidate["candidate_oid"].as_str().unwrap(),
+        candidate_oid,
+        "ssh-feature.txt",
+    );
+    check_candidate(
+        &work.join("ci-http-after-reversal"),
+        &http_url,
+        Some(&bob_auth),
+        None,
+        candidate_oid,
         "ssh-feature.txt",
     );
     report_candidate_check(&server, &repo_path, &bob, &candidate);

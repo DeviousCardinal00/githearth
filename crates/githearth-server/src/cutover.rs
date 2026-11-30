@@ -926,21 +926,21 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         verified.push((item, replay));
     }
 
-    // Verify every repository's replayed objects before moving any refs.
-    for (mut item, replay) in verified {
+    // Reassert every recovery root before publishing any branch tips.
+    // Detached review and publication history must survive future GC.
+    for (item, replay) in &verified {
         if let Some(replay) = replay {
             let repo = git::Repository::new(&replay.path);
-            let existing_publications = item
-                .replayed_revisions
-                .iter()
-                .filter(|(revision, _)| !replay.new_revisions.contains_key(*revision));
             repo.retain(
-                replay
-                    .new_revisions
+                item.revisions
                     .iter()
-                    .chain(existing_publications)
-                    .map(|(revision, oid)| (revision.as_str(), oid.as_str())),
+                    .map(|(oid, revision)| (revision.as_str(), oid.as_str())),
             )?;
+        }
+    }
+
+    for (mut item, replay) in verified {
+        if let Some(replay) = replay {
             if !replay.new_revisions.is_empty() {
                 let mut tx = pool.begin().await?;
                 for (revision, oid) in replay.new_revisions {

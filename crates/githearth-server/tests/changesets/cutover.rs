@@ -1095,8 +1095,16 @@ async fn cutover_keeps_private_fork_recovery_roots_out_of_git_fetch() {
         if after_reversal {
             report(&hybrid_path, "fence").await;
             report(&hybrid_path, "switch").await;
+            // The mapping must restore a missing retention ref while the
+            // original review objects are still available.
+            git(&bare, &["update-ref", "-d", &recovery_ref]);
             report(&scion_path, "fence").await;
-            report(&scion_path, "reverse").await;
+            let reversed = report(&scion_path, "reverse").await;
+            assert_eq!(
+                item(&reversed, f.repository)["revisions"][&private_commit],
+                revision
+            );
+            assert_eq!(oid(&bare, &recovery_ref), private_commit);
         }
         let hybrid_server = start(&hybrid_path, "serve", hybrid.bind, None).await;
         assert_eq!(
@@ -1161,7 +1169,10 @@ async fn cutover_keeps_private_fork_recovery_roots_out_of_git_fetch() {
                         "{target} served {want} via {version}"
                     );
                 }
-                let fetch = run(&["fetch", &target, MAIN]).output().await.unwrap();
+                let fetch = run(&["fetch", "--depth=1", &target, MAIN])
+                    .output()
+                    .await
+                    .unwrap();
                 assert!(fetch.status.success(), "{target}: {:?}", fetch.stderr);
                 assert_eq!(oid(client.path(), "FETCH_HEAD"), baseline);
                 assert!(
