@@ -40,6 +40,9 @@ use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/journal.rs"]
+mod journal_support;
+
 // ---------------------------------------------------------------------------
 // HTTP helpers
 // ---------------------------------------------------------------------------
@@ -1292,6 +1295,9 @@ async fn a_suggestion_replay_and_target_transfer_lock_shared_source_pulls_in_uui
         )
         .unwrap();
     journal.append_marker(operation, Kind::Committed).unwrap();
+
+    // Register the same checkpoint the reference-transaction hook would write.
+    journal_support::checkpoint_fixture(&f.pool, fork, &path).await;
 
     // Pause replay at the higher UUID. It should already hold the lower UUID,
     // so the transfer must wait on replay before reaching the higher row.

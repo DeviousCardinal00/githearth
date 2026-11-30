@@ -1345,3 +1345,84 @@ pub fn update_ref_expected(
             .map_err(|_| database_timeout()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_repair_requires_an_authenticated_final_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = githearth_git::layout::Storage::open(directory.path()).unwrap();
+        let repository = Uuid::new_v4();
+        let path = storage
+            .create(
+                repository,
+                Uuid::new_v4(),
+                githearth_git::layout::ObjectFormat::Sha1,
+            )
+            .unwrap();
+        let operation = Uuid::new_v4();
+        let mut journal = Journal::open(&path).unwrap();
+        journal
+            .append_prepared(
+                operation,
+                Some(Uuid::new_v4()),
+                vec![Update {
+                    old: "0".repeat(40),
+                    new: "1".repeat(40),
+                    reference: "refs/heads/main".into(),
+                }],
+                None,
+            )
+            .unwrap();
+        journal.append_marker(operation, Kind::Committed).unwrap();
+        let mut checkpoint = Checkpoint::default();
+        for frame in journal.live_frames() {
+            checkpoint.add(repository, frame).unwrap();
+        }
+        let mut head = Head {
+            legacy: false,
+            sequence: checkpoint.sequence as i64,
+            digest: checkpoint.digest.to_vec(),
+            last_frame: None,
+        };
+        let log = path.join("githearth/journal");
+        let complete = std::fs::read(&log).unwrap();
+        let torn = &complete[..complete.len() - 1];
+        std::fs::write(&log, torn).unwrap();
+        assert!(matches!(
+            verify_snapshot(&path, repository, checkpoint),
+            Err(JournalError::TornTail { .. })
+        ));
+        assert!(matches!(
+            repair_snapshot(&path, repository, &head, checkpoint),
+            Err(JournalError::Unauthenticated { sequence: 2 })
+        ));
+
+        head.last_frame = Some(journal.live_frames()[1].bytes().to_vec());
+        assert!(matches!(
+            repair_snapshot(&path, Uuid::new_v4(), &head, checkpoint),
+            Err(JournalError::Unauthenticated { sequence: 2 })
+        ));
+        assert_eq!(std::fs::read(&log).unwrap(), torn);
+        assert_eq!(
+            repair_snapshot(&path, repository, &head, checkpoint).unwrap(),
+            2
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), complete);
+        assert_eq!(
+            verify_snapshot(&path, repository, checkpoint)
+                .unwrap()
+                .last_sequence(),
+            2
+        );
+
+        std::fs::write(&log, []).unwrap();
+        assert!(matches!(
+            repair_snapshot(&path, repository, &head, checkpoint),
+            Err(JournalError::Unauthenticated { sequence: 2 })
+        ));
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+    }
+}

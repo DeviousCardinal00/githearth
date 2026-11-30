@@ -457,6 +457,7 @@ async fn run(args: Args) -> Result<()> {
             githearth_server::secrets::BACKFILL_BATCH,
         )
         .await?;
+        let shutdown = shutdown_signal()?;
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
         let state = AppState::for_scion_preview(pool, config).await?;
         let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
@@ -468,7 +469,7 @@ async fn run(args: Args) -> Result<()> {
             listener,
             router(state).into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(shutdown)
         .await;
         housekeeping_shutdown.cancel();
         housekeeping.await?;
@@ -721,6 +722,7 @@ async fn run(args: Args) -> Result<()> {
                 state.pool.clone(),
                 jobs_shutdown.clone(),
             );
+            let shutdown = shutdown_signal()?;
             let listener = tokio::net::TcpListener::bind(config.bind)
                 .await
                 .context("cannot bind HTTP listener")?;
@@ -745,7 +747,7 @@ async fn run(args: Args) -> Result<()> {
                 listener,
                 router(state).into_make_service_with_connect_info::<SocketAddr>(),
             )
-            .with_graceful_shutdown(shutdown())
+            .with_graceful_shutdown(shutdown)
             .await
             .context("HTTP server failed")?;
             // Let in-flight jobs finish and release their leases (ADR 0006).
@@ -1491,18 +1493,25 @@ async fn run_maintenance(config: &Config, action: MaintenanceCommand) -> Result<
     Ok(())
 }
 
-async fn shutdown() {
+// Install the handlers before binding so the server can handle a shutdown
+// signal as soon as a client can connect, even while SSH is starting.
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
     #[cfg(unix)]
     {
-        if let Ok(mut terminate) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
+                _ = interrupt.recv() => {},
                 _ = terminate.recv() => {},
             }
-            return;
-        }
+        })
     }
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+    }
 }

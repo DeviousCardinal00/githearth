@@ -1853,6 +1853,12 @@ fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
     manifest.repositories.clear();
     reject(&manifest, "manifest has no journal position for it");
     let mut manifest = original.clone();
+    manifest.repositories[0].journal_checkpoint = None;
+    reject(
+        &manifest,
+        "manifest is missing a repository journal checkpoint",
+    );
+    let mut manifest = original.clone();
     manifest.repositories[0]
         .journal_checkpoint
         .as_mut()
@@ -2423,11 +2429,20 @@ fn expired_push_trash_reclaims_objects_and_round_trips_journal_evidence() {
     let secret = "test retained journal key";
     let key = key_file(&source.path, "backup.key", secret);
     let archive = source.path.join("retained.ghbackup");
-    let archived_prefix = storage
-        .retained_journal(expired[0].0)
-        .unwrap()
-        .unwrap()
-        .join("githearth/journal.1");
+    let evidence = storage.retained_journal(expired[0].0).unwrap().unwrap();
+    let offline = source.path.join("offline-evidence");
+    fs::rename(&evidence, &offline).unwrap();
+    let refused = source.backup(&archive, &key);
+    assert!(!refused.status.success(), "{}", both(&refused));
+    assert!(
+        both(&refused).contains("has a nonempty journal checkpoint but its storage is missing"),
+        "{}",
+        both(&refused)
+    );
+    assert!(!archive.exists());
+    fs::rename(offline, &evidence).unwrap();
+
+    let archived_prefix = evidence.join("githearth/journal.1");
     let archived_bytes = fs::read(&archived_prefix).unwrap();
     fs::remove_file(&archived_prefix).unwrap();
     let refused = source.backup(&archive, &key);

@@ -1818,8 +1818,21 @@ async fn authenticated_advertisement_and_receive_pack_share_the_git_budget() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn http_push_resumes_after_sibling_object_storage_is_repaired() {
-    let (app, pool, root, owner, username, org, repo, repo_id, head) =
+    let (_app, pool, root, owner, username, org, repo, repo_id, head) =
         setup_with_repo_on_disk().await;
+    let config = Config {
+        database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap(),
+        storage_root: root.clone(),
+        hook_program: PathBuf::from(env!("CARGO_BIN_EXE_githearth-server")),
+        ..Config::default()
+    };
+    let app = router(AppState::new(pool.clone(), config).await.unwrap());
+    let port = find_port_and_serve(&app).await;
+    let url = format!("http://{username}:testpass@127.0.0.1:{port}/{org}/{repo}.git");
+    let work = tempfile::tempdir().unwrap();
+    let work = work.path().to_str().unwrap();
+    git_ok(git_cmd(&["clone", "--", &url, work])).await;
+    let push = || git_cmd(&["-C", work, "push", "origin", "HEAD:refs/tags/repaired"]);
     let org_id = sqlx::query_scalar("SELECT id FROM organizations WHERE slug=$1")
         .bind(&org)
         .fetch_one(&pool)
@@ -1844,26 +1857,36 @@ async fn http_push_resumes_after_sibling_object_storage_is_repaired() {
         ("authorization", auth.as_str()),
         ("content-type", "application/x-git-receive-pack-request"),
     ];
-    let (status, _, _) = raw_request(&app, "POST", &path, &headers, b"0000".to_vec()).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    std::fs::remove_file(&objects).unwrap();
-    std::fs::rename(saved, &objects).unwrap();
+    // Quota is reserved by pre-receive, once there is a ref update to charge.
     let (status, headers, _) = raw_request(&app, "POST", &path, &headers, b"0000".to_vec()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         headers["content-type"],
         "application/x-git-receive-pack-result"
     );
-    assert_eq!(
-        git_output(git_cmd(&[
-            "--git-dir",
-            state_repo_path(&root, repo_id).to_str().unwrap(),
-            "rev-parse",
-            "refs/heads/main"
-        ]))
-        .await,
-        head
+    let failed = git_run(push()).await;
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("cannot measure repository storage: objects is not a directory"),
+        "{stderr}"
     );
+    let target = state_repo_path(&root, repo_id);
+    let tag = || {
+        git_cmd(&[
+            "--git-dir",
+            target.to_str().unwrap(),
+            "rev-parse",
+            "--verify",
+            "refs/tags/repaired",
+        ])
+    };
+    git_fail(tag()).await;
+
+    std::fs::remove_file(&objects).unwrap();
+    std::fs::rename(saved, &objects).unwrap();
+    git_ok(push()).await;
+    assert_eq!(git_output(tag()).await, head);
     cleanup(&root);
     pool.close().await;
 }

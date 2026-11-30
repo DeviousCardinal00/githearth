@@ -160,4 +160,112 @@ mod tests {
         };
         assert_eq!(storage.organization_total(), 35);
     }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+    async fn quota_uses_only_live_sibling_projections_and_requires_initialized_charges() {
+        let database = crate::test_database::DisposableDatabase::fresh("gh_quota").await;
+        let directory = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            database_url: database.url.clone(),
+            storage_root: directory.path().to_owned(),
+            ..Default::default()
+        };
+        let pool = crate::connect(&config).await.unwrap();
+        crate::MIGRATOR.run(&pool).await.unwrap();
+        let state = AppState::new(pool.clone(), config).await.unwrap();
+        let owner = Uuid::new_v4();
+        let organization = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let sibling = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO accounts (id, username, password_hash) VALUES ($1, 'quota', 'unused')",
+        )
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO organizations (id, slug, name) VALUES ($1, 'quota', 'Quota')")
+            .bind(organization)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (repository, name) in [(target, "target"), (sibling, "sibling")] {
+            sqlx::query(
+                "INSERT INTO repositories (id, organization_id, name, created_by, operation_id, status, visibility)
+                 VALUES ($1, $2, $3, $4, $5, 'active', 'private')",
+            )
+            .bind(repository)
+            .bind(organization)
+            .bind(name)
+            .bind(owner)
+            .bind(Uuid::new_v4())
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO repository_quota_reservations
+                 (repository_id, operation_id, object_bytes, journal_bytes, expires_at)
+                 VALUES ($1, $2, 70, 20, now() + interval '1 hour')",
+            )
+            .bind(repository)
+            .bind(Uuid::new_v4())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let objects = state.storage.repository_path(sibling).join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        std::fs::write(objects.join("pack"), [0; 9]).unwrap();
+        let usage = || publication_usage(&state, &pool, target, Some(organization), Some(15));
+        assert_eq!(
+            usage().await.unwrap(),
+            OrganizationStorage {
+                repository: 15,
+                other_repositories: 90,
+            }
+        );
+
+        sqlx::query("UPDATE repository_journal_heads SET journal_bytes = 12, reserved_bytes = 5 WHERE repository_id = $1")
+            .bind(sibling)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE repository_quota_reservations SET expires_at = now() - interval '1 second' WHERE repository_id = $1")
+            .bind(sibling)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(usage().await.unwrap().other_repositories, 12 + 5 + 9);
+        for status in ["deleting", "deleted"] {
+            sqlx::query("UPDATE repositories SET status = $2 WHERE id = $1")
+                .bind(sibling)
+                .bind(status)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(usage().await.unwrap().other_repositories, 12 + 5);
+
+        sqlx::query(
+            "UPDATE repository_journal_heads SET journal_bytes = NULL WHERE repository_id = $1",
+        )
+        .bind(sibling)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            accounting_error(usage().await.unwrap_err()),
+            crate::pushes::ReplayError::Database(sqlx::Error::Protocol(message))
+                if message.contains("has not been initialized")
+        ));
+        assert!(matches!(
+            publication_usage(&state, &pool, Uuid::new_v4(), None, None)
+                .await
+                .unwrap_err()
+                .downcast::<sqlx::Error>(),
+            Ok(sqlx::Error::RowNotFound)
+        ));
+        pool.close().await;
+    }
 }
