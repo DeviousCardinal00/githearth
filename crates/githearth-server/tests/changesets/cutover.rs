@@ -3,7 +3,10 @@ use githearth_git::layout::{CUTOVER_REF_PREFIX, ObjectFormat, Storage};
 use githearth_server::{backup, config::Config, maintenance};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap, net::SocketAddr, os::unix::fs::PermissionsExt, path::Path,
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    path::Path,
     process::Stdio,
 };
 use tokio::process::Child;
@@ -1135,6 +1138,69 @@ async fn cutover_validates_retained_trash_and_reports_expired_trash() {
     assert_eq!(item(&switched, f.repository)["trash_expired"], true);
     assert_eq!(item(&switched, f.repository)["journal_position"], 0);
     assert_eq!(push_count(&f.db.pool, &baseline).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_rejects_case_aliases_in_branch_directories_before_reversal() {
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (_, bare, baseline) = seeded_repository(&f, work.path());
+    let existing = "refs/heads/Feature/a";
+    git(&bare, &["update-ref", existing, &baseline]);
+    assert!(bare.join(existing).is_file());
+
+    let (hybrid_path, scion_path) = mode_configs(&f, work.path());
+    report(&hybrid_path, "fence").await;
+    let switched = report(&hybrid_path, "switch").await;
+    let tip = scion_tip(&switched, f.repository, existing);
+    let store = f.open();
+    for (branch, status) in [
+        ("refs/heads/feature/b", StatusCode::UNPROCESSABLE_ENTITY),
+        ("refs/heads/Feature/b", StatusCode::CREATED),
+        ("refs/heads/Feature/Topic/a", StatusCode::CREATED),
+        (
+            "refs/heads/Feature/topic/b",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ("refs/heads/Other/topic/b", StatusCode::CREATED),
+    ] {
+        let publication = change(
+            Some(branch),
+            None,
+            std::slice::from_ref(&tip),
+            "new",
+            b"edit",
+        );
+        let result = store.publish(&f.actor, f.repository, publication).await;
+        if status == StatusCode::CREATED {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.status_code(), status, "{branch}");
+            assert_eq!(error.message(), "branch cannot be replayed to Hybrid");
+        }
+    }
+    report(&scion_path, "fence").await;
+    let reversed = report(&scion_path, "reverse").await;
+    assert_eq!(reversed["authority"], "hybrid");
+    let refs = item(&reversed, f.repository)["git_refs"]
+        .as_object()
+        .unwrap();
+    assert_eq!(refs[existing], baseline);
+    assert_eq!(
+        refs.keys()
+            .filter(|name| name.starts_with("refs/heads/"))
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            existing,
+            "refs/heads/Feature/Topic/a",
+            "refs/heads/Feature/b",
+            "refs/heads/Other/topic/b",
+            MAIN
+        ])
+    );
 }
 
 #[tokio::test]

@@ -483,6 +483,9 @@ impl ChangesetStore {
             }
             None => None,
         };
+        let converted: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cutover_site)")
+            .fetch_one(&mut *tx)
+            .await?;
         if let Some(name) = reference {
             let rules = protection::load_rules(&mut tx, repository).await?;
             if protection::matching_rule(&rules, name).is_some() {
@@ -498,7 +501,7 @@ impl ChangesetStore {
             if tip.as_deref() != expected {
                 return Err(STALE);
             }
-            if tip.is_none() {
+            if converted && tip.is_none() {
                 crate::cutover::check_new_scion_branch(&mut tx, repository, name).await?;
             }
             if expected.is_some() && parents.first().map(String::as_str) != expected {
@@ -523,9 +526,6 @@ impl ChangesetStore {
         } else {
             BTreeMap::new()
         };
-        let converted: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cutover_site)")
-            .fetch_one(&mut *tx)
-            .await?;
         let replay_files = converted.then(|| {
             edits
                 .iter()

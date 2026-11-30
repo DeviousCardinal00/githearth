@@ -10,6 +10,7 @@ use crate::{
     maintenance::{self, Fence, Phase},
 };
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::TryStreamExt;
 use githearth_git::{
     journal::Principal,
     layout::{Storage, StorageOptions},
@@ -364,27 +365,35 @@ pub(crate) async fn check_new_scion_branch(
     repository: Uuid,
     name: &str,
 ) -> crate::ApiResult<()> {
-    let unavailable: bool = sqlx::query_scalar(
-        r#"SELECT EXISTS (SELECT 1 FROM cutover_site WHERE NOT $3 OR EXISTS (
-           SELECT 1 FROM scion_refs WHERE repository_id = $1 AND (
-             lower(name COLLATE "C") = $2
-             OR starts_with(lower(name COLLATE "C"), $2 || '/')
-             OR starts_with($2, lower(name COLLATE "C") || '/')
-           )
-         ))"#,
-    )
-    .bind(repository)
-    .bind(name.to_ascii_lowercase())
-    .bind(portable_branch(name))
-    .fetch_one(conn)
-    .await?;
-    if unavailable {
-        return Err(crate::ApiError(
-            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-            "branch cannot be replayed to Hybrid",
-        ));
+    let unavailable = crate::ApiError(
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        "branch cannot be replayed to Hybrid",
+    );
+    if !portable_branch(name) {
+        return Err(unavailable);
+    }
+    let mut existing =
+        sqlx::query_scalar::<_, String>("SELECT name FROM scion_refs WHERE repository_id = $1")
+            .bind(repository)
+            .fetch(conn);
+    while let Some(other) = existing.try_next().await? {
+        if branch_paths_conflict(name, &other) {
+            return Err(unavailable);
+        }
     }
     Ok(())
+}
+
+fn branch_paths_conflict(name: &str, other: &str) -> bool {
+    // Portable branch names are ASCII. A case-only difference in the first
+    // differing component aliases a file or directory on a case-insensitive filesystem.
+    for (component, existing) in name.split('/').zip(other.split('/')) {
+        if component != existing {
+            return component.eq_ignore_ascii_case(existing);
+        }
+    }
+    // One ref would occupy a directory required by the other, or both are equal.
+    true
 }
 
 async fn mapping(conn: &mut PgConnection, repository: Uuid) -> Result<BTreeMap<String, String>> {
