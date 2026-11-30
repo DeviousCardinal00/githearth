@@ -1300,10 +1300,15 @@ pub(crate) async fn delete(
                     authorize_name_conflict(state, actor, auth_age, loaded.org_id, name).await?;
                     return Err(not_active());
                 }
-                if state.scion.is_some() {
-                    // Scion also closes the source pulls in this transaction.
-                    repositories::lock_source_fork_pulls(&mut tx, loaded.repo.id).await?;
-                }
+                let closed = if state.scion.is_some() {
+                    // A Scion deletion is a database tombstone. Housekeeping
+                    // expires the history and then removes its content.
+                    repositories::mark_deleted(&mut tx, loaded.repo.id, loaded.actor_id)
+                        .await?
+                        .ok_or_else(not_active)?
+                } else {
+                    Vec::new()
+                };
                 crate::workflows::invalidate_runs(
                     &mut tx,
                     crate::workflows::RemovedScope::Repository,
@@ -1316,17 +1321,14 @@ pub(crate) async fn delete(
                 {
                     return Err(idempotency::claim_lost());
                 }
-                event(
+                repositories::audit_repository_deletion(
                     &mut tx,
-                    Some(loaded.org_id),
                     loaded.actor_id,
-                    "repository.deleted",
+                    Some(loaded.org_id),
+                    closed,
                 )
                 .await?;
                 if state.scion.is_some() {
-                    // A Scion deletion is a database tombstone. Housekeeping
-                    // expires the history and then removes its content.
-                    repositories::finish_delete(&mut tx, loaded.repo.id, loaded.actor_id).await?;
                     let status = StatusCode::NO_CONTENT;
                     let body = serde_json::Value::Null;
                     if !idem.store(&mut tx, status, &body).await? {

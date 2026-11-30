@@ -299,24 +299,8 @@ pub(crate) async fn run(
 
             // Fork pull requests: closed under the chosen policy, or refused.
             // Same-repository pulls are not touched either way.
-            let mut closed = 0_i64;
-            if !fork_pulls.is_empty() {
-                match fork_policy {
-                    ForkPolicy::Refuse => return Err(fork_pulls_open()),
-                    ForkPolicy::Close => {
-                        for pull in &fork_pulls {
-                            repositories::close_pull(
-                                &mut tx,
-                                pull,
-                                actor,
-                                fork_policy.close_reason(),
-                                fork_policy.as_str(),
-                            )
-                            .await?;
-                            closed += 1;
-                        }
-                    }
-                }
+            if !fork_pulls.is_empty() && matches!(fork_policy, ForkPolicy::Refuse) {
+                return Err(fork_pulls_open());
             }
 
             // A name collision at the target refuses the move and picks
@@ -361,6 +345,20 @@ pub(crate) async fn run(
                     return Err(e.into());
                 }
             };
+
+            // TransferRows cancels workflows before any audit event takes a
+            // chain lock. The locked pulls retain their pre-transfer org.
+            for pull in &fork_pulls {
+                repositories::close_pull(
+                    &mut tx,
+                    pull,
+                    actor,
+                    fork_policy.close_reason(),
+                    fork_policy.as_str(),
+                )
+                .await?;
+            }
+            let closed = fork_pulls.len() as i64;
 
             // One audit record for the move and for the grant revocation it
             // carries: the policy, the grants it revoked, the pulls it closed.

@@ -2107,7 +2107,8 @@ async fn write_event(
     extra: serde_json::Value,
     metadata: Option<serde_json::Value>,
 ) -> Result<(), sqlx::Error> {
-    // At most one audit chain per transaction, or the site chain last (lock order).
+    // See ADR 0018 for lifecycle writers spanning organizations. Lock the
+    // site chain last when it is also needed.
     let id = Uuid::new_v4();
     let client_ip = CLIENT_IP.try_with(|ip| ip.to_string()).ok();
     // The digest only hides the IP once its key is deleted: IPv4 is

@@ -190,20 +190,39 @@ async fn resolve_subject(
         SubjectInput::Run { id } => {
             // Workflow credentials belong to the execution boundary. Keep the
             // existing token endpoint for independently managed run subjects.
-            let row: Option<(Uuid, String, bool)> = sqlx::query_as(
-                "SELECT r.organization_id, r.status, (r.ended_at IS NOT NULL) \
-                 FROM ci_runs r JOIN organizations o ON o.id = r.organization_id
-                 WHERE r.id = $1 AND r.triggered_by = $2 AND NOT o.suspended
-                   AND NOT EXISTS (SELECT 1 FROM ci_workflow_runs WHERE run_id = r.id)
-                 FOR SHARE OF r, o",
+            let denied = || ApiError(StatusCode::FORBIDDEN, "not permitted");
+            let organization: Uuid = sqlx::query_scalar(
+                "SELECT organization_id FROM ci_runs WHERE id = $1 AND triggered_by = $2",
             )
             .bind(id)
             .bind(caller)
             .fetch_optional(&mut *conn)
-            .await?;
-            let Some((organization, status, ended)) = row else {
-                return Err(ApiError(StatusCode::FORBIDDEN, "not permitted"));
-            };
+            .await?
+            .ok_or_else(denied)?;
+            // Lock the erasure gates explicitly before locking the run.
+            if !crate::workflows::lock_account(conn, caller).await? {
+                return Err(denied());
+            }
+            sqlx::query(
+                "SELECT 1 FROM organizations WHERE id = $1 AND deleted_at IS NULL
+                 AND NOT suspended FOR SHARE",
+            )
+            .bind(organization)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(denied)?;
+            let (status, ended): (String, bool) = sqlx::query_as(
+                "SELECT status, ended_at IS NOT NULL FROM ci_runs
+                 WHERE id = $1 AND triggered_by = $2 AND organization_id = $3
+                   AND NOT EXISTS (SELECT 1 FROM ci_workflow_runs WHERE run_id = $1)
+                 FOR SHARE",
+            )
+            .bind(id)
+            .bind(caller)
+            .bind(organization)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(denied)?;
             if ended || status != "running" {
                 return Err(ApiError(StatusCode::FORBIDDEN, "run has ended"));
             }

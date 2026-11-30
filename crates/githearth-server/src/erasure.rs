@@ -175,6 +175,8 @@ async fn delete_account(
         .bind(&username)
         .execute(&mut *tx)
         .await?;
+        crate::workflows::invalidate_runs(&mut tx, crate::workflows::RemovedScope::Account, id)
+            .await?;
         sqlx::query(
             "UPDATE jobs SET payload = payload #- '{event,username}'
              WHERE (payload->'event') ? 'username'
@@ -209,8 +211,6 @@ async fn delete_account(
         .bind(&addresses)
         .execute(&mut *tx)
         .await?;
-        crate::workflows::invalidate_runs(&mut tx, crate::workflows::RemovedScope::Account, id)
-            .await?;
         remove_envelopes(&mut tx, "account", id).await?;
         event_with_audit_metadata(
             &mut tx,
@@ -299,6 +299,7 @@ async fn delete_organization(
         .bind(id)
         .execute(&mut *tx)
         .await?;
+        // Runner rows precede runs, and both precede the audit chain (ADR 0018).
         crate::workflows::invalidate_runs(
             &mut tx,
             crate::workflows::RemovedScope::Organization,

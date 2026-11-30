@@ -116,7 +116,7 @@ async fn is_owner(
     .await
 }
 
-async fn lock_account(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<bool> {
+pub(crate) async fn lock_account(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<bool> {
     Ok(
         sqlx::query("SELECT 1 FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR SHARE")
             .bind(account)
@@ -126,9 +126,8 @@ async fn lock_account(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<bo
     )
 }
 
-/// Match erasure's order: account, organizations in UUID order, repositories,
-/// then pulls, runs and jobs. Lock the target before its source fork, as
-/// transfer locks a repository before its children.
+/// Follow ADR 0018. Lock the target before its source fork, including detached
+/// forks, as transfer locks a repository before its children.
 async fn lock_workflow_repositories(
     conn: &mut PgConnection,
     repository: Uuid,
@@ -390,8 +389,7 @@ pub async fn dispatch(
     Ok(true)
 }
 
-/// Locks the workflow run before touching its jobs. Generic job handlers never
-/// mutate CI rows. All CI paths follow this lock order.
+/// Lock the run before touching its jobs, per ADR 0018.
 async fn lock_run(
     conn: &mut PgConnection,
     organization: Uuid,

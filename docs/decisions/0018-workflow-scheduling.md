@@ -21,6 +21,24 @@ work on cancellation and enforce isolation independently of the scheduler.
 Repository transfer cancels outstanding runs and clears their job leases in the
 transfer transaction. Dispatch and runner writes serialize with that change.
 
+## Lifecycle lock order
+
+Acquire only the rows a transaction needs, in the order below.
+
+1. Account lifecycle row, then organizations in ascending UUID order.
+2. Repositories. Lock a pull's target before its source, even after detachment.
+   Transfer locks the parent before its children and orders children by UUID.
+3. Pull requests in ascending UUID order.
+4. Runner enrollment, when used, then runs in ascending UUID order.
+5. Workflow jobs and run tokens. A run lock serializes writers of its jobs.
+6. Audit chains, ordered by organization UUID when a deletion emits events
+   across organizations.
+
+Read identifiers without row locks when locating lifecycle rows, then recheck
+eligibility under the locks. Paths that only cancel or reap runs can start at
+the run. A transfer closes and audits its already-locked pulls only after
+cancellation, so it never holds the audit chain while waiting for a run.
+
 Fork approval is a deliberate action by an owner of the target organization.
 It binds to the target repository and organization, an exact head, and the
 current source-branch generation. Transferring the target revokes its approvals.

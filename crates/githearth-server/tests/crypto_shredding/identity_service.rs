@@ -1644,6 +1644,113 @@ async fn account_erasure_permanently_blocks_workflow_retries() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn legacy_run_token_issuance_waits_for_organization_erasure() {
+    use std::time::Duration;
+
+    async fn wait_for_blocked_backend(pool: &PgPool, blocker: i32) -> i32 {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(pid) = sqlx::query_scalar(
+                    "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(blocker)
+                .fetch_optional(pool)
+                .await
+                .unwrap()
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("request reached the expected row lock")
+    }
+
+    let installation = Installation::new("run-token-erasure").await;
+    let pool = installation.pool().await;
+    let (state, admin, admin_id) = admin(&installation, &pool).await;
+    let app = router(state);
+    let organization = org(&app, &admin, "run-token-erasure").await;
+    let repository = repo(&app, &admin, "run-token-erasure", "target").await;
+    let run = Uuid::new_v4();
+    sqlx::query("INSERT INTO ci_runs (id, organization_id, triggered_by) VALUES ($1, $2, $3)")
+        .bind(run)
+        .bind(organization)
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Erasure first locks the organization, then waits here before it can
+    // invalidate the run. Issuance must wait without holding a run lock.
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM repositories WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(repository)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let erasing = tokio::spawn({
+        let app = app.clone();
+        let auth = format!("Bearer {admin}");
+        async move {
+            send(
+                &app,
+                "DELETE",
+                &format!("{ORGANIZATIONS}/{organization}"),
+                Some(auth),
+                None,
+                Value::Null,
+            )
+            .await
+        }
+    });
+    let erasing_pid = wait_for_blocked_backend(&pool, gate_pid).await;
+    let issuing = tokio::spawn(async move {
+        send(
+            &app,
+            "POST",
+            TOKENS,
+            Some(format!("Bearer {admin}")),
+            None,
+            json!({
+                "name": "run token",
+                "scopes": ["repo:read"],
+                "subject": {"kind": "run", "id": run},
+                "resource_set": [{"type": "repository", "id": repository}],
+            }),
+        )
+        .await
+    });
+    wait_for_blocked_backend(&pool, erasing_pid).await;
+    gate.commit().await.unwrap();
+    let (erased, issued) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(erasing, issuing)
+    })
+    .await
+    .expect("both requests completed");
+    let (status, body) = erased.unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = issued.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, tokens): (String, i64) = sqlx::query_as(
+        "SELECT status, (SELECT count(*) FROM access_tokens WHERE run_id = $1)
+         FROM ci_runs WHERE id = $1",
+    )
+    .bind(run)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "cancelled");
+    assert_eq!(tokens, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn organization_erasure_fences_workflows_and_revokes_runners() {
     use githearth_server::workflows::{self as ci, Dispatch, Event, ExecutionOutcome};
     use std::time::Duration;
