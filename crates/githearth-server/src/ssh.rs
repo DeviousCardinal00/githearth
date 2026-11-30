@@ -430,10 +430,6 @@ impl russh::server::Handler for SshHandler {
         if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
             hook_cmd.env("LLVM_PROFILE_FILE", profile);
         }
-        if let Some(ref proto) = git_protocol {
-            hook_cmd.env("GIT_PROTOCOL", proto);
-        }
-
         let kill_on_drop = want != Want::Push;
 
         if let Some(op_id) = operation {
@@ -703,7 +699,10 @@ fn build_git_cmd(
 ) -> Result<std::process::Command, String> {
     let session = githearth_git::layout::PackMode::Session;
     let built = if want == Want::Fetch {
-        state.storage.upload_pack(repo_id, session, git_protocol)
+        state
+            .storage
+            .upload_pack(repo_id, session, git_protocol)
+            .map(|(cmd, _)| cmd)
     } else {
         let hooks_dir = state.config.storage_root.join("hooks");
         state

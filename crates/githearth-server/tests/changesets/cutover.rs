@@ -1,5 +1,5 @@
 use super::*;
-use githearth_git::layout::{ObjectFormat, Storage};
+use githearth_git::layout::{CUTOVER_REF_PREFIX, ObjectFormat, Storage};
 use githearth_server::{backup, config::Config, maintenance};
 use serde_json::{Value, json};
 use std::{
@@ -535,18 +535,37 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     stop(scion_server).await;
     let independently_replayed =
         reverse_from_encrypted_backup(&scion, work.path(), op, f.repository, later).await;
-    let interrupted = work.path().join("reverse");
-    let mut reverse = operations::server_command(&scion_path)
-        .args(["cutover", "reverse"])
-        .env("GITHEARTH_TEST_HOLD_CUTOVER_REVERSE_REF", &interrupted)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
+    let revision = deleted_receipt["revision"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("scion:sha256:")
         .unwrap();
-    operations::wait_for_marker(&interrupted, &mut reverse).await;
-    reverse.kill().await.unwrap();
+    let retained = storage.trash(deleted).unwrap();
+    let locks = [
+        bare.join(format!("{MAIN}.lock")),
+        bare.join(format!("{CUTOVER_REF_PREFIX}{later}.lock")),
+        retained.join(format!("{MAIN}.lock")),
+        retained.join(format!("{CUTOVER_REF_PREFIX}{revision}.lock")),
+        retained.join("packed-refs.lock"),
+    ];
+    for seam in ["CUTOVER_REVERSE_PREPARED", "CUTOVER_REVERSE_REF"] {
+        let interrupted = work.path().join(seam);
+        let mut reverse = operations::server_command(&scion_path)
+            .args(["cutover", "reverse"])
+            .env(format!("GITHEARTH_TEST_HOLD_{seam}"), &interrupted)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        operations::wait_for_marker(&interrupted, &mut reverse).await;
+        reverse.kill().await.unwrap();
+        for path in &locks {
+            fs::write(path, "interrupted update").unwrap();
+        }
+    }
 
     let reversed = report(&scion_path, "reverse").await;
+    assert!(locks.iter().all(|path| !path.exists()));
     let replay = item(&reversed, f.repository);
     assert_eq!(reversed["authority"], "hybrid");
     let mut expected_metadata = switched["metadata"].clone();
@@ -573,7 +592,7 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     );
     let detached_revision = detached.revision.to_string();
     let detached_id = detached_revision.strip_prefix("scion:sha256:").unwrap();
-    let recovered = format!("refs/githearth/cutover/{detached_id}:detached");
+    let recovered = format!("{CUTOVER_REF_PREFIX}{detached_id}:detached");
     assert_eq!(git(&bare, &["show", &recovered]), b"kept");
     assert_eq!(
         git(&bare, &["cat-file", "commit", &baseline]),
@@ -596,11 +615,6 @@ async fn cutover_drains_hybrid_and_replays_scion_after_an_interrupted_reverse() 
     .unwrap();
     assert_eq!(count, 1);
     let trash = storage.find_trash(deleted).unwrap().unwrap();
-    let revision = deleted_receipt["revision"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("scion:sha256:")
-        .unwrap();
     let deleted_tip = item(&reversed, deleted)["replayed_revisions"][revision]
         .as_str()
         .unwrap();
@@ -758,15 +772,160 @@ async fn cutover_recovers_acknowledged_http_push_after_crash() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_waits_for_orphaned_ssh_receive_pack_before_snapshot() {
+async fn cutover_keeps_private_fork_recovery_roots_out_of_git_fetch() {
     let f = Fixture::new().await;
     let work = tempfile::tempdir().unwrap();
-    let (_, bare, baseline) = seeded_repository(&f, work.path());
+    let (storage, bare, baseline) = seeded_repository(&f, work.path());
+    let owner = f.actor.account_id().unwrap();
+    let fork = create_repo(&f.db.pool, f.organization, owner, "fork").await;
+    let fork_path = storage
+        .create(fork, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    git(
+        &fork_path,
+        &[
+            "fetch",
+            work.path().to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    let private_commit = oid(&fork_path, MAIN);
+    assert_ne!(private_commit, baseline);
+    storage
+        .mirror_objects(f.repository, fork, &private_commit, None)
+        .unwrap();
+    sqlx::query("UPDATE repositories SET visibility='public' WHERE id=$1")
+        .bind(f.repository)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE repositories SET parent_repository_id=$1 WHERE id=$2")
+        .bind(f.repository)
+        .bind(fork)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    let pull = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO pull_requests (id, repository_id, source_repository_id, number, title, author_id, source_branch, target_branch)
+         VALUES ($1, $2, $3, 1, 'Private fork review', $4, 'main', 'main')",
+    )
+    .bind(pull)
+    .bind(f.repository)
+    .bind(fork)
+    .bind(owner)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    githearth_server::pins::pin_target_copy(
+        &mut f.db.pool.acquire().await.unwrap(),
+        f.repository,
+        pull,
+        &private_commit,
+        30,
+    )
+    .await
+    .unwrap();
+
+    // The reader has an SSH key for Git and no credentials for the PR API.
+    let reader = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO accounts (id, username, password_hash) VALUES ($1, 'reader', 'unused')",
+    )
+    .bind(reader)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
     let mut hybrid = config(&f, InstallationMode::Hybrid, free_port());
+    let ssh = ssh_client(&f, &mut hybrid, work.path(), reader).await;
+    let hybrid_path = work.path().join("hybrid.toml");
+    fs::write(&hybrid_path, toml::to_string(&hybrid).unwrap()).unwrap();
+    let caught_up = report(&hybrid_path, "catch-up").await;
+    let revision = item(&caught_up, f.repository)["revisions"][&private_commit]
+        .as_str()
+        .unwrap();
+    let recovery_ref = format!("{CUTOVER_REF_PREFIX}{revision}");
+    assert_eq!(oid(&bare, &recovery_ref), private_commit);
+    git(&bare, &["pack-refs", "--all"]);
+    assert!(!bare.join(&recovery_ref).exists());
+
+    let hybrid_server = start(&hybrid_path, "serve", hybrid.bind, None).await;
+    assert_eq!(
+        Http::request_at(
+            hybrid.bind,
+            "GET",
+            &format!("{SOURCE}/pulls/1"),
+            "",
+            None,
+            None
+        )
+        .await
+        .0,
+        401
+    );
+    for remote in [
+        format!("http://{}/preview", hybrid.bind),
+        format!("ssh://git@{}/preview", hybrid.ssh_bind),
+    ] {
+        let target = format!("{remote}/first.git");
+        for version in ["protocol.version=0", "protocol.version=2"] {
+            let client = tempfile::tempdir().unwrap();
+            git(client.path(), &["init"]);
+            let run = |args: &[&str]| {
+                let mut command = tokio::process::Command::new("git");
+                command
+                    .current_dir(client.path())
+                    .kill_on_drop(true)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("GIT_SSH_COMMAND", &ssh)
+                    .args(["-c", version])
+                    .args(args);
+                command
+            };
+            let refs = run(&["ls-remote", "--refs", &target])
+                .output()
+                .await
+                .unwrap();
+            assert!(refs.status.success(), "{target}: {:?}", refs.stderr);
+            assert_eq!(refs.stdout, format!("{baseline}\t{MAIN}\n").as_bytes());
+            assert!(
+                !run(&["ls-remote", &format!("{remote}/fork.git")])
+                    .output()
+                    .await
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            for want in [&recovery_ref, &private_commit] {
+                let fetch = run(&["fetch", &target, want]).output().await.unwrap();
+                assert!(
+                    !fetch.status.success(),
+                    "{target} served {want} via {version}"
+                );
+            }
+            let fetch = run(&["fetch", &target, MAIN]).output().await.unwrap();
+            assert!(fetch.status.success(), "{target}: {:?}", fetch.stderr);
+            assert_eq!(oid(client.path(), "FETCH_HEAD"), baseline);
+            assert!(
+                !run(&["cat-file", "-e", &private_commit])
+                    .output()
+                    .await
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+    }
+    stop(hybrid_server).await;
+}
+
+async fn ssh_client(f: &Fixture, hybrid: &mut Config, work: &Path, account: Uuid) -> String {
     hybrid.ssh_enabled = true;
     hybrid.ssh_bind = free_port();
-    hybrid.ssh_host_key_path = work.path().join("host-key");
-    let client_key = work.path().join("client-key");
+    hybrid.ssh_host_key_path = work.join("host-key");
+    let client_key = work.join("client-key");
     for key in [&hybrid.ssh_host_key_path, &client_key] {
         assert!(
             std::process::Command::new("ssh-keygen")
@@ -784,12 +943,26 @@ async fn cutover_waits_for_orphaned_ssh_receive_pack_before_snapshot() {
          VALUES ($1, $2, 'cutover', 'ssh-ed25519', $3, $4)",
     )
     .bind(Uuid::new_v4())
-    .bind(f.actor.account_id().unwrap())
+    .bind(account)
     .bind(public.trim())
     .bind(key.fingerprint(russh::keys::HashAlg::Sha256).to_string())
     .execute(&f.db.pool)
     .await
     .unwrap();
+    format!(
+        "ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -i {}",
+        client_key.display(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_waits_for_orphaned_ssh_receive_pack_before_snapshot() {
+    let f = Fixture::new().await;
+    let work = tempfile::tempdir().unwrap();
+    let (_, bare, baseline) = seeded_repository(&f, work.path());
+    let mut hybrid = config(&f, InstallationMode::Hybrid, free_port());
+    let ssh = ssh_client(&f, &mut hybrid, work.path(), f.actor.account_id().unwrap()).await;
     let hybrid_path = work.path().join("hybrid.toml");
     fs::write(&hybrid_path, toml::to_string(&hybrid).unwrap()).unwrap();
     let source = start(&hybrid_path, "serve", hybrid.bind, None).await;
@@ -813,10 +986,6 @@ fi
     )
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
-    let ssh = format!(
-        "ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -i {}",
-        client_key.display(),
-    );
     let remote = format!("ssh://git@{}/preview/first.git", hybrid.ssh_bind);
     let mut client = tokio::process::Command::new("git")
         .kill_on_drop(true)

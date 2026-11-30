@@ -780,6 +780,8 @@ async fn reverse(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         };
         item.signed_git_objects = signed.remove(&repository).unwrap_or_default();
         if let Some(path) = path {
+            // The exclusive cutover lease rules out any surviving Git writer.
+            storage.remove_stale_locks_at(&path)?;
             let repo = git::Repository::new(&path);
             for (oid, expected) in &item.signed_git_objects {
                 ensure!(
@@ -1058,6 +1060,7 @@ async fn replay_branches(
             }],
             None,
         )?;
+        crate::testseam::hold("CUTOVER_REVERSE_PREPARED").await;
         repo.update(name, &old, new)?;
         crate::testseam::hold("CUTOVER_REVERSE_REF").await;
         journal.append_marker(operation, Kind::Committed)?;

@@ -4,13 +4,15 @@ use crate::{StorageError, checked, git, journal};
 use githearth_core::{GitRef, ObjectId, RepositoryId, RepositoryReader};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub use githearth_core::GitObjectFormat as ObjectFormat;
+
+pub const CUTOVER_REF_PREFIX: &str = "refs/githearth/cutover/";
 
 pub fn detect_object_format(repo: &Path) -> Result<ObjectFormat, StorageError> {
     let output = checked(
@@ -809,22 +811,42 @@ impl Storage {
         Ok(())
     }
 
+    /// Build upload-pack and report whether its advertisement uses protocol v2.
     pub fn upload_pack(
         &self,
         repository: Uuid,
         mode: PackMode,
         protocol: Option<&str>,
-    ) -> Result<std::process::Command, StorageError> {
+    ) -> Result<(std::process::Command, bool), StorageError> {
         let path = self.verified_dir(&self.repository_path(repository))?;
         let mut cmd = crate::git();
+        cmd.args([
+            "-c",
+            &format!("transfer.hideRefs={CUTOVER_REF_PREFIX}"),
+            "-c",
+            "uploadpack.allowTipSHA1InWant=false",
+            "-c",
+            "uploadpack.allowReachableSHA1InWant=false",
+            "-c",
+            "uploadpack.allowAnySHA1InWant=false",
+        ]);
         cmd.arg("upload-pack").arg("--strict");
         mode.args(&mut cmd);
         cmd.arg(&path);
+        let mut use_v2 = false;
         if let Some(proto) = protocol {
             validate_git_protocol(proto)?;
-            cmd.env("GIT_PROTOCOL", proto);
+            use_v2 = proto.split(':').any(|part| part == "version=2");
+            // Git v2 accepts a want by object ID even if its ref is hidden.
+            // Negotiate v0 in repositories containing cutover recovery roots.
+            if use_v2 && has_cutover_refs(&path)? {
+                use_v2 = false;
+                cmd.env("GIT_PROTOCOL", "version=0");
+            } else {
+                cmd.env("GIT_PROTOCOL", proto);
+            }
         }
-        Ok(cmd)
+        Ok((cmd, use_v2))
     }
 
     /// Launch receive-pack and its hooks with the server's inherited resource limits.
@@ -837,6 +859,7 @@ impl Storage {
     ) -> Result<std::process::Command, StorageError> {
         let path = self.verified_dir(&self.repository_path(repository))?;
         let mut cmd = crate::git();
+        cmd.args(["-c", &format!("transfer.hideRefs={CUTOVER_REF_PREFIX}")]);
         // Repositories created before hooks existed still run our hooks.
         if !hooks_dir.as_os_str().is_empty() {
             cmd.arg("-c")
@@ -855,11 +878,14 @@ impl Storage {
     /// Removes stale `*.lock` files under the repository's `refs/` and its
     /// `packed-refs.lock`, left behind by a receive-pack killed mid-update.
     ///
-    /// Safe because the caller holds the per-repository lock: pushes and
-    /// replay are serialized by it and nothing else writes refs.  Never
-    /// follows symlinks; a lock that happens to be a symlink is unlinked.
+    /// The caller holds the per-repository lock or the exclusive cutover lease.
     pub fn remove_stale_locks(&self, repository: Uuid) -> Result<(), StorageError> {
-        let path = self.verified_dir(&self.repository_path(repository))?;
+        self.remove_stale_locks_at(&self.repository_path(repository))
+    }
+
+    /// Clean the selected live or retained Git directory under the same lock.
+    pub fn remove_stale_locks_at(&self, path: &Path) -> Result<(), StorageError> {
+        let path = self.verified_dir(path)?;
         remove_lock_file(&path.join("packed-refs.lock"))?;
         remove_lock_files_recursively(&path.join("refs"))
     }
@@ -1169,6 +1195,30 @@ fn object_bytes(source_path: &Path, ids: &[String]) -> Result<u64, StorageError>
 /// directory entry. Measured at 68.6 bytes per object on the housekeeping
 /// repository, which is the number the operator note publishes.
 const OBJECT_OVERHEAD_BYTES: u64 = 24;
+
+fn has_cutover_refs(path: &Path) -> io::Result<bool> {
+    if path.join(CUTOVER_REF_PREFIX).try_exists()? {
+        return Ok(true);
+    }
+    let packed = match fs::File::open(path.join("packed-refs")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut packed = BufReader::new(packed);
+    let mut line = Vec::new();
+    while packed.read_until(b'\n', &mut line)? > 0 {
+        if line
+            .splitn(2, |byte| *byte == b' ')
+            .nth(1)
+            .is_some_and(|name| name.starts_with(CUTOVER_REF_PREFIX.as_bytes()))
+        {
+            return Ok(true);
+        }
+        line.clear();
+    }
+    Ok(false)
+}
 
 /// Unlink one lock file, tolerating its absence.
 fn remove_lock_file(path: &Path) -> Result<(), StorageError> {

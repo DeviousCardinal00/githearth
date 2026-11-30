@@ -306,7 +306,11 @@ impl<'a> Repository<'a> {
     ) -> Result<()> {
         let mut updates = Vec::new();
         for (revision, oid) in revisions {
-            writeln!(updates, "update refs/githearth/cutover/{revision} {oid}")?;
+            writeln!(
+                updates,
+                "update {}{revision} {oid}",
+                layout::CUTOVER_REF_PREFIX
+            )?;
         }
         if !updates.is_empty() {
             self.run(&["update-ref", "--stdin"], &updates)?;

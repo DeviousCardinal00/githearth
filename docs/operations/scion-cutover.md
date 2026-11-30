@@ -92,11 +92,14 @@ a cutover action.
 3. Compare the final Scion refs and receipt IDs against the replay mappings.
    For a detached publication, verify the Git commit at
    `refs/githearth/cutover/<raw-scion-revision>`. The replay retains these
-   recovery refs even when a later publication superseded the revision. A
-   deletion during the Scion window stays deleted. Reversal updates the branch
-   tips before moving the repository to Hybrid trash, where undelete can
-   recover them. Scion housekeeping keeps deleted history for converted
-   installations so it remains available for reversal.
+   recovery refs even when a later publication superseded the revision. HTTP
+   and SSH hide the recovery refs and downgrade protocol v2 requests to v0
+   in repositories that contain them. This lets Git reject requests for
+   objects reachable only through those refs. A deletion during the Scion window
+   stays deleted. Reversal updates the branch tips before moving the
+   repository to Hybrid trash, where undelete can recover them. Scion
+   housekeeping keeps deleted history for converted installations so it
+   remains available for reversal.
 4. Start Hybrid only after the reverse command succeeds. Verify the Git branch
    tips, a checkout of the test edit, and the fork review links, then restore
    Hybrid client routing. Retain the reports and both encrypted backups.
