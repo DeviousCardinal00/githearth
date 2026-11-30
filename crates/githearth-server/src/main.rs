@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use githearth_server::audit_retention::{self, DEFAULT_BATCH_SIZE};
 use githearth_server::{
     AppState, MIGRATOR, bootstrap_admin, config::Config, connect, connect_scion_preview, doctor,
-    jobs, reconcile, reset_admin, router, setup, ssh,
+    jobs, reconcile, reset_admin, router, setup, ssh, workflows,
 };
 use std::{
     io::{self, BufRead, IsTerminal, Read},
@@ -103,6 +103,11 @@ enum Command {
         #[command(subcommand)]
         action: JobsCommand,
     },
+    /// Schedule and manage workflows as an installation operator.
+    Workflow {
+        #[command(subcommand)]
+        action: WorkflowCommand,
+    },
     /// Enter, leave or observe the write fence `backup` proves.
     Maintenance {
         #[command(subcommand)]
@@ -180,6 +185,78 @@ enum JobsCommand {
     },
     /// List dead deliveries, which `jobs requeue` recovers.
     List,
+}
+
+#[derive(Subcommand)]
+enum WorkflowCommand {
+    /// Dispatch a definition read on stdin and resolved at the specified revision.
+    Dispatch {
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[arg(long)]
+        repository: uuid::Uuid,
+        #[arg(long)]
+        actor: uuid::Uuid,
+        #[arg(long)]
+        event: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long, default_value = "")]
+        branch: String,
+        #[arg(long)]
+        pull_request: Option<uuid::Uuid>,
+        #[arg(long, default_value_t = 0)]
+        delay_seconds: u64,
+        #[arg(long)]
+        allow_external_action: Vec<String>,
+    },
+    /// Approve the resolved head of a fork pull request as a target owner.
+    ApproveFork {
+        #[arg(long)]
+        repository: uuid::Uuid,
+        #[arg(long)]
+        pull_request: uuid::Uuid,
+        #[arg(long)]
+        owner: uuid::Uuid,
+        #[arg(long)]
+        commit: String,
+    },
+    /// Issue an organization runner credential and print it once.
+    Enroll {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        owner: uuid::Uuid,
+        #[arg(long)]
+        ttl_seconds: u64,
+    },
+    /// Revoke a runner enrollment as an organization owner.
+    Revoke {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        owner: uuid::Uuid,
+        #[arg(long)]
+        runner: uuid::Uuid,
+    },
+    /// Cancel a run and fence its in-flight jobs.
+    Cancel {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        run: uuid::Uuid,
+    },
+    /// Retry one failed job in a run.
+    Retry {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        job: String,
+    },
+    /// Try one job with the local isolation stub. Reads the runner credential on stdin.
+    WorkOnce,
 }
 
 #[derive(Subcommand)]
@@ -640,6 +717,10 @@ async fn run(args: Args) -> Result<()> {
             let _housekeeping = githearth_server::housekeeping::spawn(state.clone());
             let _outbox = githearth_server::outbox::spawn(state.clone(), jobs_shutdown.clone());
             let jobs = jobs::spawn(state.clone(), registry, jobs_shutdown.clone());
+            let ci_reaper = githearth_server::workflows::spawn_reaper(
+                state.pool.clone(),
+                jobs_shutdown.clone(),
+            );
             let listener = tokio::net::TcpListener::bind(config.bind)
                 .await
                 .context("cannot bind HTTP listener")?;
@@ -669,7 +750,7 @@ async fn run(args: Args) -> Result<()> {
             .context("HTTP server failed")?;
             // Let in-flight jobs finish and release their leases (ADR 0006).
             jobs_shutdown.cancel();
-            let _ = jobs.await;
+            let _ = tokio::join!(jobs, ci_reaper);
         }
         // Handled in `main` before any configuration is loaded.
         Command::GitHook { .. } => unreachable!("git-hook is dispatched in main"),
@@ -707,6 +788,7 @@ async fn run(args: Args) -> Result<()> {
                 }
             }
         }
+        Command::Workflow { action } => run_workflow(&pool, action).await?,
         Command::Repository { action } => match action {
             RepositoryCommand::Restore {
                 organization,
@@ -1268,6 +1350,98 @@ async fn run_restore(
              empty); every secret is under the installation key, so the archive cannot be \
              shredded at all and retention is its only control."
         );
+    }
+    Ok(())
+}
+
+async fn run_workflow(pool: &sqlx::PgPool, action: WorkflowCommand) -> Result<()> {
+    use std::time::Duration;
+
+    match action {
+        WorkflowCommand::Dispatch {
+            id,
+            repository,
+            actor,
+            event,
+            commit,
+            branch,
+            pull_request,
+            delay_seconds,
+            allow_external_action,
+        } => {
+            let event = workflows::Event::parse(&event)?;
+            let mut yaml = String::new();
+            io::stdin()
+                .take((workflows::MAX_WORKFLOW_BYTES + 1) as u64)
+                .read_to_string(&mut yaml)?;
+            let definition = workflows::parse(&yaml, &allow_external_action)?;
+            let input = workflows::Dispatch {
+                id,
+                repository_id: repository,
+                triggered_by: actor,
+                event,
+                commit: &commit,
+                branch: &branch,
+                pull_request_id: pull_request,
+                delay: Duration::from_secs(delay_seconds),
+            };
+            if workflows::dispatch(pool, input, &definition).await? {
+                println!("scheduled run {id}");
+            } else {
+                println!("no new run for {id}");
+            }
+        }
+        WorkflowCommand::ApproveFork {
+            repository,
+            pull_request,
+            owner,
+            commit,
+        } => {
+            workflows::approve_fork(pool, repository, pull_request, owner, &commit).await?;
+            println!("approved pull request {pull_request} at {commit}");
+        }
+        WorkflowCommand::Enroll {
+            organization,
+            owner,
+            ttl_seconds,
+        } => {
+            let (runner, credential) =
+                workflows::enroll(pool, organization, owner, Duration::from_secs(ttl_seconds))
+                    .await?;
+            println!("runner {runner}");
+            println!("{credential}");
+        }
+        WorkflowCommand::Revoke {
+            organization,
+            owner,
+            runner,
+        } => {
+            let revoked = workflows::revoke(pool, organization, owner, runner).await?;
+            println!("runner revoked = {revoked}");
+        }
+        WorkflowCommand::WorkOnce => {
+            let mut credential = String::new();
+            io::stdin().take(128).read_to_string(&mut credential)?;
+            if workflows::work_once(pool, credential.trim_end(), &workflows::UnavailableExecutor)
+                .await?
+            {
+                println!("claimed one job with the local isolation stub");
+            } else {
+                println!("no job claimed");
+            }
+        }
+        WorkflowCommand::Cancel { organization, run } => {
+            let cancelled = workflows::cancel(pool, organization, run).await?;
+            println!("run cancelled = {cancelled}");
+        }
+        WorkflowCommand::Retry {
+            organization,
+            run,
+            job,
+        } => {
+            let scheduled = workflows::retry_failed(pool, organization, run, &job).await?;
+            println!("retry scheduled = {scheduled}");
+        }
     }
     Ok(())
 }

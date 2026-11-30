@@ -701,9 +701,11 @@ pub(crate) async fn enqueue_status_trigger(
 /// Apply a committed journal ref update to auto-merges at its expected old
 /// tip. An enabler's update retargets and schedules a recheck. Any other
 /// change, including a ref deletion, cancels. Return the retargeted pulls for
-/// callers that also recheck immediately.
+/// callers that also recheck immediately. The caller already holds the pull
+/// locks for the entire journal record.
 pub(crate) async fn apply_source_update(
     tx: &mut Transaction<'_, Postgres>,
+    locked_pulls: &[Uuid],
     repository_id: Uuid,
     ref_name: &str,
     old_oid: &str,
@@ -713,19 +715,17 @@ pub(crate) async fn apply_source_update(
     let Some(branch) = ref_name.strip_prefix("refs/heads/") else {
         return Ok(Vec::new());
     };
-    if old_oid == new_oid {
+    if old_oid == new_oid || locked_pulls.is_empty() {
         return Ok(Vec::new());
     }
-    // Match the pull-row lock order used by enable, close and intent creation.
     let pulls: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM pull_requests p
+        "SELECT id FROM pull_requests
          WHERE source_repository_id = $1 AND source_branch = $2 AND state = 'open' AND NOT draft
-           AND EXISTS (SELECT 1 FROM auto_merges WHERE pull_request_id = p.id AND source_oid = $3)
-         ORDER BY id FOR NO KEY UPDATE",
+           AND id = ANY($3)",
     )
     .bind(repository_id)
     .bind(branch)
-    .bind(old_oid)
+    .bind(locked_pulls)
     .fetch_all(&mut **tx)
     .await?;
     let deleted_ref = new_oid.bytes().all(|byte| byte == b'0');

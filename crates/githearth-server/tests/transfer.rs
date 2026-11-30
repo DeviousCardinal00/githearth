@@ -22,9 +22,13 @@ use axum::{
     http::{HeaderMap, Request, StatusCode},
 };
 use base64::Engine;
-use githearth_git::layout::ObjectFormat;
+use githearth_git::{
+    journal::{Journal, Kind, Origin, Record, Update},
+    layout::ObjectFormat,
+};
 use githearth_server::{
-    AppState, MIGRATOR, config::Config, connect, git_admission, hash_password, router, ssh,
+    AppState, MIGRATOR, config::Config, connect, git_admission, hash_password, pushes, router, ssh,
+    workflows as ci,
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -974,9 +978,370 @@ async fn a_transfer_keeps_the_id_the_history_and_the_storage_path() {
     f.finish().await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_transfer_cancels_workflows_and_fences_old_org_runners() {
+    let f = fixture("workflow").await;
+    let commit = rev_parse(&f.path(f.repo_id), "refs/heads/main").await;
+    let workflow = ci::parse(include_str!("fixtures/workflows/manual.yaml"), &[]).unwrap();
+    let dispatch = || ci::Dispatch {
+        id: Uuid::new_v4(),
+        repository_id: f.repo_id,
+        triggered_by: f.owner.id,
+        event: ci::Event::WorkflowDispatch,
+        commit: &commit,
+        branch: "main",
+        pull_request_id: None,
+        delay: Duration::ZERO,
+    };
+    let (_, old_runner) = ci::enroll(&f.pool, f.org_id, f.owner.id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let active = dispatch();
+    let active_id = active.id;
+    assert!(ci::dispatch(&f.pool, active, &workflow).await.unwrap());
+    let claim = ci::claim(&f.pool, &old_runner).await.unwrap().unwrap();
+    assert_eq!(claim.run_id, active_id);
+    assert!(ci::renew(&f.pool, &old_runner, &claim).await.unwrap());
+
+    let queued = dispatch();
+    let queued_id = queued.id;
+    assert!(ci::dispatch(&f.pool, queued, &workflow).await.unwrap());
+    let (status, body) = f
+        .transfer(
+            &f.owner.token,
+            &f.org_slug,
+            &f.repo_name,
+            &f.other_slug,
+            "refuse",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert!(ci::claim(&f.pool, &old_runner).await.unwrap().is_none());
+    assert!(!ci::renew(&f.pool, &old_runner, &claim).await.unwrap());
+    assert!(
+        !ci::finish(
+            &f.pool,
+            &old_runner,
+            &claim,
+            ci::ExecutionOutcome::Succeeded
+        )
+        .await
+        .unwrap()
+    );
+    for run in [active_id, queued_id] {
+        let cancelled: bool = sqlx::query_scalar(
+            "SELECT r.status = 'cancelled' AND r.ended_at IS NOT NULL
+                 AND j.state = 'dead' AND j.last_error = 'cancelled'
+                 AND j.lease_holder IS NULL AND j.lease_expires_at IS NULL
+             FROM ci_runs r JOIN ci_workflow_jobs c ON c.run_id = r.id
+             JOIN jobs j ON j.id = c.job_id WHERE r.id = $1",
+        )
+        .bind(run)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(cancelled, "{run}");
+    }
+
+    let (_, new_runner) = ci::enroll(&f.pool, f.other_id, f.owner.id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let fresh = dispatch();
+    let fresh_id = fresh.id;
+    assert!(ci::dispatch(&f.pool, fresh, &workflow).await.unwrap());
+    assert!(ci::claim(&f.pool, &old_runner).await.unwrap().is_none());
+    let claim = ci::claim(&f.pool, &new_runner).await.unwrap().unwrap();
+    assert_eq!(claim.run_id, fresh_id);
+    assert_eq!(claim.organization_id, f.other_id);
+    f.finish().await;
+}
+
 // ---------------------------------------------------------------------------
 // U07: pull requests
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_reopened_fork_pull_requires_destination_approval_after_transfer() {
+    let f = fixture("wfmove").await;
+    let source_owner = user(&f.pool, "approver").await;
+    add_membership(&f.pool, f.org_id, source_owner.id, "owner").await;
+    add_membership(&f.pool, f.other_id, f.outsider.id, "owner").await;
+    let fork = add_repo(&f.pool, f.org_id, &tag("fork"), f.owner.id, Some(f.repo_id)).await;
+    let path = seed_repo(&f.state, fork, "fork").await;
+    let commit = rev_parse(&path, "refs/heads/main").await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        path.to_str().unwrap(),
+        "-c",
+        "core.hooksPath=/dev/null",
+        "branch",
+        "feature-1",
+        &commit,
+    ]))
+    .await;
+    let pull = add_pull(&f.pool, f.repo_id, fork, 1, f.member.id).await;
+    let workflow = ci::parse(include_str!("fixtures/workflows/events-and-dag.yaml"), &[]).unwrap();
+    let dispatch = || ci::Dispatch {
+        id: Uuid::new_v4(),
+        repository_id: f.repo_id,
+        triggered_by: f.owner.id,
+        event: ci::Event::PullRequest,
+        commit: &commit,
+        branch: "main",
+        pull_request_id: Some(pull),
+        delay: Duration::ZERO,
+    };
+    ci::approve_fork(&f.pool, f.repo_id, pull, source_owner.id, &commit)
+        .await
+        .unwrap();
+    assert!(ci::dispatch(&f.pool, dispatch(), &workflow).await.unwrap());
+
+    let (status, body) = f
+        .transfer(
+            &f.owner.token,
+            &f.org_slug,
+            &f.repo_name,
+            &f.other_slug,
+            "close",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["closed_fork_pull_requests"], 1);
+    let approvals: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ci_fork_approvals WHERE pull_request_id = $1")
+            .bind(pull)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(approvals, 0);
+
+    let (status, body) = api(
+        &f.app,
+        "PATCH",
+        &format!(
+            "/api/v1/organizations/{}/repositories/{}/pulls/1",
+            f.other_slug, f.repo_name
+        ),
+        Some(&f.owner.token),
+        None,
+        Some(&json!({"state": "open"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "open");
+    assert_eq!(rev_parse(&path, "refs/heads/feature-1").await, commit);
+    assert!(matches!(
+        ci::dispatch(&f.pool, dispatch(), &workflow).await,
+        Err(ci::Error::Refused(error)) if error.reason == "fork_approval_required"
+    ));
+    assert!(matches!(
+        ci::approve_fork(&f.pool, f.repo_id, pull, source_owner.id, &commit).await,
+        Err(ci::Error::Refused(error)) if error.reason == "approval_denied"
+    ));
+    ci::approve_fork(&f.pool, f.repo_id, pull, f.outsider.id, &commit)
+        .await
+        .unwrap();
+    assert!(ci::dispatch(&f.pool, dispatch(), &workflow).await.unwrap());
+    f.finish().await;
+}
+
+async fn backend_blocked_by(pool: &PgPool, blockers: &[i32]) -> (i32, Vec<i32>) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let blocked = sqlx::query_as(
+                "SELECT pid, pg_blocking_pids(pid) FROM pg_stat_activity
+                 WHERE pid <> ALL($1) AND $1 && pg_blocking_pids(pid)",
+            )
+            .bind(blockers)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some(blocked) = blocked {
+                return blocked;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected a backend to wait on the given blockers")
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_multibranch_fork_push_and_target_transfer_lock_pulls_in_uuid_order() {
+    let f = fixture("wfpush").await;
+    let fork = add_repo(&f.pool, f.org_id, &tag("fork"), f.owner.id, Some(f.repo_id)).await;
+    let mut pulls = [Uuid::new_v4(), Uuid::new_v4()];
+    pulls.sort_unstable();
+    sqlx::query(
+        "INSERT INTO pull_requests
+         (id, repository_id, source_repository_id, number, title, author_id, source_branch, target_branch)
+         VALUES ($1, $3, $4, 2, 'Second pull', $5, 'second', 'main'),
+                ($2, $3, $4, 1, 'First pull', $5, 'first', 'main')",
+    )
+    .bind(pulls[0])
+    .bind(pulls[1])
+    .bind(f.repo_id)
+    .bind(fork)
+    .bind(f.member.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    // Pause the push with its first UUID locked, then let the transfer reach
+    // that row. Closing by PR number would already have locked the other PR.
+    let mut push = f.pool.begin().await.unwrap();
+    let push_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *push)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM pull_requests WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(pulls[0])
+        .execute(&mut *push)
+        .await
+        .unwrap();
+    let moving = tokio::spawn({
+        let app = f.app.clone();
+        let path = f.transfer_path(&f.org_slug, &f.repo_name);
+        let token = f.owner.token.clone();
+        let body = json!({"organization": f.other_slug, "fork_pull_requests": "close"});
+        async move { api(&app, "POST", &path, Some(&token), None, Some(&body)).await }
+    });
+    backend_blocked_by(&f.pool, &[push_pid]).await;
+
+    let record = Record {
+        sequence: 1,
+        operation: Uuid::new_v4(),
+        kind: Kind::Prepared,
+        prepared_sequence: None,
+        actor: Some(f.owner.id),
+        principal: None,
+        origin: None,
+        updates: ["first", "second"]
+            .map(|branch| Update {
+                old: "a".repeat(40),
+                new: "b".repeat(40),
+                reference: format!("refs/heads/{branch}"),
+            })
+            .into(),
+    };
+    let (applied, moved) = tokio::time::timeout(Duration::from_secs(10), async {
+        let applied = pushes::apply_committed(&mut push, fork, &record).await;
+        push.commit().await.unwrap();
+        (applied, moving.await.unwrap())
+    })
+    .await
+    .expect("push and transfer did not finish");
+    assert!(applied.unwrap().0);
+    assert_eq!(moved.0, StatusCode::OK, "{}", moved.1);
+    assert_eq!(moved.1["closed_fork_pull_requests"], 2);
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn a_suggestion_replay_and_target_transfer_lock_shared_source_pulls_in_uuid_order() {
+    let f = fixture("sgmove").await;
+    let fork = add_repo(&f.pool, f.org_id, &tag("fork"), f.owner.id, Some(f.repo_id)).await;
+    let path = seed_repo(&f.state, fork, "fork").await;
+    let old = rev_parse(&path, "refs/heads/main").await;
+    let mut pulls = [Uuid::new_v4(), Uuid::new_v4()];
+    pulls.sort_unstable();
+    sqlx::query(
+        "INSERT INTO pull_requests
+         (id, repository_id, source_repository_id, number, title, author_id, source_branch, target_branch)
+         VALUES ($1, $3, $4, 1, 'First pull', $5, 'main', 'main'),
+                ($2, $3, $4, 2, 'Second pull', $5, 'main', 'release')",
+    )
+    .bind(pulls[0])
+    .bind(pulls[1])
+    .bind(f.repo_id)
+    .bind(fork)
+    .bind(f.member.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO auto_merges (pull_request_id, method, source_oid, enabled_by)
+         VALUES ($1, 'merge', $2, $3)",
+    )
+    .bind(pulls[1])
+    .bind(&old)
+    .bind(f.owner.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    add_commit(&f.state, fork).await;
+    let new = rev_parse(&path, "refs/heads/main").await;
+    let operation = Uuid::new_v4();
+    let mut journal = Journal::open(&path).unwrap();
+    journal
+        .append_prepared(
+            operation,
+            Some(f.owner.id),
+            vec![Update {
+                old,
+                new: new.clone(),
+                reference: "refs/heads/main".into(),
+            }],
+            Some(Origin::Suggestion),
+        )
+        .unwrap();
+    journal.append_marker(operation, Kind::Committed).unwrap();
+
+    // Pause replay at the higher UUID. It should already hold the lower UUID,
+    // so the transfer must wait on replay before reaching the higher row.
+    let mut blocker = f.pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM pull_requests WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(pulls[1])
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let replaying = tokio::spawn({
+        let state = f.state.clone();
+        async move {
+            let _guard = state.storage.lock_repository(fork).await.unwrap();
+            pushes::replay(&state, fork).await
+        }
+    });
+    let (replay_pid, _) = backend_blocked_by(&f.pool, &[blocker_pid]).await;
+
+    let moving = tokio::spawn({
+        let app = f.app.clone();
+        let path = f.transfer_path(&f.org_slug, &f.repo_name);
+        let token = f.owner.token.clone();
+        let body = json!({"organization": f.other_slug, "fork_pull_requests": "close"});
+        async move { api(&app, "POST", &path, Some(&token), None, Some(&body)).await }
+    });
+    let (_, transfer_blockers) = backend_blocked_by(&f.pool, &[blocker_pid, replay_pid]).await;
+    assert!(transfer_blockers.contains(&replay_pid));
+    blocker.commit().await.unwrap();
+
+    let (replayed, (status, body)) = tokio::time::timeout(Duration::from_secs(10), async {
+        (replaying.await.unwrap().unwrap(), moving.await.unwrap())
+    })
+    .await
+    .expect("suggestion replay and transfer did not finish");
+    assert_eq!(replayed.committed, 1);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["closed_fork_pull_requests"], 2);
+    let retargeted: String =
+        sqlx::query_scalar("SELECT source_oid FROM auto_merges WHERE pull_request_id = $1")
+            .bind(pulls[1])
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(retargeted, new);
+    f.finish().await;
+}
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]

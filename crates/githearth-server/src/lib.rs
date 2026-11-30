@@ -79,6 +79,7 @@ mod tokens;
 pub mod transfer;
 mod transfer_ui;
 pub mod ui;
+pub mod workflows;
 
 use anyhow::Context;
 use argon2::{
