@@ -58,6 +58,29 @@ impl InstallationMode {
         marker: &Path,
         root: &Path,
     ) -> Result<bool> {
+        let Some(found) = Self::read_storage_from(directory, marker, root)? else {
+            return Ok(false);
+        };
+        if found != self {
+            bail!(
+                "storage {} records installation mode {}, but this operation requires {}; use a compatible storage directory",
+                root.display(),
+                found.as_str(),
+                self.as_str()
+            );
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn read_storage_at(directory: &fs::File, root: &Path) -> Result<Option<Self>> {
+        Self::read_storage_from(directory, Path::new(Self::STORAGE_MARKER), root)
+    }
+
+    fn read_storage_from(
+        directory: impl std::os::fd::AsFd,
+        marker: &Path,
+        root: &Path,
+    ) -> Result<Option<Self>> {
         use rustix::fs::{Mode, OFlags, openat};
 
         let path = root.join(Self::STORAGE_MARKER);
@@ -68,7 +91,7 @@ impl InstallationMode {
             Mode::empty(),
         ) {
             Ok(fd) => fs::File::from(fd),
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(false),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(None),
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!(
@@ -91,15 +114,7 @@ impl InstallationMode {
             b"scion_only\n" => Self::ScionOnly,
             _ => bail!("unrecognized installation mode marker {}", path.display()),
         };
-        if found != self {
-            bail!(
-                "storage {} records installation mode {}, but this operation requires {}; use a compatible storage directory",
-                root.display(),
-                found.as_str(),
-                self.as_str()
-            );
-        }
-        Ok(true)
+        Ok(Some(found))
     }
 
     /// Publish a marker without replacing one installed by a concurrent process.
@@ -844,8 +859,9 @@ fn default_housekeeping_fork_fetch_limit_bytes() -> u64 {
 /// 6. the scan and deletion pass,
 /// 7. the verification (`fsck` and the final size walk share it).
 ///
-/// The job budget is this many step timeouts plus slack.
-pub const HOUSEKEEPING_STEPS: u64 = 7;
+/// A cutover side store repeats phases 2 through 7 under the same lock.
+/// The job budget covers both stores plus slack.
+pub const HOUSEKEEPING_STEPS: u64 = 13;
 /// Extra time for the parts of a run that are not a single Git command.
 pub const HOUSEKEEPING_JOB_SLACK_SECONDS: u64 = 60;
 /// The largest step timeout `validate` accepts. The budget maximum is derived
@@ -899,7 +915,7 @@ impl Config {
     pub(crate) fn validate_operations(&self) -> Result<()> {
         match self.installation_mode {
             InstallationMode::Hybrid => self.validate(),
-            InstallationMode::ScionOnly => self.validate_scion_preview(),
+            InstallationMode::ScionOnly => self.validate_scion_settings(),
         }
     }
 
@@ -910,11 +926,15 @@ impl Config {
     }
 
     pub(crate) fn validate_scion_preview(&self) -> Result<()> {
+        self.validate_scion_settings()?;
+        self.check_storage_mode()
+    }
+
+    fn validate_scion_settings(&self) -> Result<()> {
         anyhow::ensure!(
             self.installation_mode == InstallationMode::ScionOnly,
             "Scion preview requires installation_mode = \"scion_only\""
         );
-        self.check_storage_mode()?;
         self.validate_setup()
     }
 
@@ -1341,7 +1361,7 @@ impl Config {
             || housekeeping_budget > MAX_JOB_BUDGET_SECONDS
         {
             bail!(
-                "configuration bounds: pool 1..100, DB timeout 1..30s, request timeout 1..120s, token TTL 1..86400s, body 1024..1048576 bytes, auth concurrency 1..16, reconcile interval 5..3600s, reconcile grace 30..86400s, merge worker interval 1..3600s, trash retention 3600..31536000s, git concurrency 1..256, git organization floor 1..=git concurrency and ceiling >= floor (clamped to capacity at run time), git wait 1..60000ms, git timeout 10..86400s, git request limit 1024..1073741824 bytes, git push limit 1024..10737418240 bytes, repository quota bytes 0 or 1MiB..1TiB (not above an organization quota), organization quota bytes 0 or 1MiB..1TiB, API rates 1..1000000/min, Git rates 1..1000000/min, anonymous fetch 1..1000000 per address and 1..10000000 globally per minute, anonymous login 1..1000000 per address and 1..10000000 globally per minute, organization creation 1..1000000 per account/installation, job organization share 1..64 (clamped to the worker count), email 1..1000000/h, signup velocity 1..1000000 per 1..86400s, DKIM selector non-whitespace and at most 255 bytes, object upload deadline 60..2592000s, job concurrency 1..64, job timeout 1..3600s, job poll 50..60000ms, job retention 1..365d, outbox poll 50..60000ms, login throttle 1..1000000 failed sign-ins per username and per client inside a 1..86400s window, login throttle delay base 1..60000ms and max 1..600000ms (max >= base), backup directory must not be empty, maintenance drain timeout 1..86400s, housekeeping interval 60..2592000s, housekeeping grace 0..31536000s, housekeeping concurrency 1..16, housekeeping timeout 10..86400s, housekeeping live-set cap 1MiB..1GiB, housekeeping pin retention 1..3650d, housekeeping fork fetch limit 1MiB..1GiB, housekeeping job budget (7*timeout+60s) <= 604860s"
+                "configuration bounds: pool 1..100, DB timeout 1..30s, request timeout 1..120s, token TTL 1..86400s, body 1024..1048576 bytes, auth concurrency 1..16, reconcile interval 5..3600s, reconcile grace 30..86400s, merge worker interval 1..3600s, trash retention 3600..31536000s, git concurrency 1..256, git organization floor 1..=git concurrency and ceiling >= floor (clamped to capacity at run time), git wait 1..60000ms, git timeout 10..86400s, git request limit 1024..1073741824 bytes, git push limit 1024..10737418240 bytes, repository quota bytes 0 or 1MiB..1TiB (not above an organization quota), organization quota bytes 0 or 1MiB..1TiB, API rates 1..1000000/min, Git rates 1..1000000/min, anonymous fetch 1..1000000 per address and 1..10000000 globally per minute, anonymous login 1..1000000 per address and 1..10000000 globally per minute, organization creation 1..1000000 per account/installation, job organization share 1..64 (clamped to the worker count), email 1..1000000/h, signup velocity 1..1000000 per 1..86400s, DKIM selector non-whitespace and at most 255 bytes, object upload deadline 60..2592000s, job concurrency 1..64, job timeout 1..3600s, job poll 50..60000ms, job retention 1..365d, outbox poll 50..60000ms, login throttle 1..1000000 failed sign-ins per username and per client inside a 1..86400s window, login throttle delay base 1..60000ms and max 1..600000ms (max >= base), backup directory must not be empty, maintenance drain timeout 1..86400s, housekeeping interval 60..2592000s, housekeeping grace 0..31536000s, housekeeping concurrency 1..16, housekeeping timeout 10..86400s, housekeeping live-set cap 1MiB..1GiB, housekeeping pin retention 1..3650d, housekeeping fork fetch limit 1MiB..1GiB, housekeeping job budget ({HOUSEKEEPING_STEPS}*timeout+{HOUSEKEEPING_JOB_SLACK_SECONDS}s) <= {MAX_JOB_BUDGET_SECONDS}s"
             );
         }
         if self.storage_root.as_os_str().is_empty() {

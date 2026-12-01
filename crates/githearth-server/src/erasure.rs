@@ -260,8 +260,8 @@ async fn delete_organization(
     let (actor, credential) = account_admin::administrator(&state, &headers).await?;
     let mut tx = state.pool.begin().await?;
     account_admin::lock_enabled_admins(&mut tx).await?;
-    require_current_administrator(&mut tx, &credential).await?;
     let rows = crate::locks::organizations(&mut tx, &[id], crate::locks::Mode::Write).await?;
+    require_current_administrator(&mut tx, &credential).await?;
     if !rows.first().ok_or_else(not_found)?.deleted {
         sqlx::query(
             "UPDATE organizations SET suspended = true, deleted_at = clock_timestamp(),
@@ -455,7 +455,8 @@ async fn finish_organization(state: &AppState, id: Uuid) -> anyhow::Result<()> {
         let guard = storage.lock_repository(repository).await?;
         let _guard = tokio::task::spawn_blocking(move || {
             storage.erase_repository(repository, operation)?;
-            Ok::<_, githearth_git::StorageError>(guard)
+            crate::changesets::erase_repository_payloads(storage.root(), repository)?;
+            Ok::<_, anyhow::Error>(guard)
         })
         .await??;
         let mut tx = state.pool.begin().await?;
@@ -463,6 +464,21 @@ async fn finish_organization(state: &AppState, id: Uuid) -> anyhow::Result<()> {
             .execute(&mut *tx)
             .await?;
         crate::journal_auth::retire_erased(&mut tx, repository).await?;
+        for table in [
+            "scion_edit_bindings",
+            "scion_operations",
+            "scion_refs",
+            "scion_index_rebuilds",
+            "cutover_revisions",
+            "scion_changeset_files",
+            "scion_changeset_parents",
+            "scion_changesets",
+        ] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE repository_id = $1"))
+                .bind(repository)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
 
         let mut tx = state.pool.begin().await?;
@@ -478,6 +494,19 @@ async fn finish_organization(state: &AppState, id: Uuid) -> anyhow::Result<()> {
     let objects = state.objects.clone();
     tokio::task::spawn_blocking(move || objects.erase_tenant(TenantId::new(id))).await??;
     complete(&state.pool, "organizations", id).await?;
+    Ok(())
+}
+
+pub(crate) async fn require_storage_erasure_complete(
+    conn: &mut sqlx::PgConnection,
+) -> anyhow::Result<()> {
+    let pending_erasure: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM repositories r JOIN organizations o ON o.id = r.organization_id \
+         WHERE o.deleted_at IS NOT NULL AND o.erasure_completed_at IS NULL)",
+    )
+    .fetch_one(conn)
+    .await?;
+    anyhow::ensure!(!pending_erasure, "repository storage erasure is pending");
     Ok(())
 }
 

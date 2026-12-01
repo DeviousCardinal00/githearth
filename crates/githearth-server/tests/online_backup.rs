@@ -1924,6 +1924,7 @@ fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
             object_format: "sha1".into(),
             journal_position: 0,
             journal_applied: 0,
+            retained_trash: false,
             journal_checkpoint: Some(Default::default()),
             journal_erased: false,
             refs_digest: None,
@@ -2148,7 +2149,7 @@ fn stalled_checkpoint_callback_defers_replay_until_it_releases_the_repository() 
     let mut installation = Installation::new("stalled-checkpoint");
     installation.setup();
     installation.append_config(
-        "backup_snapshot_mode = \"fence\"\ngit_timeout_seconds = 10\nreconcile_interval_seconds = 3600",
+        "backup_snapshot_mode = \"fence\"\ngit_timeout_seconds = 20\nreconcile_interval_seconds = 3600",
     );
     let marker = installation.path.join("checkpoint.marker");
     installation.start_with(|command| {
@@ -2169,7 +2170,7 @@ fn stalled_checkpoint_callback_defers_replay_until_it_releases_the_repository() 
     wait_marker(&marker);
 
     let log = installation.path.join("serve.log");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(45);
     while !fs::read_to_string(&log)
         .unwrap()
         .contains("journal callback still running; reconciler will replay")

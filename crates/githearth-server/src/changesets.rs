@@ -1,7 +1,10 @@
 //! Authoritative history for the Scion-only preview storage backend.
 
 mod contents;
-pub(crate) use contents::{STORE as ROOT_DIR, open_root as open_storage_root};
+pub(crate) mod cutover;
+pub(crate) use contents::{
+    STORE as ROOT_DIR, erase_repository_payloads, open_root as open_storage_root,
+};
 mod index;
 pub mod operations;
 pub(crate) mod source;
@@ -26,6 +29,7 @@ use crate::{
     Actor, ApiError, ApiResult, AuditActor, Credential, config::InstallationMode, facts,
     protection, repositories,
 };
+pub(crate) use contents::git_ref_directory_conflict;
 use contents::{Lock, LockMode, Observations, RepositoryDir};
 
 /// An internal preview backend for an explicitly marked Scion-only data root.
@@ -126,7 +130,7 @@ pub(crate) const PUBLICATION_TIMEOUT: ApiError = ApiError(
 const MAX_PATH_BYTES: usize = 2048;
 const MAX_PATH_COMPONENTS: usize = 128;
 
-fn storage_error(error: impl std::fmt::Display) -> ApiError {
+pub(crate) fn storage_error(error: impl std::fmt::Display) -> ApiError {
     tracing::error!(%error, "Scion content storage operation failed");
     ApiError(StatusCode::SERVICE_UNAVAILABLE, "Scion storage unavailable")
 }
@@ -158,7 +162,7 @@ pub(crate) fn valid_edit_path(path: &str) -> bool {
         && valid_path(path)
 }
 
-fn valid_ref(name: &str) -> bool {
+pub(crate) fn valid_ref(name: &str) -> bool {
     name.len() <= 1024
         && name
             .strip_prefix("refs/heads/")
@@ -484,6 +488,9 @@ impl ChangesetStore {
             }
             None => None,
         };
+        let converted: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cutover_site)")
+            .fetch_one(&mut *tx)
+            .await?;
         if let Some(name) = reference {
             let rules = protection::load_rules(&mut tx, repository).await?;
             if protection::matching_rule(&rules, name).is_some() {
@@ -498,6 +505,10 @@ impl ChangesetStore {
             .await?;
             if tip.as_deref() != expected {
                 return Err(STALE);
+            }
+            if converted && tip.is_none() {
+                crate::cutover::check_new_scion_branch(&self.root, &mut tx, repository, name)
+                    .await?;
             }
             if expected.is_some() && parents.first().map(String::as_str) != expected {
                 return Err(crate::invalid());
@@ -521,8 +532,24 @@ impl ChangesetStore {
         } else {
             BTreeMap::new()
         };
+        let replay_files = converted.then(|| {
+            edits
+                .iter()
+                .filter_map(|(path, entry)| {
+                    let (sha256, executable) = entry.as_ref()?;
+                    Some((
+                        path.clone(),
+                        FileEntry {
+                            sha256: sha256.clone(),
+                            executable: *executable,
+                        },
+                    ))
+                })
+                .collect()
+        });
         apply_changes(&mut files, edits)?;
 
+        let identity = crate::edits::identity(actor);
         let organization_quota = self.organization_quota;
         let repository_quota = self.repository_quota;
         let writes_payload = !objects.is_empty() || rename_uploads.is_some();
@@ -570,9 +597,10 @@ impl ChangesetStore {
         } else {
             (None, Vec::new())
         };
-        let (mut tx, quota_lock) = tokio::task::spawn_blocking({
+        let (mut tx, quota_lock, identity) = tokio::task::spawn_blocking({
             let guard = guard.clone();
             let root = self.root.clone();
+            let revision = revision.clone();
             move || {
                 if let Some((renamed, mut budget, deadline)) = rename_uploads {
                     for entry in renamed.into_values() {
@@ -585,6 +613,9 @@ impl ChangesetStore {
                         budget -= bytes.len();
                         objects.insert(entry.sha256, bytes);
                     }
+                }
+                if let Some(files) = replay_files {
+                    crate::cutover::validate_edit(&revision, &message, &identity, files, &objects)?;
                 }
                 if writes_payload && (repository_quota != 0 || organization_quota != 0) {
                     let own = contents::measure(&root, repository, Some(&objects))
@@ -616,18 +647,22 @@ impl ChangesetStore {
                         .block_on(crate::testseam::hold("SCION_QUOTA_BEFORE_WRITE"));
                 }
                 guard.publish(&root, objects).map_err(storage_error)?;
-                Ok((tx, quota_lock))
+                Ok((tx, quota_lock, identity))
             }
         })
         .await
         .map_err(storage_error)??;
 
         sqlx::query(
-            "INSERT INTO scion_changesets (repository_id, revision, manifest) VALUES ($1, $2, $3)",
+            "INSERT INTO scion_changesets
+             (repository_id, revision, manifest, publication_name, publication_email)
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(repository)
         .bind(&revision)
         .bind(manifest)
+        .bind(identity.name)
+        .bind(identity.email)
         .execute(&mut *tx)
         .await?;
         Self::write_parents(&mut tx, repository, &revision, &parents).await?;
@@ -650,9 +685,20 @@ impl ChangesetStore {
             .await?;
         }
         sqlx::query(
-            "INSERT INTO scion_operations (repository_id, operation_id, actor_kind, actor_id, revision, ref_name)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        ).bind(repository).bind(operation_id).bind(author.kind).bind(author.id).bind(&revision).bind(reference).execute(&mut *tx).await?;
+            "INSERT INTO scion_operations
+             (repository_id, operation_id, actor_kind, actor_id, revision, ref_name, previous_revision, run_account_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(repository)
+        .bind(operation_id)
+        .bind(author.kind)
+        .bind(author.id)
+        .bind(&revision)
+        .bind(reference)
+        .bind(expected)
+        .bind(author.account.filter(|_| author.kind == "run"))
+        .execute(&mut *tx)
+        .await?;
         crate::event_with_actor(&mut tx, Some(repo.organization_id), author, "scion.changeset.published",
             json!({"repository_id": repository, "operation_id": operation_id, "revision": receipt.revision.to_string(),
                 "ref": reference, "previous_revision": target.and_then(|t| t.expected_tip).map(|id| id.to_string())}),
@@ -762,6 +808,12 @@ impl ChangesetStore {
             .await?
             .ok_or(NOT_FOUND)?;
         let (live, grace) = if repo.status == RepositoryStatus::Deleted {
+            let retained: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cutover_site)")
+                .fetch_one(&mut *tx)
+                .await?;
+            if retained {
+                return Ok(Sweep::Removed(0));
+            }
             let expired: bool = sqlx::query_scalar(
                 "SELECT coalesce(deleted_at <= clock_timestamp() - make_interval(secs => $2), false)
                  FROM repositories WHERE id = $1",

@@ -2686,6 +2686,9 @@ async fn the_operator_command_reports_skipped_deferred_and_completed_housekeepin
         config.housekeeping_enabled = false;
     })
     .await;
+    githearth_server::installation::migrate(&fx.pool, &fx.config, |_| Ok(()))
+        .await
+        .unwrap();
     let control_token = githearth_server::maintenance::control_token(&fx.config).unwrap();
     let config_file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(config_file.path(), toml::to_string(&fx.config).unwrap()).unwrap();

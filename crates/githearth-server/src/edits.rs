@@ -186,6 +186,7 @@ async fn publish(
     let keys = state.installation_keys.clone();
     // A disconnected API client cannot cancel an admitted ref transaction.
     let (status, response) = tokio::spawn(crate::secrets::scope(keys, async move {
+        crate::testseam::hold("HYBRID_EDIT_ADMITTED").await;
         let (status, response, replay) = idempotency::run_with_recovery_authorization(
             &state.pool,
             actor_id,
@@ -443,7 +444,7 @@ async fn store_receipt(
     Ok((CREATED, body))
 }
 
-fn identity(actor: &Actor) -> Identity {
+pub(crate) fn identity(actor: &Actor) -> Identity {
     let (name, domain) = match actor {
         Actor::Account { account, .. } => (account.username.clone(), "users"),
         Actor::ServiceAccount { id, .. } => (id.to_string(), "services"),

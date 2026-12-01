@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{ConnectOptions, Connection, PgPool, postgres::PgPoolOptions};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::OsStr,
     fs,
     io::{Read, Write},
@@ -78,6 +78,8 @@ pub struct RepositoryPosition {
     pub object_format: String,
     pub journal_position: u64,
     pub journal_applied: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_trash: bool,
     /// The checkpoint read from the same PostgreSQL snapshot as the dump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_checkpoint: Option<crate::journal_auth::Checkpoint>,
@@ -1133,6 +1135,23 @@ fn snapshot_repository_path(storage: &Storage, id: Uuid, status: &str) -> Result
     Ok(storage.find_trash(id)?.map(|entry| entry.path))
 }
 
+fn manifest_repository_path(
+    storage: &Storage,
+    position: &RepositoryPosition,
+) -> Result<Option<PathBuf>> {
+    if position.retained_trash {
+        let entry = storage
+            .find_trash(position.id)?
+            .with_context(|| format!("repository {} is missing retained trash", position.id))?;
+        return Ok(Some(entry.path));
+    }
+    if position.journal_checkpoint.is_some() {
+        return snapshot_repository_path(storage, position.id, &position.status);
+    }
+    let live = storage.repository_path(position.id);
+    Ok(live.is_dir().then_some(live))
+}
+
 fn snapshot_evidence_path(storage: &Storage, id: Uuid, status: &str) -> Result<Option<PathBuf>> {
     // A restore request can mark the row restoring while an expiry sweep
     // holds the repository lock. After an interruption, replay of that
@@ -1175,12 +1194,7 @@ fn record_ref_digests(storage_root: &Path, positions: &mut [RepositoryPosition])
 fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -> Result<()> {
     let storage = Storage::open_existing(storage_root)?;
     for position in positions {
-        let path = if position.journal_checkpoint.is_some() {
-            snapshot_repository_path(&storage, position.id, &position.status)?
-        } else {
-            let path = storage.repository_path(position.id);
-            path.is_dir().then_some(path)
-        };
+        let path = manifest_repository_path(&storage, position)?;
         let evidence = if position.journal_checkpoint.is_some() && path.is_none() {
             snapshot_evidence_path(&storage, position.id, &position.status)?
         } else {
@@ -1272,7 +1286,7 @@ fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -
 
 /// Replays one repository's journal up to its recorded position and requires
 /// every committed update, including deletion, to be the value in `refs_now`.
-fn verify_journaled_refs(
+pub(crate) fn verify_journaled_refs(
     position: &RepositoryPosition,
     journal: &journal::Journal,
     refs_now: &HashMap<String, githearth_core::ObjectId>,
@@ -1765,20 +1779,11 @@ pub async fn run_backup(
     passphrase: &[u8],
     output: &Path,
 ) -> Result<BackupReport> {
-    config.validate_operations()?;
-    let scion_mode = config.installation_mode == InstallationMode::ScionOnly;
-    if !scion_mode {
-        config.check_storage_mode()?;
-    }
     if passphrase.is_empty() {
         return Err(ArchiveError::MissingKey.into());
     }
-
-    let pool = if scion_mode {
-        crate::connect_scion_preview(config).await?
-    } else {
-        crate::connect(config).await?
-    };
+    let pool = crate::connect_operations(config).await?;
+    let _lease = crate::cutover::command_lease(config, &pool).await?;
 
     // A backup publishes a database dump. Encrypt any plaintext audit IP key
     // first, and refuse when the configured installation key cannot unwrap the
@@ -1954,6 +1959,7 @@ async fn build_backup(
     .context("cannot record the PostgreSQL position and export its snapshot")?;
     let identity = installation::database_identity(&mut conn).await?;
     installation::verify_backup_source(identity.as_ref(), config)?;
+    crate::erasure::require_storage_erasure_complete(&mut conn).await?;
     let postgres = PostgresPosition {
         database,
         server_version: version,
@@ -2065,6 +2071,7 @@ async fn build_backup(
     } else {
         None
     };
+    let recovery = RecoveryInventory::read(&mut conn).await?;
     dump_database(
         &config.database_url,
         &staging.join("database.dump"),
@@ -2239,7 +2246,9 @@ async fn build_backup(
     // the backup happens: read the written archive back, verify every part,
     // extract the storage snapshot and run the same check `restore` runs.
     // Only then is the operator's output path published.
-    if let Err(error) = verify_written_archive(&archive, passphrase, staging, identity.as_ref()) {
+    if let Err(error) =
+        verify_written_archive(&archive, passphrase, staging, &recovery, identity.as_ref())
+    {
         let _ = fs::remove_file(&archive);
         return Err(error);
     }
@@ -2280,6 +2289,7 @@ fn verify_written_archive(
     archive: &Path,
     passphrase: &[u8],
     staging: &Path,
+    recovery: &RecoveryInventory,
     identity: Option<&installation::Identity>,
 ) -> Result<()> {
     let verify = staging.join("verify");
@@ -2308,12 +2318,12 @@ fn verify_written_archive(
     let mut archived = archived_configuration(&root, &storage_dir, &manifest)?;
     archived.storage_root = storage_dir.clone();
     installation::verify_archived_identity(identity, &archived)?;
+    verify_objects(&storage_dir, &manifest.objects)?;
+    recovery.verify(&storage_dir, archived.installation_mode)?;
     if let Some(inventory) = &manifest.scion {
-        verify_objects(&storage_dir, &manifest.objects)?;
         return scion::verify_objects(&storage_dir, inventory);
     }
     let storage = Storage::open_existing(&storage_dir)?;
-    verify_objects(&storage_dir, &manifest.objects)?;
     verify_snapshot_refs(&storage_dir, &manifest.repositories)?;
     let (_, problems) = storage.check()?;
     if let Some(first) = problems.first() {
@@ -2325,6 +2335,94 @@ fn verify_written_archive(
         );
     }
     Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct RecoveryMapping {
+    repository_id: Uuid,
+    status: String,
+    revisions: sqlx::types::Json<BTreeMap<String, String>>,
+}
+
+#[derive(Default)]
+struct RecoveryInventory {
+    has_switch_baseline: bool,
+    repositories: Vec<RecoveryMapping>,
+}
+
+impl RecoveryInventory {
+    async fn read(conn: &mut sqlx::PgConnection) -> Result<Self> {
+        // A restored dump can predate the cutover schema.
+        let has_schema: bool =
+            sqlx::query_scalar("SELECT to_regclass('cutover_revisions') IS NOT NULL")
+                .fetch_one(&mut *conn)
+                .await?;
+        if !has_schema {
+            return Ok(Self::default());
+        }
+        let has_switch_baseline = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cutover_site)")
+            .fetch_one(&mut *conn)
+            .await?;
+        let repositories = sqlx::query_as(
+            "SELECT r.id AS repository_id, r.status,
+                    COALESCE(jsonb_object_agg(m.git_oid, m.scion_revision)
+                        FILTER (WHERE m.git_oid IS NOT NULL), '{}'::jsonb) AS revisions
+             FROM repositories r JOIN organizations o ON o.id = r.organization_id
+             LEFT JOIN cutover_revisions m ON r.id = m.repository_id
+             WHERE (to_jsonb(o)->>'erasure_completed_at') IS NULL
+             GROUP BY r.id",
+        )
+        .fetch_all(conn)
+        .await?;
+        Ok(Self {
+            has_switch_baseline,
+            repositories,
+        })
+    }
+
+    fn verify(&self, root: &Path, mode: InstallationMode) -> Result<()> {
+        let switch = crate::cutover::switch_evidence(root)?;
+        anyhow::ensure!(
+            switch.is_some() || !self.has_switch_baseline || mode == InstallationMode::Hybrid,
+            "the switch report is required for reversal"
+        );
+        let switch = switch.unwrap_or_default();
+        if switch.is_empty()
+            && self
+                .repositories
+                .iter()
+                .all(|repo| repo.revisions.is_empty())
+        {
+            return Ok(());
+        }
+        let storage = Storage::open_existing(root)?;
+        let empty = crate::cutover::RecoveryEvidence::default();
+        for mapping in &self.repositories {
+            let id = mapping.repository_id;
+            let report = switch.get(&id);
+            if mapping.revisions.is_empty() && report.is_none_or(|repo| repo.metadata_only) {
+                continue;
+            }
+            let path = match repository_git_path(&storage, id, &mapping.status)? {
+                Some(path) => path,
+                // Hybrid can purge trash. Scion can also inherit already-purged rows.
+                None if mapping.status == "deleted"
+                    && (mode == InstallationMode::Hybrid
+                        || report.is_some_and(|repo| repo.metadata_only)) =>
+                {
+                    continue;
+                }
+                None => bail!("repository {id} is missing its retained Git directory"),
+            };
+            let side = githearth_git::layout::existing_cutover_path(&path)?
+                .with_context(|| format!("repository {id} is missing its cutover store"))?;
+            report
+                .unwrap_or(&empty)
+                .verify(&side, &mapping.revisions)
+                .with_context(|| format!("verify cutover store for repository {id}"))?;
+        }
+        Ok(())
+    }
 }
 
 fn archived_configuration(root: &Path, storage: &Path, manifest: &Manifest) -> Result<Config> {
@@ -2346,18 +2444,26 @@ fn archived_configuration(root: &Path, storage: &Path, manifest: &Manifest) -> R
     Ok(archived)
 }
 
-async fn repository_positions(
+pub(crate) fn repository_git_path(
+    storage: &Storage,
+    id: Uuid,
+    status: &str,
+) -> Result<Option<PathBuf>> {
+    let live = storage.repository_path(id);
+    if live.is_dir() {
+        Ok(Some(storage.read_path(id)?))
+    } else if status == "deleted" {
+        Ok(storage.find_trash(id)?.map(|entry| entry.path))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) async fn repository_positions(
     config: &Config,
     conn: &mut sqlx::PgConnection,
     repair_tail: bool,
 ) -> Result<Vec<RepositoryPosition>> {
-    let pending_erasure: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM repositories r JOIN organizations o ON o.id = r.organization_id \
-         WHERE o.deleted_at IS NOT NULL AND o.erasure_completed_at IS NULL)",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    anyhow::ensure!(!pending_erasure, "repository storage erasure is pending");
     let rows: Vec<(Uuid, String, String, i64, i64)> = sqlx::query_as(
         "SELECT r.id, r.status, r.object_format, r.journal_applied, \
                 COALESCE((SELECT max(p.journal_sequence) FROM repository_pushes p \
@@ -2382,8 +2488,11 @@ async fn repository_positions(
             bail!("repository {id} needs first-start journal re-anchoring before backup");
         }
         let checkpoint = head.checkpoint()?;
-        let path = snapshot_repository_path(&storage, id, &status)?
-            .or(snapshot_evidence_path(&storage, id, &status)?);
+        let git_path = snapshot_repository_path(&storage, id, &status)?;
+        let retained_trash = git_path
+            .as_ref()
+            .is_some_and(|path| *path != storage.repository_path(id));
+        let path = git_path.or(snapshot_evidence_path(&storage, id, &status)?);
         if head.erased {
             anyhow::ensure!(
                 status == "deleted" && path.is_none(),
@@ -2431,6 +2540,7 @@ async fn repository_positions(
             object_format,
             journal_position,
             journal_applied: journal_applied.max(0) as u64,
+            retained_trash,
             journal_checkpoint: Some(checkpoint),
             journal_erased: head.erased,
             refs_digest: None,
@@ -2612,12 +2722,12 @@ pub async fn recover_restored_access(pool: &PgPool) -> Result<()> {
         "no restored access recovery is pending"
     );
     sqlx::raw_sql(
-        "DELETE FROM sessions;
+        "UPDATE accounts SET suspended = true, must_change_password = true WHERE deleted_at IS NULL;
+         UPDATE service_accounts SET disabled_at = clock_timestamp() WHERE disabled_at IS NULL;
+         UPDATE ci_runners SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
+         DELETE FROM sessions;
          UPDATE access_tokens SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
          UPDATE ssh_keys SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
-         UPDATE ci_runners SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
-         UPDATE service_accounts SET disabled_at = clock_timestamp() WHERE disabled_at IS NULL;
-         UPDATE accounts SET suspended = true, must_change_password = true WHERE deleted_at IS NULL;
          INSERT INTO restored_email_history (account_id, email)
          SELECT account_id, lower(btrim(email)) FROM (
              SELECT account_id, email FROM email_verifications
@@ -2779,6 +2889,9 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
         };
         let verification = match verification {
             Ok(()) => {
+                RecoveryInventory::read(&mut *pool.acquire().await?)
+                    .await?
+                    .verify(&staged_storage, archived.installation_mode)?;
                 verify_objects(&staged_storage, &manifest.objects)?;
                 if manifest.scion.is_none() {
                     verify_snapshot_refs(&staged_storage, &manifest.repositories)?;
@@ -2936,12 +3049,11 @@ async fn verify_restored(pool: &PgPool, storage: &Storage, manifest: &Manifest) 
                 "repository {id} has an erased journal without completed organization erasure"
             );
         }
-        let path = if manifest.format_version >= 5 {
-            snapshot_repository_path(storage, *id, status)?
-                .or(snapshot_evidence_path(storage, *id, status)?)
+        let path = manifest_repository_path(storage, position)?;
+        let path = if manifest.format_version >= 5 && path.is_none() {
+            snapshot_evidence_path(storage, *id, status)?
         } else {
-            let path = storage.repository_path(*id);
-            path.is_dir().then_some(path)
+            path
         };
         let Some(path) = path else {
             if *status == "active" {
@@ -3518,6 +3630,7 @@ esac > "$archive"
             &archive,
             b"storage-check",
             &directory.path().join("staging"),
+            &RecoveryInventory::default(),
             None,
         )
         .unwrap_err()
@@ -3753,6 +3866,7 @@ esac > "$archive"
             object_format: "sha1".into(),
             journal_position: tail,
             journal_applied: tail - 1,
+            retained_trash: false,
             journal_checkpoint: None,
             journal_erased: false,
             refs_digest: None,
@@ -3830,6 +3944,7 @@ esac > "$archive"
                 object_format: "sha1".into(),
                 journal_position: forged,
                 journal_applied: forged - 1,
+                retained_trash: false,
                 journal_checkpoint: None,
                 journal_erased: false,
                 refs_digest: None,
@@ -3880,6 +3995,7 @@ esac > "$archive"
             object_format: "sha1".into(),
             journal_position: marker,
             journal_applied: prepared,
+            retained_trash: false,
             journal_checkpoint: None,
             journal_erased: false,
             refs_digest: None,
@@ -3939,6 +4055,7 @@ esac > "$archive"
             object_format: "sha1".into(),
             journal_position: tail,
             journal_applied: committed,
+            retained_trash: false,
             journal_checkpoint: None,
             journal_erased: false,
             refs_digest: None,

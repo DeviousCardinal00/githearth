@@ -1,5 +1,9 @@
+#[path = "changesets/cutover.rs"]
+mod cutover;
 #[path = "support/database.rs"]
 mod database;
+#[path = "support/journal.rs"]
+mod journal;
 #[path = "support/migrated_database.rs"]
 mod migrated_database;
 #[path = "changesets/operations.rs"]
@@ -119,14 +123,17 @@ impl Fixture {
     }
 
     async fn bind_installation(&self) {
+        self.bind_mode(InstallationMode::ScionOnly).await;
+    }
+
+    async fn bind_mode(&self, mode: InstallationMode) {
         let storage_id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO installation_identity (profile, storage_id) VALUES ('scion_only', $1)",
-        )
-        .bind(storage_id)
-        .execute(&self.db.pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO installation_identity (profile, storage_id) VALUES ($1, $2)")
+            .bind(mode.as_str())
+            .bind(storage_id)
+            .execute(&self.db.pool)
+            .await
+            .unwrap();
         fs::write(
             self.root.path().join(".githearth-storage-id"),
             format!("{storage_id}\n"),

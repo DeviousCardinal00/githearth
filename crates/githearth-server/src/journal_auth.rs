@@ -293,6 +293,23 @@ pub(crate) fn verify_snapshot(
     Ok(journal)
 }
 
+/// Authenticate the complete replay view without repairing the storage copy.
+pub(crate) fn inspect_recovery_records(
+    path: &Path,
+    repository: Uuid,
+    head: &Head,
+) -> Result<Vec<Record>, ReplayError> {
+    let checkpoint = head.checkpoint()?;
+    let mut journal = Journal::inspect(path, false)?;
+    let missing = missing_frame(head, journal.last_sequence(), checkpoint.sequence)?;
+    authenticate_snapshot(&mut journal, repository, checkpoint, missing.as_ref())?;
+    Ok(journal
+        .records_after(0)
+        .cloned()
+        .chain(missing.map(|frame| frame.record().clone()))
+        .collect())
+}
+
 fn authenticate_snapshot(
     journal: &mut Journal,
     repository: Uuid,
@@ -469,18 +486,6 @@ async fn load_locked(
     .await
 }
 
-pub(crate) async fn open_replay(
-    state: &AppState,
-    repository: Uuid,
-) -> Result<(u64, Journal), ReplayError> {
-    repair_checkpoint(
-        &state.checkpoint_pool,
-        state.storage.repository_path(repository),
-        repository,
-    )
-    .await
-}
-
 /// Restore the recoverable final frame before moving the directory. The caller
 /// holds the repository guard across repair and any subsequent rename.
 pub(crate) async fn repair_checkpoint(
@@ -642,18 +647,17 @@ struct QuotaReservation {
     charge: QuotaCharge,
 }
 
-pub(crate) async fn append_recovery_marker(
+pub(crate) async fn append_checkpointed_record(
     pool: &PgPool,
     path: PathBuf,
     repository: Uuid,
     record: Record,
-) -> Result<(), ReplayError> {
+) -> Result<u64, ReplayError> {
     let (mut authenticated, frame) =
         checkpoint_frame(pool, path, repository, record, None, None, None).await?;
     // Replay owns the repository guard. Finish this exceptional write inline
     // so cancellation cannot leave an unguarded filesystem task behind.
-    authenticated.journal.append_frame(frame)?;
-    Ok(())
+    Ok(authenticated.journal.append_frame(frame)?)
 }
 
 async fn write_head(

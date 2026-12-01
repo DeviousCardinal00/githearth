@@ -1035,3 +1035,68 @@ async fn serve_starts_on_a_matching_schema() {
     let _ = fs::remove_file(&config_path);
     let _ = fs::remove_dir_all(&storage_root);
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn main_schema_applies_cutover_migrations_after_journal_erasure() {
+    const MAIN_VERSION: i64 = 82;
+
+    let database = DisposableDatabase::fresh("upgrade_main_cutover").await;
+    let pool = PgPool::connect(&database.url).await.unwrap();
+    let main = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            githearth_server::MIGRATOR
+                .iter()
+                .filter(|migration| migration.version <= MAIN_VERSION)
+                .cloned()
+                .collect(),
+        ),
+        ..githearth_server::MIGRATOR
+    };
+    main.run(&pool).await.unwrap();
+    let owner = bootstrap_admin(&pool).await;
+
+    let storage = tempfile::tempdir().unwrap();
+    let storage = storage.path().canonicalize().unwrap();
+    let config = githearth_server::config::Config {
+        database_url: database.url.clone(),
+        storage_root: storage.clone(),
+        ..Default::default()
+    };
+    let storage_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO installation_identity (profile, storage_id) VALUES ('hybrid', $1)")
+        .bind(storage_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    fs::write(storage.join(".githearth-installation-mode"), "hybrid\n").unwrap();
+    fs::write(
+        storage.join(".githearth-storage-id"),
+        format!("{storage_id}\n"),
+    )
+    .unwrap();
+
+    githearth_server::installation::migrate(&pool, &config, |_| Ok(()))
+        .await
+        .unwrap();
+    githearth_server::installation::verify(&pool, &config)
+        .await
+        .unwrap();
+    githearth_server::doctor::schema_check(&pool).await.unwrap();
+
+    let applied: Vec<i64> = sqlx::query_scalar(
+        "SELECT version FROM _sqlx_migrations WHERE version > $1 ORDER BY version",
+    )
+    .bind(MAIN_VERSION)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(applied, [83, 84, 85]);
+    assert_eq!(
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM accounts WHERE is_admin")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        owner
+    );
+}

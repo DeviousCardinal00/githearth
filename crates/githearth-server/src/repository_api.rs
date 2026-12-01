@@ -1376,6 +1376,7 @@ pub(crate) async fn delete(
                     return Ok((status, body));
                 }
                 tx.commit().await?;
+                crate::testseam::hold("HYBRID_DELETE_AFTER_STATUS").await;
             } else {
                 if !matches!(
                     loaded.repo.status,

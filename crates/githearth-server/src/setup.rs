@@ -226,6 +226,7 @@ pub async fn run(options: &Options, password: &mut dyn PasswordSource) -> Result
         None => (options.configuration()?, None),
     };
     report.step_result("storage directory", check_storage(&config))?;
+    crate::cutover::require_unfenced(&config)?;
     report.step_result(
         "installation key",
         check_installation_key(&config.installation_key_file),
@@ -264,6 +265,7 @@ pub async fn run(options: &Options, password: &mut dyn PasswordSource) -> Result
     })
     .await;
     report.step_result("schema", migrated)?;
+    let _lease = crate::cutover::mutation_lease(&config, &pool).await?;
     crate::pins::extend_backfilled_pins(&pool, config.housekeeping_pin_retention_days).await?;
     let latest = schema_version(&pool).await.unwrap_or(0);
     let schema = if before == Some(latest) {
@@ -828,6 +830,15 @@ fn check_storage(config: &Config) -> Result<()> {
     }
     let marked = config.installation_mode.check_storage(root)?;
     let incompatible: &[&str] = match config.installation_mode {
+        InstallationMode::Hybrid
+            if marked
+                && root
+                    .join(crate::cutover::REVERSE_REPORT)
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_file()) =>
+        {
+            &["changesets"]
+        }
         InstallationMode::Hybrid => &["changesets", crate::changesets::ROOT_DIR],
         InstallationMode::ScionOnly if marked => &[],
         InstallationMode::ScionOnly => &["repositories"],

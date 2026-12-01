@@ -34,9 +34,9 @@ Requesting `export --git` from Scion, or importing an archive with a mismatched
 `--installation-mode`, stops before creating the destination. Git-to-Scion
 conversion would lose original Git IDs and signatures and cannot represent
 symlinks or gitlinks in Scion v1. Scion-to-Git conversion would lose the native
-revision IDs, edit receipts and their forge associations. Whole-installation
-conversion is tracked in
-[Phase 12.2](../plan/08-delivery-backlog.md#task-12-2).
+revision IDs, edit receipts and their forge associations. The
+[whole-installation rehearsal](scion-cutover.md) changes the source backend
+in place and retains the original Git objects for fidelity checks and reversal.
 
 The signed Git fixture exercises SSH-signed commits and tags, an ordered merge,
 binary bytes, a symlink and a gitlink through both the exported mirror and the

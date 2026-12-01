@@ -748,6 +748,10 @@ fn verify_torn_tail_preserves_file_unchanged() {
 
     let before = fs::read(repo.join("githearth").join("journal")).unwrap();
     assert!(verify(&repo).is_err());
+    assert_eq!(
+        githearth_git::journal::verify_complete_prefix(&repo).unwrap(),
+        1
+    );
     let after = fs::read(repo.join("githearth").join("journal")).unwrap();
     assert_eq!(before, after, "verify must not modify the file");
 }

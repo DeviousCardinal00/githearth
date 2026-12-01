@@ -128,14 +128,22 @@ impl Maintenance {
     /// Lifts the fence.  A caller that is mid-backup can still be holding a
     /// permit; that permit remains counted, but it cannot prevent `stop`.
     pub fn stop(&self) -> Status {
+        self.stop_if(|| true)
+            .expect("unconditional maintenance stop")
+    }
+
+    fn stop_if(&self, allowed: impl FnOnce() -> bool) -> Option<Status> {
         {
             let mut state = self.lock();
+            if !allowed() {
+                return None;
+            }
             state.fenced = false;
         }
         let status = self.status();
         self.record(&status);
         self.inner.changed.notify_waiters();
-        status
+        Some(status)
     }
 
     /// Atomically checks the fence and counts one in-flight write.  `None`
@@ -294,7 +302,13 @@ async fn stop(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    Json(state.maintenance.stop()).into_response()
+    match state
+        .maintenance
+        .stop_if(|| crate::cutover::require_unfenced(&state.config).is_ok())
+    {
+        Some(status) => Json(status).into_response(),
+        None => (StatusCode::CONFLICT, "cutover fence is armed").into_response(),
+    }
 }
 
 /// The control endpoint is on-host only. Like `/metrics`, it answers a
@@ -377,7 +391,7 @@ pub async fn fence(
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
             [("retry-after", "5")],
-            "maintenance mode: writes are refused while a backup is in progress\n",
+            "maintenance mode: writes are refused\n",
         )
             .into_response(),
     }

@@ -56,7 +56,7 @@ fn reserved_database(label: &str) -> database::DisposableDatabase {
     )
 }
 
-fn server_command(config: &std::path::Path) -> tokio::process::Command {
+pub(super) fn server_command(config: &std::path::Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_githearth-server"));
     command.kill_on_drop(true).arg("--config").arg(config);
     for (key, _) in std::env::vars_os() {
@@ -67,7 +67,7 @@ fn server_command(config: &std::path::Path) -> tokio::process::Command {
     command
 }
 
-async fn wait_for_marker(marker: &std::path::Path, child: &mut tokio::process::Child) {
+pub(super) async fn wait_for_marker(marker: &std::path::Path, child: &mut tokio::process::Child) {
     tokio::time::timeout(Duration::from_secs(25), async {
         while !marker.is_file() {
             if child.try_wait().unwrap().is_some() {

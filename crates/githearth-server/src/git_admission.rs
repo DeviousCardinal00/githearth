@@ -1158,6 +1158,7 @@ mod tests {
         let git_slots = Arc::new(tokio::sync::Semaphore::new(10));
         let limits = Arc::new(crate::limits::Limits::from_config(&config));
         AppState {
+            serve_lease: None,
             checkpoint_pool: crate::journal_auth::checkpoint_pool(&pool),
             scion: None,
             pool,

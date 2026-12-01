@@ -422,7 +422,9 @@ impl Installation {
 
     async fn pool(&self) -> PgPool {
         let pool = connect(&self.config).await.unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
+        githearth_server::installation::migrate(&pool, &self.config, |_| Ok(()))
+            .await
+            .unwrap();
         pool
     }
 

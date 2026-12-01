@@ -52,14 +52,18 @@ pub(crate) async fn inventory(conn: &mut PgConnection) -> Result<Inventory> {
     let mut revisions = Sha256::new();
     while let Some((repository, revision, bytes)) = rows.try_next().await? {
         add_manifest_objects(&mut objects, repository, &revision, &bytes)?;
-        revisions.update(repository.as_bytes());
-        revisions.update(revision.as_bytes());
+        hash_revision(&mut revisions, repository, &revision);
     }
     Ok(Inventory {
         repositories: repositories as u64,
         revisions_sha256: hex::encode(revisions.finalize()),
         objects,
     })
+}
+
+pub(crate) fn hash_revision(digest: &mut Sha256, repository: Uuid, revision: &str) {
+    digest.update(repository.as_bytes());
+    digest.update(revision.as_bytes());
 }
 
 pub(crate) fn add_manifest_objects(

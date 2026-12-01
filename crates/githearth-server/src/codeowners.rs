@@ -1176,6 +1176,7 @@ mod tests {
             .connect_lazy("postgres://localhost/unused")
             .unwrap();
         let state = AppState {
+            serve_lease: None,
             checkpoint_pool: crate::journal_auth::checkpoint_pool(&pool),
             scion: None,
             pool,

@@ -98,17 +98,33 @@ pub struct Record {
 /// Read-only integrity check. Returns the last sequence (0 when absent)
 /// and does NOT create, write, or truncate the file.
 pub fn verify(repo_path: &Path) -> Result<u64, JournalError> {
-    let path = repo_path.join("githearth").join("journal");
-    let mut file = match fs::File::open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(JournalError::Io(e)),
-    };
-    let (records, torn) = read_frames(&mut file)?;
+    let (records, torn) = read_prefix(repo_path)?;
     if let Some(offset) = torn {
         return Err(JournalError::TornTail { offset });
     }
-    Ok(records.last().map(|f| f.record.sequence).unwrap_or(0))
+    Ok(records.last().map_or(0, |frame| frame.record.sequence))
+}
+
+/// Verify the intact prefix without requiring a torn final frame to be
+/// repaired first. Startup can discard that incomplete frame during replay.
+pub fn verify_complete_prefix(repo_path: &Path) -> Result<u64, JournalError> {
+    read_complete_prefix(repo_path)
+        .map(|records| records.last().map_or(0, |record| record.sequence))
+}
+
+/// Read intact records without modifying a torn final frame.
+pub fn read_complete_prefix(repo_path: &Path) -> Result<Vec<Record>, JournalError> {
+    read_prefix(repo_path).map(|(frames, _)| frames.into_iter().map(|frame| frame.record).collect())
+}
+
+fn read_prefix(repo_path: &Path) -> Result<(Vec<Frame>, Option<u64>), JournalError> {
+    let path = repo_path.join("githearth").join("journal");
+    let mut file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(e) => return Err(JournalError::Io(e)),
+    };
+    read_frames(&mut file)
 }
 
 #[derive(Debug)]

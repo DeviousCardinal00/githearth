@@ -25,10 +25,11 @@ use crate::repositories;
 use githearth_core::RepositoryStatus;
 use githearth_git::{
     StorageError,
-    layout::{RepositoryGuard, TmpEntry},
+    layout::{RepositoryGuard, Storage, TmpEntry},
 };
-use sqlx::Row;
+use sqlx::{PgPool, Row};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
@@ -110,7 +111,7 @@ pub async fn reconcile_once(
     let mut conn = state.pool.acquire().await?;
 
     // Rows eligible for processing: creating/deleting, past the grace period.
-    let pending = fetch_pending(&mut conn, grace).await?;
+    let pending = fetch_pending(&mut conn, Some(grace), Some(PENDING_LIMIT)).await?;
 
     // Collect the set of creating ids from *this* pass (for attempts pruning).
     let mut pass_creating: HashSet<Uuid> = HashSet::new();
@@ -145,14 +146,14 @@ pub async fn reconcile_once(
             pass_creating.insert(row.id);
         }
 
-        let result = match row.status {
-            RepositoryStatus::Creating => {
-                reconcile_creating(state, row.id, row.operation_id, attempts).await
-            }
-            RepositoryStatus::Deleting => reconcile_deleting(state, row.id).await,
-            RepositoryStatus::Restoring => reconcile_restoring(state, row.id).await,
-            _ => continue,
-        };
+        let result = reconcile_pending(
+            &state.pool,
+            &state.storage,
+            row,
+            &state.checkpoint_pool,
+            attempts,
+        )
+        .await;
 
         match result {
             Ok(Some(change)) => match change {
@@ -410,17 +411,18 @@ async fn push_replay(state: &AppState) -> anyhow::Result<()> {
 /// grace period, ordered by `updated_at`.
 async fn fetch_pending(
     conn: &mut sqlx::PgConnection,
-    grace: Duration,
+    grace: Option<Duration>,
+    limit: Option<i64>,
 ) -> Result<Vec<PendingRow>, sqlx::Error> {
     // Compare on the database clock, which also wrote `updated_at`.
     let rows = sqlx::query(
         "SELECT id, status, operation_id FROM repositories \
          WHERE status IN ('creating','deleting','restoring') \
-         AND updated_at < now() - make_interval(secs => $1) \
-         ORDER BY updated_at LIMIT $2",
+         AND ($1::double precision IS NULL OR updated_at < now() - make_interval(secs => $1)) \
+         ORDER BY updated_at, id LIMIT $2",
     )
-    .bind(grace.as_secs_f64())
-    .bind(PENDING_LIMIT)
+    .bind(grace.map(|grace| grace.as_secs_f64()))
+    .bind(limit)
     .fetch_all(&mut *conn)
     .await?;
 
@@ -482,13 +484,50 @@ enum Change {
     Deleted,
 }
 
+/// Complete admitted lifecycle operations under exclusive cutover ownership.
+/// No live writer can own a pending row, so recovery needs no grace period.
+pub(crate) async fn recover_pending_hybrid(
+    pool: &PgPool,
+    storage: &Arc<Storage>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let pending = fetch_pending(&mut *pool.acquire().await?, None, None).await?;
+    let mut attempts = HashMap::new();
+    let checkpoints = crate::journal_auth::checkpoint_pool(pool);
+    for row in &pending {
+        reconcile_pending(pool, storage, row, &checkpoints, &mut attempts)
+            .await
+            .with_context(|| format!("recover lifecycle for repository {}", row.id))?;
+    }
+    Ok(())
+}
+
+async fn reconcile_pending(
+    pool: &PgPool,
+    storage: &Arc<Storage>,
+    row: &PendingRow,
+    checkpoints: &PgPool,
+    attempts: &mut HashMap<Uuid, u32>,
+) -> anyhow::Result<Option<Change>> {
+    match row.status {
+        RepositoryStatus::Creating => {
+            reconcile_creating(pool, storage, row.id, row.operation_id, attempts).await
+        }
+        RepositoryStatus::Deleting => reconcile_deleting(pool, storage, checkpoints, row.id).await,
+        RepositoryStatus::Restoring => reconcile_restoring(pool, storage, row.id).await,
+        _ => Ok(None),
+    }
+}
+
 async fn reconcile_creating(
-    state: &AppState,
+    pool: &PgPool,
+    storage: &Arc<Storage>,
     repo_id: Uuid,
     op_id: Uuid,
     attempts: &mut HashMap<Uuid, u32>,
 ) -> anyhow::Result<Option<Change>> {
-    let storage = state.storage.clone();
+    let storage = storage.clone();
 
     // Acquire the per-repository filesystem lock *before* any DB connection
     // (see module-level lock-ordering docs).
@@ -496,7 +535,7 @@ async fn reconcile_creating(
 
     // Re-read the row under the lock: a concurrent API delete may have already
     // removed it, and the reconciler must not recreate the directory.
-    let mut conn = state.pool.acquire().await?;
+    let mut conn = pool.acquire().await?;
     let row = repositories::get(&mut conn, repo_id).await?;
     let Some(row) = row.filter(|r| r.status == RepositoryStatus::Creating) else {
         attempts.remove(&repo_id);
@@ -574,6 +613,16 @@ pub(crate) async fn trash_repository(
     let storage = state.storage.clone();
     let pool = state.checkpoint_pool.clone();
     let write = state.maintenance.track_write();
+    trash_repository_at(storage, pool, repo_id, guard, Some(write)).await
+}
+
+async fn trash_repository_at(
+    storage: Arc<Storage>,
+    pool: PgPool,
+    repo_id: Uuid,
+    guard: RepositoryGuard,
+    write: Option<crate::maintenance::WritePermit>,
+) -> anyhow::Result<()> {
     // Keep the repository lock and maintenance permit through repair and rename
     // even if the request is cancelled.
     tokio::spawn(async move {
@@ -598,19 +647,24 @@ pub(crate) async fn trash_repository(
     .await?
 }
 
-async fn reconcile_deleting(state: &AppState, repo_id: Uuid) -> anyhow::Result<Option<Change>> {
+async fn reconcile_deleting(
+    pool: &PgPool,
+    storage: &Arc<Storage>,
+    checkpoints: &PgPool,
+    repo_id: Uuid,
+) -> anyhow::Result<Option<Change>> {
     // Acquire the per-repository filesystem lock before any DB connection.
-    let guard = state.storage.lock_repository(repo_id).await?;
-    let mut conn = state.pool.acquire().await?;
+    let guard = storage.lock_repository(repo_id).await?;
+    let mut conn = pool.acquire().await?;
     // A concurrent request may have completed the delete while we waited.
     let row = repositories::get(&mut conn, repo_id).await?;
     let Some(row) = row.filter(|r| r.status == RepositoryStatus::Deleting) else {
         return Ok(None);
     };
     drop(conn);
-    trash_repository(state, repo_id, guard).await?;
+    trash_repository_at(storage.clone(), checkpoints.clone(), repo_id, guard, None).await?;
 
-    let mut tx = state.pool.begin().await?;
+    let mut tx = pool.begin().await?;
     // shortcut: the deleting actor is not stored, so revoked_by names the creator; store the actor on the row if audits need it.
     let ok = repositories::finish_delete(&mut tx, repo_id, row.created_by).await?;
     tx.commit().await?;
@@ -626,13 +680,17 @@ async fn reconcile_deleting(state: &AppState, repo_id: Uuid) -> anyhow::Result<O
 /// `active`. The directory may already be back (the move completed) or still
 /// be in trash; both converge. If the purge removed the entry, the row returns
 /// to `deleted`, which is the same refusal a restore after the purge gives.
-async fn reconcile_restoring(state: &AppState, repo_id: Uuid) -> anyhow::Result<Option<Change>> {
-    let storage = state.storage.clone();
+async fn reconcile_restoring(
+    pool: &PgPool,
+    storage: &Arc<Storage>,
+    repo_id: Uuid,
+) -> anyhow::Result<Option<Change>> {
+    let storage = storage.clone();
 
     // Lock before any pool connection (module-level lock ordering).
     let guard = storage.lock_repository(repo_id).await?;
 
-    let mut conn = state.pool.acquire().await?;
+    let mut conn = pool.acquire().await?;
     let Some(row) = repositories::get(&mut conn, repo_id)
         .await?
         .filter(|row| row.status == RepositoryStatus::Restoring)
@@ -660,7 +718,14 @@ async fn reconcile_restoring(state: &AppState, repo_id: Uuid) -> anyhow::Result<
 
     match restore {
         Ok(()) => {
-            let mut tx = state.pool.begin().await?;
+            let mut tx = pool.begin().await?;
+            crate::locks::organizations(
+                &mut tx,
+                &[row.organization_id],
+                crate::locks::Mode::KeyShare,
+            )
+            .await?;
+            crate::locks::audit_actor(&mut tx, crate::AuditActor::account(actor)).await?;
             if !repositories::finish_restore(&mut tx, repo_id).await? {
                 return Ok(None);
             }
@@ -679,7 +744,7 @@ async fn reconcile_restoring(state: &AppState, repo_id: Uuid) -> anyhow::Result<
             Ok(Some(Change::Restored))
         }
         Err(githearth_git::StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut tx = state.pool.begin().await?;
+            let mut tx = pool.begin().await?;
             // Preserve the original `deleted_at`, like a failed move does.
             repositories::revert_restore(&mut tx, repo_id).await?;
             tx.commit().await?;
@@ -709,11 +774,13 @@ pub enum RestoreOutcome {
 /// row for its own pass without every other suite's pass also seeing it and
 /// acting on a different storage root.
 pub async fn recover_restore(state: &AppState, repo_id: Uuid) -> anyhow::Result<RestoreOutcome> {
-    Ok(match reconcile_restoring(state, repo_id).await? {
-        Some(Change::Restored) => RestoreOutcome::Finished,
-        Some(Change::Deleted) => RestoreOutcome::Reverted,
-        _ => RestoreOutcome::Skipped,
-    })
+    Ok(
+        match reconcile_restoring(&state.pool, &state.storage, repo_id).await? {
+            Some(Change::Restored) => RestoreOutcome::Finished,
+            Some(Change::Deleted) => RestoreOutcome::Reverted,
+            _ => RestoreOutcome::Skipped,
+        },
+    )
 }
 
 async fn orphan_repo(state: &AppState, id: Uuid) -> anyhow::Result<bool> {

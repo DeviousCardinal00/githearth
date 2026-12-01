@@ -1508,6 +1508,9 @@ async fn account_erasure_covers_address_bearing_tables() {
             "invitations.email",
             "password_reset_tokens.email",
             "restored_email_history.email",
+            // Synthetic .invalid Git author identity from the publication
+            // principal, retained with authored history for deterministic replay.
+            "scion_changesets.publication_email",
             "verified_email_history.email",
         ],
         "review the erasure address sources and cleanup for schema changes"

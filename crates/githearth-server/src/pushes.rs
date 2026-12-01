@@ -619,20 +619,37 @@ pub(crate) async fn replay_with_deferred_auto_merge(
     Ok(summary)
 }
 
-async fn replay_metadata(
+pub(crate) async fn replay_metadata(
     state: &crate::AppState,
     repository: Uuid,
 ) -> Result<(ReplaySummary, Vec<Uuid>), ReplayError> {
-    let (applied, journal) = crate::journal_auth::open_replay(state, repository).await?;
+    replay_metadata_at(
+        &state.pool,
+        &state.checkpoint_pool,
+        state.storage.repository_path(repository),
+        &state.config,
+        repository,
+    )
+    .await
+}
+
+pub(crate) async fn replay_metadata_at(
+    pool: &sqlx::PgPool,
+    checkpoints: &sqlx::PgPool,
+    repo_path: std::path::PathBuf,
+    config: &crate::config::Config,
+    repository: Uuid,
+) -> Result<(ReplaySummary, Vec<Uuid>), ReplayError> {
+    let (applied, journal) =
+        crate::journal_auth::repair_checkpoint(checkpoints, repo_path.clone(), repository).await?;
     if journal.last_sequence() <= applied {
         return Ok((ReplaySummary::default(), Vec::new()));
     }
-    let repo_path = state.storage.repository_path(repository);
+    let path = repo_path.clone();
 
     let (records, outcomes) = tokio::task::spawn_blocking(move || {
         let records: Vec<Record> = journal.records_after(0).cloned().collect();
-        let refs_now =
-            githearth_git::layout::read_refs(&repo_path).map_err(ReplayError::Storage)?;
+        let refs_now = githearth_git::layout::read_refs(&path).map_err(ReplayError::Storage)?;
         let outcomes = journal_outcomes(&journal, &records, &refs_now, repository, applied)?;
         Ok::<_, ReplayError>((records, outcomes))
     })
@@ -646,12 +663,7 @@ async fn replay_metadata(
         let prepared = records[i].clone();
         if prepared.kind != Kind::Prepared {
             // A resolved marker with no preceding prepared record: skip past it.
-            advance(
-                &mut *state.pool.acquire().await?,
-                repository,
-                prepared.sequence,
-            )
-            .await?;
+            advance(&mut *pool.acquire().await?, repository, prepared.sequence).await?;
             i += 1;
             continue;
         }
@@ -662,9 +674,9 @@ async fn replay_metadata(
             _ => None,
         };
         if let Some(kind) = recovered_kind {
-            crate::journal_auth::append_recovery_marker(
-                &state.checkpoint_pool,
-                state.storage.repository_path(repository),
+            crate::journal_auth::append_checkpointed_record(
+                checkpoints,
+                repo_path.clone(),
                 repository,
                 Record {
                     sequence: 0,
@@ -679,7 +691,7 @@ async fn replay_metadata(
             )
             .await?;
         }
-        let mut conn = state.pool.acquire().await?;
+        let mut conn = pool.acquire().await?;
         match outcome {
             Outcome::Committed | Outcome::CommittedMarkerLost => {
                 match prepared.origin {
@@ -688,7 +700,7 @@ async fn replay_metadata(
                             &mut conn,
                             repository,
                             &prepared,
-                            state.config.housekeeping_pin_retention_days,
+                            config.housekeeping_pin_retention_days,
                         )
                         .await?;
                     }

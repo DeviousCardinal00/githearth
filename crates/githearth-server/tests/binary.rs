@@ -240,6 +240,7 @@ fn migrate(database: &Database) -> Output {
 fn bootstrap(database: &Database, username: &str, password: &[u8]) -> Output {
     let mut command = server();
     command.env("GITHEARTH_DATABASE_URL", database.url());
+    command.env(database.storage.env().0, database.storage.env().1);
     command.args(["bootstrap-admin", "--username", username]);
     run_with_stdin(command, password)
 }
@@ -481,8 +482,12 @@ fn backup_applies_environment_overrides_without_exposing_its_key() {
 }
 
 #[test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 fn maintenance_reports_unavailable_control_state_without_changing_it() {
-    let storage = StorageGuard::new();
+    let database = Database::new();
+    let migrated = migrate(&database);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+    let storage = &database.storage;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let bind = listener.local_addr().unwrap();
     let token_path = storage
@@ -492,10 +497,7 @@ fn maintenance_reports_unavailable_control_state_without_changing_it() {
     let command = |action| {
         let mut command = server();
         command
-            .env(
-                "GITHEARTH_DATABASE_URL",
-                "postgres://fixture@127.0.0.1:1/unused",
-            )
+            .env("GITHEARTH_DATABASE_URL", database.url())
             .env("GITHEARTH_BIND", bind.to_string())
             .env(storage.env().0, storage.env().1)
             .args(["maintenance", action]);
@@ -775,6 +777,7 @@ fn reset_admin_prints_a_single_use_credential_and_takes_no_password() {
     ] {
         let mut command = server();
         command.env("GITHEARTH_DATABASE_URL", database.url());
+        command.env(database.storage.env().0, database.storage.env().1);
         command.args(["reset-admin", "--username", name]);
         let rejected = run(command);
         assert_eq!(rejected.status.code(), Some(1));
@@ -789,6 +792,7 @@ fn reset_admin_prints_a_single_use_credential_and_takes_no_password() {
     let run_reset = || {
         let mut command = server();
         command.env("GITHEARTH_DATABASE_URL", database.url());
+        command.env(database.storage.env().0, database.storage.env().1);
         command.args(["reset-admin", "--username", "breakglass"]);
         // stdin is /dev/null: the command must not wait for or accept a password.
         run(command)
@@ -858,7 +862,7 @@ fn bootstrap_admin_reports_missing_schema() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         stderr(&output),
-        "bootstrap failed; check schema, database, and username availability\n"
+        "database has no installation identity; run migrate with its original storage root\n"
     );
 }
 
@@ -868,13 +872,14 @@ fn reset_admin_reports_missing_schema_without_a_credential() {
     let database = Database::new();
     let mut command = server();
     command.env("GITHEARTH_DATABASE_URL", database.url());
+    command.env(database.storage.env().0, database.storage.env().1);
     command.args(["reset-admin", "--username", "operator"]);
     let output = run(command);
     assert_eq!(output.status.code(), Some(1));
     assert!(stdout(&output).is_empty());
     assert_eq!(
         stderr(&output),
-        "administrator reset failed; check schema and database\n"
+        "database has no installation identity; run migrate with its original storage root\n"
     );
 }
 
@@ -885,7 +890,7 @@ fn maintenance_cli_waits_for_admitted_writes_and_reports_timeout() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
     let database = Database::new();
-    let storage = StorageGuard::new();
+    let storage = &database.storage;
     let migrated = migrate(&database);
     assert!(migrated.status.success(), "{}", stderr(&migrated));
 
@@ -1478,7 +1483,7 @@ fn repository_operator_commands_refuse_a_storage_root_that_is_a_file() {
         let output = run(command);
         assert_eq!(output.status.code(), Some(1));
         assert!(
-            stderr(&output).contains("cannot initialize repository storage"),
+            stderr(&output).contains("cannot open storage"),
             "{}",
             stderr(&output)
         );
@@ -1521,6 +1526,7 @@ fn audit_prune_ips_dry_run_counts_rows() {
 
     let mut command = server();
     command.env("GITHEARTH_DATABASE_URL", database.url());
+    command.env(database.storage.env().0, database.storage.env().1);
     command.args(["audit", "prune-ips", "--older-than", "1", "--dry-run"]);
     let output = run(command);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -1542,6 +1548,7 @@ fn audit_rotate_ip_key_creates_key() {
     let rotate = |key: Option<&std::path::Path>, dry_run: bool| {
         let mut command = server();
         command.env("GITHEARTH_DATABASE_URL", database.url());
+        command.env(database.storage.env().0, database.storage.env().1);
         if let Some(key) = key {
             command.env("GITHEARTH_INSTALLATION_KEY_FILE", key);
         }
@@ -1598,6 +1605,7 @@ fn audit_drop_ip_keys_dry_run_counts_keys() {
 
     let mut command = server();
     command.env("GITHEARTH_DATABASE_URL", database.url());
+    command.env(database.storage.env().0, database.storage.env().1);
     command.args(["audit", "drop-ip-keys", "--older-than", "1", "--dry-run"]);
     let output = run(command);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -1636,6 +1644,7 @@ fn audit_drop_ip_keys_deletes_old_non_newest_key() {
 
     let mut command = server();
     command.env("GITHEARTH_DATABASE_URL", database.url());
+    command.env(database.storage.env().0, database.storage.env().1);
     command.args(["audit", "drop-ip-keys", "--older-than", "1"]);
     let output = run(command);
     assert!(output.status.success(), "{}", stderr(&output));

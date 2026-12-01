@@ -13,6 +13,27 @@ use uuid::Uuid;
 
 pub use githearth_core::GitObjectFormat as ObjectFormat;
 
+pub const CUTOVER_REF_PREFIX: &str = "refs/githearth/cutover/";
+
+/// An independent object database that follows its owning bare repository
+/// through backup, trash, and restore.
+pub fn cutover_path(repository: &Path) -> PathBuf {
+    repository.join("githearth-cutover.git")
+}
+
+pub fn existing_cutover_path(repository: &Path) -> io::Result<Option<PathBuf>> {
+    let path = cutover_path(repository);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(path)),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid cutover repository directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn detect_object_format(repo: &Path) -> Result<ObjectFormat, StorageError> {
     let output = checked(
         git()
@@ -269,6 +290,10 @@ impl Storage {
             options: StorageOptions::default(),
             locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Return the per-repository lock for `repository`, creating it if the
@@ -967,14 +992,30 @@ impl Storage {
     /// Removes stale `*.lock` files under the repository's `refs/` and its
     /// `HEAD.lock` and `packed-refs.lock`, left behind by a killed ref writer.
     ///
-    /// Safe because the caller holds the per-repository lock: pushes and
-    /// replay are serialized by it and nothing else writes refs.  Never
-    /// follows symlinks; a lock that happens to be a symlink is unlinked.
+    /// The caller holds the per-repository lock or the exclusive cutover lease.
     pub fn remove_stale_locks(&self, repository: Uuid) -> Result<(), StorageError> {
-        let path = self.verified_dir(&self.repository_path(repository))?;
+        self.remove_stale_locks_at(&self.repository_path(repository))
+    }
+
+    /// Clean the selected live or retained Git directory under the same lock.
+    pub fn remove_stale_locks_at(&self, path: &Path) -> Result<(), StorageError> {
+        let path = self.verified_dir(path)?;
         remove_lock_file(&path.join("HEAD.lock"))?;
         remove_lock_file(&path.join("packed-refs.lock"))?;
         remove_lock_files_recursively(&path.join("refs"))
+    }
+
+    /// Prune empty directories below refs/ after stale lock cleanup, while
+    /// holding the exclusive cutover lease. Git requires refs/ itself to exist.
+    pub fn prune_empty_ref_dirs_at(&self, path: &Path) -> Result<(), StorageError> {
+        let refs = self.verified_dir(path)?.join("refs");
+        match fs::symlink_metadata(&refs) {
+            Ok(metadata) if metadata.is_dir() => prune_empty_subdirs(&refs)?,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 
     pub fn scan(&self) -> Result<Scan, StorageError> {
@@ -1321,6 +1362,22 @@ fn remove_lock_files_recursively(dir: &Path) -> Result<(), StorageError> {
             remove_lock_files_recursively(&entry.path())?;
         } else if entry.file_name().to_string_lossy().ends_with(".lock") {
             let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn prune_empty_subdirs(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let path = entry.path();
+            prune_empty_subdirs(&path)?;
+            match fs::remove_dir(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())

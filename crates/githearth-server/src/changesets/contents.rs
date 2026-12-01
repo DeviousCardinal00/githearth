@@ -56,9 +56,75 @@ pub(super) fn directory(parent: impl AsFd, name: &str, create: bool) -> rustix::
     openat(parent, name, DIRECTORY_FLAGS, Mode::empty()).map(File::from)
 }
 
+/// Check the actual spelling of retained Git directories along a new ref path.
+pub(crate) fn git_ref_directory_conflict(
+    root: &File,
+    repository: Uuid,
+    reference: &str,
+) -> rustix::io::Result<bool> {
+    let id = repository.simple().to_string();
+    let repo = directory(root, "repositories", false)
+        .and_then(|repos| directory(repos, &id[..2], false))
+        .and_then(|shard| directory(shard, &format!("{id}.git"), false));
+    let mut dir = match repo {
+        Ok(dir) => dir,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut components = reference.split('/').peekable();
+    while let Some(component) = components.next() {
+        let mut exact = false;
+        for entry in Dir::read_from(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = name.to_bytes();
+            if bytes.eq_ignore_ascii_case(component.as_bytes())
+                && FileType::from_raw_mode(statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode)
+                    == FileType::Directory
+            {
+                if bytes != component.as_bytes() || components.peek().is_none() {
+                    return Ok(true);
+                }
+                exact = true;
+            }
+        }
+        if !exact {
+            break;
+        }
+        dir = directory(&dir, component, false)?;
+    }
+    Ok(false)
+}
+
 pub(super) fn init(root: &File) -> io::Result<()> {
     directory(root, STORE, true)?;
     Ok(())
+}
+
+/// Remove an erased repository's projected blobs under Hybrid authority.
+pub(crate) fn erase_repository_payloads(root: &Path, repository: Uuid) -> io::Result<()> {
+    let root = open_root(root)?;
+    let name = repository.simple().to_string();
+    let store = match directory(&root, STORE, false) {
+        Ok(store) => store,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    match directory(&store, &name, false) {
+        Ok(dir) => {
+            for entry in Dir::read_from(&dir)? {
+                let entry = entry?;
+                let file = entry.file_name();
+                if !matches!(file.to_bytes(), b"." | b"..") {
+                    unlinkat(&dir, file, AtFlags::empty())?;
+                }
+            }
+            unlinkat(&store, name.as_str(), AtFlags::REMOVEDIR)?;
+        }
+        Err(Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    store.sync_all()
 }
 
 /// Keep lock files in place so every opener locks the same inode. NFS
@@ -191,25 +257,35 @@ pub(super) fn measure(
     Ok(bytes)
 }
 
-impl RepositoryDir {
-    fn open_object(&self, id: &str) -> io::Result<File> {
-        if id.parse::<githearth_core::ChangesetId>().is_err() {
-            return Err(io::Error::other("invalid Scion object digest"));
-        }
-        let file = File::from(openat(
-            &self.dir,
-            id,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("Scion object is not a regular file"));
-        }
-        Ok(file)
+fn open_object(dir: &File, id: &str) -> io::Result<File> {
+    if id.parse::<githearth_core::ChangesetId>().is_err() {
+        return Err(io::Error::other("invalid Scion object digest"));
     }
+    let file = File::from(openat(
+        dir,
+        id,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Scion object is not a regular file"));
+    }
+    Ok(file)
+}
 
+pub(super) fn read_object(dir: &File, id: &str) -> io::Result<(File, Vec<u8>)> {
+    let mut file = open_object(dir, id)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if digest(&bytes) != id {
+        return Err(io::Error::other("Scion file digest mismatch"));
+    }
+    Ok((file, bytes))
+}
+
+impl RepositoryDir {
     pub(super) fn verify(&self, id: &str, destination: Option<&mut File>) -> io::Result<()> {
-        let mut file = self.open_object(id)?;
+        let mut file = open_object(&self.dir, id)?;
         let mut hasher = Sha256::new();
         if let Some(destination) = destination {
             let mut buffer = [0; 32 * 1024];
@@ -232,18 +308,8 @@ impl RepositoryDir {
         Ok(())
     }
 
-    fn read_object(&self, id: &str) -> io::Result<(File, Vec<u8>)> {
-        let mut file = self.open_object(id)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        if digest(&bytes) != id {
-            return Err(io::Error::other("Scion file digest mismatch"));
-        }
-        Ok((file, bytes))
-    }
-
     pub(super) fn read(&self, id: &str) -> io::Result<Vec<u8>> {
-        self.read_object(id).map(|(_, bytes)| bytes)
+        read_object(&self.dir, id).map(|(_, bytes)| bytes)
     }
 
     // Verify the full object while retaining only the requested prefix.
@@ -253,7 +319,7 @@ impl RepositoryDir {
         limit: usize,
         deadline: Instant,
     ) -> io::Result<(u64, Vec<u8>)> {
-        let mut file = self.open_object(id)?;
+        let mut file = open_object(&self.dir, id)?;
         let mut hasher = Sha256::new();
         let mut buffer = [0; 32 * 1024];
         let mut bytes = Vec::new();
@@ -286,7 +352,7 @@ impl RepositoryDir {
         objects: BTreeMap<String, Vec<u8>>,
     ) -> io::Result<()> {
         for (id, bytes) in objects {
-            match self.read_object(&id) {
+            match read_object(&self.dir, &id) {
                 // Sync the same file we verified. A prior attempt might have
                 // stopped before making the object or its directory durable.
                 Ok((file, _)) => file.sync_all()?,

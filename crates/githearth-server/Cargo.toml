@@ -41,10 +41,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
+tempfile = "3"
+
 [dev-dependencies]
 flate2 = "1"
 rustix = { version = "1", features = ["pty"] }
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 url = "2"

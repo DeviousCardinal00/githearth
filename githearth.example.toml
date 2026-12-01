@@ -61,10 +61,11 @@ auth_concurrency = 2
 # housekeeping_interval_seconds = 86400  # how often each repository is due
 # housekeeping_grace_seconds = 691200    # 8 days: keep unreachable objects this long
 # housekeeping_concurrency = 2           # runs in flight at once
-# housekeeping_timeout_seconds = 600     # bound on each of the run's seven phases
+# housekeeping_timeout_seconds = 600     # bound on each housekeeping phase
 #                                        # (pins, both live-set walks, the size
 #                                        # walk, repack, scan+delete, verification);
-#                                        # the job kind's budget is 7x+60s. The
+#                                        # the job budget is 13x+60s, including
+#                                        # phases for a cutover side store. The
 #                                        # journal replay before them is bounded by
 #                                        # git_timeout_seconds, not by this sum
 # housekeeping_max_live_set_bytes = 67108864  # refuse to prune if rev-list output is larger
