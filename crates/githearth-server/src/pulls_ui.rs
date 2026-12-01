@@ -279,12 +279,13 @@ fn comment_ok(body: &str) -> bool {
 
 /// Usernames for the given account ids; unknown ids are simply absent.
 async fn usernames(state: &AppState, ids: Vec<Uuid>) -> Result<HashMap<Uuid, String>, ()> {
-    let rows: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, username FROM accounts WHERE id = ANY($1)")
-            .bind(ids)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(|_| ())?;
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, username FROM accounts WHERE id = ANY($1) AND username IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|_| ())?;
     Ok(rows.into_iter().collect())
 }
 
@@ -850,7 +851,7 @@ async fn render_pull(
         Ok(mut conn) => sqlx::query_scalar(
             "SELECT a.username FROM pull_request_review_requests rr \
              JOIN accounts a ON a.id = rr.reviewer_id \
-             WHERE rr.pull_request_id = $1 ORDER BY a.username",
+             WHERE rr.pull_request_id = $1 AND a.username IS NOT NULL ORDER BY a.username",
         )
         .bind(detail.pull.id)
         .fetch_all(&mut *conn)

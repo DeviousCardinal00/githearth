@@ -979,6 +979,42 @@ fn a_push_racing_the_snapshot_is_in_the_restore_or_was_refused() {
     );
 }
 
+fn recover_access(config: &Path) -> String {
+    let mut recover = server();
+    recover
+        .arg("--config")
+        .arg(config)
+        .args(["recover-restored-access", "--confirm-access-reviewed"]);
+    let output = run(recover);
+    assert!(output.status.success(), "recover access: {}", both(&output));
+    let mut reset = server();
+    reset
+        .arg("--config")
+        .arg(config)
+        .args(["reset-admin", "--username", "admin"]);
+    let output = run(reset);
+    assert!(output.status.success(), "reset admin: {}", both(&output));
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("single-use credential (shown once): "))
+        .unwrap()
+        .to_owned()
+}
+
+fn redeem_admin(installation: &Installation, code: &str) {
+    let (status, body) = installation.http(
+        "POST",
+        "/api/v1/password-reset/redeem",
+        None,
+        Some(
+            &serde_json::json!({"username":"admin","code":code,"new_password":PASSWORD})
+                .to_string(),
+        ),
+    );
+    assert_eq!(status, 204, "redeem admin: {body}");
+}
+
 #[test]
 fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let mut installation = Installation::new("reproduce");
@@ -987,6 +1023,21 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let repo = installation.create_org_and_repo();
     let repo_id: Uuid = repo["id"].as_str().unwrap().parse().unwrap();
     let token = installation.login();
+    runtime().block_on(async {
+        let pool = sqlx::PgPool::connect(&installation.database.url)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO ci_runners (id, organization_id, credential_hash, expires_at)
+             SELECT $1, id, sha256('runner credential'::bytea), now() + interval '1 hour'
+             FROM organizations WHERE slug = 'acme'",
+        )
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    });
     let (status, body) = installation.http(
         "POST",
         "/api/v1/organizations/acme/repositories/widget/issues",
@@ -1016,6 +1067,8 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let commit = commit_push(&work, "restore-me", &installation.url());
 
     let original_host_key = fs::read(installation.host_key()).unwrap();
+    let original_storage_id =
+        fs::read_to_string(installation.storage().join(".githearth-storage-id")).unwrap();
     let operator_file = ".githearth-mode-operator-note";
     fs::write(
         installation.storage().join(operator_file),
@@ -1026,8 +1079,17 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let archive = installation.path.join("reproduce.ghbackup");
     installation.maintenance("POST", githearth_server::maintenance::START_PATH);
     wait_drained(&installation);
+    let bare = repo_path(&installation.storage(), repo_id);
+    githearth_git::journal::Journal::open(&bare)
+        .unwrap()
+        .rotate(0, 1)
+        .unwrap();
+    assert!(bare.join("githearth/journal.1").is_file());
     let output = installation.backup(&archive, &key);
     assert!(output.status.success(), "{}", both(&output));
+    installation.maintenance("POST", githearth_server::maintenance::STOP_PATH);
+    let (status, body) = installation.http("POST", "/api/v1/logout", Some(&token), None);
+    assert_eq!(status, 204, "revoke after backup: {body}");
     installation.stop();
 
     let mut destination = Installation::reserve("reproduce-dest");
@@ -1059,6 +1121,69 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
         fs::read(restored_storage.join(operator_file)).unwrap(),
         b"operator data\n"
     );
+    assert_ne!(
+        fs::read_to_string(restored_storage.join(".githearth-storage-id")).unwrap(),
+        original_storage_id
+    );
+    assert_eq!(
+        fs::read_to_string(installation.storage().join(".githearth-storage-id")).unwrap(),
+        original_storage_id
+    );
+
+    let stale_archive = destination.path.join("stale-storage.ghbackup");
+    let mut stale_backup = server();
+    stale_backup
+        .arg("--config")
+        .arg(&restored_config)
+        .env("GITHEARTH_STORAGE_ROOT", installation.storage())
+        .args(["backup", "--output"])
+        .arg(&stale_archive)
+        .arg("--key-file")
+        .arg(&key);
+    let rejected = run(stale_backup);
+    assert!(!rejected.status.success(), "{}", both(&rejected));
+    assert!(
+        both(&rejected).contains("database and storage installation identities differ"),
+        "{}",
+        both(&rejected)
+    );
+    assert!(!stale_archive.exists());
+
+    let mut stale_recovery = server();
+    stale_recovery
+        .arg("--config")
+        .arg(&restored_config)
+        .env("GITHEARTH_STORAGE_ROOT", installation.storage())
+        .args(["recover-restored-access", "--confirm-access-reviewed"]);
+    let rejected = run(stale_recovery);
+    assert!(!rejected.status.success());
+    assert!(
+        both(&rejected).contains("database and storage installation identities differ"),
+        "{}",
+        both(&rejected)
+    );
+    assert_eq!(
+        destination.database_scalar("SELECT count(*) FROM restore_access_pending"),
+        1
+    );
+    let mut blocked = server();
+    blocked.arg("--config").arg(&restored_config).arg("serve");
+    let blocked = run(blocked);
+    assert!(!blocked.status.success());
+    assert!(both(&blocked).contains("restored installation is isolated"));
+    let mut runner = server();
+    runner
+        .arg("--config")
+        .arg(&restored_config)
+        .args(["workflow", "work-once"]);
+    let runner = run(runner);
+    assert!(!runner.status.success());
+    assert!(both(&runner).contains("restored installation is isolated"));
+    let code = recover_access(&restored_config);
+    assert_eq!(
+        destination.database_scalar("SELECT count(*) FROM ci_runners WHERE revoked_at IS NOT NULL"),
+        1
+    );
 
     // Start the restored installation and read the relationships back. The
     // restored configuration already names the restored database and storage;
@@ -1080,6 +1205,9 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     destination.child = Some(child);
     destination.http_port = installation.http_port;
 
+    let (status, body) = destination.http("GET", "/api/v1/me", Some(&token), None);
+    assert_eq!(status, 401, "restored session: {body}");
+    redeem_admin(&destination, &code);
     let token = destination.login();
     let (status, body) = destination.http("GET", "/api/v1/organizations", Some(&token), None);
     assert_eq!(status, 200, "{body}");
@@ -1537,7 +1665,11 @@ fn backup_refuses_a_database_and_repository_tree_that_disagree() {
     let journal = repo.join("githearth/journal");
     let original = fs::read(&journal).unwrap();
     let mut corrupt = original.clone();
-    *corrupt.last_mut().unwrap() ^= 1;
+    // PostgreSQL can reconstruct the final frame. Damage the earlier
+    // preparation to exercise corruption outside the recoverable tail.
+    let inspected = githearth_git::journal::Journal::inspect(&repo, false).unwrap();
+    assert!(inspected.live_frames().len() > 1);
+    corrupt[inspected.live_frames()[0].bytes().len() - 1] ^= 1;
     fs::write(&journal, corrupt).unwrap();
     let output = source.backup(&archive, &key);
     assert!(!output.status.success());
@@ -1552,7 +1684,7 @@ fn backup_refuses_a_database_and_repository_tree_that_disagree() {
     let output = source.backup(&archive, &key);
     assert!(!output.status.success());
     assert!(
-        both(&output).contains("past the storage journal position 0"),
+        both(&output).contains("journal authentication failed"),
         "{}",
         both(&output)
     );
@@ -2020,7 +2152,7 @@ fn manifest_checksums_catch_a_flipped_byte_in_every_part_and_never_hold_the_key(
 
     let (root, header) = open_archive(&archive, secret);
     let manifest = githearth_server::backup::read_manifest(&root).unwrap();
-    assert_eq!(manifest.format_version, 4);
+    assert_eq!(manifest.format_version, 5);
     assert_eq!(
         manifest.installation_mode,
         Some(githearth_server::config::InstallationMode::Hybrid)
@@ -2324,6 +2456,56 @@ fn a_fence_lifted_between_the_dump_and_the_snapshot_aborts_the_backup() {
         !archive.exists(),
         "a backup that lost its fence left an archive behind"
     );
+}
+
+#[test]
+fn a_journal_changed_after_the_dump_aborts_the_fenced_backup() {
+    let mut source = Installation::new("latejournal");
+    source.setup();
+    source.append_config("backup_snapshot_mode = \"fence\"");
+    source.start();
+    let repo = source.create_org_and_repo();
+    let id = repo["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    commit_push(&work, "checkpointed before the backup", &source.url());
+    wait_push_count(&source, 1);
+    source.stop();
+
+    let key = key_file(&source.path, "late.key", "late-journal-passphrase");
+    let archive = source.path.join("late.ghbackup");
+    let marker = source.path.join("dump.marker");
+    let child = source
+        .backup_held_at_dump(&archive, &key, &marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_marker(&marker);
+
+    // Leave a structurally valid journal missing only its final frame.
+    let bare = repo_path(&source.storage(), id);
+    let journal = githearth_git::journal::Journal::inspect(&bare, false).unwrap();
+    let last = journal.live_frames().last().unwrap();
+    let path = bare.join("githearth/journal");
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, &original[..original.len() - last.bytes().len()]).unwrap();
+    release(&marker);
+
+    let output = child.wait_with_output().unwrap();
+    let diagnostic = both(&output);
+    assert!(!output.status.success(), "{diagnostic}");
+    assert!(
+        diagnostic.contains("journal in the snapshot does not verify"),
+        "{diagnostic}"
+    );
+    assert!(!archive.exists());
+
+    fs::write(path, original).unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+    assert!(archive.is_file());
 }
 
 fn repo_path(storage: &Path, id: Uuid) -> PathBuf {

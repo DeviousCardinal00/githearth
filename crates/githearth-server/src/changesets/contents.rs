@@ -101,6 +101,32 @@ pub(super) fn init(root: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Remove an erased repository's projected blobs under Hybrid authority.
+pub(crate) fn erase_repository_payloads(root: &Path, repository: Uuid) -> io::Result<()> {
+    let root = open_root(root)?;
+    let name = repository.simple().to_string();
+    let store = match directory(&root, STORE, false) {
+        Ok(store) => store,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    match directory(&store, &name, false) {
+        Ok(dir) => {
+            for entry in Dir::read_from(&dir)? {
+                let entry = entry?;
+                let file = entry.file_name();
+                if !matches!(file.to_bytes(), b"." | b"..") {
+                    unlinkat(&dir, file, AtFlags::empty())?;
+                }
+            }
+            unlinkat(&store, name.as_str(), AtFlags::REMOVEDIR)?;
+        }
+        Err(Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    store.sync_all()
+}
+
 /// Keep lock files in place so every opener locks the same inode. NFS
 /// requires a writable descriptor for exclusive flock.
 pub(super) fn open_lock_file(parent: &File, name: &str) -> io::Result<File> {

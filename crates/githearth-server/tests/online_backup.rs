@@ -247,9 +247,14 @@ impl Installation {
     }
 
     fn start(&mut self) {
+        self.start_with(|_| {});
+    }
+
+    fn start_with(&mut self, configure: impl FnOnce(&mut Command)) {
         let log = fs::File::create(self.path.join("serve.log")).unwrap();
         let err = log.try_clone().unwrap();
         let mut command = server();
+        configure(&mut command);
         command
             .args(["--config", self.config().to_str().unwrap(), "serve"])
             .stdin(Stdio::null())
@@ -1848,6 +1853,23 @@ fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
     manifest.repositories.clear();
     reject(&manifest, "manifest has no journal position for it");
     let mut manifest = original.clone();
+    manifest.repositories[0].journal_checkpoint = None;
+    reject(
+        &manifest,
+        "manifest is missing a repository journal checkpoint",
+    );
+    let mut manifest = original.clone();
+    manifest.repositories[0]
+        .journal_checkpoint
+        .as_mut()
+        .unwrap()
+        .digest[0] ^= 1;
+    reject(
+        &manifest,
+        "restored PostgreSQL journal checkpoint disagrees with the manifest",
+    );
+
+    let mut manifest = original.clone();
     let unexpected = manifest.repositories[0].journal_position + 1;
     manifest.repositories[0].journal_position = unexpected;
     reject(
@@ -1903,6 +1925,8 @@ fn restore_refuses_inconsistent_archive_repository_positions_and_can_retry() {
             journal_position: 0,
             journal_applied: 0,
             retained_trash: false,
+            journal_checkpoint: Some(Default::default()),
+            journal_erased: false,
             refs_digest: None,
         });
     reject(
@@ -2115,4 +2139,589 @@ fn wait_for_metadata_push(database: &Database, repository: Uuid, after: u64) -> 
         pool.close().await;
         sequence
     })
+}
+
+#[test]
+fn stalled_checkpoint_callback_defers_replay_until_it_releases_the_repository() {
+    use githearth_git::journal::Journal;
+    use rustix::{fs::FlockOperation, io::Errno};
+
+    let mut installation = Installation::new("stalled-checkpoint");
+    installation.setup();
+    installation.append_config(
+        "backup_snapshot_mode = \"fence\"\ngit_timeout_seconds = 20\nreconcile_interval_seconds = 3600",
+    );
+    let marker = installation.path.join("checkpoint.marker");
+    installation.start_with(|command| {
+        command.env("GITHEARTH_TEST_HOLD_JOURNAL_COMMITTED_CHECKPOINT", &marker);
+    });
+    let repo_id: Uuid = installation.create_org_and_repo()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bare = repo_path(&installation.storage(), repo_id);
+    let work = installation.path.join("work");
+    prepare_work(&work);
+    commit(&work, "stalled");
+    let url = installation.url();
+    let push_work = work.clone();
+    let push_thread = thread::spawn(move || push(&push_work, &url));
+    wait_marker(&marker);
+
+    let log = installation.path.join("serve.log");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !fs::read_to_string(&log)
+        .unwrap()
+        .contains("journal callback still running; reconciler will replay")
+    {
+        assert!(Instant::now() < deadline, "publication did not time out");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // The committed callback reached the seam after the database commit.
+    // The file still holds only the preparation, and replay cannot lock it.
+    let lock = fs::File::open(
+        installation
+            .storage()
+            .join("locks")
+            .join(repo_id.simple().to_string()),
+    )
+    .unwrap();
+    assert_eq!(
+        rustix::fs::flock(lock, FlockOperation::NonBlockingLockExclusive),
+        Err(Errno::WOULDBLOCK)
+    );
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 1);
+
+    let status = installation.maintenance("POST", githearth_server::maintenance::START_PATH);
+    assert_eq!(status.phase, githearth_server::maintenance::Phase::Draining);
+    let archive = installation.path.join("stalled.backup");
+    let key = key_file(&installation.path, "backup.key", "stalled callback test");
+    let output = installation.backup(&archive, &key);
+    assert!(!output.status.success(), "{}", both(&output));
+    assert!(both(&output).contains("maintenance mode is draining"));
+    assert!(!archive.exists());
+
+    release(&marker);
+    push_thread.join().unwrap();
+    wait_drained(&installation);
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 2);
+    let output = installation.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+
+    installation.stop();
+    installation.start();
+    assert_eq!(
+        wait_for_metadata_push(&installation.database, repo_id, 0),
+        1
+    );
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 2);
+
+    commit(&work, "after reconciliation");
+    let output = push(&work, &installation.url());
+    assert!(output.status.success(), "{}", both(&output));
+    assert_eq!(
+        wait_for_metadata_push(&installation.database, repo_id, 1),
+        3
+    );
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 4);
+}
+
+#[test]
+fn backup_repairs_a_checkpointed_tail_after_inline_replay_loses_postgres() {
+    use githearth_git::journal::Journal;
+
+    let mut installation = Installation::new("backup-checkpoint-outage");
+    installation.setup();
+    installation.append_config("reconcile_interval_seconds = 3600");
+    let reflink =
+        githearth_server::backup::copy_on_write_supported(&installation.storage()).unwrap();
+    if !reflink {
+        installation.append_config("backup_snapshot_mode = \"fence\"");
+    }
+    let marker = installation.path.join("push-exit.marker");
+    installation.start_with(|command| {
+        command.env("GITHEARTH_TEST_HOLD_HTTP_PUSH_AFTER_EXIT", &marker);
+        command.env("GITHEARTH_DATABASE_TIMEOUT_SECONDS", "1");
+    });
+    let repo_id: Uuid = installation.create_org_and_repo()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bare = repo_path(&installation.storage(), repo_id);
+    let work = installation.path.join("work");
+    prepare_work(&work);
+    commit(&work, "checkpointed outcome");
+    let url = installation.url();
+    let push_thread = thread::spawn(move || push(&work, &url));
+    wait_marker(&marker);
+
+    // Emulate losing the final file append after its PostgreSQL commit, then
+    // drop all database connections before the admitted push can replay.
+    let journal = Journal::inspect(&bare, false).unwrap();
+    assert_eq!(journal.last_sequence(), 2);
+    let prepared_len = journal.live_frames()[0].bytes().len() as u64;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(bare.join("githearth/journal"))
+        .unwrap()
+        .set_len(prepared_len)
+        .unwrap();
+    let rt = runtime();
+    let admin = rt.block_on(sqlx::PgPool::connect(&base_url())).unwrap();
+    let database = installation.database.name();
+    let allow_connections = |allow| {
+        rt.block_on(
+            sqlx::query(&format!(
+                "ALTER DATABASE \"{database}\" ALLOW_CONNECTIONS {allow}"
+            ))
+            .execute(&admin),
+        )
+        .unwrap();
+    };
+    allow_connections(false);
+    rt.block_on(
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1",
+        )
+        .bind(database)
+        .execute(&admin),
+    )
+    .unwrap();
+    let status = installation.maintenance("POST", githearth_server::maintenance::START_PATH);
+    assert_eq!(status.phase, githearth_server::maintenance::Phase::Draining);
+    release(&marker);
+    let push = push_thread.join().unwrap();
+    assert!(push.status.success(), "{}", both(&push));
+    wait_drained(&installation);
+    let log = fs::read_to_string(installation.path.join("serve.log")).unwrap();
+    assert!(log.contains("post-push journal replay failed"), "{log}");
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 1);
+
+    let archive = installation.path.join("checkpoint-outage.backup");
+    let secret = "checkpoint outage backup";
+    let key = key_file(&installation.path, "backup.key", secret);
+    let failed = installation.backup(&archive, &key);
+    allow_connections(true);
+    rt.block_on(admin.close());
+    assert!(!failed.status.success(), "{}", both(&failed));
+    assert!(!archive.exists());
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 1);
+
+    let output = installation.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+    let expected_fence = if reflink {
+        "online-snapshot"
+    } else {
+        "maintenance"
+    };
+    assert!(stdout(&output).contains(&format!("fence: {expected_fence}")));
+    assert_eq!(Journal::inspect(&bare, false).unwrap().last_sequence(), 2);
+    let manifest = open_archive(&archive, secret).manifest();
+    let position = &manifest.repositories[0];
+    assert_eq!(position.id, repo_id);
+    assert_eq!(position.journal_position, 2);
+    assert_eq!(position.journal_applied, 0);
+}
+
+#[test]
+fn expired_push_trash_reclaims_objects_and_round_trips_journal_evidence() {
+    use githearth_git::{journal::Journal, layout::Storage};
+
+    let mut source = Installation::new("retained-journals");
+    source.setup();
+    source.append_config("reconcile_interval_seconds = 5\nbackup_snapshot_mode = \"fence\"");
+    source.start();
+    let first = source.create_org_and_repo();
+    let token = source.login();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    let mut expired = Vec::new();
+    let rt = runtime();
+    let pool = rt
+        .block_on(sqlx::PgPool::connect(&source.database.url))
+        .unwrap();
+    let journal_usage = |pool: &sqlx::PgPool, repository| {
+        rt.block_on(
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT journal_bytes, reserved_bytes FROM repository_journal_heads WHERE repository_id = $1",
+            )
+            .bind(repository)
+            .fetch_one(pool),
+        )
+        .unwrap()
+    };
+    let storage = Storage::open_existing(source.storage()).unwrap();
+
+    for cycle in 0..2 {
+        let repo = if cycle == 0 {
+            first.clone()
+        } else {
+            let (status, body) = http(
+                source.http_port,
+                "POST",
+                "/api/v1/organizations/acme/repositories",
+                Some(&token),
+                Some(r#"{"name":"widget","visibility":"private"}"#),
+            );
+            assert_eq!(status, 201, "{body}");
+            serde_json::from_str(&body).unwrap()
+        };
+        let id: Uuid = repo["id"].as_str().unwrap().parse().unwrap();
+        let oid = commit(&work, &format!("cycle {cycle}"));
+        let pushed = push(&work, &source.url());
+        assert!(pushed.status.success(), "{}", both(&pushed));
+        let live_usage = journal_usage(&pool, id);
+        assert!(live_usage.0 > 0);
+        assert_eq!(live_usage.1, 0);
+
+        let (status, body) = http(
+            source.http_port,
+            "DELETE",
+            "/api/v1/organizations/acme/repositories/widget",
+            Some(&token),
+            None,
+        );
+        assert_eq!(status, 204, "{body}");
+        let trash = storage.find_trash(id).unwrap().unwrap().path;
+        assert!(cat_file(&trash, &oid));
+        // Rotate an applied prefix and expire the entry without waiting days.
+        // Hold the same lock as reconciliation while changing the fixture.
+        assert_eq!(
+            journal_usage(&pool, id),
+            live_usage,
+            "trash still charges the live journal"
+        );
+        let _guard = rt.block_on(storage.lock_repository(id)).unwrap();
+        Journal::open(&trash).unwrap().rotate(0, 1).unwrap();
+        let aged = trash.with_file_name(format!("{}.1.git", id.simple()));
+        fs::rename(trash, &aged).unwrap();
+        expired.push((id, aged, live_usage));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while expired.iter().any(|(_, path, _)| path.exists()) {
+        assert!(Instant::now() < deadline, "trash was not purged");
+        thread::sleep(Duration::from_millis(50));
+    }
+    for (id, _, live_usage) in &expired {
+        assert_eq!(
+            journal_usage(&pool, *id),
+            *live_usage,
+            "expiry preserves the journal charge"
+        );
+        let evidence = storage.retained_journal(*id).unwrap().unwrap();
+        assert!(evidence.join("githearth/journal.1").is_file());
+        assert!(!evidence.join("objects").exists());
+        assert_eq!(githearth_git::journal::verify(&evidence).unwrap(), 2);
+    }
+    source.stop();
+    // Simulate startup after migration 0074 on an older format 5 installation.
+    rt.block_on(
+        sqlx::query("UPDATE repository_journal_heads SET journal_bytes = NULL").execute(&pool),
+    )
+    .unwrap();
+    source.start();
+    for (id, _, live_usage) in &expired {
+        assert_eq!(journal_usage(&pool, *id), *live_usage);
+    }
+    source.stop();
+    rt.block_on(pool.close());
+
+    let secret = "test retained journal key";
+    let key = key_file(&source.path, "backup.key", secret);
+    let archive = source.path.join("retained.ghbackup");
+    let evidence = storage.retained_journal(expired[0].0).unwrap().unwrap();
+    let offline = source.path.join("offline-evidence");
+    fs::rename(&evidence, &offline).unwrap();
+    let refused = source.backup(&archive, &key);
+    assert!(!refused.status.success(), "{}", both(&refused));
+    assert!(
+        both(&refused).contains("has a nonempty journal checkpoint but its storage is missing"),
+        "{}",
+        both(&refused)
+    );
+    assert!(!archive.exists());
+    fs::rename(offline, &evidence).unwrap();
+
+    let archived_prefix = evidence.join("githearth/journal.1");
+    let archived_bytes = fs::read(&archived_prefix).unwrap();
+    fs::remove_file(&archived_prefix).unwrap();
+    let refused = source.backup(&archive, &key);
+    assert!(!refused.status.success(), "{}", both(&refused));
+    assert!(both(&refused).contains("journal"), "{}", both(&refused));
+    assert!(!archive.exists());
+    fs::write(&archived_prefix, archived_bytes).unwrap();
+
+    let backup = source.backup(&archive, &key);
+    assert!(backup.status.success(), "{}", both(&backup));
+    let manifest = open_archive(&archive, secret).manifest();
+    assert_eq!(manifest.format_version, 5);
+    assert_eq!(manifest.repositories.len(), expired.len());
+    let destination = restore_destination("retained-journals");
+    let restored = restore_into(&destination, &archive, secret, &source.installation_key());
+    assert!(restored.status.success(), "{}", both(&restored));
+    let restored = Storage::open_existing(destination.path.join("restored-storage")).unwrap();
+    let pool = rt
+        .block_on(sqlx::PgPool::connect(&destination.database.url))
+        .unwrap();
+    for &(id, _, live_usage) in &expired {
+        assert_eq!(
+            journal_usage(&pool, id),
+            live_usage,
+            "restore preserves the journal charge"
+        );
+        let position = manifest
+            .repositories
+            .iter()
+            .find(|pos| pos.id == id)
+            .unwrap();
+        assert_eq!(position.journal_checkpoint.unwrap().sequence, 2);
+        let evidence = restored.retained_journal(id).unwrap().unwrap();
+        assert_eq!(githearth_git::journal::verify(&evidence).unwrap(), 2);
+        assert!(restored.list_trash().unwrap().is_empty());
+        let prefixes: Vec<i64> = rt.block_on(
+            sqlx::query_scalar(
+                "SELECT sequence FROM repository_journal_prefixes WHERE repository_id = $1 ORDER BY sequence",
+            )
+            .bind(id)
+            .fetch_all(&pool),
+        ).unwrap();
+        assert_eq!(prefixes, [1, 2]);
+    }
+    rt.block_on(pool.close());
+
+    let ids: Vec<_> = expired.iter().map(|(id, _, _)| *id).collect();
+    source.start();
+    erase_repository_organization(&source, ids[0]);
+    source.stop();
+    for id in &ids {
+        assert!(storage.retained_journal(*id).unwrap().is_none());
+    }
+    assert_erased_journal_backup(&source, &ids, &key, secret);
+}
+
+fn erase_repository_organization(source: &Installation, repository: Uuid) {
+    let organization: Uuid = runtime().block_on(async {
+        let pool = sqlx::PgPool::connect(&source.database.url).await.unwrap();
+        sqlx::query_scalar("SELECT organization_id FROM repositories WHERE id = $1")
+            .bind(repository)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    let (status, body) = http(
+        source.http_port,
+        "DELETE",
+        &format!("/api/v1/organizations/{organization}"),
+        Some(&source.login()),
+        None,
+    );
+    assert_eq!(status, 204, "{body}");
+}
+
+fn assert_erased_journal_backup(source: &Installation, ids: &[Uuid], key: &Path, secret: &str) {
+    let archive = source.path.join("erased-journals.ghbackup");
+    let backup = source.backup(&archive, key);
+    assert!(backup.status.success(), "{}", both(&backup));
+    let manifest = open_archive(&archive, secret).manifest();
+    assert_eq!(manifest.format_version, 5);
+    assert_eq!(manifest.repositories.len(), ids.len());
+    for position in &manifest.repositories {
+        assert!(ids.contains(&position.id));
+        assert!(position.journal_erased);
+        assert_eq!(position.journal_position, 0);
+        assert_eq!(position.journal_checkpoint, Some(Default::default()));
+    }
+    let destination = restore_destination("erased-journals");
+    let restored = restore_into(&destination, &archive, secret, &source.installation_key());
+    assert!(restored.status.success(), "{}", both(&restored));
+    for root in [source.storage(), destination.path.join("restored-storage")] {
+        let storage = githearth_git::layout::Storage::open_existing(root).unwrap();
+        for id in ids {
+            assert!(!storage.repository_path(*id).exists());
+            assert!(storage.find_trash(*id).unwrap().is_none());
+            assert!(storage.retained_journal(*id).unwrap().is_none());
+        }
+    }
+    runtime().block_on(async {
+        for database in [&source.database, &destination.database] {
+            let pool = sqlx::PgPool::connect(&database.url).await.unwrap();
+            let retired: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM repository_journal_heads h
+                 JOIN repositories r ON r.id = h.repository_id
+                 JOIN organizations o ON o.id = r.organization_id
+                 WHERE r.id = ANY($1) AND r.status = 'deleted'
+                   AND o.erasure_completed_at IS NOT NULL AND h.erased
+                   AND h.sequence = 0 AND h.last_frame IS NULL
+                   AND h.journal_bytes = 0 AND h.reserved_bytes = 0 AND h.deletion_bytes = 0
+                   AND NOT EXISTS (SELECT 1 FROM repository_journal_prefixes p WHERE p.repository_id = r.id)
+                   AND NOT EXISTS (SELECT 1 FROM repository_quota_reservations q WHERE q.repository_id = r.id)",
+            )
+            .bind(ids)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(retired as usize, ids.len());
+        }
+    });
+}
+
+// Model checkpointed hook output without coordinating an interrupted Git child.
+fn store_journal_checkpoint(
+    source: &Installation,
+    repository: Uuid,
+    journal: &githearth_git::journal::Journal,
+) {
+    let frames = journal.live_frames();
+    runtime().block_on(async {
+        let pool = sqlx::PgPool::connect(&source.database.url).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let mut digest = [0; 32];
+        for frame in frames {
+            digest = frame.chain_digest(repository, digest);
+            sqlx::query(
+                "INSERT INTO repository_journal_prefixes (repository_id, sequence, digest)
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(repository)
+            .bind(frame.record().sequence as i64)
+            .bind(digest.as_slice())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE repository_journal_heads SET sequence = $2, digest = $3, last_frame = $4,
+             journal_bytes = $5 WHERE repository_id = $1",
+        )
+        .bind(repository)
+        .bind(journal.last_sequence() as i64)
+        .bind(digest.as_slice())
+        .bind(frames.last().unwrap().bytes())
+        .bind(
+            frames
+                .iter()
+                .map(|frame| frame.bytes().len() as i64)
+                .sum::<i64>(),
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    });
+}
+
+#[test]
+fn organization_erasure_retires_the_checkpoint_of_an_aborted_push() {
+    use githearth_git::journal::{Journal, Kind, Update};
+
+    let mut source = Installation::new("erased-aborted-push");
+    source.setup();
+    source.append_config("reconcile_interval_seconds = 3600\nbackup_snapshot_mode = \"fence\"");
+    source.start();
+    let repository = source.create_org_and_repo()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    source.stop();
+    let bare = repo_path(&source.storage(), repository);
+    let mut journal = Journal::open(&bare).unwrap();
+    let operation = Uuid::new_v4();
+    journal
+        .append_prepared(
+            operation,
+            None,
+            vec![Update {
+                old: "0".repeat(40),
+                new: "a".repeat(40),
+                reference: "refs/heads/aborted".into(),
+            }],
+            None,
+        )
+        .unwrap();
+    journal.append_marker(operation, Kind::Aborted).unwrap();
+    assert_eq!(journal.last_sequence(), 2);
+    store_journal_checkpoint(&source, repository, &journal);
+    drop(journal);
+
+    source.start();
+    erase_repository_organization(&source, repository);
+    source.stop();
+    assert!(!bare.exists());
+    source.start();
+    source.stop();
+    let secret = "erased aborted push backup";
+    let key = key_file(&source.path, "erasure.key", secret);
+    assert_erased_journal_backup(&source, &[repository], &key, secret);
+}
+
+#[test]
+fn backup_rejects_a_restored_storage_clone_before_repairing_its_journal() {
+    use githearth_git::journal::{Journal, Kind};
+
+    let mut source = Installation::new("backup-wrong-journal-root");
+    source.setup();
+    source.append_config("reconcile_interval_seconds = 3600\nbackup_snapshot_mode = \"fence\"");
+    source.start();
+    let repository = source.create_org_and_repo()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    source.stop();
+    let bare = repo_path(&source.storage(), repository);
+    let mut journal = Journal::open(&bare).unwrap();
+    let operation = Uuid::new_v4();
+    journal
+        .append_prepared(operation, None, vec![], None)
+        .unwrap();
+    store_journal_checkpoint(&source, repository, &journal);
+
+    let secret = "clone storage identity test";
+    let key = key_file(&source.path, "backup.key", secret);
+    let archive = source.path.join("original.ghbackup");
+    let backup = source.backup(&archive, &key);
+    assert!(backup.status.success(), "{}", both(&backup));
+    let clone = restore_destination("wrong-journal-root");
+    let restored = restore_into(&clone, &archive, secret, &source.installation_key());
+    assert!(restored.status.success(), "{}", both(&restored));
+    let clone_storage = clone.path.join("restored-storage");
+    let cloned_journal = repo_path(&clone_storage, repository).join("githearth/journal");
+    let prefix = fs::read(&cloned_journal).unwrap();
+    let live_journal = bare.join("githearth/journal");
+    assert_eq!(fs::read(&live_journal).unwrap(), prefix);
+
+    journal.append_marker(operation, Kind::Aborted).unwrap();
+    store_journal_checkpoint(&source, repository, &journal);
+    assert_eq!(journal.last_sequence(), 2);
+    drop(journal);
+    let complete = fs::read(&live_journal).unwrap();
+
+    let rejected_archive = source.path.join("mismatched.ghbackup");
+    let mut command = server();
+    command
+        .arg("--config")
+        .arg(source.config())
+        .env("GITHEARTH_STORAGE_ROOT", &clone_storage)
+        .args(["backup", "--output"])
+        .arg(&rejected_archive)
+        .arg("--key-file")
+        .arg(&key);
+    let rejected = run(command);
+    assert!(!rejected.status.success(), "{}", both(&rejected));
+    assert!(
+        both(&rejected).contains("database and storage installation identities differ"),
+        "{}",
+        both(&rejected)
+    );
+    assert!(!rejected_archive.exists());
+    assert_eq!(fs::read(cloned_journal).unwrap(), prefix);
+
+    // The same gap on the matching root is both recoverable and repaired.
+    fs::write(&live_journal, &prefix).unwrap();
+    let repaired = source.backup(&source.path.join("repaired.ghbackup"), &key);
+    assert!(repaired.status.success(), "{}", both(&repaired));
+    assert_eq!(fs::read(live_journal).unwrap(), complete);
 }

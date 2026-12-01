@@ -1386,7 +1386,7 @@ impl Config {
                  installation_key_file"
             );
         }
-        // The hook admission socket is <storage_root>/run/hook-XXXXXXXX.sock, and a
+        // The hook admission socket is <storage_root>/run/jrnl-XXXXXXXX.sock, and a
         // Unix socket path must fit sun_path (108 bytes with its NUL on Linux).
         let socket_len = self.storage_root.as_os_str().len() + HOOK_SOCKET_SUFFIX_LEN;
         if self.installation_mode == InstallationMode::Hybrid && socket_len > MAX_SOCKET_PATH_LEN {
@@ -1561,8 +1561,8 @@ impl Config {
     }
 }
 
-/// Length of `/run/hook-XXXXXXXX.sock` appended to the storage root.
-const HOOK_SOCKET_SUFFIX_LEN: usize = "/run/hook-00000000.sock".len();
+/// Length of `/run/jrnl-XXXXXXXX.sock` appended to the storage root.
+const HOOK_SOCKET_SUFFIX_LEN: usize = "/run/jrnl-00000000.sock".len();
 /// Longest Unix socket path: `sun_path` is 108 bytes including the NUL.
 const MAX_SOCKET_PATH_LEN: usize = 107;
 

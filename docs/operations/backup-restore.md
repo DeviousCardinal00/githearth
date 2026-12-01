@@ -6,6 +6,12 @@ only proven by restoring it. The M4 manual dump/tar procedure did not stop
 writes and is replaced by these commands (see the correction in
 [m4-qualification.md](../verification/m4-qualification.md)).
 
+Backup format 5 records PostgreSQL journal checkpoints in the encrypted
+manifest. Restore checks them against the database dump and verifies the complete
+journal chains. The checkpoints and recovery bytes travel with PostgreSQL.
+For legacy installations, follow the first-start upgrade procedure before
+taking a format 5 backup. [Journal checkpoint ADR](../decisions/0017-journal-checkpoints.md)
+
 Backup format 4 records the installation mode in the manifest and the
 configuration inside the encrypted archive. Restore reads older Git-backed
 archives as Hybrid and records the mode in the restored configuration and
@@ -18,9 +24,9 @@ before upgrading.
 writes anything. On a filesystem that supports it, the **online** path is used:
 the command briefly gates the running server, drains the writers already in
 flight, records a PostgreSQL snapshot position and one journal position per
-repository, clones the storage root, verifies every journaled client-visible
-ref, and releases the gate. The database dump, storage tar, encryption and
-archive verification then run while writers continue. There is no operator
+repository, clones the storage root, and releases the gate. The database dump
+imports the exported snapshot before full journal and ref verification starts.
+The dump, verification, storage tar and encryption run while writers continue. There is no operator
 maintenance window.
 
 On a filesystem without copy-on-write (or with `backup_snapshot_mode =
@@ -116,6 +122,10 @@ digest, and separately replays each journal to its recorded position. A ref
 that disappears from the snapshot therefore refuses the backup even when no
 journal record names it (a pre-0005 ref, an import or a fork). An archive
 written before `refs_digest` existed is verified against the journal only.
+
+After repository trash expires, format 5 archives the journal and its
+PostgreSQL prefix rows. The retained journal has no Git refs or objects.
+Backup and restore authenticate its complete chain against the recorded head.
 
 For a [cutover rehearsal](scion-cutover.md), the storage snapshot includes the
 independent Git side store inside each live or retained repository. Both Hybrid
@@ -272,10 +282,52 @@ None of these publishes storage or configuration, and none leaves a database
 behind. `restore` never starts a server; `serve` repeats the same check at
 start-up and refuses to listen with unreadable secrets.
 
-After a restore, start `serve` with the published configuration and do a
-representative clone. The reconciler replays any journal records newer than the
-metadata position; repositories created after the backup appear under
-`orphans/`.
+### Recover access before serving
+
+The restored database starts with an isolation gate. The server refuses to
+start while the gate is set. Keep the restored host off client networks
+throughout recovery, including any validation after the gate is cleared.
+
+While isolated, reconcile the snapshot with any retained post-snapshot
+revocation and erasure records. Apply later tombstones for accounts,
+organizations and repositories, and reconcile grants, memberships, service
+identities and repository visibility. Where history is missing, establish
+current access from a trusted source. Keep any unverified identity disabled
+and any unverified organization, repository or public visibility quarantined.
+Review restored recovery addresses and external identity links before enabling
+their accounts. Key custody protects stored secrets. The access review covers
+permissions and plaintext identity records restored from the archive.
+
+After that review, run the local recovery command. Run `migrate` first if
+the archive predates the installed schema.
+
+```sh
+githearth-server --config /etc/githearth/config.toml recover-restored-access \
+  --confirm-access-reviewed
+githearth-server --config /etc/githearth/config.toml reset-admin --username VERIFIED_ADMIN
+```
+
+The recovery command atomically invalidates all restored sessions, API tokens
+(including service and run tokens), password reset codes, email challenges and
+pending invitations as it clears the gate. It revokes restored SSH keys and
+workflow runner credentials, disables restored service accounts and suspends
+restored user accounts pending password reset and access review. Re-enroll
+validated SSH keys and issue new credentials.
+Create replacement service accounts and grant only their verified permissions.
+Select a verified administrator for `reset-admin`, then start `serve` with the
+published configuration on the isolated host. For a Hybrid archive in format 4
+or earlier, keep all legacy writers and their Git and hook children stopped and
+start with `serve --legacy-writers-stopped` to anchor the restored journals before
+accepting traffic. The migrations run before recovery include 0072 through 0074.
+See the [journal checkpoint upgrade procedure](../decisions/0017-journal-checkpoints.md#upgrade).
+
+Redeem the new single-use credential. Enable other accounts
+and issue password resets after verifying their identities and permissions.
+
+Before exposing the host to clients, confirm that old credentials are refused
+and use newly issued credentials to clone a Hybrid repository or read a Scion
+revision. The Hybrid reconciler replays journal records newer than the metadata
+position. Repositories created after the backup appear under `orphans/`.
 
 ## Off-host copy
 
@@ -329,10 +381,9 @@ old audit keys still exist inside older encrypted archives — see
   Other filesystems use the stopped-server or maintenance fence.
 - **Key custody.** Restore encrypted installation data using the key files
   held outside the archive. Follow the [key custody rules](secrets-at-rest.md).
-- **Rotated/archived journals** (`journal.<first>`): backup and restore
-  verification read archived frames when a live recovery marker names a rotated
-  preparation. Missing frames needed to verify that outcome fail verification.
-  Search indexes are rebuilt after restore.
+- **Rotated journals** (`journal.<first>`): format 5 backup and restore verify the
+  complete chain across archived and live frames. Retain every segment with the
+  corresponding database checkpoint. Search indexes are rebuilt after restore.
 - **The advisory PostgreSQL LSN.** It is recorded, not compared.
 - **Original macOS drill.** On 2026-11-16, with Docker
   Desktop 4.97.0 (Engine 29.9.2) on macOS 26.6 arm64, both harnesses ran to
@@ -372,9 +423,11 @@ releases did not fence writers. Do not combine it with these commands; use
 ## Scion-only preview
 
 Use the same `backup`, `maintenance` and `restore` commands against an
-explicitly marked Scion only installation. Configure a loopback `bind` and
-`ssh_enabled = false`. Resume service with `serve` and the restored
-configuration.
+explicitly marked Scion-only installation. Configure a loopback `bind` and
+`ssh_enabled = false`. Complete the
+[access recovery steps](#recover-access-before-serving) before starting
+`serve` with the restored configuration. Redeem the reset credential through
+`POST /api/v1/password-reset/redeem`.
 
 The online gate drains sparse writes and scheduled sweeps before exporting
 the PostgreSQL snapshot and cloning storage. The archive checks the
@@ -398,3 +451,27 @@ bytes and the original permissions and protection rules.
 
 Use [portable export and import](interchange-fidelity.md) when the recipient
 needs the portable data contract.
+
+## Portable export and import
+
+Use `githearth-server export --archive EXPORT_DIR` for a portable v3 snapshot
+in either installation mode.
+If the source has historical username reservations, export also requires
+`--reservation-key-file NEW_PRIVATE_FILE`. The exporter creates that file
+with mode 0600 at a new path outside the archive. Keep it in separate
+operator custody. Share the archive and key through separate channels
+when moving an installation.
+
+Use `githearth-server import --archive EXPORT_DIR --storage-root STORAGE_DIR`
+with `GITHEARTH_DATABASE_URL` set to the fresh destination. Supply the matching
+`--reservation-key-file PRIVATE_FILE` when the archive records historical
+reservations. A missing or mismatched key stops import before it creates
+the database or storage. Regenerate pre-release Hybrid v3 archives with the
+updated exporter. Earlier Scion v3 archives carry native history and the
+identity records available when they were exported.
+
+V3 preserves required federation. Import also suspends those organizations
+pending administrator review because this release cannot admit federated
+credentials. `reset-admin` restores local administration and leaves those
+organizations closed. Review federation readiness and the suspension before
+reopening an imported organization.

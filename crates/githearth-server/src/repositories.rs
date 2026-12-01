@@ -132,6 +132,17 @@ pub(crate) async fn lock_name(
     Ok(())
 }
 
+/// Serialize a transfer's fork enumeration with insertion of a new child.
+pub(crate) async fn lock_fork_topology(conn: &mut PgConnection, parent: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('fork-topology:' || $1::uuid::text, 0))",
+    )
+    .bind(parent)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn insert_creating_impl(
     conn: &mut PgConnection,
@@ -144,6 +155,38 @@ async fn insert_creating_impl(
     object_format: &str,
     parent_repository_id: Option<Uuid>,
 ) -> Result<RepositoryRow, sqlx::Error> {
+    let parent_org = match parent_repository_id {
+        Some(parent) => Some(
+            sqlx::query_scalar::<_, Uuid>("SELECT organization_id FROM repositories WHERE id = $1")
+                .bind(parent)
+                .fetch_one(&mut *conn)
+                .await?,
+        ),
+        None => None,
+    };
+    if !crate::locks::live_organizations(
+        conn,
+        &[organization_id, parent_org.unwrap_or(organization_id)],
+        crate::locks::Mode::Share,
+    )
+    .await?
+    {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    crate::locks::audit_actor(conn, crate::AuditActor::account(created_by)).await?;
+    if let Some(parent) = parent_repository_id {
+        lock_fork_topology(conn, parent).await?;
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM repositories WHERE id = $1 AND organization_id = $2)",
+        )
+        .bind(parent)
+        .bind(parent_org)
+        .fetch_one(&mut *conn)
+        .await?
+        {
+            return Err(sqlx::Error::RowNotFound);
+        }
+    }
     let id = Uuid::new_v4();
     // Serialize name use with a transfer that is claiming the same name. The
     // claim row is uncommitted in the transfer's transaction, so a plain
@@ -223,15 +266,29 @@ pub async fn finish_delete(
     id: Uuid,
     actor: Uuid,
 ) -> Result<bool, sqlx::Error> {
+    crate::locks::audit_actor(tx, crate::AuditActor::account(actor)).await?;
+    let Some(closed) = mark_deleted(tx, id, actor).await? else {
+        return Ok(false);
+    };
+    audit_repository_deletion(tx, actor, None, closed).await?;
+    Ok(true)
+}
+
+/// Finish the deletion's row changes before taking any audit chain locks.
+pub(crate) async fn mark_deleted(
+    conn: &mut PgConnection,
+    id: Uuid,
+    actor: Uuid,
+) -> sqlx::Result<Option<Vec<Uuid>>> {
     let changed = set_status(
-        tx,
+        conn,
         id,
         RepositoryStatus::Deleting,
         RepositoryStatus::Deleted,
     )
     .await?;
     if !changed {
-        return Ok(false);
+        return Ok(None);
     }
     sqlx::query(
         "UPDATE grants SET revoked_at = clock_timestamp(), revoked_by = $1 \
@@ -239,65 +296,88 @@ pub async fn finish_delete(
     )
     .bind(actor)
     .bind(id)
-    .execute(&mut **tx)
+    .execute(&mut *conn)
     .await?;
     // A deleted fork can no longer be the source of an open pull request: close
     // those pulls with a recorded reason and the usual audit trail (M3).
-    close_fork_pull_requests(tx, id, actor, "source repository deleted").await?;
-    Ok(true)
+    close_source_pulls(conn, id, "source repository deleted")
+        .await
+        .map(Some)
 }
 
-/// Closes every open pull request whose head lives in `source_repository_id`,
-/// recording `reason`, emitting a `pull_request.closed` audit event per pull and
-/// cancelling any queued or validating merge intents, so a system close leaves
-/// the same audit and intent state as an author close. Runs when a fork is
-/// deleted.
-pub async fn close_fork_pull_requests(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+async fn close_source_pulls(
+    conn: &mut PgConnection,
     source_repository_id: Uuid,
-    actor: Uuid,
     reason: &str,
-) -> Result<u64, sqlx::Error> {
+) -> sqlx::Result<Vec<Uuid>> {
     // Lock the affected pulls in the same order as transfer and ref replay.
     // Read their target organizations for the close audit events.
-    let targets: Vec<(Uuid, Uuid)> = sqlx::query_as::<_, (Uuid, Uuid)>(
+    let targets: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT pr.id, r.organization_id FROM pull_requests pr \
          JOIN repositories r ON r.id = pr.repository_id \
          WHERE pr.source_repository_id = $1 AND pr.state = 'open' \
          ORDER BY pr.id FOR NO KEY UPDATE OF pr",
     )
     .bind(source_repository_id)
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *conn)
     .await?;
 
-    for &(pull_id, organization_id) in &targets {
-        crate::event(
-            &mut *tx,
-            Some(organization_id),
-            actor,
-            "pull_request.closed",
-        )
-        .await?;
-        sqlx::query(
-            "UPDATE merge_intents SET state = 'cancelled', updated_at = now() \
-             WHERE pull_request_id = $1 AND state IN ('queued', 'validating')",
-        )
-        .bind(pull_id)
-        .execute(&mut **tx)
-        .await?;
-    }
-
-    let pull_ids: Vec<Uuid> = targets.into_iter().map(|(id, _)| id).collect();
-    let result = sqlx::query(
-        "UPDATE pull_requests SET state = 'closed', closed_at = now(), \
-         closed_reason = $1, updated_at = now() \
-         WHERE id = ANY($2)",
+    let pull_ids: Vec<Uuid> = targets.iter().map(|&(id, _)| id).collect();
+    sqlx::query(
+        "UPDATE merge_intents SET state = 'cancelled', updated_at = now()
+         WHERE pull_request_id = ANY($1) AND state IN ('queued', 'validating')",
+    )
+    .bind(&pull_ids)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE pull_requests SET state = 'closed', closed_at = now(),
+         closed_reason = $1, updated_at = now() WHERE id = ANY($2)",
     )
     .bind(reason)
     .bind(&pull_ids)
-    .execute(&mut **tx)
+    .execute(conn)
     .await?;
-    Ok(result.rows_affected())
+    Ok(targets.into_iter().map(|(_, org)| org).collect())
+}
+
+/// After lifecycle mutations, append close events and any repository-deleted
+/// event in chain UUID order. A fork can have pulls in multiple organizations.
+pub(crate) async fn audit_repository_deletion(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: Uuid,
+    repository_org: Option<Uuid>,
+    closed_pull_orgs: Vec<Uuid>,
+) -> sqlx::Result<()> {
+    let events: Vec<_> = repository_org
+        .map(|org| (org, "repository.deleted"))
+        .into_iter()
+        .chain(
+            closed_pull_orgs
+                .into_iter()
+                .map(|org| (org, "pull_request.closed")),
+        )
+        .collect();
+    crate::locks::audit_actor(tx, crate::AuditActor::account(actor)).await?;
+    crate::locks::audit_chains(tx, events.iter().map(|&(org, _)| org)).await?;
+    for (org, kind) in events {
+        crate::event(tx, Some(org), actor, kind).await?;
+    }
+    Ok(())
+}
+
+/// Close and audit pulls whose source organization has been erased.
+pub async fn close_fork_pull_requests(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_repository_id: Uuid,
+    actor: Uuid,
+    reason: &str,
+) -> sqlx::Result<u64> {
+    crate::locks::audit_actor(tx, crate::AuditActor::account(actor)).await?;
+    let closed = close_source_pulls(tx, source_repository_id, reason).await?;
+    let count = closed.len() as u64;
+    audit_repository_deletion(tx, actor, None, closed).await?;
+    Ok(count)
 }
 
 /// Bump `updated_at` so the lifecycle reconciler (which only visits rows older
@@ -338,7 +418,10 @@ pub(crate) async fn lookup_path(
     name: &str,
 ) -> Result<Option<PathLookup>, sqlx::Error> {
     sqlx::query(&format!(
-        "SELECT candidate.*, o.suspended \
+        "SELECT candidate.*, o.suspended OR EXISTS (
+             SELECT 1 FROM organization_identity_policies p
+             WHERE p.organization_id = o.id AND p.policy = 'required'
+         ) AS suspended \
          FROM ( \
              SELECT {REPO_COLS}, 1 AS priority FROM repositories \
              WHERE organization_id = $1 AND lower(name) = lower($2) AND status <> 'deleted' \
@@ -356,7 +439,14 @@ pub(crate) async fn lookup_path(
              FROM repository_redirects d JOIN repositories r ON r.id = d.repository_id \
              WHERE d.organization_id = $1 AND lower(d.name) = lower($2) \
              ORDER BY priority LIMIT 1 \
-         ) candidate JOIN organizations o ON o.id = candidate.organization_id",
+         ) candidate JOIN organizations o ON o.id = candidate.organization_id
+           JOIN organizations source ON source.id = $1
+           WHERE o.deleted_at IS NULL AND source.deleted_at IS NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM organization_identity_policies p
+                 WHERE p.organization_id = source.id AND p.policy = 'required'
+                   AND candidate.priority = 0
+             )",
     ))
     .bind(organization_id)
     .bind(name)
@@ -566,6 +656,7 @@ pub(crate) async fn commit_with_repository_lock(
     Ok(())
 }
 
+/// Lock organization lifecycles before taking repository row locks.
 /// Locks the row if it is `active`, so a concurrent delete (which updates the
 /// status) waits for the caller's transaction to commit. Call it inside the
 /// mutation's transaction; false means the repository is no longer active.
@@ -825,7 +916,6 @@ impl TransferRows {
         .bind(self.repository_id)
         .execute(&mut **tx)
         .await?;
-        crate::workflows::repository_transferred(tx, self.repository_id).await?;
         // Every repository-scoped grant on the moved repository is revoked: a
         // grant's subject must belong to the organization that owns the
         // repository (ADR 0002), and after the move the source subjects no
@@ -864,6 +954,7 @@ impl TransferRows {
         .bind(self.repository_id)
         .execute(&mut **tx)
         .await?;
+        crate::workflows::repository_transferred(tx, self.repository_id).await?;
         Ok(revoked)
     }
 }
@@ -908,19 +999,6 @@ pub async fn close_pull(
     reason: &str,
     policy: &str,
 ) -> Result<(), sqlx::Error> {
-    crate::event_with(
-        tx,
-        Some(pull.organization_id),
-        actor,
-        "pull_request.closed",
-        serde_json::json!({
-            "number": pull.number,
-            "reason": reason,
-            "system": true,
-            "policy": policy,
-        }),
-    )
-    .await?;
     sqlx::query(
         "UPDATE merge_intents SET state = 'cancelled', updated_at = now() \
          WHERE pull_request_id = $1 AND state IN ('queued', 'validating')",
@@ -936,7 +1014,19 @@ pub async fn close_pull(
     .bind(pull.id)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    crate::event_with(
+        tx,
+        Some(pull.organization_id),
+        actor,
+        "pull_request.closed",
+        serde_json::json!({
+            "number": pull.number,
+            "reason": reason,
+            "system": true,
+            "policy": policy,
+        }),
+    )
+    .await
 }
 
 /// Maps the stored `object_format` text to the storage object format, failing

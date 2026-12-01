@@ -2,6 +2,7 @@
 
 use githearth_core::ObjectId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
@@ -101,7 +102,7 @@ pub fn verify(repo_path: &Path) -> Result<u64, JournalError> {
     if let Some(offset) = torn {
         return Err(JournalError::TornTail { offset });
     }
-    Ok(records.last().map_or(0, |record| record.sequence))
+    Ok(records.last().map_or(0, |frame| frame.record.sequence))
 }
 
 /// Verify the intact prefix without requiring a torn final frame to be
@@ -113,10 +114,10 @@ pub fn verify_complete_prefix(repo_path: &Path) -> Result<u64, JournalError> {
 
 /// Read intact records without modifying a torn final frame.
 pub fn read_complete_prefix(repo_path: &Path) -> Result<Vec<Record>, JournalError> {
-    read_prefix(repo_path).map(|(records, _)| records)
+    read_prefix(repo_path).map(|(frames, _)| frames.into_iter().map(|frame| frame.record).collect())
 }
 
-fn read_prefix(repo_path: &Path) -> Result<(Vec<Record>, Option<u64>), JournalError> {
+fn read_prefix(repo_path: &Path) -> Result<(Vec<Frame>, Option<u64>), JournalError> {
     let path = repo_path.join("githearth").join("journal");
     let mut file = match fs::File::open(&path) {
         Ok(f) => f,
@@ -138,6 +139,9 @@ pub enum JournalError {
     OutOfOrder {
         sequence: u64,
         after: u64,
+    },
+    Unauthenticated {
+        sequence: u64,
     },
     InvalidMarker {
         sequence: u64,
@@ -163,6 +167,9 @@ impl fmt::Display for JournalError {
             Self::TornTail { offset } => write!(f, "journal torn tail at byte offset {offset}"),
             Self::OutOfOrder { sequence, after } => {
                 write!(f, "journal sequence {sequence} follows {after}")
+            }
+            Self::Unauthenticated { sequence } => {
+                write!(f, "journal authentication failed at sequence {sequence}")
             }
             Self::InvalidMarker { sequence, reason } => {
                 write!(
@@ -194,7 +201,7 @@ impl From<io::Error> for JournalError {
     }
 }
 
-fn read_frames(file: &mut fs::File) -> Result<(Vec<Record>, Option<u64>), JournalError> {
+fn read_frames(file: &mut (impl Read + Seek)) -> Result<(Vec<Frame>, Option<u64>), JournalError> {
     let mut records = Vec::new();
     let mut torn: Option<u64> = None;
     loop {
@@ -207,7 +214,7 @@ fn read_frames(file: &mut fs::File) -> Result<(Vec<Record>, Option<u64>), Journa
             torn = Some(offset);
             break;
         }
-        let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(len_bytes.as_slice().try_into().unwrap()) as usize;
         if len > MAX_RECORD_BYTES {
             return Err(JournalError::Corrupt { offset });
         }
@@ -216,7 +223,7 @@ fn read_frames(file: &mut fs::File) -> Result<(Vec<Record>, Option<u64>), Journa
             torn = Some(offset);
             break;
         }
-        let crc = u32::from_le_bytes(crc_bytes.try_into().unwrap());
+        let crc = u32::from_le_bytes(crc_bytes.as_slice().try_into().unwrap());
         let payload = read_chunk(file, len)?;
         if payload.len() < len {
             torn = Some(offset);
@@ -231,26 +238,32 @@ fn read_frames(file: &mut fs::File) -> Result<(Vec<Record>, Option<u64>), Journa
         }
         let record: Record =
             serde_json::from_slice(&payload).map_err(|_| JournalError::Corrupt { offset })?;
-        let previous = records.last().map_or(0, |r: &Record| r.sequence);
+        let previous = records
+            .last()
+            .map_or(0, |frame: &Frame| frame.record.sequence);
         if record.sequence <= previous {
             return Err(JournalError::OutOfOrder {
                 sequence: record.sequence,
                 after: previous,
             });
         }
-        records.push(record);
+        let mut bytes = len_bytes;
+        bytes.extend_from_slice(&crc_bytes);
+        bytes.extend_from_slice(&payload);
+        records.push(Frame { record, bytes });
     }
     Ok((records, torn))
 }
 
 pub struct Journal {
     path: PathBuf,
-    file: fs::File,
-    next_sequence: u64,
-    records: Vec<Record>,
+    file: Option<fs::File>,
+    frames: Vec<Frame>,
+    torn: Option<u64>,
+    verified_archive: Option<Vec<Frame>>,
 }
 
-fn read_chunk(file: &mut fs::File, n: usize) -> io::Result<Vec<u8>> {
+fn read_chunk(file: &mut impl Read, n: usize) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     let mut got = 0;
     while got < n {
@@ -265,61 +278,21 @@ fn read_chunk(file: &mut fs::File, n: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn frame(record: &Record) -> Vec<u8> {
-    let payload = serde_json::to_vec(record).expect("journal record serializes");
-    let mut bytes = Vec::with_capacity(8 + payload.len());
-    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&crc32c(&payload).to_le_bytes());
-    bytes.extend_from_slice(&payload);
-    bytes
+/// A journal record and its exact on-disk representation, including length and CRC.
+pub struct Frame {
+    record: Record,
+    bytes: Vec<u8>,
 }
 
-fn write_record<W: Write>(out: &mut W, record: &Record) -> io::Result<()> {
-    out.write_all(&frame(record))
-}
-
-impl Journal {
-    /// Open an existing journal for validation without repairing a torn tail.
-    pub fn open_read_only(repo_path: &Path) -> Result<Self, JournalError> {
-        let path = repo_path.join("githearth").join("journal");
-        let mut file = fs::File::open(&path)?;
-        let (records, torn) = read_frames(&mut file)?;
-        if let Some(offset) = torn {
-            return Err(JournalError::TornTail { offset });
-        }
-        let next_sequence = records.last().map_or(1, |r| r.sequence + 1);
-        Ok(Self {
-            path,
-            file,
-            records,
-            next_sequence,
-        })
+impl Frame {
+    /// Estimate storage without applying the record limit or computing the CRC.
+    pub fn encoded_len(record: &Record) -> usize {
+        8 + serde_json::to_vec(record)
+            .expect("journal record serializes")
+            .len()
     }
 
-    pub fn open(repo_path: &Path) -> Result<Self, JournalError> {
-        let path = repo_path.join("githearth").join("journal");
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        let (records, torn) = read_frames(&mut file)?;
-        if let Some(offset) = torn {
-            file.set_len(offset)?;
-            file.sync_data()?;
-        }
-        let next_sequence = records.last().map_or(1, |r| r.sequence + 1);
-        Ok(Self {
-            path,
-            file,
-            next_sequence,
-            records,
-        })
-    }
-
-    fn append(&mut self, mut record: Record) -> Result<u64, JournalError> {
-        record.sequence = self.next_sequence;
+    pub fn encode(record: Record) -> Result<Self, JournalError> {
         let payload = serde_json::to_vec(&record).expect("journal record serializes");
         if payload.len() > MAX_RECORD_BYTES {
             return Err(JournalError::TooLarge {
@@ -330,13 +303,199 @@ impl Journal {
         bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&crc32c(&payload).to_le_bytes());
         bytes.extend_from_slice(&payload);
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(&bytes)?;
-        self.file.sync_data()?;
-        self.next_sequence += 1;
-        let sequence = record.sequence;
-        self.records.push(record);
+        Ok(Self { record, bytes })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, JournalError> {
+        let (mut frames, torn) = read_frames(&mut io::Cursor::new(bytes))?;
+        if torn.is_some() || frames.len() != 1 {
+            return Err(JournalError::Corrupt { offset: 0 });
+        }
+        Ok(frames.pop().expect("one frame"))
+    }
+
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn chain_digest(&self, repository: Uuid, previous: [u8; 32]) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"githearth journal checkpoint v1\0");
+        hash.update(repository.as_bytes());
+        hash.update(previous);
+        hash.update(&self.bytes);
+        hash.finalize().into()
+    }
+}
+
+impl Journal {
+    /// Legacy writer. Server callers authenticate an inspected journal first.
+    pub fn open(repo_path: &Path) -> Result<Self, JournalError> {
+        let mut journal = Self::inspect(repo_path, true)?;
+        journal.discard_torn_tail()?;
+        // Preserve the legacy API's filesystem error on missing githearth directories.
+        journal.writer()?;
+        Ok(journal)
+    }
+
+    /// Read the same bytes verification and replay will consume, without changing the file.
+    pub fn inspect(repo_path: &Path, writable: bool) -> Result<Self, JournalError> {
+        let path = repo_path.join("githearth").join("journal");
+        let mut file = match fs::OpenOptions::new()
+            .read(true)
+            .write(writable)
+            .open(&path)
+        {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let (frames, torn) = match &mut file {
+            Some(file) => read_frames(file)?,
+            None => (Vec::new(), None),
+        };
+        Ok(Self {
+            path,
+            file,
+            frames,
+            torn,
+            verified_archive: None,
+        })
+    }
+
+    fn writer(&mut self) -> Result<&mut fs::File, JournalError> {
+        if self.file.is_none() {
+            let mut options = fs::OpenOptions::new();
+            options.read(true).write(true);
+            let file = match options.clone().create_new(true).open(&self.path) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    options.open(&self.path)?
+                }
+                result => result?,
+            };
+            sync_dir(self.path.parent().expect("journal has a parent"))?;
+            self.file = Some(file);
+        }
+        Ok(self.file.as_mut().expect("journal writer"))
+    }
+
+    pub fn torn_tail(&self) -> Option<u64> {
+        self.torn
+    }
+
+    pub fn discard_torn_tail(&mut self) -> Result<(), JournalError> {
+        if let Some(offset) = self.torn {
+            let file = self.writer()?;
+            file.set_len(offset)?;
+            file.sync_data()?;
+            self.torn = None;
+        }
+        Ok(())
+    }
+
+    pub fn live_frames(&self) -> &[Frame] {
+        &self.frames
+    }
+
+    /// Reopen the live journal for writing if it still matches the inspected bytes.
+    pub fn reopen_unchanged(&mut self) -> Result<bool, JournalError> {
+        if self.torn.is_some() || self.file.is_none() {
+            return Ok(false);
+        }
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let size: usize = self.frames.iter().map(|frame| frame.bytes.len()).sum();
+        if file.metadata()?.len() != size as u64 {
+            return Ok(false);
+        }
+        let mut bytes = Vec::with_capacity(size + 1);
+        (&file).take(size as u64 + 1).read_to_end(&mut bytes)?;
+        let mut remaining = bytes.as_slice();
+        for frame in &self.frames {
+            let Some(rest) = remaining.strip_prefix(frame.bytes()) else {
+                return Ok(false);
+            };
+            remaining = rest;
+        }
+        if !remaining.is_empty() {
+            return Ok(false);
+        }
+        self.file = Some(file);
+        Ok(true)
+    }
+
+    pub fn last_sequence(&self) -> u64 {
+        self.frames.last().map_or(0, |frame| frame.record.sequence)
+    }
+
+    /// Make the inspected live frames and their directory entry durable.
+    pub fn sync_live(&self) -> Result<(), JournalError> {
+        if let Some(file) = &self.file {
+            file.sync_data()?;
+            // A previous process may have died after creating or renaming the
+            // live file, before it could sync the directory.
+            sync_dir(self.path.parent().expect("journal has a parent"))?;
+        }
+        Ok(())
+    }
+
+    /// Append under the repository lock, or sync an identical frame already present.
+    pub fn append_frame(&mut self, frame: Frame) -> Result<u64, JournalError> {
+        let previous = self.last_sequence();
+        let sequence = frame.record.sequence;
+        let index = self
+            .frames
+            .partition_point(|entry| entry.record.sequence < sequence);
+        let present = self
+            .frames
+            .get(index)
+            .is_some_and(|entry| entry.record.sequence == sequence);
+        if !present && previous.checked_add(1) != Some(sequence) {
+            return Err(JournalError::OutOfOrder {
+                sequence,
+                after: previous,
+            });
+        }
+        if let Some(offset) = self.torn {
+            return Err(JournalError::TornTail { offset });
+        }
+        let offset = self.frames[..index]
+            .iter()
+            .map(|entry| entry.bytes.len() as u64)
+            .sum();
+        let file = self.writer()?;
+        let end = file.seek(SeekFrom::End(0))?;
+        if end == offset && !present {
+            file.write_all(frame.bytes())?;
+        } else {
+            // An earlier attempt may have completed the write after inspection.
+            // Check the actual bytes at this sequence's offset before accepting a retry.
+            file.seek(SeekFrom::Start(offset))?;
+            if read_chunk(file, frame.bytes.len())? != frame.bytes {
+                return Err(JournalError::Unauthenticated { sequence });
+            }
+        }
+        file.sync_data()?;
+        if !present {
+            self.frames.push(frame);
+        }
         Ok(sequence)
+    }
+
+    fn append(&mut self, mut record: Record) -> Result<u64, JournalError> {
+        record.sequence = self.last_sequence() + 1;
+        self.append_frame(Frame::encode(record)?)
     }
 
     pub fn append_prepared(
@@ -403,21 +562,120 @@ impl Journal {
     }
 
     pub fn records_after(&self, sequence: u64) -> impl Iterator<Item = &Record> {
-        self.records.iter().filter(move |r| r.sequence > sequence)
+        self.frames
+            .iter()
+            .map(|frame| &frame.record)
+            .filter(move |r| r.sequence > sequence)
     }
 
-    /// Read the archived suffix needed to bind a live marker. Any gap could
-    /// hide an earlier outcome for the named preparation.
+    /// Once verified, replay must use these in-memory frames, even if the archive changes.
+    pub fn use_verified_archive(&mut self, frames: Vec<Frame>) {
+        self.verified_archive = Some(frames);
+    }
+
+    /// Read the archived suffix needed to bind a live marker.
     pub fn archived_records_from(&self, first: u64) -> Result<Vec<Record>, JournalError> {
-        let Some(live) = self.records.first() else {
-            return Ok(Vec::new());
-        };
-        if first >= live.sequence {
+        if let Some(frames) = &self.verified_archive {
+            let start = frames.partition_point(|frame| frame.record.sequence < first);
+            if frames.get(start).map(|frame| frame.record.sequence) != Some(first) {
+                return Err(JournalError::MissingArchivedSequence { sequence: first });
+            }
+            return Ok(frames[start..]
+                .iter()
+                .map(|frame| frame.record.clone())
+                .collect());
+        }
+        Ok(self
+            .archived_frames_from(first)?
+            .into_iter()
+            .map(|frame| frame.record)
+            .collect())
+    }
+
+    pub fn archived_frames_from(&self, first: u64) -> Result<Vec<Frame>, JournalError> {
+        let live = self.frames.first().map_or(1, |frame| frame.record.sequence);
+        if first >= live {
             return Ok(Vec::new());
         }
+        Self::read_archive_suffix(first, live, &self.archive_segments()?)
+    }
+
+    /// Read the complete archive, including checking a possible duplicate
+    /// written before the live rename in an interrupted rotation.
+    pub fn all_archived_frames(&self) -> Result<Vec<Frame>, JournalError> {
+        let live = self.frames.first().map_or(1, |frame| frame.record.sequence);
+        let segments = self.archive_segments()?;
+        if segments.first().is_some_and(|(sequence, _)| *sequence == 0) {
+            return Err(JournalError::Unauthenticated { sequence: 0 });
+        }
+        let split = segments.partition_point(|(sequence, _)| *sequence < live);
+        for (sequence, path) in &segments[split..] {
+            let overlap = read_archive(*sequence, path)?;
+            if *sequence != live
+                || overlap.len() >= self.frames.len()
+                || overlap
+                    .iter()
+                    .zip(&self.frames)
+                    .any(|(archived, live)| archived.bytes != live.bytes)
+            {
+                return Err(JournalError::Unauthenticated {
+                    sequence: *sequence,
+                });
+            }
+        }
+        Self::read_archive_suffix(1, live, &segments)
+    }
+
+    /// Recover an interrupted legacy rotation while the old live file still
+    /// contains every byte the archive was meant to preserve.
+    pub fn recover_legacy_archives(&self) -> Result<Vec<Frame>, JournalError> {
+        if let Some(first) = self.frames.first() {
+            let dir = self.path.parent().expect("journal has a parent");
+            let path = dir.join(format!("journal.{}", first.record.sequence));
+            if let Some(mut duplicate) = match fs::File::open(&path) {
+                Ok(file) => Some(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            } {
+                let mut remaining = duplicate.metadata()?.len();
+                // Rotation always leaves at least the newest frame live.
+                for frame in &self.frames[..self.frames.len() - 1] {
+                    let length = remaining.min(frame.bytes.len() as u64) as usize;
+                    let bytes = read_chunk(&mut duplicate, length)?;
+                    if bytes != frame.bytes[..length] {
+                        return Err(JournalError::Unauthenticated {
+                            sequence: frame.record.sequence,
+                        });
+                    }
+                    remaining -= length as u64;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                if remaining != 0 {
+                    return Err(JournalError::Unauthenticated {
+                        sequence: first.record.sequence,
+                    });
+                }
+                drop(duplicate);
+                fs::remove_file(path)?;
+                sync_dir(dir)?;
+            }
+        }
+        self.all_archived_frames()
+    }
+
+    fn archive_segments(&self) -> Result<Vec<(u64, PathBuf)>, JournalError> {
         let dir = self.path.parent().expect("journal path has a parent");
         let mut segments = Vec::new();
-        for entry in fs::read_dir(dir)? {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.frames.is_empty() => {
+                return Ok(segments);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
             let Some(sequence) = name
@@ -427,63 +685,63 @@ impl Journal {
             else {
                 continue;
             };
-            // An interrupted rotation can leave an archive for frames that
-            // are all still live.
-            if sequence < live.sequence && name == format!("journal.{sequence}").as_str() {
+            if name == format!("journal.{sequence}").as_str() {
                 segments.push((sequence, entry.path()));
             }
         }
         segments.sort_unstable_by_key(|(sequence, _)| *sequence);
+        Ok(segments)
+    }
+
+    fn read_archive_suffix(
+        first: u64,
+        live: u64,
+        segments: &[(u64, PathBuf)],
+    ) -> Result<Vec<Frame>, JournalError> {
+        let segments = &segments[..segments.partition_point(|(sequence, _)| *sequence < live)];
         let start = segments
             .partition_point(|(sequence, _)| *sequence <= first)
             .saturating_sub(1);
         let mut records = Vec::new();
         let mut expected = first;
         for (start, path) in &segments[start..] {
-            let read = || {
-                let (frames, torn) = read_frames(&mut fs::File::open(path)?)?;
-                if let Some(offset) = torn {
-                    return Err(JournalError::TornTail { offset });
-                }
-                if frames.first().map(|record| record.sequence) != Some(*start) {
-                    return Err(JournalError::MissingArchivedSequence { sequence: *start });
-                }
-                Ok(frames)
-            };
-            let frames = read().map_err(|source| JournalError::Archive {
-                path: path.clone(),
-                source: Box::new(source),
-            })?;
-            for record in frames.into_iter().filter(|record| record.sequence >= first) {
-                if record.sequence != expected || expected >= live.sequence {
+            let frames = read_archive(*start, path)?;
+            for frame in frames
+                .into_iter()
+                .filter(|frame| frame.record.sequence >= first)
+            {
+                if frame.record.sequence != expected || expected >= live {
                     return Err(JournalError::MissingArchivedSequence { sequence: expected });
                 }
                 expected += 1;
-                records.push(record);
+                records.push(frame);
             }
         }
-        if expected != live.sequence {
+        if expected != live {
             return Err(JournalError::MissingArchivedSequence { sequence: expected });
         }
         Ok(records)
     }
 
     pub fn rotate(&mut self, max_bytes: u64, applied_through: u64) -> Result<(), JournalError> {
-        if self.file.metadata()?.len() <= max_bytes {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        if file.metadata()?.len() <= max_bytes {
             return Ok(());
         }
         let split = self
-            .records
+            .frames
             .iter()
-            .take_while(|r| r.sequence <= applied_through)
+            .take_while(|frame| frame.record.sequence <= applied_through)
             .count()
             // Keep the newest record live: `open` derives the next sequence from it, and an
             // empty journal would restart at 1 and collide with already-recorded pushes.
-            .min(self.records.len().saturating_sub(1));
+            .min(self.frames.len().saturating_sub(1));
         if split == 0 {
             return Ok(());
         }
-        let first = self.records[0].sequence;
+        let first = self.frames[0].record.sequence;
         let dir = self
             .path
             .parent()
@@ -493,30 +751,52 @@ impl Journal {
         {
             // Truncate: a rotation that crashed after writing this archive is redone in full,
             // not appended a second time.
-            let mut moved = fs::File::create(&moved_path)?;
-            for record in &self.records[..split] {
-                write_record(&mut moved, record)?;
+            let archive_tmp = dir.join("journal.archive.tmp");
+            let mut moved = fs::File::create(&archive_tmp)?;
+            for frame in &self.frames[..split] {
+                moved.write_all(frame.bytes())?;
             }
-            moved.sync_data()?;
+            moved.sync_all()?;
+            fs::rename(archive_tmp, moved_path)?;
+            sync_dir(&dir)?;
         }
         let tmp = dir.join("journal.tmp");
         {
             let mut out = fs::File::create(&tmp)?;
-            for record in &self.records[split..] {
-                write_record(&mut out, record)?;
+            for frame in &self.frames[split..] {
+                out.write_all(frame.bytes())?;
             }
             out.sync_all()?;
         }
         fs::rename(&tmp, &self.path)?;
         sync_dir(&dir)?;
-        self.records.drain(..split);
-        self.file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.path)?;
-        self.file.seek(SeekFrom::End(0))?;
+        self.frames.drain(..split);
+        self.verified_archive = None;
+        self.file = Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.path)?,
+        );
         Ok(())
     }
+}
+
+fn read_archive(sequence: u64, path: &Path) -> Result<Vec<Frame>, JournalError> {
+    let read = || {
+        let (frames, torn) = read_frames(&mut fs::File::open(path)?)?;
+        if let Some(offset) = torn {
+            return Err(JournalError::TornTail { offset });
+        }
+        if frames.first().map(|frame| frame.record.sequence) != Some(sequence) {
+            return Err(JournalError::MissingArchivedSequence { sequence });
+        }
+        Ok(frames)
+    };
+    read().map_err(|source| JournalError::Archive {
+        path: path.to_owned(),
+        source: Box::new(source),
+    })
 }
 
 #[cfg(unix)]

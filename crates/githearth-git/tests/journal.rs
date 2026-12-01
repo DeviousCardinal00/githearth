@@ -1,7 +1,7 @@
 use githearth_core::ObjectId;
 use githearth_git::journal::{
-    Journal, JournalError, Kind, MAX_RECORD_BYTES, Origin, Outcome, Record, Update, classify,
-    crc32c, verify,
+    Frame, Journal, JournalError, Kind, MAX_RECORD_BYTES, Origin, Outcome, Record, Update,
+    classify, crc32c, verify,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -76,6 +76,73 @@ fn error_display_and_io_conversion() {
     let e = JournalError::from(std::io::Error::other("boom"));
     assert!(matches!(e, JournalError::Io(_)));
     assert!(e.to_string().contains("boom"));
+}
+
+#[test]
+fn reopening_a_verified_live_journal_detects_same_size_changes() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let mut journal = Journal::open(&repo).unwrap();
+    journal
+        .append_prepared(
+            Uuid::new_v4(),
+            Some(Uuid::new_v4()),
+            vec![update(&"0".repeat(40), &"a".repeat(40), "refs/heads/main")],
+            None,
+        )
+        .unwrap();
+    assert!(journal.reopen_unchanged().unwrap());
+
+    let frame = &journal.live_frames()[0];
+    let mut edited = frame.record().clone();
+    edited.updates[0].new = "b".repeat(40);
+    let edited = Frame::encode(edited).unwrap();
+    assert_eq!(frame.bytes().len(), edited.bytes().len());
+    fs::write(repo.join("githearth/journal"), edited.bytes()).unwrap();
+    assert_eq!(verify(&repo).unwrap(), 1);
+    assert!(!journal.reopen_unchanged().unwrap());
+}
+
+#[test]
+fn appending_the_same_frame_is_idempotent_after_inspection() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let mut stale = Journal::inspect(&repo, true).unwrap();
+    let mut writer = Journal::open(&repo).unwrap();
+    let operation = Uuid::new_v4();
+    writer
+        .append_prepared(
+            operation,
+            Some(Uuid::new_v4()),
+            vec![update(&"0".repeat(40), &"a".repeat(40), "refs/heads/main")],
+            None,
+        )
+        .unwrap();
+    let first = journal_bytes(&repo);
+    assert_eq!(
+        stale.append_frame(Frame::decode(&first).unwrap()).unwrap(),
+        1
+    );
+
+    writer.append_marker(operation, Kind::Committed).unwrap();
+    let complete = journal_bytes(&repo);
+    let second = &complete[first.len()..];
+    assert_eq!(
+        stale.append_frame(Frame::decode(second).unwrap()).unwrap(),
+        2
+    );
+    assert_eq!(
+        stale.append_frame(Frame::decode(&first).unwrap()).unwrap(),
+        1
+    );
+
+    let mut different = Frame::decode(second).unwrap().record().clone();
+    different.kind = Kind::Aborted;
+    assert!(matches!(
+        stale.append_frame(Frame::encode(different).unwrap()),
+        Err(JournalError::Unauthenticated { sequence: 2 })
+    ));
+    assert_eq!(journal_bytes(&repo), complete);
 }
 
 #[test]
@@ -453,6 +520,51 @@ fn rotation_rewrites_an_archive_left_by_a_crashed_rotation() {
         records += 1;
     }
     assert_eq!((offset, records), (bytes.len(), 2));
+}
+
+#[test]
+fn interrupted_rotation_only_trusts_an_archive_matching_the_live_prefix() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let mut journal = Journal::open(&repo).unwrap();
+    for new in ["a".repeat(40), "b".repeat(40)] {
+        journal
+            .append_prepared(
+                Uuid::new_v4(),
+                None,
+                vec![update(&"0".repeat(40), &new, "refs/heads/main")],
+                None,
+            )
+            .unwrap();
+    }
+    let dir = repo.join("githearth");
+    let archive = dir.join("journal.1");
+    let first = &journal.live_frames()[0];
+    fs::write(&archive, first.bytes()).unwrap();
+    assert!(journal.all_archived_frames().unwrap().is_empty());
+
+    let mut record = first.record().clone();
+    record.updates[0].new = "c".repeat(40);
+    let substituted = Frame::encode(record).unwrap();
+    fs::write(&archive, substituted.bytes()).unwrap();
+    assert!(matches!(
+        journal.all_archived_frames(),
+        Err(JournalError::Unauthenticated { sequence: 1 })
+    ));
+    assert!(matches!(
+        journal.recover_legacy_archives(),
+        Err(JournalError::Unauthenticated { sequence: 1 })
+    ));
+    assert_eq!(fs::read(&archive).unwrap(), substituted.bytes());
+
+    // An archive can never consume the final live frame.
+    let full = journal_bytes(&repo);
+    fs::write(&archive, &full).unwrap();
+    assert!(matches!(
+        journal.recover_legacy_archives(),
+        Err(JournalError::Unauthenticated { sequence: 1 })
+    ));
+    assert_eq!(journal_bytes(&repo), full);
 }
 
 #[test]

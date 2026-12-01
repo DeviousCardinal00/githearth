@@ -113,6 +113,11 @@ fn ref_updates(installation: &Installation, repository: Uuid) -> Vec<RefUpdate> 
 fn cross_client_histories_and_candidate_evidence_survive_restore() {
     let mut source = Installation::new("cross");
     source.setup();
+    // The merge-status polling loop can make up to 600 requests.
+    source.append_config(
+        "api_requests_per_account = 1000
+api_requests_per_organization = 1000",
+    );
     source.start();
     let repo = source.create_org_and_repo();
     let repository: Uuid = oid(&repo["id"]).parse().unwrap();
@@ -370,7 +375,9 @@ fn cross_client_histories_and_candidate_evidence_survive_restore() {
     assert!(output.status.success(), "restore: {}", both(&output));
     restored.http_port = source.http_port;
     restored.ssh_port = source.ssh_port;
+    let code = recover_access(&restored.config());
     restored.start();
+    redeem_admin(&restored, &code);
 
     let restored_reader = restored.path.join("reader");
     prepare_work(&restored_reader);

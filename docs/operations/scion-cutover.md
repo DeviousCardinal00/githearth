@@ -86,6 +86,10 @@ a cutover action.
    and policy rows. Scion refuses edits to branches with matching protection
    rules. Hybrid-only routes and Git-specific policy enforcement require Hybrid.
 
+Complete any pending organization storage erasure before backing up or
+changing authority. Cutover keeps the metadata rows for erased repositories
+and skips their retired journals and removed recovery stores.
+
 ## Reverse and verify
 
 1. Run `cutover fence` with the Scion configuration. Verify a late write is
@@ -99,12 +103,14 @@ a cutover action.
    manifests and payloads, checks the retained signed Git objects, then replays
    Scion changesets as Git commits with ordered parents and equivalent trees.
    Git author and committer fields use the stored publication identity and
-   timestamp. Older native publications use the principal ID from their
+   timestamp. The author address is generated under `.invalid` from the
+   publication principal and is retained as authored history. Older native
+   publications use the principal ID from their
    manifest and the stored timestamp. Original mapped parents keep their Git
    IDs. For each repository, reversal journals branch moves since the switch
    baseline in publication order with their original principals. The normal Git journal
-   recovery resolves interrupted ref updates and applies Hybrid auto-merge
-   rules. Native receipts and audit records remain in PostgreSQL across handoffs.
+   recovery authenticates the checkpointed journal, resolves interrupted ref
+   updates and applies Hybrid auto-merge rules. Native receipts and audit records remain in PostgreSQL across handoffs.
 3. Compare the final Scion refs and receipt IDs against the replay mappings.
    For a detached publication, inspect
    `refs/githearth/cutover/<raw-scion-revision>` in `githearth-cutover.git`.
@@ -132,10 +138,10 @@ offline writes, and backups while the handoff is pending. If the process
 exited after finalizing, use `doctor` with the destination configuration to
 verify the installation identity and recover the saved report from storage.
 
-If upgrading an installation with a handoff already pending on schema 0081,
+If upgrading an installation with a handoff already pending on schema 0084,
 run `migrate` with the recorded source configuration before retrying cutover.
 
-With schema 0078, a switch from an unmarked Hybrid root could commit the
+With schema 0083, a switch from an unmarked Hybrid root could commit the
 replay baseline before publishing the report and Scion mode marker. Stop
 the service and run `migrate` with the original Hybrid configuration. If the
 evidence matches an interrupted switch, migration binds the original storage
@@ -146,7 +152,7 @@ configuration. The command fences Scion and publishes the Hybrid marker
 even if the switch report was never written. After either command succeeds,
 rerun `migrate` with the resulting configuration to finish post-migration work.
 
-A later 0078 switch can commit a newer replay baseline while the previous
+A later 0083 switch can commit a newer replay baseline while the previous
 switch and reverse reports are still on disk. Migration uses the previous
 reverse report's recorded publications to associate those reports with their
 handoff and checks the Git refs against the newer projection. Run `migrate`
@@ -154,21 +160,21 @@ with the fenced Hybrid configuration, then `cutover switch` to rebuild the
 report and finish the pending handoff. After either handoff, rerun `migrate`
 with the resulting configuration to finish post-migration work.
 
-### Recovering a 0078 reversal
+### Recovering a 0083 reversal
 
 Keep both services stopped and leave the Scion fence in place. Run `migrate`
 with the Scion configuration and the original database and storage root. Use
-the Scion configuration even if 0078 already published the Hybrid mode marker
+the Scion configuration even if 0083 already published the Hybrid mode marker
 and PostgreSQL lost some of the reversal writes.
 
-Schema 0078 wrote and synced the per-revision refs under
+Schema 0083 wrote and synced the per-revision refs under
 `refs/githearth/cutover/` in each side store before committing the Git mappings.
 It synced the served Git objects before appending a journal prepare, moved the
 ref, then appended the journal outcome. PostgreSQL recorded each push and its
 ref updates in one transaction and advanced the journal cursor separately.
 The reverse report and Hybrid marker were published last. With asynchronous
 PostgreSQL commits, a crash can leave any of that PostgreSQL replay work
-missing even though the corresponding Git files survived. The 0078 switch
+missing even though the corresponding Git files survived. The 0083 switch
 committed its projection and replay baseline synchronously before publishing
 its report and mode marker.
 
@@ -194,7 +200,7 @@ Git evidence, check that you are using the matching original database and
 storage. If those files or rows were lost, restore the paired encrypted
 backup taken before reversal into an empty database and a fresh storage
 root, following the [backup restore procedure](backup-restore.md). Use the
-server version that wrote the backup to restore a 0078 archive. Keep the
+server version that wrote the backup to restore a 0083 archive. Keep the
 restored Scion source stopped, run `migrate` with its configuration, and run
 `cutover fence` with that same configuration before reversing the restored pair.
 
@@ -210,7 +216,7 @@ storage root before changing the mode marker. Keep the reports private.
 | `late_write_handling` | Fence or listener result. An operator can verify enforcement by probing a write. |
 | `metadata_matches`, `metadata` | Verification requires equal before/after relationship records and a verified mapping for every reported anchor. The canonical records keep their database IDs and original Git anchors. Review records also include the candidate ID, when present. |
 | `postgres_lsn`, `scion_revisions_sha256` | Observed PostgreSQL WAL position and digest of the native revision inventory. |
-| `replay_baseline` | Scion publication sequence at the switch. The corresponding switch and reverse reports carry the same baseline. Reports produced by 0078 omit this field. |
+| `replay_baseline` | Scion publication sequence at the switch. The corresponding switch and reverse reports carry the same baseline. Reports produced by 0083 omit this field. |
 | `repositories[].journal_position`, `git_refs`, `scion_refs` | Git journal high-water mark and named tips in both modes. |
 | `repositories[].revisions`, `imported` | Git OID to raw Scion digest mapping and number of newly projected commits in this pass. Prefix a Scion digest with `scion:sha256:` for the source API. |
 | `repositories[].signed_git_objects`, `native_signed_objects` | Git OIDs and SHA-256 digests of original signed object bytes, and whether the native projection has signature fields. |

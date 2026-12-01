@@ -87,6 +87,34 @@ pub fn update_ref_expected(
     origin: Origin,
     timeout: Duration,
 ) -> Result<(), StorageError> {
+    update_ref_expected_with_journal(
+        repo,
+        hooks_dir,
+        reference,
+        new_oid,
+        expected_old_oid,
+        operation,
+        actor,
+        origin,
+        timeout,
+        None,
+    )
+}
+
+/// The server supplies an operation-scoped capability for its journal service.
+#[allow(clippy::too_many_arguments)]
+pub fn update_ref_expected_with_journal(
+    repo: &Path,
+    hooks_dir: &Path,
+    reference: &str,
+    new_oid: &str,
+    expected_old_oid: &str,
+    operation: Uuid,
+    actor: Uuid,
+    origin: Origin,
+    timeout: Duration,
+    journal_hook: Option<(&Path, &str)>,
+) -> Result<(), StorageError> {
     // The name goes into `update-ref --stdin`, so whitespace or a newline
     // would inject a second command; git checks the remaining rules.
     if !reference
@@ -108,11 +136,16 @@ pub fn update_ref_expected(
             .arg("-c")
             .arg(format!("core.hooksPath={}", hooks_dir.display()));
     }
-    command
-        .arg("update-ref")
-        .arg("--stdin")
-        .env("GITHEARTH_OPERATION", operation.to_string())
-        .env("GITHEARTH_ACTOR", actor.to_string());
+    command.arg("update-ref").arg("--stdin");
+    if let Some((socket, token)) = journal_hook {
+        command
+            .env("GITHEARTH_HOOK_SOCKET", socket)
+            .env("GITHEARTH_JOURNAL_TOKEN", token);
+    } else {
+        command
+            .env("GITHEARTH_OPERATION", operation.to_string())
+            .env("GITHEARTH_ACTOR", actor.to_string());
+    }
     match origin {
         Origin::Merge => {
             command.env("GITHEARTH_MERGE", "1");

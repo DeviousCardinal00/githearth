@@ -23,8 +23,11 @@ use crate::AppState;
 use crate::pushes;
 use crate::repositories;
 use githearth_core::RepositoryStatus;
-use githearth_git::layout::{Storage, TmpEntry};
-use sqlx::{Connection, PgPool, Row};
+use githearth_git::{
+    StorageError,
+    layout::{RepositoryGuard, Storage, TmpEntry},
+};
+use sqlx::{PgPool, Row};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -79,6 +82,7 @@ pub async fn reconcile_once(
     attempts: &mut HashMap<Uuid, u32>,
 ) -> anyhow::Result<Summary> {
     let mut summary = Summary::default();
+    summary.errors += crate::erasure::reconcile(state).await?;
     let grace = Duration::from_secs(state.config.reconcile_grace_seconds);
 
     // ---- list tmp candidates FIRST (blocking) ----------------------------
@@ -146,7 +150,7 @@ pub async fn reconcile_once(
             &state.pool,
             &state.storage,
             row,
-            scanned.contains(&row.id),
+            &state.checkpoint_pool,
             attempts,
         )
         .await;
@@ -253,22 +257,57 @@ pub async fn reconcile_once(
         let status = repositories::get(&mut conn, entry.repository)
             .await?
             .map(|row| row.status);
-        drop(conn);
-        if status == Some(RepositoryStatus::Restoring) {
-            // The restore owns this entry; leave it for the next pass.
+        if status.is_some_and(|status| status != RepositoryStatus::Deleted) {
+            // Deleting and restoring rows can still need this directory.
             continue;
         }
         let repository_id = entry.repository;
+        let head = if status == Some(RepositoryStatus::Deleted) {
+            Some(crate::journal_auth::read_head(&mut conn, repository_id, false).await?)
+        } else {
+            None
+        };
+        drop(conn);
+        if head.as_ref().is_some_and(|head| head.legacy) {
+            continue;
+        }
         let storage = state.storage.clone();
+        let write = state.maintenance.track_write();
         match tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            storage.remove_trash_entry(&entry)
+            let (_guard, _write) = (guard, write);
+            if let Some(head) = head {
+                let checkpoint = head.checkpoint()?;
+                if checkpoint.sequence > 0 {
+                    let evidence = if let Some(path) = storage.retained_journal(repository_id)? {
+                        path
+                    } else {
+                        // Only the newest entry belongs to the deleted row.
+                        if storage.find_trash(repository_id)?.as_ref().map(|e| &e.path)
+                            != Some(&entry.path)
+                        {
+                            return Ok(false);
+                        }
+                        entry.path.clone()
+                    };
+                    crate::journal_auth::repair_snapshot(
+                        &evidence, repository_id, &head, checkpoint,
+                    )?;
+                    storage.retain_trash_journal(&entry)?;
+                }
+            }
+            storage.remove_trash_entry(&entry)?;
+            Ok::<_, anyhow::Error>(true)
         })
         .await
         .map_err(|e| anyhow::anyhow!("trash purge task panicked: {e}"))?
         {
-            Ok(()) => purged += 1,
-            Err(githearth_git::StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(true) => purged += 1,
+            Ok(false) => {}
+            Err(error)
+                if error.downcast_ref::<StorageError>().is_some_and(|error| {
+                    matches!(error, StorageError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+            {
                 // A restore moved it after the listing; nothing left to purge.
             }
             Err(e) => {
@@ -343,28 +382,6 @@ async fn push_replay(state: &AppState) -> anyhow::Result<()> {
     for id in active {
         // Lock BEFORE any pool connection (module-level lock ordering).
         let guard = state.storage.lock_repository(id).await?;
-
-        let mut conn = state.pool.acquire().await?;
-        let applied = pushes::applied_through(&mut conn, id).await?;
-        drop(conn);
-
-        let storage = state.storage.clone();
-        let pending = tokio::task::spawn_blocking(move || {
-            let path = storage.repository_path(id);
-            match githearth_git::journal::Journal::open(&path) {
-                Ok(journal) => journal.records_after(applied).next().is_some(),
-                Err(e) => {
-                    tracing::warn!(repository_id = %id, error = %e, "cannot open journal; skipped");
-                    false
-                }
-            }
-        })
-        .await
-        .unwrap_or(false);
-        if !pending {
-            drop(guard);
-            continue;
-        }
 
         match pushes::replay(state, id).await {
             Ok(s) => {
@@ -477,9 +494,9 @@ pub(crate) async fn recover_pending_hybrid(
 
     let pending = fetch_pending(&mut *pool.acquire().await?, None, None).await?;
     let mut attempts = HashMap::new();
+    let checkpoints = crate::journal_auth::checkpoint_pool(pool);
     for row in &pending {
-        let live = storage.repository_path(row.id).try_exists()?;
-        reconcile_pending(pool, storage, row, live, &mut attempts)
+        reconcile_pending(pool, storage, row, &checkpoints, &mut attempts)
             .await
             .with_context(|| format!("recover lifecycle for repository {}", row.id))?;
     }
@@ -490,14 +507,14 @@ async fn reconcile_pending(
     pool: &PgPool,
     storage: &Arc<Storage>,
     row: &PendingRow,
-    live: bool,
+    checkpoints: &PgPool,
     attempts: &mut HashMap<Uuid, u32>,
 ) -> anyhow::Result<Option<Change>> {
     match row.status {
         RepositoryStatus::Creating => {
             reconcile_creating(pool, storage, row.id, row.operation_id, attempts).await
         }
-        RepositoryStatus::Deleting => reconcile_deleting(pool, storage, row.id, live).await,
+        RepositoryStatus::Deleting => reconcile_deleting(pool, storage, checkpoints, row.id).await,
         RepositoryStatus::Restoring => reconcile_restoring(pool, storage, row.id).await,
         _ => Ok(None),
     }
@@ -585,40 +602,69 @@ async fn reconcile_creating(
     }
 }
 
+/// Repair a checkpointed tail before moving the repository to trash, where
+/// active-repository replay can no longer find it. A resumed delete may have
+/// already moved the directory.
+pub(crate) async fn trash_repository(
+    state: &AppState,
+    repo_id: Uuid,
+    guard: RepositoryGuard,
+) -> anyhow::Result<()> {
+    let storage = state.storage.clone();
+    let pool = state.checkpoint_pool.clone();
+    let write = state.maintenance.track_write();
+    trash_repository_at(storage, pool, repo_id, guard, Some(write)).await
+}
+
+async fn trash_repository_at(
+    storage: Arc<Storage>,
+    pool: PgPool,
+    repo_id: Uuid,
+    guard: RepositoryGuard,
+    write: Option<crate::maintenance::WritePermit>,
+) -> anyhow::Result<()> {
+    // Keep the repository lock and maintenance permit through repair and rename
+    // even if the request is cancelled.
+    tokio::spawn(async move {
+        match storage.read_path(repo_id) {
+            Ok(path) => {
+                crate::journal_auth::repair_checkpoint(&pool, path, repo_id).await?;
+                tokio::task::spawn_blocking(move || {
+                    let (_guard, _write) = (guard, write);
+                    storage.trash(repo_id)
+                })
+                .await??;
+            }
+            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(entry) = storage.find_trash(repo_id)? {
+                    crate::journal_auth::repair_checkpoint(&pool, entry.path, repo_id).await?;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    })
+    .await?
+}
+
 async fn reconcile_deleting(
     pool: &PgPool,
     storage: &Arc<Storage>,
+    checkpoints: &PgPool,
     repo_id: Uuid,
-    live: bool,
 ) -> anyhow::Result<Option<Change>> {
-    let storage = storage.clone();
-
-    // Acquire the per-repository filesystem lock *before* any DB connection
-    // (see module-level lock-ordering docs).
+    // Acquire the per-repository filesystem lock before any DB connection.
     let guard = storage.lock_repository(repo_id).await?;
-
     let mut conn = pool.acquire().await?;
-
-    // Re-read the row under the lock: a concurrent request may have already
-    // changed the status, and the reconciler must not trash a directory that
-    // is no longer deleting.
+    // A concurrent request may have completed the delete while we waited.
     let row = repositories::get(&mut conn, repo_id).await?;
     let Some(row) = row.filter(|r| r.status == RepositoryStatus::Deleting) else {
         return Ok(None);
     };
+    drop(conn);
+    trash_repository_at(storage.clone(), checkpoints.clone(), repo_id, guard, None).await?;
 
-    if live {
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            storage.trash(repo_id)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("trash task panicked: {e}"))??;
-    } else {
-        drop(guard);
-    }
-
-    let mut tx = conn.begin().await?;
+    let mut tx = pool.begin().await?;
     // shortcut: the deleting actor is not stored, so revoked_by names the creator; store the actor on the row if audits need it.
     let ok = repositories::finish_delete(&mut tx, repo_id, row.created_by).await?;
     tx.commit().await?;
@@ -673,6 +719,13 @@ async fn reconcile_restoring(
     match restore {
         Ok(()) => {
             let mut tx = pool.begin().await?;
+            crate::locks::organizations(
+                &mut tx,
+                &[row.organization_id],
+                crate::locks::Mode::KeyShare,
+            )
+            .await?;
+            crate::locks::audit_actor(&mut tx, crate::AuditActor::account(actor)).await?;
             if !repositories::finish_restore(&mut tx, repo_id).await? {
                 return Ok(None);
             }

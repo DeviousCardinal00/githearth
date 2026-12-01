@@ -5,6 +5,10 @@
 //! the pull request becomes mergeable, and cancels the auto-merge when the head
 //! changes, the pull request closes, or the enabler loses permission.
 
+#[path = "support/journal.rs"]
+mod journal_support;
+use journal_support::checkpoint_fixture;
+
 use axum::{
     Router,
     body::Body,
@@ -914,7 +918,7 @@ async fn a_head_change_by_the_reviewer_cancels_auto_merge() {
     assert_ne!(new_head, f.feature_head);
 
     let reviewer = add_member(&f.pool, f.org_id, "write").await;
-    journal_source_push(&f, reviewer, &new_head);
+    journal_source_push(&f, reviewer, &new_head).await;
     replay_source_push(&f).await;
 
     assert_eq!(
@@ -939,7 +943,7 @@ async fn a_head_change_by_the_reviewer_cancels_auto_merge() {
     finish(f).await;
 }
 
-fn journal_source_push(f: &Fixture, actor: Uuid, new_head: &str) {
+async fn journal_source_push(f: &Fixture, actor: Uuid, new_head: &str) {
     let repo_path = state_repo_path(&f.storage_root, f.repo_id);
     let mut journal = Journal::open(&repo_path).unwrap();
     journal
@@ -954,6 +958,7 @@ fn journal_source_push(f: &Fixture, actor: Uuid, new_head: &str) {
             None,
         )
         .unwrap();
+    checkpoint_fixture(&f.pool, f.repo_id, &repo_path).await;
 }
 
 async fn replay_source_push(f: &Fixture) {
@@ -994,7 +999,7 @@ async fn status_trigger_leaves_an_enablers_published_but_unreplayed_push_to_the_
 
     // Reproduce the window after ref publication and before journal replay.
     let new_head = advance_branch(&f, "feature").await;
-    journal_source_push(&f, f.owner_id, &new_head);
+    journal_source_push(&f, f.owner_id, &new_head).await;
     let push_guard = f.state.storage.lock_repository(f.repo_id).await.unwrap();
     assert_eq!(
         tokio::time::timeout(
@@ -1180,7 +1185,7 @@ async fn enablers_own_push_is_redriven_after_the_executing_intent_goes_stale() {
     let new_head = advance_branch(&f, "feature").await;
     assert_ne!(new_head, f.feature_head);
 
-    journal_source_push(&f, f.owner_id, &new_head);
+    journal_source_push(&f, f.owner_id, &new_head).await;
     replay_source_push(&f).await;
 
     // The enabler's own push re-targeted the recorded head...

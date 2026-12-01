@@ -40,6 +40,9 @@ use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/journal.rs"]
+mod journal_support;
+
 // ---------------------------------------------------------------------------
 // HTTP helpers
 // ---------------------------------------------------------------------------
@@ -803,11 +806,12 @@ async fn fixture(label: &str) -> Fixture {
         .unwrap()
         .to_owned();
     let owner_id = owner.id;
+    let key_id = Uuid::new_v4();
     let authenticate: ssh::Authenticate = Arc::new(move |f: String| {
-        let found = (f == fp).then(|| ssh::SshIdentity {
+        let found = (f == fp).then_some(ssh::SshIdentity {
             account: owner_id,
             service_account: None,
-            key_id: Uuid::new_v4(),
+            key_id,
             read_only: false,
         });
         Box::pin(async move { Ok(found) })
@@ -1171,6 +1175,151 @@ async fn backend_blocked_by(pool: &PgPool, blockers: &[i32]) -> (i32, Vec<i32>) 
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn detached_fork_deletion_and_target_transfer_share_the_run_lock_order() {
+    let f = fixture("wfdelmove").await;
+    let (destination, destination_slug) = add_org(&f.pool, "final").await;
+    add_membership(&f.pool, destination, f.owner.id, "owner").await;
+    let fork_name = tag("fork");
+    let fork = add_repo(&f.pool, f.other_id, &fork_name, f.owner.id, Some(f.repo_id)).await;
+    let path = seed_repo(&f.state, fork, "fork").await;
+    let commit = rev_parse(&path, "refs/heads/main").await;
+    git_ok(git_cmd(&[
+        "--git-dir",
+        path.to_str().unwrap(),
+        "-c",
+        "core.hooksPath=/dev/null",
+        "branch",
+        "feature-1",
+        &commit,
+    ]))
+    .await;
+    let pull = add_pull(&f.pool, f.repo_id, fork, 1, f.member.id).await;
+    let (status, body) = f
+        .transfer(
+            &f.owner.token,
+            &f.org_slug,
+            &f.repo_name,
+            &f.other_slug,
+            "close",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let target_path = format!(
+        "/api/v1/organizations/{}/repositories/{}",
+        f.other_slug, f.repo_name
+    );
+    let (status, body) = api(
+        &f.app,
+        "PATCH",
+        &format!("{target_path}/pulls/1"),
+        Some(&f.owner.token),
+        None,
+        Some(&json!({"state": "open"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    ci::approve_fork(&f.pool, f.repo_id, pull, f.owner.id, &commit)
+        .await
+        .unwrap();
+    let run = Uuid::new_v4();
+    let workflow = ci::parse(include_str!("fixtures/workflows/events-and-dag.yaml"), &[]).unwrap();
+    assert!(
+        ci::dispatch(
+            &f.pool,
+            ci::Dispatch {
+                id: run,
+                repository_id: f.repo_id,
+                triggered_by: f.owner.id,
+                event: ci::Event::PullRequest,
+                commit: &commit,
+                branch: "main",
+                pull_request_id: Some(pull),
+                delay: Duration::ZERO,
+            },
+            &workflow,
+        )
+        .await
+        .unwrap()
+    );
+
+    // Queue Hybrid deletion first on the run, then queue transfer. If the
+    // transfer already holds the audit chain, releasing the run closes a cycle.
+    let mut gate = f.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM ci_runs WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(run)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let deleting = tokio::spawn({
+        let app = f.app.clone();
+        let token = f.owner.token.clone();
+        let path = format!(
+            "/api/v1/organizations/{}/repositories/{fork_name}",
+            f.other_slug
+        );
+        async move { api(&app, "DELETE", &path, Some(&token), None, None).await }
+    });
+    let (delete_pid, _) = backend_blocked_by(&f.pool, &[gate_pid]).await;
+    let transferring = tokio::spawn({
+        let app = f.app.clone();
+        let token = f.owner.token.clone();
+        let path = f.transfer_path(&f.other_slug, &f.repo_name);
+        let body = json!({"organization": destination_slug, "fork_pull_requests": "close"});
+        async move { api(&app, "POST", &path, Some(&token), None, Some(&body)).await }
+    });
+    // The first waiter can remain directly blocked by the gate. Find the
+    // second waiter by following both backends and filtering for transfer SQL.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let queued: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid <> $1
+                 AND ARRAY[$1, $2] && pg_blocking_pids(pid) AND query LIKE '%ci_runs%')",
+            )
+            .bind(delete_pid)
+            .bind(gate_pid)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            if queued {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("transfer reached the run lock");
+    gate.commit().await.unwrap();
+
+    let (deleted, moved) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(deleting, transferring)
+    })
+    .await
+    .expect("both requests completed");
+    let (status, body) = deleted.unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = moved.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["closed_fork_pull_requests"], 1);
+    let (status, live_jobs): (String, i64) = sqlx::query_as(
+        "SELECT status, (SELECT count(*) FROM ci_workflow_jobs w JOIN jobs j ON j.id = w.job_id
+                         WHERE w.run_id = r.id AND j.state IN ('running', 'pending'))
+         FROM ci_runs r WHERE r.id = $1",
+    )
+    .bind(run)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "cancelled");
+    assert_eq!(live_jobs, 0);
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
 async fn a_multibranch_fork_push_and_target_transfer_lock_pulls_in_uuid_order() {
     let f = fixture("wfpush").await;
     let fork = add_repo(&f.pool, f.org_id, &tag("fork"), f.owner.id, Some(f.repo_id)).await;
@@ -1292,6 +1441,9 @@ async fn a_suggestion_replay_and_target_transfer_lock_shared_source_pulls_in_uui
         )
         .unwrap();
     journal.append_marker(operation, Kind::Committed).unwrap();
+
+    // Register the same checkpoint the reference-transaction hook would write.
+    journal_support::checkpoint_fixture(&f.pool, fork, &path).await;
 
     // Pause replay at the higher UUID. It should already hold the lower UUID,
     // so the transfer must wait on replay before reaching the higher row.

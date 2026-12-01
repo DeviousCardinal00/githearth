@@ -38,7 +38,7 @@ const COMMAND: &str = ".githearth-cutover-command";
 const AUTHORITY: &str = ".githearth-cutover-authority.lock";
 const SERVER: &str = ".githearth-server-lease";
 const SWITCH_REPORT: &str = ".githearth-cutover-switch.json";
-const REVERSE_RECOVERY: &str = "reverse replay could not be verified; see fenced-backup recovery under Recovering a 0078 reversal in docs/operations/scion-cutover.md";
+const REVERSE_RECOVERY: &str = "reverse replay could not be verified; see fenced-backup recovery under Recovering a 0083 reversal in docs/operations/scion-cutover.md";
 pub(crate) const REVERSE_REPORT: &str = ".githearth-cutover-reverse.json";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, clap::ValueEnum)]
@@ -297,6 +297,7 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         .map_err(|error| anyhow::anyhow!("database schema does not match: {error}"))?;
     if action == Action::DryRun {
         installation::verify(&pool, config).await?;
+        crate::erasure::require_storage_erasure_complete(&mut *pool.acquire().await?).await?;
         forward(config, &pool, &mut report).await?;
         return Ok(report);
     }
@@ -304,6 +305,7 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
     let source = binding
         .verify_source(config, transition.map(|(mode, _)| mode))
         .await?;
+    crate::erasure::require_storage_erasure_complete(&mut *pool.acquire().await?).await?;
     let legacy_switch = matches!(source, CutoverSource::UnmarkedLegacySwitch);
     if matches!(source, CutoverSource::Committed { .. })
         || (legacy_switch && action == Action::Switch)
@@ -349,7 +351,7 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
             },
         )?);
         crate::reconcile::recover_pending_hybrid(&pool, &storage).await?;
-        recover_hybrid_journals(config, &pool).await?;
+        replay_hybrid_journals(config, &pool).await?;
     }
     if action == Action::Reverse {
         reverse(config, &pool, &mut report, legacy_switch)
@@ -447,16 +449,43 @@ async fn repository_rows(conn: &mut PgConnection) -> Result<Vec<(Uuid, String)>>
 /// ownership, before reading the final positions or starting listeners.
 #[doc(hidden)]
 pub async fn recover_hybrid_journals(config: &Config, pool: &PgPool) -> Result<()> {
+    installation::verify(pool, config).await?;
+    replay_hybrid_journals(config, pool).await
+}
+
+async fn replay_hybrid_journals(config: &Config, pool: &PgPool) -> Result<()> {
     let storage = Storage::open_existing(&config.storage_root)?;
-    let rows = repository_rows(&mut *pool.acquire().await?).await?;
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT r.id, r.status FROM repositories r
+         JOIN repository_journal_heads h ON h.repository_id = r.id
+         JOIN organizations o ON o.id = r.organization_id
+         WHERE NOT h.erased AND o.deleted_at IS NULL ORDER BY r.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let checkpoints = crate::journal_auth::checkpoint_pool(pool);
     for (repository, status) in rows {
         if matches!(status.as_str(), "active" | "deleted")
             && let Some(path) = crate::backup::repository_git_path(&storage, repository, &status)?
-            && path.join("githearth/journal").try_exists()?
         {
-            crate::pushes::replay_metadata_at(pool, &path, config, repository)
-                .await
-                .with_context(|| format!("recover Git journal for repository {repository}"))?;
+            let (replayed, _) = crate::pushes::replay_metadata_at(
+                pool,
+                &checkpoints,
+                path.clone(),
+                config,
+                repository,
+            )
+            .await
+            .with_context(|| format!("recover Git journal for repository {repository}"))?;
+            if replayed.committed > 0 || replayed.aborted > 0 {
+                // Replay may have appended outcome markers beyond its initial
+                // read. Apply them before recording the switch position.
+                crate::pushes::replay_metadata_at(pool, &checkpoints, path, config, repository)
+                    .await
+                    .with_context(|| {
+                        format!("finish Git journal recovery for repository {repository}")
+                    })?;
+            }
         }
     }
     Ok(())
@@ -664,7 +693,7 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
         operations::verify_objects(root, &existing)?;
     }
     report.postgres_lsn = Some(wal_position(&mut tx).await?);
-    let positions = crate::backup::repository_positions(config, &mut tx).await?;
+    let positions = crate::backup::repository_positions(config, &mut tx, false).await?;
     let mut projected = BTreeSet::new();
     for position in positions {
         let repository = position.id;
@@ -709,8 +738,15 @@ async fn forward(config: &Config, pool: &PgPool, report: &mut Report) -> Result<
             let side = side_path.as_deref().map(git::Repository::new);
             let projection = side.as_ref().map(|side| side.projection(&repo));
             let refs = repo.refs()?;
+            let journal = crate::journal_auth::verify_snapshot(
+                &path,
+                repository,
+                position
+                    .journal_checkpoint
+                    .context("missing journal checkpoint")?,
+            )?;
             if position.journal_position > 0 {
-                crate::backup::verify_journaled_refs(&position, &path, &refs)?;
+                crate::backup::verify_journaled_refs(&position, &journal, &refs)?;
             }
             item.git_refs = refs
                 .into_iter()
@@ -1110,7 +1146,7 @@ impl ReverseMappings<'_> {
             .get(revision)
             .with_context(|| format!("no derived Git commit for Scion revision {revision}"))?;
         if !self.recorded.contains_key(oid) {
-            // 0078 synced the side store and retention refs before journaling.
+            // 0083 synced the side store and retention refs before journaling.
             let retained = self
                 .side
                 .retained_commit(revision)?
@@ -1301,7 +1337,7 @@ pub(crate) enum LegacyRefState {
     PendingReverse,
 }
 
-/// Reports written by 0078 predate the explicit baseline. Every operation
+/// Reports written by 0083 predate the explicit baseline. Every operation
 /// named by a reversal was published after its switch, so the position just
 /// before its first replay is an equivalent rewind point for that handoff.
 async fn first_replayed_publication(
@@ -1311,6 +1347,9 @@ async fn first_replayed_publication(
     let mut first = None;
     for repo in &reverse.repositories {
         if repo.replayed_operations.is_empty() {
+            continue;
+        }
+        if organization_erased(conn, repo.repository).await? {
             continue;
         }
         let ids: Vec<_> = repo.replayed_operations.keys().copied().collect();
@@ -1327,7 +1366,7 @@ async fn first_replayed_publication(
                 && publications.iter().all(|(id, revision, _)| {
                     repo.replayed_operations.get(id) == Some(revision)
                 }),
-            "reverse report contains unknown Scion publications for repository {}; see 0078 recovery in docs/operations/scion-cutover.md",
+            "reverse report contains unknown Scion publications for repository {}; see 0083 recovery in docs/operations/scion-cutover.md",
             repo.repository
         );
         for (_, _, sequence) in publications {
@@ -1337,7 +1376,7 @@ async fn first_replayed_publication(
     Ok(first)
 }
 
-/// A 0078 report and mode marker could reach disk before the reverse
+/// A 0083 report and mode marker could reach disk before the reverse
 /// transactions (mappings, receipts and journal cursor) reached durable WAL.
 async fn reverse_report_ahead(
     conn: &mut PgConnection,
@@ -1407,6 +1446,19 @@ async fn verify_replayed_report(
         );
     }
     Ok(())
+}
+
+async fn organization_erased(conn: &mut PgConnection, repository: Uuid) -> Result<bool> {
+    // The legacy source schema may predate organization erasure.
+    Ok(sqlx::query_scalar(
+        "SELECT (to_jsonb(o)->>'erasure_completed_at') IS NOT NULL
+         FROM repositories r JOIN organizations o ON o.id = r.organization_id
+         WHERE r.id = $1",
+    )
+    .bind(repository)
+    .fetch_optional(conn)
+    .await?
+    .unwrap_or(false))
 }
 
 /// Verify the persisted ref state before any legacy identity is published.
@@ -1512,7 +1564,7 @@ pub(crate) async fn verify_legacy_ref_state(
     if replaying_report {
         ensure!(
             config.installation_mode == Mode::ScionOnly && fenced(config)?,
-            "run migrate with the fenced scion_only configuration to recover the 0078 reverse"
+            "run migrate with the fenced scion_only configuration to recover the 0083 reverse"
         );
         ensure!(
             switch.is_some(),
@@ -1556,6 +1608,12 @@ pub(crate) async fn verify_legacy_ref_state(
     for (id, status) in repository_rows(conn).await? {
         let evidence = reports.remove(&id);
         let completed = completed_reverse.remove(&id);
+        // Older schemas have no journal-head table or erased flag.
+        // Completed erasure is durable proof that an old report may name
+        // storage that was intentionally removed.
+        if organization_erased(conn, id).await? {
+            continue;
+        }
         ensure!(
             !replaying_report || completed.is_some(),
             "reverse report is missing repository {id}"
@@ -1598,7 +1656,9 @@ pub(crate) async fn verify_legacy_ref_state(
             !has_switch_checkpoint || evidence.as_ref().is_some_and(|item| !item.metadata_only),
             "switch report is missing the ref inventory for Git repository {id}"
         );
-        let records = journal::read_complete_prefix(&path)?;
+        let mut legacy_journal = journal::Journal::inspect(&path, false)?;
+        legacy_journal.use_verified_archive(legacy_journal.all_archived_frames()?);
+        let records: Vec<_> = legacy_journal.records_after(0).cloned().collect();
         let head = records.last().map_or(0, |record| record.sequence);
         let pending_reverse = head > applied as u64
             && config.installation_mode == Mode::ScionOnly
@@ -1910,6 +1970,27 @@ async fn reverse(
 
     let mut verified = Vec::new();
     for (repository, status) in rows {
+        let head =
+            crate::journal_auth::read_head(&mut *pool.acquire().await?, repository, false).await?;
+        if head.erased {
+            ensure!(
+                status == "deleted"
+                    && crate::backup::repository_git_path(&storage, repository, &status)?.is_none()
+                    && storage.retained_journal(repository)?.is_none(),
+                "repository {repository} has invalid storage or status after journal erasure"
+            );
+            evidence.remove(&repository);
+            verified.push((
+                RepositoryReport {
+                    repository,
+                    metadata_only: true,
+                    trash_expired: true,
+                    ..Default::default()
+                },
+                None,
+            ));
+            continue;
+        }
         let failed = failed_without_storage(&storage, repository, &status)?;
         let mut item = RepositoryReport {
             repository,
@@ -1977,7 +2058,8 @@ async fn reverse(
             .await?;
             if let Some(checkpoint) = &checkpoint {
                 let served = git::Repository::new(&path);
-                let records = journal::read_complete_prefix(&path)?;
+                let records =
+                    crate::journal_auth::inspect_recovery_records(&path, repository, &head)?;
                 let applied = sqlx::query_scalar::<_, i64>(
                     "SELECT journal_applied FROM repositories WHERE id = $1",
                 )
@@ -2271,15 +2353,15 @@ async fn replay_branches(
     publications: &[PendingPublication],
     item: &mut RepositoryReport,
 ) -> Result<()> {
-    use githearth_git::journal::Journal;
-
+    let checkpoints = crate::journal_auth::checkpoint_pool(pool);
     let repository = item.repository;
     let repo = git::Repository::new(path);
     // Sync packs from a previous attempt before reusing them or replaying metadata.
     repo.sync_existing_packs()?;
     // Finish any prepared update left by an interrupted reversal. Either its
     // CAS took effect or it did not; ordinary Git journal replay decides.
-    crate::pushes::replay_metadata_at(pool, path, config, repository).await?;
+    crate::pushes::replay_metadata_at(pool, &checkpoints, path.to_owned(), config, repository)
+        .await?;
     crate::testseam::hold("CUTOVER_REVERSE_RECOVERED").await;
     let side_path = githearth_git::layout::cutover_path(path);
     let side = git::Repository::new(&side_path);
@@ -2343,26 +2425,50 @@ async fn replay_branches(
         // Only a named publication's reachable closure belongs in served Git.
         repo.copy_from(&side, [new.as_str()], current.map(String::as_str))?;
         let operation = Uuid::new_v4();
-        let mut journal = Journal::open(path)?;
-        journal.append_prepared_as(
-            operation,
-            Some(publication.actor_id),
-            principal,
-            vec![Update {
-                old: old.clone(),
-                new: (*new).clone(),
-                reference: name.to_owned(),
-            }],
-            None,
-        )?;
+        let prepared = crate::journal_auth::append_checkpointed_record(
+            &checkpoints,
+            path.to_owned(),
+            repository,
+            Record {
+                sequence: 0,
+                operation,
+                kind: Kind::Prepared,
+                prepared_sequence: None,
+                actor: Some(publication.actor_id),
+                principal,
+                origin: None,
+                updates: vec![Update {
+                    old: old.clone(),
+                    new: (*new).clone(),
+                    reference: name.to_owned(),
+                }],
+            },
+        )
+        .await?;
         crate::testseam::hold("CUTOVER_REVERSE_PREPARED").await;
         repo.update(name, &old, new)?;
         crate::testseam::hold("CUTOVER_REVERSE_REF").await;
-        journal.append_marker(operation, Kind::Committed)?;
+        crate::journal_auth::append_checkpointed_record(
+            &checkpoints,
+            path.to_owned(),
+            repository,
+            Record {
+                sequence: 0,
+                operation,
+                kind: Kind::Committed,
+                prepared_sequence: Some(prepared),
+                actor: None,
+                principal: None,
+                origin: None,
+                updates: Vec::new(),
+            },
+        )
+        .await?;
         crate::testseam::hold("CUTOVER_REVERSE_COMMITTED").await;
         tips.insert(name.to_owned(), (*new).clone());
     }
-    crate::pushes::replay_metadata_at(pool, path, config, repository).await?;
+    crate::pushes::replay_metadata_at(pool, &checkpoints, path.to_owned(), config, repository)
+        .await?;
     let after = repo.refs()?;
     for (name, revision) in &item.scion_refs {
         ensure!(

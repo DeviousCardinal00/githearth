@@ -1449,6 +1449,7 @@ async fn cutover_validates_retained_trash_and_reports_expired_trash() {
         .unwrap();
     let end = journal.append_marker(operation, Kind::Committed).unwrap();
     drop(journal);
+    journal::checkpoint_fixture(&f.db.pool, f.repository, &bare).await;
     let hybrid = config(&f, InstallationMode::Hybrid, free_port());
     let hybrid_path = work.path().join("hybrid.toml");
     fs::write(&hybrid_path, toml::to_string(&hybrid).unwrap()).unwrap();
@@ -1504,12 +1505,15 @@ async fn cutover_validates_retained_trash_and_reports_expired_trash() {
         .unwrap();
     assert!(!corrupt.status.success());
     assert!(String::from_utf8_lossy(&corrupt.stderr).contains("journal"));
-    fs::remove_dir_all(trash).unwrap();
+    git(&trash, &["update-ref", MAIN, &baseline]);
+    let trash = storage.find_trash(f.repository).unwrap().unwrap();
+    storage.retain_trash_journal(&trash).unwrap();
+    storage.remove_trash_entry(&trash).unwrap();
     report(&hybrid_path, "fence").await;
     let switched = report(&hybrid_path, "switch").await;
     assert_eq!(item(&switched, f.repository)["trash_expired"], true);
     assert_eq!(item(&switched, f.repository)["metadata_only"], true);
-    assert_eq!(item(&switched, f.repository)["journal_position"], 0);
+    assert_eq!(item(&switched, f.repository)["journal_position"], end);
     assert_eq!(push_count(&f.db.pool, &baseline).await, 1);
 }
 
@@ -1769,12 +1773,12 @@ fn mode_configs(f: &Fixture, work: &Path) -> (PathBuf, PathBuf) {
     (hybrid_path, scion_path)
 }
 
-async fn rewind_to_0078(f: &Fixture) {
+async fn rewind_to_0083(f: &Fixture) {
     // Later migrations only add installation identity state. Keep the
     // rehearsal's layout, data, and original migration checksums.
     sqlx::raw_sql(
         "DROP TABLE installation_identity;
-         DELETE FROM _sqlx_migrations WHERE version > 78",
+         DELETE FROM _sqlx_migrations WHERE version = 79 OR version > 83",
     )
     .execute(&f.db.pool)
     .await
@@ -1782,7 +1786,7 @@ async fn rewind_to_0078(f: &Fixture) {
     fs::remove_file(f.root.path().join(".githearth-storage-id")).unwrap();
 }
 
-async fn run_migrate_0078(f: &Fixture, path: &Path) {
+async fn run_migrate_0083(f: &Fixture, path: &Path) {
     let output = operations::server_command(path)
         .arg("migrate")
         .output()
@@ -1805,14 +1809,14 @@ async fn verify_installation(f: &Fixture, path: &Path) {
         .unwrap();
 }
 
-async fn migrate_0078(f: &Fixture, path: &Path) {
-    run_migrate_0078(f, path).await;
+async fn migrate_0083(f: &Fixture, path: &Path) {
+    run_migrate_0083(f, path).await;
     verify_installation(f, path).await;
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_upgrades_0078_catch_up_switch_and_reversal() {
+async fn cutover_upgrades_0083_catch_up_switch_and_reversal() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (_, bare, _) = seeded_repository(&f, work.path());
@@ -1838,14 +1842,14 @@ async fn cutover_upgrades_0078_catch_up_switch_and_reversal() {
         assert!(f.dir().is_dir());
         assert!(bare.is_dir());
 
-        rewind_to_0078(&f).await;
-        migrate_0078(&f, destination).await;
+        rewind_to_0083(&f).await;
+        migrate_0083(&f, destination).await;
     }
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_upgrades_0078_catch_up_with_empty_git_repository() {
+async fn cutover_upgrades_0083_catch_up_with_empty_git_repository() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     Storage::open(f.root.path())
@@ -1860,9 +1864,9 @@ async fn cutover_upgrades_0078_catch_up_with_empty_git_repository() {
         .await
         .unwrap();
     assert_eq!(mappings, 0);
-    rewind_to_0078(&f).await;
+    rewind_to_0083(&f).await;
 
-    // Without the 0078 projection schema, a valid digest still cannot
+    // Without the 0083 projection schema, a valid digest still cannot
     // establish that this is a Hybrid rehearsal store.
     let orphan = f.dir().join(digest(b"orphan"));
     fs::write(&orphan, b"orphan").unwrap();
@@ -1894,19 +1898,19 @@ async fn cutover_upgrades_0078_catch_up_with_empty_git_repository() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("storage contains Scion data"));
     fs::remove_file(foreign_payload).unwrap();
 
-    migrate_0078(&f, &hybrid).await;
+    migrate_0083(&f, &hybrid).await;
     for (source, action, destination) in [(&hybrid, "switch", &scion), (&scion, "reverse", &hybrid)]
     {
         report(source, "fence").await;
         report(source, action).await;
-        rewind_to_0078(&f).await;
-        migrate_0078(&f, destination).await;
+        rewind_to_0083(&f).await;
+        migrate_0083(&f, destination).await;
     }
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_upgrades_every_0078_projection_write_prefix() {
+async fn cutover_upgrades_every_0083_projection_write_prefix() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum Step {
         StoreCreated,
@@ -2085,7 +2089,7 @@ async fn cutover_upgrades_every_0078_projection_write_prefix() {
                 "{step:?}, deleted branch: {delete_branch}"
             );
         }
-        rewind_to_0078(&f).await;
+        rewind_to_0083(&f).await;
         if !marked && step < SwitchMarkerPublished {
             fs::remove_file(&mode).unwrap();
         }
@@ -2096,13 +2100,13 @@ async fn cutover_upgrades_every_0078_projection_write_prefix() {
             &hybrid
         };
         if !marked && (SwitchBaselineCommitted..SwitchMarkerPublished).contains(&step) {
-            run_migrate_0078(&f, destination).await;
+            run_migrate_0083(&f, destination).await;
             assert!(!mode.exists(), "{step:?}");
             assert_pending_legacy_switch(&f).await;
             report(&hybrid, "switch").await;
             verify_installation(&f, &scion).await;
         } else {
-            migrate_0078(&f, destination).await;
+            migrate_0083(&f, destination).await;
         }
         if step == StagingPartiallyWritten {
             assert_eq!(fs::read(&staging).unwrap(), b"pu");
@@ -2126,7 +2130,7 @@ async fn assert_pending_legacy_switch(f: &Fixture) {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_upgrades_0078_unmarked_catch_up_with_projected_history() {
+async fn cutover_upgrades_0083_unmarked_catch_up_with_projected_history() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (storage, bare, baseline) = seeded_repository(&f, work.path());
@@ -2156,7 +2160,7 @@ async fn cutover_upgrades_0078_unmarked_catch_up_with_projected_history() {
         .await
         .unwrap();
     assert_eq!(mappings, 2);
-    rewind_to_0078(&f).await;
+    rewind_to_0083(&f).await;
     // Catch-up on a pre-marker Hybrid root left the mode marker absent.
     let mode = f.root.path().join(".githearth-installation-mode");
     fs::remove_file(&mode).unwrap();
@@ -2246,13 +2250,13 @@ async fn cutover_upgrades_0078_unmarked_catch_up_with_projected_history() {
     reject("invalid Scion manifest").await;
     replace_manifest(manifest).await.unwrap();
 
-    migrate_0078(&f, &hybrid).await;
+    migrate_0083(&f, &hybrid).await;
     assert_eq!(fs::read_to_string(mode).unwrap(), "hybrid\n");
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_refuses_conflicting_0078_switch_evidence() {
+async fn cutover_refuses_conflicting_0083_switch_evidence() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     seeded_repository(&f, work.path());
@@ -2276,7 +2280,7 @@ async fn cutover_refuses_conflicting_0078_switch_evidence() {
         .unwrap();
     report(&scion, "fence").await;
     report(&scion, "reverse").await;
-    rewind_to_0078(&f).await;
+    rewind_to_0083(&f).await;
 
     let mode = f.root.path().join(".githearth-installation-mode");
     let switch_report = f.root.path().join(".githearth-cutover-switch.json");
@@ -2320,12 +2324,12 @@ async fn cutover_refuses_conflicting_0078_switch_evidence() {
         .await
         .unwrap();
     f.mark("hybrid");
-    migrate_0078(&f, &hybrid).await;
+    migrate_0083(&f, &hybrid).await;
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_rejects_stale_0078_storage_after_an_empty_commit() {
+async fn cutover_rejects_stale_0083_storage_after_an_empty_commit() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (_, bare, _) = seeded_repository(&f, work.path());
@@ -2365,7 +2369,7 @@ async fn cutover_rejects_stale_0078_storage_after_an_empty_commit() {
     let tip = oid(&bare, MAIN);
     report(&hybrid, "fence").await;
     report(&hybrid, "switch").await;
-    rewind_to_0078(&f).await;
+    rewind_to_0083(&f).await;
     for marker in [
         ".githearth-installation-mode",
         ".githearth-cutover-switch.json",
@@ -2400,7 +2404,7 @@ async fn cutover_rejects_stale_0078_storage_after_an_empty_commit() {
         .unwrap();
     assert!(unbound);
 
-    run_migrate_0078(&f, &hybrid).await;
+    run_migrate_0083(&f, &hybrid).await;
     assert_pending_legacy_switch(&f).await;
     report(&hybrid, "switch").await;
     verify_installation(&f, &scion).await;
@@ -2422,7 +2426,7 @@ fn legacy_snapshot(f: &Fixture) -> tempfile::TempDir {
     snapshot
 }
 
-async fn reject_0078_snapshot(
+async fn reject_0083_snapshot(
     f: &Fixture,
     config: &Path,
     snapshot: &Path,
@@ -2483,6 +2487,7 @@ async fn journal_ref_change(
     git(bare, &["update-ref", reference, new, old]);
     journal.append_marker(operation, Kind::Committed).unwrap();
     drop(journal);
+    journal::checkpoint_fixture(&f.db.pool, f.repository, bare).await;
     let config = Config::load_operations(Some(config)).unwrap();
     githearth_server::cutover::recover_hybrid_journals(&config, &f.db.pool)
         .await
@@ -2491,7 +2496,7 @@ async fn journal_ref_change(
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_rejects_0078_hybrid_journal_and_served_ref_mismatches() {
+async fn cutover_rejects_0083_hybrid_journal_and_served_ref_mismatches() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (_, bare, initial) = seeded_repository(&f, work.path());
@@ -2513,22 +2518,22 @@ async fn cutover_rejects_0078_hybrid_journal_and_served_ref_mismatches() {
         .path()
         .join(bare.strip_prefix(f.root.path()).unwrap());
     git(&stale_bare, &["update-ref", MAIN, &initial, &next]);
-    rewind_to_0078(&f).await;
+    rewind_to_0083(&f).await;
 
     let stale_config = work.path().join("stale.toml");
-    reject_0078_snapshot(&f, &hybrid, stale.path(), &stale_config, "journal head").await;
+    reject_0083_snapshot(&f, &hybrid, stale.path(), &stale_config, "journal head").await;
     for marked in [true, false] {
         if !marked {
             fs::remove_file(stale_ref.path().join(".githearth-installation-mode")).unwrap();
         }
-        reject_0078_snapshot(&f, &hybrid, stale_ref.path(), &stale_config, MAIN).await;
+        reject_0083_snapshot(&f, &hybrid, stale_ref.path(), &stale_config, MAIN).await;
     }
-    migrate_0078(&f, &hybrid).await;
+    migrate_0083(&f, &hybrid).await;
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_rejects_0078_snapshots_with_current_objects_and_stale_refs() {
+async fn cutover_rejects_0083_snapshots_with_current_objects_and_stale_refs() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (_, bare, initial) = seeded_repository(&f, work.path());
@@ -2552,15 +2557,15 @@ async fn cutover_rejects_0078_snapshots_with_current_objects_and_stale_refs() {
         item(&report(&hybrid, "catch-up").await, f.repository)["imported"],
         0
     );
-    rewind_to_0078(&f).await;
+    rewind_to_0083(&f).await;
 
     for marked in [true, false] {
         if !marked {
             fs::remove_file(stale_hybrid.path().join(mode)).unwrap();
         }
-        reject_0078_snapshot(&f, &hybrid, stale_hybrid.path(), &stale_path, MAIN).await;
+        reject_0083_snapshot(&f, &hybrid, stale_hybrid.path(), &stale_path, MAIN).await;
     }
-    migrate_0078(&f, &hybrid).await;
+    migrate_0083(&f, &hybrid).await;
 
     // Reuse the same already-projected commits across both switches, with
     // identical mappings, payloads, and journal positions at each switch.
@@ -2576,9 +2581,9 @@ async fn cutover_rejects_0078_snapshots_with_current_objects_and_stale_refs() {
         item(&report(&hybrid, "switch").await, f.repository)["imported"],
         0
     );
-    rewind_to_0078(&f).await;
+    rewind_to_0083(&f).await;
 
-    reject_0078_snapshot(
+    reject_0083_snapshot(
         &f,
         &scion,
         stale_switch.path(),
@@ -2593,10 +2598,10 @@ async fn cutover_rejects_0078_snapshots_with_current_objects_and_stale_refs() {
         stale_switch.path().join(switch_report),
     )
     .unwrap();
-    reject_0078_snapshot(&f, &scion, stale_switch.path(), &stale_path, MAIN).await;
+    reject_0083_snapshot(&f, &scion, stale_switch.path(), &stale_path, MAIN).await;
     fs::write(stale_switch.path().join(switch_report), old_report).unwrap();
     fs::write(stale_switch.path().join(mode), "hybrid\n").unwrap();
-    reject_0078_snapshot(
+    reject_0083_snapshot(
         &f,
         &hybrid,
         stale_switch.path(),
@@ -2606,9 +2611,9 @@ async fn cutover_rejects_0078_snapshots_with_current_objects_and_stale_refs() {
     .await;
     fs::remove_file(stale_switch.path().join(mode)).unwrap();
     fs::remove_file(stale_switch.path().join(switch_report)).unwrap();
-    reject_0078_snapshot(&f, &hybrid, stale_switch.path(), &stale_path, MAIN).await;
+    reject_0083_snapshot(&f, &hybrid, stale_switch.path(), &stale_path, MAIN).await;
 
-    migrate_0078(&f, &scion).await;
+    migrate_0083(&f, &scion).await;
     report(&scion, "fence").await;
     report(&scion, "reverse").await;
     verify_installation(&f, &hybrid).await;
@@ -2617,7 +2622,7 @@ async fn cutover_rejects_0078_snapshots_with_current_objects_and_stale_refs() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_rejects_0078_snapshot_before_reverse_replay() {
+async fn cutover_rejects_0083_snapshot_before_reverse_replay() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     let (_, bare, _) = seeded_repository(&f, work.path());
@@ -2639,42 +2644,42 @@ async fn cutover_rejects_0078_snapshot_before_reverse_replay() {
         )
         .await
         .unwrap();
-    rewind_to_0078(&f).await;
-    migrate_0078(&f, &scion).await;
+    rewind_to_0083(&f).await;
+    migrate_0083(&f, &scion).await;
     report(&scion, "fence").await;
     let stale = legacy_snapshot(&f);
     report(&scion, "reverse").await;
     let replayed = oid(&bare, MAIN);
-    rewind_to_0078(&f).await;
+    rewind_to_0083(&f).await;
 
     let stale_config = work.path().join("stale.toml");
     // The old Scion marker can still be present while reverse has replayed
     // refs and committed its receipts. Compare the database journal head.
-    reject_0078_snapshot(&f, &scion, stale.path(), &stale_config, "journal head").await;
+    reject_0083_snapshot(&f, &scion, stale.path(), &stale_config, "journal head").await;
     fs::write(
         stale.path().join(".githearth-installation-mode"),
         "hybrid\n",
     )
     .unwrap();
-    reject_0078_snapshot(&f, &hybrid, stale.path(), &stale_config, "journal head").await;
+    reject_0083_snapshot(&f, &hybrid, stale.path(), &stale_config, "journal head").await;
     let reverse_report = f.root.path().join(".githearth-cutover-reverse.json");
     let committed_reverse = fs::read(&reverse_report).unwrap();
     fs::remove_file(&reverse_report).unwrap();
     f.mark("scion_only");
     // The reverse replay is durable, but the legacy report and new mode
     // marker have not been published. The same root can finish the reversal.
-    migrate_0078(&f, &scion).await;
-    rewind_to_0078(&f).await;
+    migrate_0083(&f, &scion).await;
+    rewind_to_0083(&f).await;
     fs::write(reverse_report, committed_reverse).unwrap();
     // The next prefix has the report but still carries the source marker.
-    migrate_0078(&f, &scion).await;
-    rewind_to_0078(&f).await;
+    migrate_0083(&f, &scion).await;
+    rewind_to_0083(&f).await;
     f.mark("hybrid");
-    migrate_0078(&f, &hybrid).await;
+    migrate_0083(&f, &hybrid).await;
     assert_eq!(oid(&bare, MAIN), replayed);
 }
 
-fn write_0078_report(path: &Path, mut report: Value) {
+fn write_0083_report(path: &Path, mut report: Value) {
     report.as_object_mut().unwrap().remove("replay_baseline");
     fs::write(path, serde_json::to_vec(&report).unwrap()).unwrap();
 }
@@ -2707,7 +2712,7 @@ async fn assert_legacy_handoff_pending(f: &Fixture, path: &Path, action: &str) {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_upgrades_0078_unapplied_reverse_journal() {
+async fn cutover_upgrades_0083_unapplied_reverse_journal() {
     use githearth_git::journal::Journal;
 
     for (step, mapping_lost) in [
@@ -2760,7 +2765,7 @@ async fn cutover_upgrades_0078_unapplied_reverse_journal() {
             .await
             .unwrap();
         let switch_path = f.root.path().join(".githearth-cutover-switch.json");
-        write_0078_report(&switch_path, switched);
+        write_0083_report(&switch_path, switched);
         report(&scion, "fence").await;
         let journal = bare.join("githearth/journal");
         let initial_len = journal.metadata().map_or(0, |entry| entry.len());
@@ -2800,7 +2805,7 @@ async fn cutover_upgrades_0078_unapplied_reverse_journal() {
             let path = invalid
                 .path()
                 .join(bare.strip_prefix(f.root.path()).unwrap());
-            let prepared = Journal::open_read_only(&path)
+            let prepared = Journal::inspect(&path, false)
                 .unwrap()
                 .records_after(0)
                 .last()
@@ -2852,9 +2857,9 @@ async fn cutover_upgrades_0078_unapplied_reverse_journal() {
             );
             snapshot
         });
-        rewind_to_0078(&f).await;
+        rewind_to_0083(&f).await;
         if let Some(snapshot) = lost_retention {
-            reject_0078_snapshot(
+            reject_0083_snapshot(
                 &f,
                 &scion,
                 snapshot.path(),
@@ -2864,7 +2869,7 @@ async fn cutover_upgrades_0078_unapplied_reverse_journal() {
             .await;
         }
         if let Some(invalid) = invalid {
-            reject_0078_snapshot(
+            reject_0083_snapshot(
                 &f,
                 &scion,
                 invalid.path(),
@@ -2874,7 +2879,7 @@ async fn cutover_upgrades_0078_unapplied_reverse_journal() {
             .await;
         }
         let before = fs::read(&journal).unwrap();
-        run_migrate_0078(&f, &scion).await;
+        run_migrate_0083(&f, &scion).await;
         assert_legacy_handoff_pending(&f, &scion, "reverse").await;
         assert_eq!(fs::read(journal).unwrap(), before, "{step}");
         let reversed = report(&scion, "reverse").await;
@@ -2976,7 +2981,7 @@ fn substitute_reverse_commit(
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_rejects_0078_substituted_reverse_commits() {
+async fn cutover_rejects_0083_substituted_reverse_commits() {
     for count in [2, 3] {
         let f = hybrid_fixture().await;
         let work = tempfile::tempdir().unwrap();
@@ -3011,7 +3016,7 @@ async fn cutover_rejects_0078_substituted_reverse_commits() {
                     .to_owned(),
             );
         }
-        write_0078_report(
+        write_0083_report(
             &f.root.path().join(".githearth-cutover-switch.json"),
             switched,
         );
@@ -3071,9 +3076,9 @@ async fn cutover_rejects_0078_substituted_reverse_commits() {
             })
             .collect();
         let intact = (count == 2).then(|| legacy_snapshot(&f));
-        rewind_to_0078(&f).await;
+        rewind_to_0083(&f).await;
         for snapshot in &snapshots {
-            reject_0078_snapshot(
+            reject_0083_snapshot(
                 &f,
                 &scion,
                 snapshot.path(),
@@ -3094,7 +3099,7 @@ async fn cutover_rejects_0078_substituted_reverse_commits() {
                 .execute(&f.db.pool)
                 .await
                 .unwrap();
-            reject_0078_snapshot(
+            reject_0083_snapshot(
                 &f,
                 &scion,
                 snapshots[0].path(),
@@ -3129,7 +3134,7 @@ async fn cutover_rejects_0078_substituted_reverse_commits() {
                 .execute(&f.db.pool)
                 .await
                 .unwrap();
-            reject_0078_snapshot(
+            reject_0083_snapshot(
                 &f,
                 &scion,
                 intact.path(),
@@ -3141,7 +3146,7 @@ async fn cutover_rejects_0078_substituted_reverse_commits() {
                 .execute(&f.db.pool)
                 .await
                 .unwrap();
-            reject_0078_snapshot(
+            reject_0083_snapshot(
                 &f,
                 &scion,
                 intact.path(),
@@ -3155,7 +3160,7 @@ async fn cutover_rejects_0078_substituted_reverse_commits() {
                 .await
                 .unwrap();
         }
-        run_migrate_0078(&f, &scion).await;
+        run_migrate_0083(&f, &scion).await;
         assert_legacy_handoff_pending(&f, &scion, "reverse").await;
 
         // Also check the bound source. The command must validate the journal
@@ -3170,10 +3175,7 @@ async fn cutover_rejects_0078_substituted_reverse_commits() {
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
-        assert!(
-            stderr.contains("differs from deterministic replay"),
-            "{stderr}"
-        );
+        assert!(stderr.contains("journal authentication failed"), "{stderr}");
         assert!(stderr.contains("fenced-backup recovery"), "{stderr}");
         assert_legacy_handoff_pending(&f, &scion, "reverse").await;
         let state: (i64, i64, i64) = sqlx::query_as(
@@ -3204,7 +3206,7 @@ async fn cutover_rejects_0078_substituted_reverse_commits() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_upgrades_0078_reverse_report_ahead_of_wal() {
+async fn cutover_upgrades_0083_reverse_report_ahead_of_wal() {
     for (marker, loss) in [
         ("scion_only", "receipts"),
         ("hybrid", "cursor"),
@@ -3236,7 +3238,7 @@ async fn cutover_upgrades_0078_reverse_report_ahead_of_wal() {
             .unwrap();
         let revision = edited.revision.to_string();
         let revision = revision.strip_prefix("scion:sha256:").unwrap();
-        write_0078_report(
+        write_0083_report(
             &f.root.path().join(".githearth-cutover-switch.json"),
             switched,
         );
@@ -3246,7 +3248,7 @@ async fn cutover_upgrades_0078_reverse_report_ahead_of_wal() {
             .as_str()
             .unwrap()
             .to_owned();
-        write_0078_report(
+        write_0083_report(
             &f.root.path().join(".githearth-cutover-reverse.json"),
             reversed,
         );
@@ -3293,13 +3295,13 @@ async fn cutover_upgrades_0078_reverse_report_ahead_of_wal() {
             let path = snapshot.path().join(".githearth-cutover-reverse.json");
             let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             report["repositories"][0]["replayed_revisions"][revision] = json!(initial);
-            write_0078_report(&path, report);
+            write_0083_report(&path, report);
             snapshot
         });
-        rewind_to_0078(&f).await;
+        rewind_to_0083(&f).await;
         f.mark(marker);
         if let Some(snapshot) = invalid_report {
-            reject_0078_snapshot(
+            reject_0083_snapshot(
                 &f,
                 &scion,
                 snapshot.path(),
@@ -3308,7 +3310,7 @@ async fn cutover_upgrades_0078_reverse_report_ahead_of_wal() {
             )
             .await;
         }
-        run_migrate_0078(&f, &scion).await;
+        run_migrate_0083(&f, &scion).await;
         assert_legacy_handoff_pending(&f, &scion, "reverse").await;
         let journal = bare.join("githearth/journal");
         let before = fs::read(&journal).ok();
@@ -3340,7 +3342,7 @@ async fn cutover_upgrades_0078_reverse_report_ahead_of_wal() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_upgrades_0078_interrupted_second_switch() {
+async fn cutover_upgrades_0083_interrupted_second_switch() {
     for (report_replaced, baseline_advanced) in [(false, true), (true, true), (false, false)] {
         let f = hybrid_fixture().await;
         let work = tempfile::tempdir().unwrap();
@@ -3369,7 +3371,7 @@ async fn cutover_upgrades_0078_interrupted_second_switch() {
         }
         report(&scion, "fence").await;
         let stale = legacy_snapshot(&f);
-        write_0078_report(
+        write_0083_report(
             &stale.path().join(".githearth-cutover-switch.json"),
             first.clone(),
         );
@@ -3379,7 +3381,7 @@ async fn cutover_upgrades_0078_interrupted_second_switch() {
         )
         .unwrap();
         let reversed = report(&scion, "reverse").await;
-        write_0078_report(&reverse_path, reversed);
+        write_0083_report(&reverse_path, reversed);
         let first_reverse = fs::read(&reverse_path).unwrap();
         let replayed = oid(&bare, MAIN);
         journal_ref_change(
@@ -3397,7 +3399,7 @@ async fn cutover_upgrades_0078_interrupted_second_switch() {
             first["replay_baseline"] != second["replay_baseline"],
             baseline_advanced
         );
-        write_0078_report(
+        write_0083_report(
             &switch_path,
             if report_replaced {
                 second.clone()
@@ -3406,8 +3408,8 @@ async fn cutover_upgrades_0078_interrupted_second_switch() {
             },
         );
         f.mark("hybrid");
-        rewind_to_0078(&f).await;
-        reject_0078_snapshot(
+        rewind_to_0083(&f).await;
+        reject_0083_snapshot(
             &f,
             &hybrid,
             stale.path(),
@@ -3415,7 +3417,7 @@ async fn cutover_upgrades_0078_interrupted_second_switch() {
             "journal head",
         )
         .await;
-        run_migrate_0078(&f, &hybrid).await;
+        run_migrate_0083(&f, &hybrid).await;
         if report_replaced || !baseline_advanced {
             verify_installation(&f, &hybrid).await;
         } else {
@@ -3445,9 +3447,9 @@ async fn cutover_upgrades_0078_interrupted_second_switch() {
             .unwrap();
         report(&scion, "fence").await;
         interrupt_reverse(&scion, work.path(), "CUTOVER_REVERSE_REF").await;
-        write_0078_report(&switch_path, resumed);
-        rewind_to_0078(&f).await;
-        run_migrate_0078(&f, &scion).await;
+        write_0083_report(&switch_path, resumed);
+        rewind_to_0083(&f).await;
+        run_migrate_0083(&f, &scion).await;
         assert_legacy_handoff_pending(&f, &scion, "reverse").await;
         let second_reverse = report(&scion, "reverse").await;
         verify_installation(&f, &hybrid).await;
@@ -3455,20 +3457,20 @@ async fn cutover_upgrades_0078_interrupted_second_switch() {
 
         // The whole replay may be applied before the newer reverse report
         // replaces the first. The source can still finish publishing Hybrid.
-        rewind_to_0078(&f).await;
+        rewind_to_0083(&f).await;
         fs::write(&reverse_path, first_reverse).unwrap();
         f.mark("scion_only");
-        migrate_0078(&f, &scion).await;
+        migrate_0083(&f, &scion).await;
         report(&scion, "reverse").await;
-        rewind_to_0078(&f).await;
-        write_0078_report(&reverse_path, second_reverse);
-        migrate_0078(&f, &hybrid).await;
+        rewind_to_0083(&f).await;
+        write_0083_report(&reverse_path, second_reverse);
+        migrate_0083(&f, &hybrid).await;
     }
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_upgrades_a_pending_0081_reversal() {
+async fn cutover_upgrades_a_pending_0084_reversal() {
     let f = hybrid_fixture().await;
     let work = tempfile::tempdir().unwrap();
     seeded_repository(&f, work.path());
@@ -3479,12 +3481,12 @@ async fn cutover_upgrades_a_pending_0081_reversal() {
     interrupt_reverse(&scion, work.path(), "CUTOVER_PROFILE_COMMITTED").await;
     sqlx::raw_sql(
         "ALTER TABLE installation_identity DROP COLUMN legacy_cutover_pending;
-         DELETE FROM _sqlx_migrations WHERE version = 83",
+         DELETE FROM _sqlx_migrations WHERE version = 85",
     )
     .execute(&f.db.pool)
     .await
     .unwrap();
-    run_migrate_0078(&f, &scion).await;
+    run_migrate_0083(&f, &scion).await;
     let mode = f.root.path().join(".githearth-installation-mode");
     assert_eq!(fs::read_to_string(&mode).unwrap(), "scion_only\n");
     report(&scion, "reverse").await;
@@ -3516,12 +3518,12 @@ async fn cutover_binding_transactions_override_async_commit() {
     assert_eq!(setting, "off");
     connection.close().await;
 
-    // Recreate an unbound pre-0081 database, keeping a trigger on the identity
+    // Recreate an unbound pre-0084 database, keeping a trigger on the identity
     // table so each reservation and handoff must override the session default.
     sqlx::raw_sql(
         "DELETE FROM installation_identity;
          ALTER TABLE installation_identity DROP COLUMN legacy_cutover_pending, DROP COLUMN cutover_source;
-         DELETE FROM _sqlx_migrations WHERE version >= 81;
+         DELETE FROM _sqlx_migrations WHERE version >= 84;
          CREATE FUNCTION assert_durable_binding() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
              IF current_setting('synchronous_commit') <> 'on' THEN
@@ -3538,13 +3540,13 @@ async fn cutover_binding_transactions_override_async_commit() {
     .unwrap();
     fs::remove_file(f.root.path().join(".githearth-storage-id")).unwrap();
     fs::remove_file(f.root.path().join(".githearth-installation-mode")).unwrap();
-    migrate_0078(&f, &hybrid).await;
+    migrate_0083(&f, &hybrid).await;
     report(&hybrid, "fence").await;
     report(&hybrid, "switch").await;
     verify_installation(&f, &scion).await;
 
     // Exercise the migration path that publishes a UUID and records an
-    // already committed legacy switch as a pending profile in 0081.
+    // already committed legacy switch as a pending profile in 0084.
     sqlx::query("DELETE FROM installation_identity")
         .execute(&f.db.pool)
         .await
@@ -3556,7 +3558,7 @@ async fn cutover_binding_transactions_override_async_commit() {
     ] {
         fs::remove_file(f.root.path().join(marker)).unwrap();
     }
-    run_migrate_0078(&f, &hybrid).await;
+    run_migrate_0083(&f, &hybrid).await;
     assert_pending_legacy_switch(&f).await;
     report(&scion, "reverse").await;
     verify_installation(&f, &hybrid).await;
@@ -3564,7 +3566,7 @@ async fn cutover_binding_transactions_override_async_commit() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
-async fn cutover_resumes_0078_unmarked_switch_in_either_direction() {
+async fn cutover_resumes_0083_unmarked_switch_in_either_direction() {
     for (action, interrupt) in [("switch", false), ("reverse", false), ("reverse", true)] {
         let f = hybrid_fixture().await;
         let work = tempfile::tempdir().unwrap();
@@ -3572,12 +3574,12 @@ async fn cutover_resumes_0078_unmarked_switch_in_either_direction() {
         let (hybrid, scion) = mode_configs(&f, work.path());
         report(&hybrid, "fence").await;
         report(&hybrid, "switch").await;
-        rewind_to_0078(&f).await;
+        rewind_to_0083(&f).await;
         let mode = f.root.path().join(".githearth-installation-mode");
         fs::remove_file(&mode).unwrap();
         fs::remove_file(f.root.path().join(".githearth-cutover-switch.json")).unwrap();
 
-        run_migrate_0078(&f, &hybrid).await;
+        run_migrate_0083(&f, &hybrid).await;
         assert_pending_legacy_switch(&f).await;
         assert!(!mode.exists());
         let storage_id = f.root.path().join(".githearth-storage-id");
@@ -3626,7 +3628,7 @@ async fn cutover_resumes_0078_unmarked_switch_in_either_direction() {
             assert!(!mode.exists());
         }
         assert_eq!(report(source, action).await["authority"], profile);
-        migrate_0078(&f, destination).await;
+        migrate_0083(&f, destination).await;
         let config = Config::load_operations(Some(destination)).unwrap();
         assert!(!githearth_server::cutover::fenced(&config).unwrap());
         assert_eq!(fs::read_to_string(&mode).unwrap().trim_end(), profile);
@@ -4194,6 +4196,7 @@ async fn cutover_reverses_again_after_previously_replayed_repository_trash_expir
     report(&hybrid_path, "fence").await;
     stop(source).await;
     let trash = storage.find_trash(f.repository).unwrap().unwrap();
+    storage.retain_trash_journal(&trash).unwrap();
     storage.remove_trash_entry(&trash).unwrap();
 
     let switched_again = report(&hybrid_path, "switch").await;
@@ -4214,4 +4217,97 @@ async fn cutover_reverses_again_after_previously_replayed_repository_trash_expir
     .await
     .unwrap();
     assert!(receipt_exists);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_skips_organization_erasure_journals_after_a_previous_reversal() {
+    let f = hybrid_fixture().await;
+    let work = tempfile::tempdir().unwrap();
+    let (storage, bare, baseline) = seeded_repository(&f, work.path());
+    let (hybrid_path, scion_path) = mode_configs(&f, work.path());
+    journal_ref_change(
+        &f,
+        &hybrid_path,
+        &bare,
+        "refs/heads/erasure-check",
+        &"0".repeat(baseline.len()),
+        &baseline,
+    )
+    .await;
+    report(&hybrid_path, "fence").await;
+    let switched = report(&hybrid_path, "switch").await;
+    let tip = scion_tip(&switched, f.repository, MAIN);
+    f.open()
+        .publish(
+            &f.actor,
+            f.repository,
+            change(
+                Some(MAIN),
+                Some(&tip),
+                std::slice::from_ref(&tip),
+                "erased-file",
+                b"erased Scion payload",
+            ),
+        )
+        .await
+        .unwrap();
+    report(&scion_path, "fence").await;
+    report(&scion_path, "reverse").await;
+
+    sqlx::query("UPDATE accounts SET is_admin = true WHERE id = $1")
+        .bind(f.actor.account_id().unwrap())
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    let hybrid = Config::load(Some(&hybrid_path)).unwrap();
+    let source = start(&hybrid_path, "serve", hybrid.bind, None).await;
+    let (status, body, _, _) = Http::request_at(
+        hybrid.bind,
+        "DELETE",
+        &format!("/api/v1/organizations/{}", f.organization),
+        &f.session().await,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 204, "{body}");
+    report(&hybrid_path, "fence").await;
+    stop(source).await;
+    assert!(!bare.exists());
+    assert!(!f.dir().exists());
+    let projected: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM scion_changesets WHERE repository_id = $1)",
+    )
+    .bind(f.repository)
+    .fetch_one(&f.db.pool)
+    .await
+    .unwrap();
+    assert!(!projected);
+    assert!(storage.retained_journal(f.repository).unwrap().is_none());
+    let (erased, sequence, applied): (bool, i64, i64) = sqlx::query_as(
+        "SELECT h.erased, h.sequence, r.journal_applied FROM repository_journal_heads h
+         JOIN repositories r ON r.id = h.repository_id WHERE r.id = $1",
+    )
+    .bind(f.repository)
+    .fetch_one(&f.db.pool)
+    .await
+    .unwrap();
+    assert!(erased);
+    assert_eq!(sequence, 0);
+    assert!(applied > 0);
+
+    for (config, action) in [(&hybrid_path, "switch"), (&scion_path, "reverse")] {
+        report(config, "fence").await;
+        let result = report(config, action).await;
+        let repository = item(&result, f.repository);
+        assert_eq!(repository["metadata_only"], true);
+        assert_eq!(repository["journal_position"], 0);
+        assert_eq!(repository["replayed_operations"], json!({}));
+    }
+
+    githearth_server::cutover::recover_hybrid_journals(&hybrid, &f.db.pool)
+        .await
+        .unwrap();
+    assert!(!bare.exists());
 }

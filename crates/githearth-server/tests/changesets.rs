@@ -2,6 +2,8 @@
 mod cutover;
 #[path = "support/database.rs"]
 mod database;
+#[path = "support/journal.rs"]
+mod journal;
 #[path = "support/migrated_database.rs"]
 mod migrated_database;
 #[path = "changesets/operations.rs"]

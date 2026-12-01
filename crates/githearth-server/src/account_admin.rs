@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    routing::post,
+    routing::{get, post},
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -35,20 +35,23 @@ type ApiResult<T> = Result<T, ApiError>;
 /// Administrator-only endpoints plus the account owner's own password change.
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
-        .route(
-            "/api/v1/admin/accounts",
-            post(create_account).get(list_accounts),
-        )
+        .route("/api/v1/admin/accounts", post(create_account))
         .route("/api/v1/admin/accounts/{id}/disable", post(disable_account))
-        .route("/api/v1/admin/accounts/{id}/enable", post(enable_account))
         .route("/api/v1/admin/accounts/{id}/promote", post(promote_account))
         .route("/api/v1/admin/accounts/{id}/demote", post(demote_account))
+        .route("/api/v1/me/reauthenticate", post(reauthenticate))
+        .route("/api/v1/user/password", post(change_own_password))
+}
+
+pub(crate) fn recovery_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/admin/accounts", get(list_accounts))
+        .route("/api/v1/admin/accounts/{id}/enable", post(enable_account))
         .route(
             "/api/v1/admin/accounts/{id}/password-reset",
             post(reset_password),
         )
-        .route("/api/v1/me/reauthenticate", post(reauthenticate))
-        .route("/api/v1/user/password", post(change_own_password))
+        .route("/api/v1/password-reset/redeem", post(redeem_password_reset))
 }
 
 /// A site-wide serializer for the last-enabled-administrator rule. Every
@@ -56,6 +59,27 @@ pub(crate) fn router() -> Router<AppState> {
 /// different administrator take it in turn and the second sees the first
 /// change and is refused.
 const ENABLED_ADMINS_LOCK: i64 = 706_918_232;
+
+pub(crate) async fn lock_enabled_admins(conn: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(ENABLED_ADMINS_LOCK)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn another_enabled_admin(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM accounts
+         WHERE is_admin AND NOT suspended AND NOT must_change_password AND id <> $1)",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await
+}
 
 /// Shortest accepted password, in bytes, as enforced by the operator bootstrap.
 /// There is deliberately no default or generated password.
@@ -257,7 +281,7 @@ pub(crate) async fn hash_password_async(state: &AppState, password: Secret) -> A
 
 async fn load_view(tx: &mut sqlx::PgConnection, id: Uuid) -> ApiResult<AccountView> {
     sqlx::query_as::<_, AccountView>(&format!(
-        "SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE id = $1"
+        "SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE id = $1 AND deleted_at IS NULL"
     ))
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -293,7 +317,7 @@ async fn list_accounts(
 /// the last id of a page passed back as `after`.
 pub async fn list(pool: &PgPool, after: Option<Uuid>, limit: i64) -> ApiResult<Vec<AccountView>> {
     Ok(sqlx::query_as::<_, AccountView>(&format!(
-        "SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT $2"
+        "SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT $2"
     ))
     .bind(after)
     .bind(limit)
@@ -324,15 +348,13 @@ pub async fn disable_inner(state: &AppState, actor: Uuid, id: Uuid) -> ApiResult
         ));
     }
     let mut tx = state.pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(ENABLED_ADMINS_LOCK)
-        .execute(&mut *tx)
-        .await?;
-    let row: Option<(bool, bool)> =
-        sqlx::query_as("SELECT is_admin, suspended FROM accounts WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    lock_enabled_admins(&mut tx).await?;
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT is_admin, suspended FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some((is_admin, suspended)) = row else {
         return Err(not_found());
     };
@@ -345,13 +367,7 @@ pub async fn disable_inner(state: &AppState, actor: Uuid, id: Uuid) -> ApiResult
         // the question is whether any *other* enabled administrator remains.
         // A reset-pending account cannot sign in, so it cannot serve as the
         // usable administrator that survives another administrator's disable.
-        let another: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM accounts \
-             WHERE is_admin AND NOT suspended AND NOT must_change_password AND id <> $1)",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let another = another_enabled_admin(&mut tx, id).await?;
         if !another {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -411,11 +427,12 @@ async fn enable_account(
 /// it was disabled, so nothing issued before the disable resumes by itself.
 pub async fn enable_inner(state: &AppState, actor: Uuid, id: Uuid) -> ApiResult<AccountView> {
     let mut tx = state.pool.begin().await?;
-    let row: Option<bool> =
-        sqlx::query_scalar("SELECT suspended FROM accounts WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let row: Option<bool> = sqlx::query_scalar(
+        "SELECT suspended FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some(suspended) = row else {
         return Err(not_found());
     };
@@ -455,15 +472,13 @@ async fn promote_account(
 /// administrator is the requested state and records nothing new.
 pub async fn promote_inner(state: &AppState, actor: Uuid, id: Uuid) -> ApiResult<AccountView> {
     let mut tx = state.pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(ENABLED_ADMINS_LOCK)
-        .execute(&mut *tx)
-        .await?;
-    let row: Option<(bool, bool)> =
-        sqlx::query_as("SELECT is_admin, suspended FROM accounts WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    lock_enabled_admins(&mut tx).await?;
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT is_admin, suspended FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some((is_admin, suspended)) = row else {
         return Err(not_found());
     };
@@ -514,15 +529,13 @@ pub async fn demote_inner(state: &AppState, actor: Uuid, id: Uuid) -> ApiResult<
         ));
     }
     let mut tx = state.pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(ENABLED_ADMINS_LOCK)
-        .execute(&mut *tx)
-        .await?;
-    let row: Option<(bool, bool)> =
-        sqlx::query_as("SELECT is_admin, suspended FROM accounts WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    lock_enabled_admins(&mut tx).await?;
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT is_admin, suspended FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some((is_admin, suspended)) = row else {
         return Err(not_found());
     };
@@ -533,13 +546,7 @@ pub async fn demote_inner(state: &AppState, actor: Uuid, id: Uuid) -> ApiResult<
     if !suspended {
         // Count only administrators who can actually sign in: a reset-pending
         // one cannot, so it must not satisfy the last-administrator rule.
-        let another: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM accounts \
-             WHERE is_admin AND NOT suspended AND NOT must_change_password AND id <> $1)",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let another = another_enabled_admin(&mut tx, id).await?;
         if !another {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -709,11 +716,12 @@ pub async fn change_password(
     new_password: Secret,
 ) -> ApiResult<()> {
     check_password(new_password.expose())?;
-    let username: Option<String> =
-        sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1 AND NOT suspended")
-            .bind(account_id)
-            .fetch_optional(&state.pool)
-            .await?;
+    let username: Option<String> = sqlx::query_scalar(
+        "SELECT username FROM accounts WHERE id = $1 AND deleted_at IS NULL AND NOT suspended",
+    )
+    .bind(account_id)
+    .fetch_optional(&state.pool)
+    .await?;
     let Some(username) = username else {
         return Err(crate::unauthorized());
     };
@@ -850,11 +858,13 @@ async fn reset_password(
 /// do nothing until it redeems the code and sets its own password.
 pub async fn reset_password_inner(state: &AppState, actor: Uuid, id: Uuid) -> ApiResult<ResetCode> {
     let mut tx = state.pool.begin().await?;
-    let username: Option<String> =
-        sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    lock_enabled_admins(&mut tx).await?;
+    let username: Option<String> = sqlx::query_scalar(
+        "SELECT username FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some(username) = username else {
         return Err(not_found());
     };

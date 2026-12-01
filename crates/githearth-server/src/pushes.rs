@@ -91,6 +91,7 @@ pub async fn apply_committed(
     }
 
     let mut tx = conn.begin().await?;
+    crate::locks::audit_actor(&mut tx, actor).await?;
     let rows_affected = sqlx::query(
         "INSERT INTO repository_pushes (repository_id, journal_sequence, operation_id, actor_id)
          VALUES ($1, $2, $3, $4)
@@ -135,21 +136,23 @@ pub async fn apply_committed(
         // A push to a pull request's source branch re-targets or cancels any
         // auto-merge on it (see `auto_merge::apply_source_update`). The re-targeted ids are
         // returned so the caller can re-drive their auto-merge afterward.
+        let mut cancelled = Vec::new();
         for u in &prepared.updates {
-            retargeted.extend(
-                crate::auto_merge::apply_source_update(
-                    &mut tx,
-                    &locked_pulls,
-                    repository_id,
-                    &u.reference,
-                    &u.old,
-                    &u.new,
-                    actor,
-                )
-                .await?,
-            );
+            let update = crate::auto_merge::apply_source_update(
+                &mut tx,
+                &locked_pulls,
+                repository_id,
+                &u.reference,
+                &u.old,
+                &u.new,
+                actor,
+            )
+            .await?;
+            retargeted.extend(update.retargeted);
+            cancelled.extend(update.cancelled);
         }
 
+        crate::auto_merge::enqueue_source_rechecks(&mut tx, &mut retargeted, actor.id).await?;
         // A branch push may move the source branch of open pull requests, so
         // re-request reviews from the changed files' code owners.
         if !branches.is_empty() {
@@ -162,7 +165,7 @@ pub async fn apply_committed(
                 "SELECT pr.id, r.organization_id FROM pull_requests pr \
                  JOIN repositories r ON r.id = pr.repository_id \
                  WHERE pr.source_repository_id = $1 AND pr.state = 'open' AND NOT pr.draft \
-                   AND pr.source_branch = ANY($2)",
+                   AND pr.source_branch = ANY($2) ORDER BY pr.id",
             )
             .bind(repository_id)
             .bind(&branches)
@@ -180,17 +183,27 @@ pub async fn apply_committed(
                 .await?;
             }
         }
+        let organization: Uuid =
+            sqlx::query_scalar("SELECT organization_id FROM repositories WHERE id = $1")
+                .bind(repository_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        crate::locks::audit_chains(
+            &mut tx,
+            std::iter::once(organization).chain(cancelled.iter().map(|&(_, org)| org)),
+        )
+        .await?;
+        crate::auto_merge::audit_source_cancellations(&mut tx, cancelled, actor).await?;
         let audit_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO audit_events (id, organization_id, actor_id, actor_kind, actor_account_id, kind)
-             SELECT $1, r.organization_id, $2, $3, $4, 'repository.pushed'
-             FROM repositories r WHERE r.id = $5",
+             VALUES ($1, $5, $2, $3, $4, 'repository.pushed')",
         )
         .bind(audit_id)
         .bind(actor.id)
         .bind(actor.kind)
         .bind(actor.account)
-        .bind(repository_id)
+        .bind(organization)
         .execute(&mut *tx)
         .await?;
         let credential: Option<(String, Option<Uuid>)> = sqlx::query_as(
@@ -205,8 +218,7 @@ pub async fn apply_committed(
         };
         sqlx::query(
             "INSERT INTO outbox_events (id, organization_id, kind, payload)
-             SELECT $1, r.organization_id, 'repository.pushed', $2
-             FROM repositories r WHERE r.id = $3",
+             VALUES ($1, $3, 'repository.pushed', $2)",
         )
         .bind(audit_id)
         .bind(serde_json::json!({
@@ -224,7 +236,7 @@ pub async fn apply_committed(
                 "new": u.new,
             })).collect::<Vec<_>>(),
         }))
-        .bind(repository_id)
+        .bind(organization)
         .execute(&mut *tx)
         .await?;
     }
@@ -529,6 +541,7 @@ pub enum ReplayError {
     Storage(githearth_git::StorageError),
     Database(sqlx::Error),
     Invalid(&'static str),
+    Quota(String),
 }
 
 impl fmt::Display for ReplayError {
@@ -545,6 +558,7 @@ impl fmt::Display for ReplayError {
             ReplayError::Storage(e) => write!(f, "storage error: {e}"),
             ReplayError::Database(e) => write!(f, "database error: {e}"),
             ReplayError::Invalid(m) => write!(f, "invalid journal record: {m}"),
+            ReplayError::Quota(reason) => f.write_str(reason),
         }
     }
 }
@@ -555,7 +569,7 @@ impl std::error::Error for ReplayError {
             ReplayError::Journal(e) => Some(e),
             ReplayError::Storage(e) => Some(e),
             ReplayError::Database(e) => Some(e),
-            ReplayError::Diverged { .. } | ReplayError::Invalid(_) => None,
+            ReplayError::Diverged { .. } | ReplayError::Invalid(_) | ReplayError::Quota(_) => None,
         }
     }
 }
@@ -582,8 +596,7 @@ pub async fn replay(
     state: &crate::AppState,
     repository: Uuid,
 ) -> Result<ReplaySummary, ReplayError> {
-    let (summary, retargeted) =
-        replay_metadata(&state.pool, &state.storage, &state.config, repository).await?;
+    let (summary, retargeted) = replay_metadata(state, repository).await?;
     redrive_auto_merges(state, retargeted).await;
     Ok(summary)
 }
@@ -594,25 +607,27 @@ pub(crate) async fn replay_with_deferred_auto_merge(
     state: &crate::AppState,
     repository: Uuid,
 ) -> Result<ReplaySummary, ReplayError> {
-    let (summary, retargeted) =
-        replay_metadata(&state.pool, &state.storage, &state.config, repository).await?;
+    let (summary, retargeted) = replay_metadata(state, repository).await?;
     if !retargeted.is_empty() {
         let state = state.clone();
-        tokio::spawn(async move { redrive_auto_merges(&state, retargeted).await });
+        let write = state.maintenance.track_write();
+        tokio::spawn(async move {
+            let _write = write;
+            redrive_auto_merges(&state, retargeted).await;
+        });
     }
     Ok(summary)
 }
 
 pub(crate) async fn replay_metadata(
-    pool: &sqlx::PgPool,
-    storage: &std::sync::Arc<githearth_git::layout::Storage>,
-    config: &crate::config::Config,
+    state: &crate::AppState,
     repository: Uuid,
 ) -> Result<(ReplaySummary, Vec<Uuid>), ReplayError> {
     replay_metadata_at(
-        pool,
-        &storage.repository_path(repository),
-        config,
+        &state.pool,
+        &state.checkpoint_pool,
+        state.storage.repository_path(repository),
+        &state.config,
         repository,
     )
     .await
@@ -620,30 +635,22 @@ pub(crate) async fn replay_metadata(
 
 pub(crate) async fn replay_metadata_at(
     pool: &sqlx::PgPool,
-    repo_path: &std::path::Path,
+    checkpoints: &sqlx::PgPool,
+    repo_path: std::path::PathBuf,
     config: &crate::config::Config,
     repository: Uuid,
 ) -> Result<(ReplaySummary, Vec<Uuid>), ReplayError> {
-    let mut conn = pool.acquire().await?;
-    let applied = applied_through(&mut conn, repository).await?;
-    drop(conn);
+    let (applied, journal) =
+        crate::journal_auth::repair_checkpoint(checkpoints, repo_path.clone(), repository).await?;
+    if journal.last_sequence() <= applied {
+        return Ok((ReplaySummary::default(), Vec::new()));
+    }
+    let path = repo_path.clone();
 
-    let path = repo_path.to_owned();
     let (records, outcomes) = tokio::task::spawn_blocking(move || {
-        let repo_path = path;
-        let journal =
-            githearth_git::journal::Journal::open(&repo_path).map_err(ReplayError::Journal)?;
         let records: Vec<Record> = journal.records_after(0).cloned().collect();
-        let refs_now =
-            githearth_git::layout::read_refs(&repo_path).map_err(ReplayError::Storage)?;
-        let outcomes = if records
-            .last()
-            .is_some_and(|record| record.sequence > applied)
-        {
-            journal_outcomes(&journal, &records, &refs_now, repository, applied)?
-        } else {
-            HashMap::new()
-        };
+        let refs_now = githearth_git::layout::read_refs(&path).map_err(ReplayError::Storage)?;
+        let outcomes = journal_outcomes(&journal, &records, &refs_now, repository, applied)?;
         Ok::<_, ReplayError>((records, outcomes))
     })
     .await
@@ -652,15 +659,11 @@ pub(crate) async fn replay_metadata_at(
     let mut summary = ReplaySummary::default();
     let mut retargeted = Vec::new();
     let mut i = records.partition_point(|record| record.sequence <= applied);
-    if i == records.len() {
-        return Ok((summary, retargeted));
-    }
-    let mut conn = pool.acquire().await?;
     while i < records.len() {
         let prepared = records[i].clone();
         if prepared.kind != Kind::Prepared {
             // A resolved marker with no preceding prepared record: skip past it.
-            advance(&mut conn, repository, prepared.sequence).await?;
+            advance(&mut *pool.acquire().await?, repository, prepared.sequence).await?;
             i += 1;
             continue;
         }
@@ -671,8 +674,24 @@ pub(crate) async fn replay_metadata_at(
             _ => None,
         };
         if let Some(kind) = recovered_kind {
-            append_recovered_marker(repo_path, prepared.operation, prepared.sequence, kind).await?;
+            crate::journal_auth::append_checkpointed_record(
+                checkpoints,
+                repo_path.clone(),
+                repository,
+                Record {
+                    sequence: 0,
+                    operation: prepared.operation,
+                    kind,
+                    prepared_sequence: Some(prepared.sequence),
+                    actor: None,
+                    principal: None,
+                    origin: None,
+                    updates: Vec::new(),
+                },
+            )
+            .await?;
         }
+        let mut conn = pool.acquire().await?;
         match outcome {
             Outcome::Committed | Outcome::CommittedMarkerLost => {
                 match prepared.origin {
@@ -725,24 +744,6 @@ async fn redrive_auto_merges(state: &crate::AppState, retargeted: Vec<Uuid>) {
     for pull_request_id in retargeted {
         crate::merge_worker::recheck_pull(state, pull_request_id).await;
     }
-}
-
-async fn append_recovered_marker(
-    repo_path: &std::path::Path,
-    operation: Uuid,
-    prepared_sequence: u64,
-    kind: Kind,
-) -> Result<u64, ReplayError> {
-    let repo_path = repo_path.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let mut journal =
-            githearth_git::journal::Journal::open(&repo_path).map_err(ReplayError::Journal)?;
-        journal
-            .append_recovered_marker(operation, kind, prepared_sequence)
-            .map_err(ReplayError::Journal)
-    })
-    .await
-    .map_err(|_| ReplayError::Invalid("journal task panicked"))?
 }
 
 #[cfg(test)]

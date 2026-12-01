@@ -170,6 +170,12 @@ pub(crate) async fn load_repo_from_snapshot(
     // Load the same principal (including token confinement) for the resolved
     // organization. A tombstone is visible only to readers of its destination.
     let facts = load_facts(conn, org_id).await?.ok_or_else(not_found)?;
+    if facts::federation_unavailable(conn, &facts).await? {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            facts::FEDERATION_UNAVAILABLE,
+        ));
+    }
     let loaded = Loaded {
         actor_id,
         auth_age,
@@ -806,14 +812,9 @@ pub(crate) async fn create(
                     }
                 }
             };
-            // Only the first attempt emits repository.created; a resume reuses
-            // the already-committed row and must not replay the event.
-            if idem.prior_operation_id.is_none() {
-                event(&mut tx, Some(org_id), actor.id, "repository.created").await?;
-            }
             if state.scion.is_some() {
-                // Native storage is allocated by the first edit. Publish the
-                // empty repository and the idempotency receipt in one commit.
+                // Native storage is allocated by the first edit. Activate the
+                // repository before taking the audit-chain lock.
                 repositories::set_status(
                     &mut tx,
                     repo.id,
@@ -821,6 +822,14 @@ pub(crate) async fn create(
                     RepositoryStatus::Active,
                 )
                 .await?;
+            }
+            // Only the first attempt emits repository.created; a resume reuses
+            // the already-committed row and must not replay the event.
+            if idem.prior_operation_id.is_none() {
+                event(&mut tx, Some(org_id), actor.id, "repository.created").await?;
+            }
+            if state.scion.is_some() {
+                // Publish the empty repository and receipt in one commit.
                 let row = repositories::get(&mut tx, repo.id)
                     .await?
                     .ok_or_else(not_found)?;
@@ -890,7 +899,10 @@ pub(crate) async fn create(
             let row = repositories::get(&mut tx, repo.id)
                 .await?
                 .ok_or(ApiError(StatusCode::NOT_FOUND, "not found"))?;
-            if row.organization_id != org_id || !row.name.eq_ignore_ascii_case(name) {
+            if row.organization_id != org_id
+                || !row.name.eq_ignore_ascii_case(name)
+                || row.status != RepositoryStatus::Active
+            {
                 return Err(not_found());
             }
             let result = RepositoryJson::from(&row);
@@ -1100,6 +1112,7 @@ pub(crate) async fn update(
             }
 
             let mut tx = state.pool.begin().await?;
+            crate::locks::audit_actor(&mut tx, crate::AuditActor::account(loaded.actor_id)).await?;
             if let Some(ref new_name) = input.name {
                 repositories::lock_name(&mut tx, loaded.org_id, new_name).await?;
             }
@@ -1297,6 +1310,17 @@ pub(crate) async fn delete(
                 was_failed = loaded.repo.status == RepositoryStatus::Failed;
 
                 let mut tx = state.pool.begin().await?;
+                if !crate::locks::live_organizations(
+                    &mut tx,
+                    &[loaded.org_id],
+                    crate::locks::Mode::Share,
+                )
+                .await?
+                {
+                    return Err(not_found());
+                }
+                crate::locks::audit_actor(&mut tx, crate::AuditActor::account(loaded.actor_id))
+                    .await?;
                 lock_requested_repository(&mut tx, &loaded, true).await?;
                 if !repositories::set_status(
                     &mut tx,
@@ -1310,23 +1334,35 @@ pub(crate) async fn delete(
                     authorize_name_conflict(state, actor, auth_age, loaded.org_id, name).await?;
                     return Err(not_active());
                 }
+                let closed = if state.scion.is_some() {
+                    // A Scion deletion is a database tombstone. Housekeeping
+                    // expires the history and then removes its content.
+                    repositories::mark_deleted(&mut tx, loaded.repo.id, loaded.actor_id)
+                        .await?
+                        .ok_or_else(not_active)?
+                } else {
+                    Vec::new()
+                };
+                crate::workflows::invalidate_runs(
+                    &mut tx,
+                    crate::workflows::RemovedScope::Repository,
+                    loaded.repo.id,
+                )
+                .await?;
                 if !idem
                     .record_operation(&mut tx, loaded.repo.operation_id)
                     .await?
                 {
                     return Err(idempotency::claim_lost());
                 }
-                event(
+                repositories::audit_repository_deletion(
                     &mut tx,
-                    Some(loaded.org_id),
                     loaded.actor_id,
-                    "repository.deleted",
+                    Some(loaded.org_id),
+                    closed,
                 )
                 .await?;
                 if state.scion.is_some() {
-                    // A Scion deletion is a database tombstone. Housekeeping
-                    // expires the history and then removes its content.
-                    repositories::finish_delete(&mut tx, loaded.repo.id, loaded.actor_id).await?;
                     let status = StatusCode::NO_CONTENT;
                     let body = serde_json::Value::Null;
                     if !idem.store(&mut tx, status, &body).await? {
@@ -1359,58 +1395,33 @@ pub(crate) async fn delete(
                 tx.commit().await?;
             }
 
-            // A failed create never produced a directory; a resumed delete may
-            // already have moved it to trash, so a missing source is not an error.
-            // The per-repository lock is held by the blocking worker so a
-            // cancelled request cannot drop it while the directory operator is
-            // still running.
             let repo_id = loaded.repo.id;
-            let storage = state.storage.clone();
-            let guard = storage
+            let guard = state
+                .storage
                 .lock_repository(repo_id)
                 .await
                 .map_err(|_| storage_error())?;
-            let trash_result = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                if was_failed {
-                    return Ok(());
-                }
-                match storage.trash(repo_id) {
-                    Ok(_) => Ok(()),
-                    Err(githearth_git::StorageError::Io(e))
-                        if e.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            })
-            .await
-            .map_err(|_| {
-                ApiError(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "storage operation failed",
-                )
-            })?;
-
-            match trash_result {
-                Ok(_) => {
-                    // Store the response atomically with the mark-deleted step.
-                    let mut tx = state.pool.begin().await?;
-                    repositories::finish_delete(&mut tx, repo_id, loaded.actor_id).await?;
-                    let status = StatusCode::NO_CONTENT;
-                    let body = serde_json::Value::Null;
-                    if !idem.store(&mut tx, status, &body).await? {
-                        return Err(idempotency::claim_lost());
-                    }
-                    tx.commit().await?;
-                    Ok((status, body))
-                }
-                Err(_) => Err(ApiError(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "repository storage unavailable",
-                )),
+            let current = repositories::get(&mut *state.pool.acquire().await?, repo_id).await?;
+            if !was_failed && current.is_some_and(|row| row.status == RepositoryStatus::Deleting)
+            {
+                crate::reconcile::trash_repository(state, repo_id, guard)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(repository_id = %repo_id, %error, "repository delete could not move storage");
+                        ApiError(StatusCode::SERVICE_UNAVAILABLE, "repository storage unavailable")
+                    })?;
             }
+
+            // Store the response atomically with the mark-deleted step.
+            let mut tx = state.pool.begin().await?;
+            repositories::finish_delete(&mut tx, repo_id, loaded.actor_id).await?;
+            let status = StatusCode::NO_CONTENT;
+            let body = serde_json::Value::Null;
+            if !idem.store(&mut tx, status, &body).await? {
+                return Err(idempotency::claim_lost());
+            }
+            tx.commit().await?;
+            Ok((status, body))
         },
     )
     .await?;

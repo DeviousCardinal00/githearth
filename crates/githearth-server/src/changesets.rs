@@ -2,7 +2,9 @@
 
 mod contents;
 pub(crate) mod cutover;
-pub(crate) use contents::{STORE as ROOT_DIR, open_root as open_storage_root};
+pub(crate) use contents::{
+    STORE as ROOT_DIR, erase_repository_payloads, open_root as open_storage_root,
+};
 mod index;
 pub mod operations;
 pub(crate) mod source;
@@ -401,6 +403,7 @@ impl ChangesetStore {
             sqlx::query("SET LOCAL synchronous_commit = on")
                 .execute(&mut *tx)
                 .await?;
+            crate::locks::audit_actor(&mut tx, author).await?;
             // This row lock also fences COMMIT if its acknowledgement was lost.
             let repo = repositories::lock_row(&mut tx, repository, true)
                 .await?

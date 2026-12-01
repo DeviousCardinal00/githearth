@@ -777,16 +777,17 @@ async fn lost_metadata_after_git_commit_is_reconciled_exactly_once() {
 
     // Move the ref through the journaling hook (a fast-forward merge) without
     // recording any metadata: this is the "committed before metadata" crash.
-    let repo_path = state_repo_path(&f.storage_root, f.repo_id);
-    let hooks_dir = f.storage_root.join("hooks");
+    let state = f.state.clone();
+    let repository = f.repo_id;
     let actor = f.owner_id;
     let old = f.head.clone();
     let new = f.feature_head.clone();
     let op_for_hook = op;
+    let guard = state.storage.lock_repository(repository).await.unwrap();
     tokio::task::spawn_blocking(move || {
-        githearth_git::merge::update_ref_expected(
-            &repo_path,
-            &hooks_dir,
+        githearth_server::journal_auth::update_ref_expected(
+            &state,
+            repository,
             "refs/heads/main",
             &new,
             &old,
@@ -794,6 +795,7 @@ async fn lost_metadata_after_git_commit_is_reconciled_exactly_once() {
             actor,
             githearth_git::journal::Origin::Merge,
             Duration::from_secs(30),
+            std::sync::Arc::new(guard),
         )
     })
     .await
@@ -889,16 +891,17 @@ async fn duplicate_delivery_merges_once_with_one_journal_entry_and_one_event() {
     .execute(&f.pool)
     .await
     .unwrap();
-    let repo_path = state_repo_path(&f.storage_root, f.repo_id);
-    let hooks_dir = f.storage_root.join("hooks");
+    let state = f.state.clone();
+    let repository = f.repo_id;
     let actor = f.owner_id;
     let old = f.head.clone();
     let new = f.feature_head.clone();
     let op_for_hook = op;
+    let guard = state.storage.lock_repository(repository).await.unwrap();
     tokio::task::spawn_blocking(move || {
-        githearth_git::merge::update_ref_expected(
-            &repo_path,
-            &hooks_dir,
+        githearth_server::journal_auth::update_ref_expected(
+            &state,
+            repository,
             "refs/heads/main",
             &new,
             &old,
@@ -906,6 +909,7 @@ async fn duplicate_delivery_merges_once_with_one_journal_entry_and_one_event() {
             actor,
             githearth_git::journal::Origin::Merge,
             Duration::from_secs(30),
+            std::sync::Arc::new(guard),
         )
     })
     .await

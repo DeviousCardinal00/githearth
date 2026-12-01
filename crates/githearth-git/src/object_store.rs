@@ -337,6 +337,9 @@ pub trait ObjectStore {
         upload: &UploadId,
     ) -> Result<(), ObjectStoreError>;
 
+    /// Permanently remove a tenant's payloads, multipart parts and quota state.
+    fn erase_tenant(&self, tenant: TenantId) -> Result<(), ObjectStoreError>;
+
     fn usage(&self, tenant: TenantId) -> Result<Usage, ObjectStoreError>;
 
     /// Every tenant's every object. Operator/backup use only; a normal
@@ -503,15 +506,15 @@ struct KeyGuard {
     _file: fs::File,
 }
 
-/// A quota decision held across the write it authorised. The counter already
-/// includes the reservation; dropping the guard without `commit` reverses it.
+/// A quota decision held across the write it authorised. The caller holds the
+/// tenant's gate through the write and any rollback. The counter already includes
+/// the reservation, which dropping the guard without `commit` reverses.
 struct QuotaReservation<'a> {
     store: &'a FsObjectStore,
     tenant: TenantId,
     delta: i64,
     active: bool,
     committed: bool,
-    _gate: Option<KeyGuard>,
 }
 
 impl QuotaReservation<'_> {
@@ -540,7 +543,7 @@ impl FsObjectStore {
         options: ObjectStoreOptions,
     ) -> Result<Self, ObjectStoreError> {
         let root = root.as_ref();
-        for sub in ["data", "meta", "uploads", "usage", "tmp", "locks"] {
+        for sub in ["data", "meta", "uploads", "usage", "tmp", "locks", "erased"] {
             ensure_dir(&root.join(sub))?;
         }
         let store = Self {
@@ -647,10 +650,18 @@ impl FsObjectStore {
     /// This stops a scan from overwriting a fresh reservation made by a write
     /// that is still in flight.
     fn write_gate(&self, tenant: TenantId) -> Result<KeyGuard, ObjectStoreError> {
-        self.flock_file(
+        let guard = self.flock_file(
             &format!("gate-{}", tenant.simple()),
             rustix::fs::FlockOperation::LockShared,
-        )
+        )?;
+        if self.erasure_marker(tenant).try_exists()? {
+            return Err(ObjectStoreError::Conflict("tenant has been erased".into()));
+        }
+        Ok(guard)
+    }
+
+    fn erasure_marker(&self, tenant: TenantId) -> PathBuf {
+        self.tenant_root("erased", tenant)
     }
 
     fn quota_lock(&self, tenant: TenantId) -> Result<KeyGuard, ObjectStoreError> {
@@ -729,10 +740,8 @@ impl FsObjectStore {
                 delta: 0,
                 active: false,
                 committed: false,
-                _gate: None,
             });
         }
-        let gate = self.write_gate(tenant)?;
         let _quota = self.quota_lock(tenant)?;
         let current = self.current_usage(tenant)?;
         let used = current.saturating_sub(credit);
@@ -752,7 +761,6 @@ impl FsObjectStore {
             delta: updated as i64 - current as i64,
             active: true,
             committed: false,
-            _gate: Some(gate),
         })
     }
 
@@ -1604,10 +1612,10 @@ impl ObjectStore for FsObjectStore {
             .saturating_add(all_bytes);
         let reservation = self.reserve_quota(tenant, total, credit)?;
 
-        let temporary = self
-            .root
-            .join("tmp")
-            .join(Uuid::new_v4().simple().to_string());
+        let temporary =
+            self.root
+                .join("tmp")
+                .join(format!("{}-{}", tenant.simple(), Uuid::new_v4().simple()));
         let result = (|| -> Result<(String, Vec<StoredChunk>), ObjectStoreError> {
             let mut writer = fs::OpenOptions::new()
                 .write(true)
@@ -1804,6 +1812,35 @@ impl ObjectStore for FsObjectStore {
         Ok(records)
     }
 
+    fn erase_tenant(&self, tenant: TenantId) -> Result<(), ObjectStoreError> {
+        let _gate = self.flock_file(
+            &format!("gate-{}", tenant.simple()),
+            rustix::fs::FlockOperation::LockExclusive,
+        )?;
+        write_atomic(&self.erasure_marker(tenant), b"")?;
+        for tree in ["data", "meta", "uploads"] {
+            let directory = self.tenant_root(tree, tenant);
+            match fs::remove_dir_all(&directory) {
+                Ok(()) => sync_parent(&directory)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let scratch = self.root.join("tmp");
+        let prefix = format!("{}-", tenant.simple());
+        for entry in fs::read_dir(&scratch)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                remove_file_if_present(&entry.path())?;
+            }
+        }
+        fs::File::open(&scratch)?.sync_all()?;
+        let counter = self.usage_path(tenant);
+        remove_file_if_present(&counter)?;
+        sync_parent(&counter)?;
+        Ok(())
+    }
+
     fn reconcile_usage(&self) -> Result<(), ObjectStoreError> {
         if self.options.quota_bytes == 0 {
             return Ok(());
@@ -1813,6 +1850,9 @@ impl ObjectStore for FsObjectStore {
                 &format!("gate-{}", tenant.simple()),
                 rustix::fs::FlockOperation::LockExclusive,
             )?;
+            if self.erasure_marker(tenant).try_exists()? {
+                continue;
+            }
             let _quota = self.quota_lock(tenant)?;
             let bytes = self.usage(tenant)?.bytes;
             self.write_usage_counter(tenant, bytes)?;

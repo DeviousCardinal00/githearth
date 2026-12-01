@@ -1,5 +1,54 @@
 use super::*;
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL and pg_dump"]
+async fn fenced_backup_supports_both_installation_modes() {
+    use githearth_git::layout::{ObjectFormat, Storage};
+    use githearth_server::{backup, config::Config};
+
+    let client = tempfile::tempdir().unwrap();
+    // Each storage root and database belong to an installation with one mode.
+    for mode in [InstallationMode::ScionOnly, InstallationMode::Hybrid] {
+        let f = Fixture::new().await;
+        f.mark(mode.as_str());
+        match mode {
+            InstallationMode::ScionOnly => {
+                f.open()
+                    .publish(
+                        &f.actor,
+                        f.repository,
+                        change(Some(MAIN), None, &[], "file", b"Scion payload"),
+                    )
+                    .await
+                    .unwrap();
+                assert!(!f.root.path().join("repositories").exists());
+            }
+            InstallationMode::Hybrid => {
+                Storage::open(f.root.path())
+                    .unwrap()
+                    .create(f.repository, f.organization, ObjectFormat::Sha1)
+                    .unwrap();
+            }
+        }
+
+        let config = Config {
+            database_url: f.db.url.clone(),
+            storage_root: f.root.path().into(),
+            installation_mode: mode,
+            ssh_enabled: false,
+            installation_key_file: f.keys.path().join("key"),
+            backup_snapshot_mode: "fence".into(),
+            ..Config::default()
+        };
+        let archive = client.path().join(format!("{}.ghbackup", mode.as_str()));
+        let report = backup::run_backup(&config, None, b"backup test key", &archive)
+            .await
+            .unwrap_or_else(|error| panic!("{} backup failed: {error:#}", mode.as_str()));
+        assert_eq!(report.repositories, 1);
+        assert!(archive.is_file());
+    }
+}
+
 fn reserved_database(label: &str) -> database::DisposableDatabase {
     database::DisposableDatabase::reserve(
         &std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap(),
@@ -227,7 +276,11 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
 
     let key = client.path().join("archive.key");
     fs::write(&key, "test Scion recovery passphrase").unwrap();
-    let archive = client.path().join("point.ghbackup");
+    let output_dir = client.path().join("backups");
+    fs::create_dir(&output_dir).unwrap();
+    let output_alias = client.path().join("backup-alias");
+    std::os::unix::fs::symlink(&output_dir, &output_alias).unwrap();
+    let archive = output_alias.join("point.ghbackup");
     let gate = client.path().join("gate.marker");
     let dump = client.path().join("dump.marker");
     let mut child = server_command(&config_path)
@@ -324,6 +377,17 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
     let pool = githearth_server::connect_scion_preview(&restored)
         .await
         .unwrap();
+    for command in ["serve", "serve-scion-preview"] {
+        let refused = tokio::time::timeout(
+            Duration::from_secs(10),
+            server_command(&restored_config).arg(command).output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("recover-restored-access"));
+    }
     for (table, expected) in metadata.into_iter().zip(&expected) {
         let actual: String = sqlx::query_scalar(&snapshot(table))
             .fetch_one(&pool)
@@ -411,7 +475,155 @@ async fn scion_online_backup_restores_the_exact_point_and_forge_links() {
             "{table} differs from canonical manifests"
         );
     }
+    let recovery = server_command(&restored_config)
+        .args(["recover-restored-access", "--confirm-access-reviewed"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        recovery.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovery.stderr)
+    );
+    backup::require_restored_access_clear(&pool).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
     pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn scion_admin_restores_an_ordinary_users_access() {
+    use githearth_server::{backup, bootstrap_admin, config::Config, reset_admin};
+    use serde_json::json;
+
+    let f = Fixture::new().await;
+    f.mark("scion_only");
+    let pool = &f.db.pool;
+    let user = f.actor.account_id().unwrap();
+    let password = "fixture administrator password";
+    let admin = bootstrap_admin(pool, "local-admin", password.to_owned())
+        .await
+        .unwrap();
+    // Restore installs this marker in the destination database.
+    sqlx::query("INSERT INTO restore_access_pending VALUES (true)")
+        .execute(pool)
+        .await
+        .unwrap();
+    backup::recover_restored_access(pool).await.unwrap();
+    let reset = reset_admin(pool, "local-admin").await.unwrap();
+    let http = Http::start_with_config(
+        Config {
+            database_url: f.db.url.clone(),
+            storage_root: f.root.path().into(),
+            installation_mode: InstallationMode::ScionOnly,
+            ssh_enabled: false,
+            ..Config::default()
+        },
+        &f,
+    )
+    .await;
+    let (status, body, _, _) = http
+        .request(
+            "POST",
+            "/api/v1/password-reset/redeem",
+            "",
+            Some(json!({"username":"local-admin","code":reset.code,"new_password":password})),
+            None,
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let (status, body, _, _) = http
+        .request(
+            "POST",
+            "/api/v1/login",
+            "",
+            Some(json!({"username":"local-admin","password":password})),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let token = body["token"].as_str().unwrap();
+    let (status, accounts, _, _) = http
+        .request("GET", "/api/v1/admin/accounts", token, None, None)
+        .await;
+    assert_eq!(status, 200, "{accounts}");
+    let restored_user = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["username"] == "owner")
+        .unwrap();
+    assert_eq!(restored_user["suspended"], true);
+    let account = format!(
+        "/api/v1/admin/accounts/{}",
+        restored_user["id"].as_str().unwrap()
+    );
+    let (status, enabled, _, _) = http
+        .request("POST", &format!("{account}/enable"), token, None, None)
+        .await;
+    assert_eq!(status, 200, "{enabled}");
+    assert_eq!(enabled["suspended"], false);
+    assert_eq!(enabled["must_change_password"], true);
+    let (status, code, _, _) = http
+        .request(
+            "POST",
+            &format!("{account}/password-reset"),
+            token,
+            Some(json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{code}");
+    let new_password = "fixture recovered user password";
+    let (status, body, _, _) = http
+        .request(
+            "POST",
+            "/api/v1/password-reset/redeem",
+            "",
+            Some(json!({"username":"owner","code":code["code"],"new_password":new_password})),
+            None,
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let (status, body, _, _) = http
+        .request(
+            "POST",
+            "/api/v1/login",
+            "",
+            Some(json!({"username":"owner","password":new_password})),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, identity, _, _) = http
+        .request(
+            "GET",
+            "/api/v1/me",
+            body["token"].as_str().unwrap(),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{identity}");
+    assert_eq!(identity["is_admin"], false);
+    assert_eq!(identity["id"], user.to_string());
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT a.kind FROM audit_events a JOIN outbox_events o ON o.id = a.id
+         WHERE a.actor_id = $1 AND o.payload->>'account_id' = $2
+           AND a.kind IN ('account.enabled', 'account.password_reset') ORDER BY a.kind",
+    )
+    .bind(admin)
+    .bind(user.to_string())
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(events, ["account.enabled", "account.password_reset"]);
 }
 
 #[tokio::test]
@@ -763,6 +975,26 @@ async fn scion_native_portable_export_preserves_history_and_refuses_git_conversi
     let client = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let config = f.write_preview_config(client.path());
     let _http = Http::start(&config, &f).await;
+    let owner = f.actor.account_id().unwrap();
+    let service = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO reserved_usernames (fingerprint, account_id)
+         VALUES (username_fingerprint('former-owner'), $1)",
+    )
+    .bind(owner)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO service_accounts (id, organization_id, name, created_by)
+         VALUES ($1, $2, 'portable-service', $3)",
+    )
+    .bind(service)
+    .bind(f.organization)
+    .bind(owner)
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
     let store = f.open();
     let first = store
         .publish(
@@ -825,10 +1057,13 @@ async fn scion_native_portable_export_preserves_history_and_refuses_git_conversi
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("native Scion revision IDs"));
     assert!(!archive.exists());
+    let reservation_key = client.path().join("reservation.key");
     let output = server_command(&config)
         .arg("export")
         .arg("--archive")
         .arg(&archive)
+        .arg("--reservation-key-file")
+        .arg(&reservation_key)
         .output()
         .await
         .unwrap();
@@ -857,6 +1092,7 @@ async fn scion_native_portable_export_preserves_history_and_refuses_git_conversi
     let restored_root = client.path().join("portable-storage");
     let options = export::ImportOptions {
         archive,
+        reservation_key_file: Some(reservation_key.clone()),
         database_url: dest.url.clone(),
         storage_root: restored_root.clone(),
     };
@@ -889,6 +1125,8 @@ async fn scion_native_portable_export_preserves_history_and_refuses_git_conversi
         .arg(&options.archive)
         .arg("--storage-root")
         .arg(&restored_root)
+        .arg("--reservation-key-file")
+        .arg(&reservation_key)
         .args(["--installation-mode", "scion_only"])
         .env("GITHEARTH_DATABASE_URL", &dest.url)
         .output()
@@ -986,6 +1224,24 @@ async fn scion_native_portable_export_preserves_history_and_refuses_git_conversi
     preview.kill().await.unwrap();
 
     let pool = sqlx::PgPool::connect(&dest.url).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT account_id FROM reserved_usernames
+             WHERE fingerprint = username_fingerprint('former-owner')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        owner
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, Uuid>("SELECT organization_id FROM service_accounts WHERE id = $1")
+            .bind(service)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        f.organization
+    );
     let audit: Vec<String> = sqlx::query_scalar(
         "SELECT kind FROM audit_events
          WHERE actor_id = $1 AND kind IN ('administrator.reset', 'account.password_reset_redeemed')

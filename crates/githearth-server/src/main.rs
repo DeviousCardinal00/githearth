@@ -22,7 +22,11 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
-    Serve,
+    Serve {
+        /// Confirm that all legacy writers and their Git children are stopped.
+        #[arg(long)]
+        legacy_writers_stopped: bool,
+    },
     /// Serve sparse Scion APIs on a provisioned preview installation.
     ServeScionPreview,
     /// Reconstruct one preview repository's derived indexes from its manifests.
@@ -35,6 +39,12 @@ enum Command {
         /// Confirm the pairing from the stopped preview's original deployment records.
         #[arg(long)]
         confirm_original_scion_preview_pairing: bool,
+    },
+    /// Invalidate restored credentials and release the restore isolation gate.
+    RecoverRestoredAccess {
+        /// Confirm that restored identities, permissions and public visibility were reviewed.
+        #[arg(long, required = true)]
+        confirm_access_reviewed: bool,
     },
     /// Run read-only preflight checks against configuration, storage, database, and Git.
     Doctor,
@@ -53,10 +63,7 @@ enum Command {
     },
     /// Internal: dispatched by the Git hooks before any configuration is loaded.
     #[command(hide = true, name = "git-hook")]
-    GitHook {
-        name: String,
-        args: Vec<String>,
-    },
+    GitHook { name: String, args: Vec<String> },
     /// Generate an Ed25519 host key for the embedded SSH server.
     SshKeygen,
     /// Install from a clean host: configuration, directories, host key, schema,
@@ -115,8 +122,11 @@ enum Command {
         key_stdin: bool,
     },
     /// Write the versioned export contract (U30a): JSON Lines metadata, native
-    /// Git history and an object manifest with checksums.
+    /// Git or Scion history and an object manifest with checksums.
     Export {
+        /// New file outside the archive for the key needed to import historical username reservations.
+        #[arg(long)]
+        reservation_key_file: Option<PathBuf>,
         /// New directory to write; it must not exist or must be empty.
         #[arg(long)]
         archive: PathBuf,
@@ -129,6 +139,9 @@ enum Command {
     /// Import an export into a fresh installation. The destination database
     /// must not exist and the storage root must be missing or empty.
     Import {
+        /// Separate operator-held key file required for historical username reservations.
+        #[arg(long)]
+        reservation_key_file: Option<PathBuf>,
         #[arg(long)]
         archive: PathBuf,
         #[arg(long)]
@@ -384,10 +397,17 @@ async fn run(args: Args) -> Result<()> {
     if let Command::Import {
         archive,
         storage_root,
+        reservation_key_file,
         installation_mode,
     } = args.command
     {
-        return run_import(archive, storage_root, installation_mode.as_deref()).await;
+        return run_import(
+            archive,
+            storage_root,
+            installation_mode.as_deref(),
+            reservation_key_file,
+        )
+        .await;
     }
     if let Command::Restore {
         archive,
@@ -467,7 +487,7 @@ async fn run(args: Args) -> Result<()> {
     }
     let config = if matches!(
         args.command,
-        Command::Serve
+        Command::Serve { .. }
             | Command::Doctor
             | Command::Migrate { .. }
             | Command::BootstrapAdmin { .. }
@@ -476,6 +496,7 @@ async fn run(args: Args) -> Result<()> {
             | Command::Housekeeping { .. }
             | Command::Export { .. }
             | Command::ResetAdmin { .. }
+            | Command::RecoverRestoredAccess { .. }
             | Command::Workflow { .. }
     ) {
         Config::load_operations(args.config.as_deref())?
@@ -485,10 +506,11 @@ async fn run(args: Args) -> Result<()> {
     if let Command::Export {
         archive,
         storage_root,
+        reservation_key_file,
         git,
     } = args.command
     {
-        return run_export(config, archive, storage_root, git).await;
+        return run_export(config, archive, storage_root, git, reservation_key_file).await;
     }
     if let Command::Backup {
         output,
@@ -515,8 +537,15 @@ async fn run(args: Args) -> Result<()> {
         let _lease = githearth_server::cutover::command_lease(&config, &pool).await?;
         return run_maintenance(&config, action).await;
     }
-    let _command_lease = if matches!(args.command, Command::Serve | Command::Migrate { .. }) {
+    let _command_lease = if matches!(
+        args.command,
+        Command::Serve { .. } | Command::Migrate { .. }
+    ) {
         None
+    } else if matches!(args.command, Command::RecoverRestoredAccess { .. }) {
+        // A restored snapshot can carry a cutover fence. Access recovery
+        // must be possible before serving the installation to lift it.
+        Some(githearth_server::cutover::command_lease(&config, &pool).await?)
     } else {
         Some(githearth_server::cutover::mutation_lease(&config, &pool).await?)
     };
@@ -676,17 +705,40 @@ async fn run(args: Args) -> Result<()> {
             }
         }
         Command::SshKeygen => unreachable!("handled above"),
-        Command::Serve if scion => {
+        Command::RecoverRestoredAccess {
+            confirm_access_reviewed: _,
+        } => {
+            if let Err(message) = doctor::schema_check(&pool).await {
+                bail!("database schema does not match this binary: {message}");
+            }
+            installation::verify(&pool, &config).await?;
+            githearth_server::backup::recover_restored_access(&pool)
+                .await
+                .map_err(|error| {
+                    if error.is::<sqlx::Error>() {
+                        anyhow::anyhow!("restored access recovery failed; inspect the database")
+                    } else {
+                        error
+                    }
+                })?;
+            println!(
+                "restored credentials invalidated; reset a verified administrator before serving"
+            );
+        }
+        Command::Serve { .. } if scion => {
             if let Err(message) = doctor::schema_check(&pool).await {
                 bail!("database schema does not match this binary: {message}");
             }
             return serve_scion(config, pool).await;
         }
-        Command::Serve => {
+        Command::Serve {
+            legacy_writers_stopped,
+        } => {
             if let Err(message) = doctor::schema_check(&pool).await {
                 bail!("database schema does not match this binary: {message}");
             }
             let serve_lease = githearth_server::cutover::serve_lease(&config, &pool).await?;
+            githearth_server::backup::require_restored_access_clear(&pool).await?;
             // A wrong or missing installation key must stop start-up here,
             // before a listener accepts a request: starting with unreadable
             // secrets would be silent data loss. A fresh installation with no
@@ -706,10 +758,19 @@ async fn run(args: Args) -> Result<()> {
                     "encrypted existing plaintext audit IP keys"
                 );
             }
+            githearth_server::journal_auth::require_legacy_cutover(
+                &pool,
+                &config.storage_root,
+                legacy_writers_stopped,
+            )
+            .await?;
             let mut state = AppState::new(pool.clone(), config.clone())
                 .await
                 .context("cannot initialize authentication")?
                 .with_serve_lease(serve_lease);
+            githearth_server::journal_auth::anchor_legacy_journals(&state, legacy_writers_stopped)
+                .await
+                .context("cannot initialize journal checkpoints")?;
             if githearth_server::cutover::fenced(&config)? {
                 githearth_server::cutover::recover_hybrid_journals(&config, &pool).await?;
             }
@@ -741,9 +802,6 @@ async fn run(args: Args) -> Result<()> {
             let _outbox = githearth_server::outbox::spawn(state.clone(), jobs_shutdown.clone());
             let jobs = jobs::spawn(state.clone(), registry, jobs_shutdown.clone());
             let ci_reaper = workflows::spawn_reaper(state.pool.clone(), jobs_shutdown.clone());
-            let listener = tokio::net::TcpListener::bind(config.bind)
-                .await
-                .context("cannot bind HTTP listener")?;
             let _ssh = if config.ssh_enabled {
                 ssh::load_host_key(&config.ssh_host_key_path)?;
                 let authenticate = githearth_server::ssh_keys::authenticator(state.pool.clone());
@@ -754,6 +812,8 @@ async fn run(args: Args) -> Result<()> {
             } else {
                 None
             };
+            let service = router(state).into_make_service_with_connect_info::<SocketAddr>();
+            let (listener, shutdown) = listen_http(config.bind).await?;
             tracing::info!(bind = %config.bind, "HTTP server listening; use loopback or a trusted TLS proxy");
             if config.metrics_enabled {
                 tracing::info!(
@@ -761,13 +821,10 @@ async fn run(args: Args) -> Result<()> {
                     "metrics endpoint enabled"
                 );
             }
-            axum::serve(
-                listener,
-                router(state).into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown())
-            .await
-            .context("HTTP server failed")?;
+            axum::serve(listener, service)
+                .with_graceful_shutdown(shutdown)
+                .await
+                .context("HTTP server failed")?;
             // Let in-flight jobs finish and release their leases (ADR 0006).
             jobs_shutdown.cancel();
             let _ = tokio::join!(jobs, ci_reaper);
@@ -1063,6 +1120,7 @@ async fn run(args: Args) -> Result<()> {
 
 async fn serve_scion(config: Config, pool: sqlx::PgPool) -> Result<()> {
     let serve_lease = githearth_server::cutover::serve_lease(&config, &pool).await?;
+    githearth_server::backup::require_restored_access_clear(&pool).await?;
     let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
     githearth_server::secrets::startup_with_data_keys(
         &pool,
@@ -1071,19 +1129,18 @@ async fn serve_scion(config: Config, pool: sqlx::PgPool) -> Result<()> {
         githearth_server::secrets::BACKFILL_BATCH,
     )
     .await?;
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let bind = config.bind;
     let state = AppState::for_scion_preview(pool, config)
         .await?
         .with_serve_lease(serve_lease);
     let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
     let housekeeping =
         githearth_server::housekeeping::spawn_scion(state.clone(), housekeeping_shutdown.clone());
-    let result = axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown())
-    .await;
+    let service = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let (listener, shutdown) = listen_http(bind).await?;
+    let result = axum::serve(listener, service)
+        .with_graceful_shutdown(shutdown)
+        .await;
     housekeeping_shutdown.cancel();
     housekeeping.await?;
     result?;
@@ -1288,6 +1345,7 @@ async fn run_export(
     archive: PathBuf,
     storage_root: Option<PathBuf>,
     git: bool,
+    reservation_key_file: Option<PathBuf>,
 ) -> Result<()> {
     if git {
         githearth_server::export::check_interchange(
@@ -1297,6 +1355,7 @@ async fn run_export(
     }
     let options = githearth_server::export::ExportOptions {
         archive,
+        reservation_key_file,
         database_url: config.database_url.clone(),
         storage_root: storage_root.unwrap_or_else(|| config.storage_root.clone()),
         installation_mode: config.installation_mode,
@@ -1314,7 +1373,12 @@ async fn run_export(
     Ok(())
 }
 
-async fn run_import(archive: PathBuf, storage_root: PathBuf, mode: Option<&str>) -> Result<()> {
+async fn run_import(
+    archive: PathBuf,
+    storage_root: PathBuf,
+    mode: Option<&str>,
+    reservation_key_file: Option<PathBuf>,
+) -> Result<()> {
     use githearth_server::config::InstallationMode;
     let mode = mode.map(|mode| match mode {
         "hybrid" => InstallationMode::Hybrid,
@@ -1332,6 +1396,7 @@ async fn run_import(archive: PathBuf, storage_root: PathBuf, mode: Option<&str>)
         })?;
     let options = githearth_server::export::ImportOptions {
         archive,
+        reservation_key_file,
         database_url,
         storage_root,
     };
@@ -1346,8 +1411,8 @@ async fn run_import(archive: PathBuf, storage_root: PathBuf, mode: Option<&str>)
         report.objects
     );
     println!(
-        "no password hashes, tokens, keys or configuration were imported; run `reset-admin` \
-         for an administrator and `setup` supplies the rest of a fresh host"
+        "run `reset-admin` for an administrator and `setup` to configure a fresh host. \
+         Re-issue service access tokens and enroll SSH keys after import."
     );
     Ok(())
 }
@@ -1395,6 +1460,9 @@ async fn run_restore(
         report.key_id
     );
     println!("database-to-storage consistency verified; nothing was published before it passed");
+    println!(
+        "restored installation is isolated; review restored access and run recover-restored-access"
+    );
     if report.shredded_data_keys > 0 {
         println!(
             "{} per-account/organization data key(s) were shredded before this archive was taken; \
@@ -1480,6 +1548,7 @@ async fn run_workflow(pool: &sqlx::PgPool, action: WorkflowCommand) -> Result<()
             println!("runner revoked = {revoked}");
         }
         WorkflowCommand::WorkOnce => {
+            githearth_server::backup::require_restored_access_clear(pool).await?;
             let mut credential = String::new();
             io::stdin().take(128).read_to_string(&mut credential)?;
             if workflows::work_once(pool, credential.trim_end(), &workflows::UnavailableExecutor)
@@ -1551,18 +1620,35 @@ async fn run_maintenance(config: &Config, action: MaintenanceCommand) -> Result<
     Ok(())
 }
 
-async fn shutdown() {
+async fn listen_http(
+    bind: SocketAddr,
+) -> Result<(tokio::net::TcpListener, impl Future<Output = ()>)> {
+    // Startup keeps the default signal disposition until initialization is
+    // complete. Register before listening so a TCP probe cannot race it.
+    let shutdown = shutdown_signal()?;
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .context("cannot bind HTTP listener")?;
+    Ok((listener, shutdown))
+}
+
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
     #[cfg(unix)]
     {
-        if let Ok(mut terminate) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
+                _ = interrupt.recv() => {},
                 _ = terminate.recv() => {},
             }
-            return;
-        }
+        })
     }
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+    }
 }

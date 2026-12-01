@@ -292,6 +292,10 @@ impl Storage {
         })
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Return the per-repository lock for `repository`, creating it if the
     /// [`Weak`] is dead or missing.
     ///
@@ -813,11 +817,61 @@ impl Storage {
         Ok(entries)
     }
 
+    /// Return the journal-only directory for an expired repository, including
+    /// during an interrupted purge that has yet to remove its Git objects.
+    pub fn retained_journal(&self, repository: Uuid) -> Result<Option<PathBuf>, StorageError> {
+        let root = self.root.join("retained-journals");
+        let path = root.join(simple(repository));
+        for dir in [&root, &path, &path.join("githearth")] {
+            match fs::symlink_metadata(dir) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(StorageError::Invalid(
+                        "invalid retained journal directory".into(),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(Some(path))
+    }
+
+    /// Move an expired journal before deleting the containing repository.
+    /// Call under the repository guard after authenticating the full chain.
+    pub fn retain_trash_journal(&self, entry: &TrashEntry) -> Result<(), StorageError> {
+        let root = self.root.join("retained-journals");
+        let path = root.join(simple(entry.repository));
+        let source = entry.path.join("githearth");
+        if self.retained_journal(entry.repository)?.is_none() {
+            if entry.path.parent() != Some(self.root.join("trash").as_path())
+                || self.verified_dir(&source)? != source
+            {
+                return Err(StorageError::Invalid(
+                    "invalid journal retention path".into(),
+                ));
+            }
+            mkdir0700(&root)?;
+            mkdir0700(&path)?;
+            // Make the destination's ancestors durable before the rename.
+            self.sync_ancestors(&path.join("githearth"))?;
+            sync_dir(&self.root)?;
+            fs::rename(&source, path.join("githearth"))?;
+        }
+        // Retry these syncs when a previous purge stopped after the rename.
+        sync_dir(&path)?;
+        sync_dir(&entry.path)?;
+        Ok(())
+    }
+
     /// The newest trash entry for `repository`, or `None` when the purge has
     /// already removed it (the restore must then be refused). A delete after a
     /// restore starts a new cycle and adds a newer entry, so newest is the one
     /// the current `deleted` row owns.
     pub fn find_trash(&self, repository: Uuid) -> Result<Option<TrashEntry>, StorageError> {
+        if self.retained_journal(repository)?.is_some() {
+            return Ok(None);
+        }
         Ok(self
             .list_trash()?
             .into_iter()
@@ -835,6 +889,60 @@ impl Storage {
     /// reintroduce the unlock/remove race this per-entry API prevents.
     pub fn remove_trash_entry(&self, entry: &TrashEntry) -> Result<(), StorageError> {
         fs::remove_dir_all(&entry.path)?;
+        Ok(())
+    }
+
+    /// Permanently clear a tombstoned repository. The caller holds its
+    /// lifecycle lock across removal so trash, restore and create cannot race.
+    pub fn erase_repository(&self, repository: Uuid, operation: Uuid) -> Result<(), StorageError> {
+        let name = simple(repository);
+        let mut paths = vec![
+            self.repository_path(repository),
+            self.tmp_path(operation),
+            self.root.join("retained-journals").join(&name),
+        ];
+        let mut parents = std::collections::BTreeSet::new();
+        for path in &paths {
+            parents.extend(
+                path.ancestors()
+                    .skip(1)
+                    .take_while(|p| *p != self.root)
+                    .map(Path::to_path_buf),
+            );
+        }
+        for tree in ["trash", "orphans"] {
+            let path = self.root.join(tree);
+            parents.insert(path.clone());
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                if Self::timestamped(&entry.file_name().to_string_lossy())
+                    .is_some_and(|(id, _)| id == name)
+                {
+                    paths.push(entry.path());
+                }
+            }
+        }
+        for path in paths {
+            match self.verified_dir(&path) {
+                Ok(canonical) if canonical == path => {
+                    fs::remove_dir_all(&path)?;
+                }
+                Ok(_) => return Err(StorageError::Invalid("unexpected erasure path".into())),
+                Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Retry the parent syncs even when a previous attempt already unlinked
+        // the directories. Sync children before their parents.
+        for path in parents.into_iter().rev() {
+            match self.verified_dir(&path) {
+                Ok(canonical) if canonical == path => sync_dir(&path)?,
+                Ok(_) => return Err(StorageError::Invalid("unexpected erasure path".into())),
+                Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        sync_dir(&self.root)?;
         Ok(())
     }
 
@@ -882,7 +990,7 @@ impl Storage {
     }
 
     /// Removes stale `*.lock` files under the repository's `refs/` and its
-    /// `packed-refs.lock`, left behind by a receive-pack killed mid-update.
+    /// `HEAD.lock` and `packed-refs.lock`, left behind by a killed ref writer.
     ///
     /// The caller holds the per-repository lock or the exclusive cutover lease.
     pub fn remove_stale_locks(&self, repository: Uuid) -> Result<(), StorageError> {
@@ -892,6 +1000,7 @@ impl Storage {
     /// Clean the selected live or retained Git directory under the same lock.
     pub fn remove_stale_locks_at(&self, path: &Path) -> Result<(), StorageError> {
         let path = self.verified_dir(path)?;
+        remove_lock_file(&path.join("HEAD.lock"))?;
         remove_lock_file(&path.join("packed-refs.lock"))?;
         remove_lock_files_recursively(&path.join("refs"))
     }
@@ -1274,21 +1383,69 @@ fn prune_empty_subdirs(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether all supplied objects are reachable from the repository's current
+/// refs. The walk uses the permanent object store and ignores replace refs.
+pub fn objects_already_reachable(
+    repo: &Path,
+    oids: &[String],
+    timeout: std::time::Duration,
+) -> Result<bool, StorageError> {
+    if oids
+        .iter()
+        .any(|oid| !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(StorageError::Invalid("expected full object ids".into()));
+    }
+    let mut command = crate::browse::cmd(repo);
+    command.env("GIT_NO_REPLACE_OBJECTS", "1").args([
+        "rev-list",
+        "--objects",
+        "--no-object-names",
+        "--not",
+        "--all",
+        "--not",
+        "--stdin",
+    ]);
+    let result = crate::browse::run_bounded_input(command, oids.join("\n").as_bytes(), 1, timeout)?;
+    if !result.success {
+        return Err(StorageError::Git(
+            String::from_utf8_lossy(&result.stderr).into_owned(),
+        ));
+    }
+    Ok(result.stdout.is_empty() && !result.truncated)
+}
+
+/// Size of an object directory excluding receive-pack quarantine directories.
+pub fn permanent_objects_size(objects: &Path) -> io::Result<u64> {
+    dir_size_filtered(objects, |entry| {
+        entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"tmp_objdir-incoming-")
+    })
+}
+
 /// Sum of regular-file lengths in `dir`, recursing into subdirectories.
 /// Symlinks are not followed; `excluded_subdir` (if Some) is skipped entirely.
 pub fn dir_size(dir: &Path, excluded_subdir: Option<&Path>) -> io::Result<u64> {
+    dir_size_filtered(dir, |entry| {
+        excluded_subdir.is_some_and(|ex| entry.path() == ex)
+    })
+}
+
+fn dir_size_filtered(dir: &Path, exclude: impl Fn(&fs::DirEntry) -> bool) -> io::Result<u64> {
     let mut total = 0u64;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        if exclude(&entry) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         let metadata = fs::symlink_metadata(entry.path())?;
         let ft = metadata.file_type();
         if ft.is_symlink() {
             continue;
         }
         if ft.is_dir() {
-            if excluded_subdir.is_some_and(|ex| entry.path() == ex) {
-                continue;
-            }
             total += dir_size(&entry.path(), None)?;
         } else {
             total += metadata.len();

@@ -265,6 +265,20 @@ fn ensure_directory(directory: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Serialize publication, rotation and destruction across server and operator
+/// processes. Lock the directory itself so no lock file needs backup custody.
+fn lock_directory(directory: &Path) -> Result<fs::File> {
+    let file = fs::File::open(directory)
+        .with_context(|| format!("cannot open data-key directory {}", directory.display()))?;
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error).context("cannot lock the data-key directory"),
+        }
+    }
+}
+
 /// Refuses an empty path before any read. `Path::new("")` joins to `./file`,
 /// which would silently make the process working directory the key store.
 fn require_directory(directory: &Path) -> Result<()> {
@@ -444,6 +458,8 @@ pub fn ensure(
     kind: OwnerKind,
     owner: Uuid,
 ) -> Result<Uuid> {
+    ensure_directory(directory)?;
+    let _lock = lock_directory(directory)?;
     let key_id = id_for(kind, owner);
     let tombstone = tombstone_path(directory, key_id);
     if tombstone.exists() {
@@ -474,7 +490,6 @@ pub fn ensure(
         let _ = open_key_file(keys, &file, &path)?;
         return Ok(key_id);
     }
-    ensure_directory(directory)?;
     let mut key = [0u8; KEY_BYTES];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
     let wrapped = keys.current().wrap(key_id, &key)?;
@@ -572,13 +587,7 @@ pub fn shred_by_reference(directory: &Path, kind: OwnerKind, key_id: Uuid) -> Re
             );
         }
         verify_reference(kind, record.owner_id, Some(key_id))?;
-        return Ok(ShredReport {
-            key_id,
-            owner_kind: kind,
-            owner_id: record.owner_id,
-            had_key: record.had_key,
-            already_shredded: true,
-        });
+        return shred(directory, kind, record.owner_id);
     }
     let path = key_path(directory, key_id);
     if !path.exists() {
@@ -619,10 +628,20 @@ pub fn shred_organization_data_key(directory: &Path, organization: Uuid) -> Resu
 /// the live database and in every backup whose custody copy no longer holds the
 /// key.
 pub fn shred(directory: &Path, kind: OwnerKind, owner: Uuid) -> Result<ShredReport> {
+    ensure_directory(directory)?;
+    let _lock = lock_directory(directory)?;
     let key_id = id_for(kind, owner);
     let tombstone = tombstone_path(directory, key_id);
+    let path = key_path(directory, key_id);
     if tombstone.exists() {
         let record = read_shred_file(&tombstone)?;
+        anyhow::ensure!(
+            record.key_id == key_id
+                && record.owner_id == owner
+                && record.owner_kind == kind.as_str(),
+            "data-key tombstone does not match its owner"
+        );
+        remove_shredded_key(&path)?;
         return Ok(ShredReport {
             key_id,
             owner_kind: kind,
@@ -631,7 +650,6 @@ pub fn shred(directory: &Path, kind: OwnerKind, owner: Uuid) -> Result<ShredRepo
             already_shredded: true,
         });
     }
-    let path = key_path(directory, key_id);
     let had_key = path.exists();
     // Keep the metadata a manifest may name, but a damaged descriptor is still
     // destroyed rather than preserved.
@@ -649,7 +667,6 @@ pub fn shred(directory: &Path, kind: OwnerKind, owner: Uuid) -> Result<ShredRepo
             kind.as_str()
         );
     }
-    ensure_directory(directory)?;
     let record = ShredFile {
         version: KEY_FILE_VERSION,
         key_id,
@@ -674,10 +691,8 @@ pub fn shred(directory: &Path, kind: OwnerKind, owner: Uuid) -> Result<ShredRepo
     if !publish_new(&tombstone, text.as_bytes())? {
         // Another shred won. The tombstone is authoritative; make sure no key
         // file survives it and report the existing tombstone.
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-        }
         let existing = read_shred_file(&tombstone)?;
+        remove_shredded_key(&path)?;
         return Ok(ShredReport {
             key_id,
             owner_kind: kind,
@@ -686,10 +701,7 @@ pub fn shred(directory: &Path, kind: OwnerKind, owner: Uuid) -> Result<ShredRepo
             already_shredded: true,
         });
     }
-    if had_key {
-        fs::remove_file(&path)
-            .with_context(|| format!("cannot remove shredded data key {}", path.display()))?;
-    }
+    remove_shredded_key(&path)?;
     Ok(ShredReport {
         key_id,
         owner_kind: kind,
@@ -697,6 +709,28 @@ pub fn shred(directory: &Path, kind: OwnerKind, owner: Uuid) -> Result<ShredRepo
         had_key,
         already_shredded: false,
     })
+}
+
+fn remove_shredded_key(path: &Path) -> Result<()> {
+    let remove = |path: &Path| match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error)
+            .with_context(|| format!("cannot remove shredded data key {}", path.display())),
+    };
+    remove(path)?;
+    if let (Some(directory), Some(name)) = (path.parent(), path.file_name()) {
+        // A killed process can leave a temporary wrapped copy behind.
+        let prefix = format!(".{}.tmp-", name.to_string_lossy());
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                remove(&entry.path())?;
+            }
+        }
+        fs::File::open(directory)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Every key the custody directory knows about, metadata only, suitable for a
@@ -872,6 +906,7 @@ pub fn rewrap(keys: &InstallationKeySet, directory: &Path) -> Result<RewrapRepor
     if !directory.is_dir() {
         return Ok(report);
     }
+    let _lock = lock_directory(directory)?;
     for entry in fs::read_dir(directory)
         .with_context(|| format!("cannot list data-key directory {}", directory.display()))?
     {
@@ -1231,6 +1266,25 @@ mod tests {
             state(&keys, &directory, id).unwrap(),
             State::Shredded
         ));
+
+        let key = key_path(&directory, id);
+        let leftover = directory.join(format!(
+            ".{}.tmp-fixture",
+            key.file_name().unwrap().to_string_lossy()
+        ));
+        fs::copy(&key, &leftover).unwrap();
+        let other_key = key_path(&directory, active);
+        let other_leftover = directory.join(format!(
+            ".{}.tmp-fixture",
+            other_key.file_name().unwrap().to_string_lossy()
+        ));
+        fs::copy(&other_key, &other_leftover).unwrap();
+
+        let report = shred_account_data_key(&directory, account).unwrap();
+        assert!(report.already_shredded && report.had_key);
+        assert!(!key.exists());
+        assert!(!leftover.exists());
+        assert_eq!(fs::read(other_leftover).unwrap(), unchanged);
     }
 
     #[test]

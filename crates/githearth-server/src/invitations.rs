@@ -236,6 +236,7 @@ pub(crate) async fn create(
     membership::lock_organization(&mut tx, loaded.org_id).await?;
     let loaded = membership::reauthorize(&mut tx, loaded).await?;
     loaded.require(state, githearth_authz::Action::InvitationCreate)?;
+    crate::locks::audit_actor(&mut tx, crate::AuditActor::account(loaded.account.id)).await?;
     let team_id: Option<Uuid> = match input.team.as_deref() {
         None => None,
         Some(slug) => {
@@ -280,7 +281,6 @@ pub(crate) async fn create(
         "organization.invitation_created",
         serde_json::json!({
             "invitation_id": id,
-            "email": email,
             "role": input.role,
             "team_id": team_id,
             "expires_in_days": days,
@@ -445,7 +445,8 @@ async fn verified_email(
     account_id: Uuid,
 ) -> Result<Option<String>, ApiError> {
     let email = sqlx::query_scalar::<_, String>(
-        "SELECT email FROM accounts WHERE id = $1 AND email_verified_at IS NOT NULL",
+        "SELECT email FROM accounts WHERE id = $1 AND email_verified_at IS NOT NULL
+         AND NOT suspended AND NOT must_change_password FOR SHARE",
     )
     .bind(account_id)
     .fetch_optional(conn)
@@ -458,6 +459,7 @@ async fn verified_email(
 async fn offers_for(
     conn: &mut PgConnection,
     email: &str,
+    account_id: Uuid,
     token: &str,
 ) -> Result<Vec<OfferItem>, sqlx::Error> {
     sqlx::query_as::<_, OfferRow>(
@@ -467,10 +469,12 @@ async fn offers_for(
          LEFT JOIN teams t ON t.id = i.team_id \
          WHERE i.token_hash = $1 AND i.email = $2 AND i.used_at IS NULL AND i.revoked_at IS NULL \
          AND i.expires_at > clock_timestamp() AND NOT o.suspended \
+         AND (i.recipient_account_id IS NULL OR i.recipient_account_id = $3) \
          ORDER BY i.created_at",
     )
     .bind(token_hash(token))
     .bind(email)
+    .bind(account_id)
     .fetch_all(&mut *conn)
     .await
     .map(|rows| {
@@ -519,7 +523,7 @@ pub(crate) async fn offer(
     let Some(email) = verified_email(&mut conn, account_id).await? else {
         return Err(refused());
     };
-    let invitations = offers_for(&mut conn, &email, token)
+    let invitations = offers_for(&mut conn, &email, account_id, token)
         .await
         .map_err(ApiError::from)?;
     if invitations.is_empty() {
@@ -564,34 +568,39 @@ async fn accept_in(
     account_id: Uuid,
     hash: &[u8],
 ) -> Result<Accepted, ApiError> {
-    let Some(email) = verified_email(tx, account_id).await? else {
-        return Err(refused());
-    };
-    // The organization lock first, in the same order membership mutations take
-    // it, so an acceptance and a removal of the same member cannot interleave.
+    // Find the organization without locking the account. Recheck the
+    // recipient after acquiring the organization and account locks.
     let Some(org_id) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT organization_id FROM invitations \
-         WHERE token_hash = $1 AND email = $2 AND used_at IS NULL AND revoked_at IS NULL \
-         AND expires_at > clock_timestamp()",
+        "SELECT i.organization_id FROM invitations i JOIN accounts a ON a.id = $2
+         WHERE i.token_hash = $1 AND i.used_at IS NULL AND i.revoked_at IS NULL
+           AND i.email = lower(btrim(a.email)) AND a.email_verified_at IS NOT NULL
+           AND NOT a.suspended AND NOT a.must_change_password
+           AND (i.recipient_account_id IS NULL OR i.recipient_account_id = $2)
+           AND i.expires_at > clock_timestamp()",
     )
     .bind(hash)
-    .bind(&email)
+    .bind(account_id)
     .fetch_optional(&mut **tx)
     .await?
     else {
         return Err(refused());
     };
     membership::lock_organization(tx, org_id).await?;
+    let Some(email) = verified_email(tx, account_id).await? else {
+        return Err(refused());
+    };
     // Re-read the whole invitation under the lock: a concurrent acceptance of
     // the same token or a revocation that committed while this waited wins, and
     // this one refuses with the same body. The row is locked for update.
     let locked: Option<(Uuid, Option<Uuid>, String, Uuid)> = sqlx::query_as(
         "SELECT id, team_id, role, invited_by FROM invitations WHERE token_hash = $1 \
          AND email = $2 AND used_at IS NULL AND revoked_at IS NULL \
+         AND (recipient_account_id IS NULL OR recipient_account_id = $3) \
          AND expires_at > clock_timestamp() FOR UPDATE",
     )
     .bind(hash)
     .bind(&email)
+    .bind(account_id)
     .fetch_optional(&mut **tx)
     .await?;
     let Some((id, team_id, role, invited_by)) = locked else {

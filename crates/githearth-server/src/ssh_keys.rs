@@ -18,8 +18,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
-    Account, ApiError, AppState, Credential, authenticate_token_hash, bearer_credential,
-    event_with, has_nul, invalid, ssh,
+    Account, ApiError, AppState, AuditActor, Credential, authenticate_token_hash,
+    bearer_credential, event_with, event_with_actor, has_nul, invalid, ssh,
 };
 
 type ApiResult<T> = Result<T, ApiError>;
@@ -67,7 +67,7 @@ async fn session_auth(pool: &PgPool, headers: &axum::http::HeaderMap) -> ApiResu
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NewSshKey {
+pub(crate) struct NewSshKey {
     name: String,
     public_key: String,
     #[serde(default)]
@@ -130,7 +130,34 @@ pub(crate) async fn create_ssh_key(
     public_key: &str,
     expires_in_days: Option<i64>,
 ) -> ApiResult<CreatedSshKey> {
-    if !name_ok(name) {
+    let mut tx = state.pool.begin().await?;
+    let key = insert_key(
+        &mut tx,
+        AuditActor::account(account_id),
+        None,
+        NewSshKey {
+            name: name.to_owned(),
+            public_key: public_key.to_owned(),
+            expires_in_days,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(key)
+}
+
+pub(crate) async fn insert_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: AuditActor,
+    organization: Option<Uuid>,
+    input: NewSshKey,
+) -> ApiResult<CreatedSshKey> {
+    let NewSshKey {
+        name,
+        public_key,
+        expires_in_days,
+    } = input;
+    if !name_ok(&name) {
         return Err(invalid());
     }
     if let Some(days) = expires_in_days
@@ -147,7 +174,7 @@ pub(crate) async fn create_ssh_key(
 
     // Parse first: the server is built without RSA, and only Ed25519/ECDSA are
     // accepted. Certificate lines fail to parse, so they become a 400 too.
-    let key = PublicKey::from_openssh(public_key).map_err(|_| {
+    let key = PublicKey::from_openssh(&public_key).map_err(|_| {
         ApiError(
             StatusCode::BAD_REQUEST,
             "must be an Ed25519 or ECDSA (nistp256/384/521) public key; RSA and DSA are not supported",
@@ -180,20 +207,22 @@ pub(crate) async fn create_ssh_key(
     let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
     let id = Uuid::new_v4();
 
-    let mut tx = state.pool.begin().await?;
     sqlx::query(
-        "INSERT INTO ssh_keys (id, account_id, name, algorithm, public_key, fingerprint, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7::bigint IS NULL THEN NULL \
-         ELSE clock_timestamp() + $7 * interval '1 day' END)",
+        "INSERT INTO ssh_keys (id, account_id, name, algorithm, public_key, fingerprint, expires_at,
+                              subject_kind, service_account_id)
+         VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7::bigint IS NULL THEN NULL
+         ELSE clock_timestamp() + $7 * interval '1 day' END, $8, $9)",
     )
     .bind(id)
-    .bind(account_id)
-    .bind(name)
+    .bind(actor.account)
+    .bind(&name)
     .bind(&algorithm)
     .bind(&canonical_key)
     .bind(&fingerprint)
     .bind(expires_in_days)
-    .execute(&mut *tx)
+    .bind(actor.kind)
+    .bind(organization.map(|_| actor.id))
+    .execute(&mut **tx)
     .await
     .map_err(|e| {
         if e.as_database_error()
@@ -206,10 +235,10 @@ pub(crate) async fn create_ssh_key(
         }
         ApiError::from(e)
     })?;
-    event_with(
-        &mut tx,
-        None,
-        account_id,
+    event_with_actor(
+        tx,
+        organization,
+        actor,
         "ssh_key.created",
         serde_json::json!({"key_id": id, "fingerprint": fingerprint}),
     )
@@ -218,13 +247,12 @@ pub(crate) async fn create_ssh_key(
         "SELECT {SSH_KEY_COLUMNS} FROM ssh_keys WHERE id = $1"
     ))
     .bind(id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
-    tx.commit().await?;
 
     Ok(CreatedSshKey {
         id,
-        name: name.to_owned(),
+        name,
         algorithm,
         fingerprint,
         public_key: canonical_key,
@@ -270,6 +298,7 @@ async fn revoke(
 /// missing id or another account's key is a 404 for both callers.
 pub(crate) async fn revoke_ssh_key(state: &AppState, account_id: Uuid, id: Uuid) -> ApiResult<()> {
     let mut tx = state.pool.begin().await?;
+    crate::locks::audit_actor(&mut tx, AuditActor::account(account_id)).await?;
     let fingerprint: String = sqlx::query_scalar(
         "UPDATE ssh_keys SET revoked_at = clock_timestamp() \
          WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL RETURNING fingerprint",
@@ -305,11 +334,12 @@ pub async fn authenticate(
          FROM ssh_keys k \
          LEFT JOIN accounts a ON a.id = k.account_id \
          LEFT JOIN service_accounts sa ON sa.id = k.service_account_id \
+         LEFT JOIN organizations o ON o.id = sa.organization_id \
          WHERE k.fingerprint = $1 AND k.revoked_at IS NULL \
          AND ((k.subject_kind = 'account' AND a.id IS NOT NULL \
                AND NOT a.suspended AND NOT a.must_change_password) \
            OR (k.subject_kind = 'service_account' AND sa.id IS NOT NULL \
-               AND sa.disabled_at IS NULL))",
+               AND sa.disabled_at IS NULL AND NOT o.suspended))",
     )
     .bind(fingerprint)
     .fetch_optional(&mut *conn)

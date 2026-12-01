@@ -216,6 +216,51 @@ fn reason(error: Error) -> &'static str {
 
 #[tokio::test]
 #[ignore = "requires GITHEARTH_TEST_DATABASE_URL"]
+async fn restored_runner_cannot_claim_renew_or_finish_before_recovery() {
+    let (_db, pool, tenant) = setup().await;
+    let (runner, credential) = tenant.enroll(&pool).await;
+    let workflow = ci::parse(MANUAL, &[]).unwrap();
+    let active = tenant.dispatch(Event::WorkflowDispatch);
+    assert!(ci::dispatch(&pool, active, &workflow).await.unwrap());
+    let claim = ci::claim(&pool, &credential).await.unwrap().unwrap();
+    assert!(ci::renew(&pool, &credential, &claim).await.unwrap());
+    let queued = tenant.dispatch(Event::WorkflowDispatch);
+    assert!(ci::dispatch(&pool, queued, &workflow).await.unwrap());
+    sqlx::query("INSERT INTO restore_access_pending VALUES (true)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert!(ci::claim(&pool, &credential).await.unwrap().is_none());
+    assert!(!ci::renew(&pool, &credential, &claim).await.unwrap());
+    assert!(
+        !ci::finish(&pool, &credential, &claim, SUCCEEDED)
+            .await
+            .unwrap()
+    );
+    assert_eq!(job_state(&pool, claim.job_id).await.0, "running");
+
+    githearth_server::backup::recover_restored_access(&pool)
+        .await
+        .unwrap();
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM ci_runners WHERE id = $1")
+            .bind(runner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(revoked);
+    assert!(ci::claim(&pool, &credential).await.unwrap().is_none());
+    assert!(!ci::renew(&pool, &credential, &claim).await.unwrap());
+    assert!(
+        !ci::finish(&pool, &credential, &claim, SUCCEEDED)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires GITHEARTH_TEST_DATABASE_URL"]
 async fn dispatch_schedule_and_reusable_action_run_through_executor_seam() {
     let (_db, pool, tenant) = setup().await;
     let (_runner, credential) = tenant.enroll(&pool).await;
@@ -687,4 +732,98 @@ async fn fork_approval_is_owned_and_revoked_by_real_push_including_aba() {
         .await
         .unwrap();
     assert!(ci::dispatch(&pool, input(HEAD), &workflow).await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires GITHEARTH_TEST_DATABASE_URL"]
+async fn runner_skips_locked_runs_without_consuming_an_attempt() {
+    let (_db, pool, tenant) = setup().await;
+    let (_, credential) = tenant.enroll(&pool).await;
+    let (_, other_credential) = Tenant::new(&pool).await.enroll(&pool).await;
+    let workflow = ci::parse(MANUAL, &[]).unwrap();
+    let first = tenant.dispatch(Event::WorkflowDispatch);
+    let second = tenant.dispatch(Event::WorkflowDispatch);
+    let (first_id, second_id) = (first.id, second.id);
+    for run in [first, second] {
+        assert!(ci::dispatch(&pool, run, &workflow).await.unwrap());
+    }
+    sqlx::query(
+        "UPDATE jobs j SET not_before = clock_timestamp() - interval '1 minute'
+         FROM ci_workflow_jobs w WHERE w.job_id = j.id AND w.run_id = $1",
+    )
+    .bind(first_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM ci_runs WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(first_id)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let claim = tokio::time::timeout(Duration::from_secs(5), ci::claim(&pool, &credential))
+        .await
+        .expect("runner should skip the locked run")
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.run_id, second_id);
+    assert_eq!(claim.attempt, 1);
+    assert!(!ci::renew(&pool, &other_credential, &claim).await.unwrap());
+    assert_eq!(
+        job_state(&pool, claim.job_id).await,
+        ("running".into(), None, 1)
+    );
+
+    blocker.rollback().await.unwrap();
+    let claim = ci::claim(&pool, &credential).await.unwrap().unwrap();
+    assert_eq!(claim.run_id, first_id);
+    assert_eq!(claim.attempt, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires GITHEARTH_TEST_DATABASE_URL"]
+async fn workflow_admission_refuses_unavailable_repository_and_erased_approver() {
+    let (_db, pool, tenant) = setup().await;
+    let workflow = ci::parse(MANUAL, &[]).unwrap();
+    let mut dispatch = tenant.dispatch(Event::WorkflowDispatch);
+    let missing = Uuid::new_v4();
+    dispatch.repository_id = missing;
+    assert_eq!(
+        reason(ci::dispatch(&pool, dispatch, &workflow).await.unwrap_err()),
+        "repository_unavailable"
+    );
+    assert_eq!(
+        reason(
+            ci::approve_fork(&pool, missing, Uuid::new_v4(), tenant.owner, HEAD)
+                .await
+                .unwrap_err()
+        ),
+        "repository_unavailable"
+    );
+
+    sqlx::query(
+        "UPDATE accounts SET username = NULL, password_hash = NULL,
+         suspended = true, deleted_at = clock_timestamp() WHERE id = $1",
+    )
+    .bind(tenant.owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        reason(
+            ci::approve_fork(&pool, tenant.repo, Uuid::new_v4(), tenant.owner, HEAD)
+                .await
+                .unwrap_err()
+        ),
+        "approval_denied"
+    );
+    let refused_without_writes: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM ci_runs)
+             AND NOT EXISTS (SELECT 1 FROM ci_fork_approvals)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(refused_without_writes);
 }
