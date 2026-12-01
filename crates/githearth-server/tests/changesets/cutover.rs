@@ -2710,13 +2710,16 @@ async fn assert_legacy_handoff_pending(f: &Fixture, path: &Path, action: &str) {
 async fn cutover_upgrades_0078_unapplied_reverse_journal() {
     use githearth_git::journal::Journal;
 
-    for step in [
-        "PREPARED",
-        "REF",
-        "COMMITTED",
-        "RECOVERED",
-        "RECOVERED_ABORT",
-        "RECEIPT",
+    for (step, mapping_lost) in [
+        ("PREPARED", false),
+        ("REF", false),
+        ("COMMITTED", false),
+        ("RECOVERED", false),
+        ("RECOVERED_ABORT", false),
+        ("RECEIPT", false),
+        ("PREPARED", true),
+        ("REF", true),
+        ("COMMITTED", true),
     ] {
         let f = hybrid_fixture().await;
         let work = tempfile::tempdir().unwrap();
@@ -2820,7 +2823,46 @@ async fn cutover_upgrades_0078_unapplied_reverse_journal() {
                 .unwrap();
             invalid
         });
+        if mapping_lost {
+            // Model crash recovery to the WAL position immediately before
+            // the async mapping transaction. The Scion publications survive.
+            sqlx::query(
+                "DELETE FROM cutover_revisions WHERE repository_id = $1
+                 AND scion_revision IN (SELECT revision FROM scion_operations WHERE repository_id = $1)",
+            )
+            .bind(f.repository)
+            .execute(&f.db.pool)
+            .await
+            .unwrap();
+        }
+        let lost_retention = (step == "PREPARED" && mapping_lost).then(|| {
+            let snapshot = legacy_snapshot(&f);
+            let path = snapshot
+                .path()
+                .join(bare.strip_prefix(f.root.path()).unwrap());
+            let revision = first.to_string();
+            let revision = revision.strip_prefix("scion:sha256:").unwrap();
+            git(
+                &cutover_path(&path),
+                &[
+                    "update-ref",
+                    "-d",
+                    &format!("{CUTOVER_REF_PREFIX}{revision}"),
+                ],
+            );
+            snapshot
+        });
         rewind_to_0078(&f).await;
+        if let Some(snapshot) = lost_retention {
+            reject_0078_snapshot(
+                &f,
+                &scion,
+                snapshot.path(),
+                &work.path().join("lost-retention.toml"),
+                "no durable Git mapping",
+            )
+            .await;
+        }
         if let Some(invalid) = invalid {
             reject_0078_snapshot(
                 &f,
@@ -2853,6 +2895,124 @@ async fn cutover_upgrades_0078_unapplied_reverse_journal() {
                 .await
                 .unwrap();
         assert_eq!(pushes, 2, "{step}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_upgrades_0078_reverse_report_ahead_of_wal() {
+    for (marker, loss) in [
+        ("scion_only", "receipts"),
+        ("hybrid", "cursor"),
+        ("hybrid", "mappings"),
+        ("hybrid", "detached"),
+    ] {
+        let f = hybrid_fixture().await;
+        let work = tempfile::tempdir().unwrap();
+        let (_, bare, initial) = seeded_repository(&f, work.path());
+        let (hybrid, scion) = mode_configs(&f, work.path());
+        report(&hybrid, "fence").await;
+        let switched = report(&hybrid, "switch").await;
+        let tip = scion_tip(&switched, f.repository, MAIN);
+        let detached = loss == "detached";
+        let edited = f
+            .open()
+            .publish(
+                &f.actor,
+                f.repository,
+                change(
+                    (!detached).then_some(MAIN),
+                    (!detached).then_some(&tip),
+                    std::slice::from_ref(&tip),
+                    "edit",
+                    b"edited",
+                ),
+            )
+            .await
+            .unwrap();
+        let revision = edited.revision.to_string();
+        let revision = revision.strip_prefix("scion:sha256:").unwrap();
+        write_0078_report(
+            &f.root.path().join(".githearth-cutover-switch.json"),
+            switched,
+        );
+        report(&scion, "fence").await;
+        let reversed = report(&scion, "reverse").await;
+        let replayed = item(&reversed, f.repository)["replayed_revisions"][revision]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        write_0078_report(
+            &f.root.path().join(".githearth-cutover-reverse.json"),
+            reversed,
+        );
+
+        // Restore exactly the DB prefix present at a crash with async commits.
+        // The side store, journal, refs, report and marker are already durable.
+        if matches!(loss, "receipts" | "mappings") {
+            sqlx::raw_sql(
+                "DELETE FROM outbox_events WHERE kind = 'repository.pushed';
+                 ALTER TABLE audit_events DISABLE TRIGGER audit_events_reject_delete;
+                 WITH lost AS (
+                     DELETE FROM audit_events WHERE kind = 'repository.pushed'
+                     RETURNING organization_id, seq, prev_hash
+                 )
+                 UPDATE audit_chain
+                 SET last_seq = lost.seq - 1, last_hash = lost.prev_hash
+                 FROM lost WHERE chain = lost.organization_id;
+                 ALTER TABLE audit_events ENABLE TRIGGER audit_events_reject_delete;
+                 DELETE FROM ref_updates;
+                 DELETE FROM repository_pushes;",
+            )
+            .execute(&f.db.pool)
+            .await
+            .unwrap();
+        }
+        if !detached {
+            sqlx::query("UPDATE repositories SET journal_applied = 0")
+                .execute(&f.db.pool)
+                .await
+                .unwrap();
+        }
+        if matches!(loss, "mappings" | "detached") {
+            sqlx::query(
+                "DELETE FROM cutover_revisions WHERE repository_id = $1 AND scion_revision = $2",
+            )
+            .bind(f.repository)
+            .bind(revision)
+            .execute(&f.db.pool)
+            .await
+            .unwrap();
+        }
+        rewind_to_0078(&f).await;
+        f.mark(marker);
+        run_migrate_0078(&f, &scion).await;
+        assert_legacy_handoff_pending(&f, &scion, "reverse").await;
+        let journal = bare.join("githearth/journal");
+        let before = fs::read(&journal).ok();
+        let resumed = report(&scion, "reverse").await;
+        verify_installation(&f, &hybrid).await;
+        assert_eq!(
+            item(&resumed, f.repository)["replayed_revisions"][revision],
+            replayed,
+            "{loss}"
+        );
+        assert_eq!(oid(&bare, MAIN), if detached { initial } else { replayed });
+        assert_eq!(fs::read(journal).ok(), before, "{loss}");
+        let (pushes, updates, events): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM repository_pushes),
+                    (SELECT count(*) FROM ref_updates),
+                    (SELECT count(*) FROM audit_events WHERE kind = 'repository.pushed')",
+        )
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+        let expected = i64::from(!detached);
+        assert_eq!(
+            (pushes, updates, events),
+            (expected, expected, expected),
+            "{loss}"
+        );
     }
 }
 

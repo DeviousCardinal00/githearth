@@ -390,7 +390,7 @@ async fn check_legacy(
             .await?;
         ensure!(
             projected || history.is_empty(),
-            "database contains Scion history; use its Scion storage or follow the installation conversion path"
+            "database contains Scion history; use its Scion storage or follow the installation conversion path; for interrupted reversal use the fenced scion_only configuration"
         );
         ensure!(
             (projected || !has_scion_storage) && !storage_subdirectory(root, "changesets")?,
@@ -473,6 +473,14 @@ fn check_scion_inventory(
     Ok(())
 }
 
+fn legacy_reverse_destination(config: &Config, directory: &File) -> Result<bool> {
+    let root = &config.storage_root;
+    Ok(config.installation_mode == InstallationMode::ScionOnly
+        && InstallationMode::read_storage_at(directory, root)? == Some(InstallationMode::Hybrid)
+        && crate::cutover::fenced(config)?
+        && root.join(crate::cutover::REVERSE_REPORT).try_exists()?)
+}
+
 async fn check(
     conn: &mut PgConnection,
     config: &Config,
@@ -526,7 +534,10 @@ async fn check(
     let root = &config.storage_root;
     let (marked, storage_id) = match directory {
         Some(directory) => (
-            config.installation_mode.check_storage_at(directory, root)?,
+            (matches!(binding, Binding::Migrate)
+                && identity.as_ref().is_none_or(|id| id.pending_root.is_some())
+                && legacy_reverse_destination(config, directory)?)
+                || config.installation_mode.check_storage_at(directory, root)?,
             storage_identity(directory)?,
         ),
         None => (false, None),
@@ -700,7 +711,11 @@ impl CutoverBinding {
         }
         check_profile(config, &identity.profile)?;
         ensure!(
-            marker == Some(source),
+            marker == Some(source)
+                || (identity.legacy_cutover_pending.as_deref() == Some("reverse")
+                    && source == InstallationMode::ScionOnly
+                    && destination == Some(InstallationMode::Hybrid)
+                    && marker == destination),
             "database and storage installation modes differ"
         );
         if let Some(action) = identity.legacy_cutover_pending {
@@ -929,6 +944,14 @@ async fn migrate_with_binding(
     } else {
         LegacyRefState::Current
     };
+    let reverse_marker_published = matches!(binding, Binding::Migrate)
+        && identity.as_ref().is_none_or(|id| id.pending_root.is_some())
+        && legacy_reverse_destination(config, &directory)?;
+    if reverse_marker_published && legacy_state != LegacyRefState::PendingReverse {
+        config
+            .installation_mode
+            .check_storage_at(&directory, root)?;
+    }
     if identity.as_ref().is_none_or(|id| id.pending_root.is_some())
         && has_table(&mut conn, "scion_changesets").await?
     {
@@ -971,9 +994,9 @@ async fn migrate_with_binding(
         });
     }
 
-    // Leave the legacy marker absent so a retry can recover the original
-    // switch after the storage identity and pending handoff become durable.
-    if !pending_switch {
+    // Preserve the mode marker for a legacy handoff. The pending state
+    // lets the source command finish after the storage identity is durable.
+    if !pending_switch && !reverse_marker_published {
         config
             .installation_mode
             .record_in_locked_storage(root, &directory)?;

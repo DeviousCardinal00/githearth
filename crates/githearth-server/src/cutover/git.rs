@@ -633,6 +633,31 @@ impl<'a> Repository<'a> {
         Ok(())
     }
 
+    pub fn replay_mapping(&self, revision: &str) -> Result<Option<String>> {
+        let reference = format!("{}{revision}", layout::CUTOVER_REF_PREFIX);
+        let output = self.run(
+            &[
+                "for-each-ref",
+                "--format=%(objectname) %(refname)",
+                &reference,
+            ],
+            b"",
+        )?;
+        for line in std::str::from_utf8(&output)?.lines() {
+            if let Some((oid, name)) = line.split_once(' ')
+                && name == reference
+                && self.has_commit(oid)?
+                && self
+                    .commit(oid)?
+                    .message
+                    .ends_with(&format!("\n\nScion-Revision: {revision}\n"))
+            {
+                return Ok(Some(oid.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn update(&self, reference: &str, old: &str, new: &str) -> Result<()> {
         self.run(&["update-ref", reference, new, old], b"")?;
         Ok(())

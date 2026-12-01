@@ -146,15 +146,6 @@ configuration. The command fences Scion and publishes the Hybrid marker
 even if the switch report was never written. After either command succeeds,
 rerun `migrate` with the resulting configuration to finish post-migration work.
 
-An interrupted 0078 reversal can leave the Git journal ahead of PostgreSQL.
-Run `migrate` with the fenced Scion configuration. Migration checks the journal
-suffix against the ordered Scion publications, their principals and mapped Git
-commits, and the live refs. It binds the installation with reversal pending.
-Run `cutover reverse` with that Scion configuration to recover the journal
-outcomes and finish publishing Hybrid mode. Replay stays in the fenced cutover
-command, where it can resolve ref updates and apply their PostgreSQL receipts
-through normal Git journal recovery.
-
 A later 0078 switch can commit a newer replay baseline while the previous
 switch and reverse reports are still on disk. Migration uses the previous
 reverse report's recorded publications to associate those reports with their
@@ -162,6 +153,48 @@ handoff and checks the Git refs against the newer projection. Run `migrate`
 with the fenced Hybrid configuration, then `cutover switch` to rebuild the
 report and finish the pending handoff. After either handoff, rerun `migrate`
 with the resulting configuration to finish post-migration work.
+
+### Recovering a 0078 reversal
+
+Keep both services stopped and leave the Scion fence in place. Run `migrate`
+with the Scion configuration and the original database and storage root. Use
+the Scion configuration even if 0078 already published the Hybrid mode marker
+and PostgreSQL lost some of the reversal writes.
+
+Schema 0078 wrote and synced the per-revision refs under
+`refs/githearth/cutover/` in each side store before committing the Git mappings.
+It synced the served Git objects before appending a journal prepare, moved the
+ref, then appended the journal outcome. PostgreSQL recorded each push and its
+ref updates in one transaction and advanced the journal cursor separately.
+The reverse report and Hybrid marker were published last. With asynchronous
+PostgreSQL commits, a crash can leave any of that PostgreSQL replay work
+missing even though the corresponding Git files survived. The 0078 switch
+committed its projection and replay baseline synchronously before publishing
+its report and mode marker.
+
+Migration checks an unapplied journal tail against the ordered Scion
+publications, their principals, both sides of each ref update, and any
+surviving PostgreSQL receipts. For a missing Git mapping, it checks the
+retained revision ref and the replayed commit's Scion revision trailer. If
+the reverse report survived ahead of PostgreSQL, migration checks it against
+the same switch checkpoint, journal, served refs, and Scion publications.
+It then binds the installation with reversal pending and leaves the Git
+journal and PostgreSQL replay records in place.
+
+Run `cutover reverse` with the Scion configuration. It rebuilds missing
+mappings from the Scion manifests and payloads, resolves prepared updates
+against the served refs, recreates any lost push receipts and advances the
+cursor. Once the command succeeds, rerun `migrate` with the Hybrid
+configuration.
+
+If recovery reports missing Scion publications or missing or inconsistent
+Git evidence, check that you are using the matching original database and
+storage. If those files or rows were lost, restore the paired encrypted
+backup taken before reversal into an empty database and a fresh storage
+root, following the [backup restore procedure](backup-restore.md). Use the
+server version that wrote the backup to restore a 0078 archive. Keep the
+restored Scion source stopped, run `migrate` with its configuration, and run
+`cutover fence` with that same configuration before reversing the restored pair.
 
 ## JSON report version 1
 

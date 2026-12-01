@@ -1135,12 +1135,30 @@ async fn verify_reverse_prefix(
 #[derive(sqlx::FromRow)]
 struct ReverseUpdate {
     ref_name: String,
-    old_oid: Option<String>,
-    new_oid: Option<String>,
+    revision: String,
     previous_revision: Option<String>,
     actor_id: Uuid,
     actor_kind: String,
     run_account_id: Option<Uuid>,
+}
+
+struct ReverseMappings<'a> {
+    by_revision: BTreeMap<&'a str, &'a str>,
+    side: git::Repository<'a>,
+    served: &'a git::Repository<'a>,
+}
+
+impl ReverseMappings<'_> {
+    fn resolve(&self, revision: &str) -> Result<String> {
+        if let Some(oid) = self.by_revision.get(revision) {
+            return Ok((*oid).to_owned());
+        }
+        // 0078 synced the side store and these refs before journaling any
+        // publication. Only fall back for revisions named by the replay plan.
+        self.side.replay_mapping(revision)?.with_context(|| {
+            format!("no durable Git mapping for Scion revision {revision}; see 0078 recovery in docs/operations/scion-cutover.md")
+        })
+    }
 }
 
 /// Verify the journal writes that can precede the reverse metadata replay.
@@ -1151,8 +1169,8 @@ async fn verify_reverse_tail(
     baseline: i64,
     positions: RangeInclusive<u64>,
     records: &[Record],
-    repo: &git::Repository<'_>,
     refs: &BTreeMap<String, String>,
+    mappings: &ReverseMappings<'_>,
 ) -> Result<BTreeMap<String, Option<String>>> {
     let (checkpoint, applied) = positions.into_inner();
     let mut start = records.partition_point(|record| record.sequence <= applied);
@@ -1169,13 +1187,8 @@ async fn verify_reverse_tail(
     }
     let tail = &records[start..];
     let planned = sqlx::query_as::<_, ReverseUpdate>(
-        "SELECT op.ref_name, previous.git_oid AS old_oid, next.git_oid AS new_oid, op.previous_revision,
-                op.actor_id, op.actor_kind, op.run_account_id
+        "SELECT op.ref_name, op.revision, op.previous_revision, op.actor_id, op.actor_kind, op.run_account_id
          FROM scion_operations op
-         LEFT JOIN cutover_revisions previous
-           ON previous.repository_id = $1 AND previous.scion_revision = op.previous_revision
-         LEFT JOIN cutover_revisions next
-           ON next.repository_id = $1 AND next.scion_revision = op.revision
          WHERE op.repository_id = $1 AND op.publication_sequence > $2 AND op.ref_name IS NOT NULL
          ORDER BY op.publication_sequence
          OFFSET (SELECT count(*) FROM ref_updates
@@ -1201,11 +1214,13 @@ async fn verify_reverse_tail(
     while let Some(prepared) = records.next() {
         let next = planned
             .peek()
-            .context("reverse journal exceeds the replay plan")?;
-        let new = next
-            .new_oid
-            .as_ref()
-            .context("reverse publication has no Git mapping")?;
+            .context("reverse journal exceeds the durable Scion replay plan; see 0078 recovery in docs/operations/scion-cutover.md")?;
+        let new = mappings.resolve(&next.revision)?;
+        let old = next
+            .previous_revision
+            .as_deref()
+            .map(|revision| mappings.resolve(revision))
+            .transpose()?;
         let [update] = prepared.updates.as_slice() else {
             bail!("reverse journal preparation must update one branch");
         };
@@ -1219,14 +1234,13 @@ async fn verify_reverse_tail(
                 && prepared.actor == Some(next.actor_id)
                 && prepared.principal == principal
                 && update.reference == next.ref_name
-                && &update.new == new
-                && next.previous_revision.is_some() == next.old_oid.is_some()
-                && match &next.old_oid {
+                && update.new == new
+                && match &old {
                     Some(old) => &update.old == old,
                     None =>
                         update.old.len() == new.len() && update.old.bytes().all(|byte| byte == b'0'),
                 }
-                && repo.has_commit(new)?,
+                && mappings.served.has_commit(&new)?,
             "reverse journal preparation does not match the next recorded Scion publication"
         );
         let took_effect = if let Some(marker) = records.next() {
@@ -1245,21 +1259,21 @@ async fn verify_reverse_tail(
         } else {
             let tip = refs.get(&update.reference);
             ensure!(
-                tip == Some(new) || tip == next.old_oid.as_ref(),
+                tip == Some(&new) || tip == old.as_ref(),
                 "served ref {} differs from both sides of the prepared reverse update",
                 update.reference
             );
-            tip == Some(new)
+            tip == Some(&new)
         };
         if took_effect {
-            tips.insert(update.reference.clone(), Some(new.clone()));
+            tips.insert(update.reference.clone(), Some(new));
             committed.insert(
                 prepared.sequence as i64,
                 (prepared.operation, next.actor_id),
             );
             planned.next();
         } else {
-            tips.insert(update.reference.clone(), next.old_oid.clone());
+            tips.insert(update.reference.clone(), old);
         }
     }
 
@@ -1326,7 +1340,7 @@ async fn first_replayed_publication(
                 && publications.iter().all(|(id, revision, _)| {
                     repo.replayed_operations.get(id) == Some(revision)
                 }),
-            "reverse report contains unknown Scion publications for repository {}",
+            "reverse report contains unknown Scion publications for repository {}; see 0078 recovery in docs/operations/scion-cutover.md",
             repo.repository
         );
         for (_, _, sequence) in publications {
@@ -1334,6 +1348,77 @@ async fn first_replayed_publication(
         }
     }
     Ok(first)
+}
+
+/// A 0078 report and mode marker could reach disk before the reverse
+/// transactions (mappings, receipts and journal cursor) reached durable WAL.
+async fn reverse_report_ahead(
+    conn: &mut PgConnection,
+    report: &TransitionEvidence,
+) -> Result<bool> {
+    for repo in &report.repositories {
+        let revisions: Vec<_> = repo.replayed_operations.values().cloned().collect();
+        let ahead: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM repositories WHERE id = $1 AND journal_applied < $2)
+                OR EXISTS (SELECT 1 FROM unnest($3::text[]) AS replay(revision)
+                           WHERE NOT EXISTS (SELECT 1 FROM cutover_revisions
+                                             WHERE repository_id = $1 AND scion_revision = replay.revision))",
+        )
+        .bind(repo.repository)
+        .bind(repo.journal_position as i64)
+        .bind(revisions)
+        .fetch_one(&mut *conn)
+        .await?;
+        if ahead {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn verify_replayed_report(
+    conn: &mut PgConnection,
+    report: &RecoveryEvidence,
+    baseline: i64,
+    head: u64,
+    refs: &BTreeMap<String, String>,
+    mappings: &ReverseMappings<'_>,
+) -> Result<()> {
+    let id = report.repository;
+    let publications: BTreeMap<_, _> = sqlx::query_as(
+        "SELECT operation_id, revision FROM scion_operations
+         WHERE repository_id = $1 AND publication_sequence > $2",
+    )
+    .bind(id)
+    .bind(baseline)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    ensure!(
+        !report.metadata_only
+            && report.journal_position == head
+            && report.git_refs == *refs
+            && report.scion_refs == scion_refs_at(conn, id, None).await?
+            && publications == report.replayed_operations,
+        "reverse report disagrees with the Scion publications or served Git state for repository {id}"
+    );
+    let published: BTreeSet<_> = publications.values().map(String::as_str).collect();
+    let reported: BTreeSet<_> = report.revisions.values().map(String::as_str).collect();
+    ensure!(
+        published.is_subset(&reported)
+            && git_branch_revisions(refs, &report.revisions)? == report.scion_refs,
+        "reverse report does not contain the Git mappings for the Scion publications and branch tips in repository {id}"
+    );
+    for (oid, revision) in &report.revisions {
+        ensure!(
+            (mappings.by_revision.contains_key(revision.as_str())
+                || published.contains(revision.as_str()))
+                && *oid == mappings.resolve(revision)?,
+            "reverse report disagrees with the Git mapping for Scion revision {revision}"
+        );
+    }
+    Ok(())
 }
 
 /// Verify the persisted ref state before any legacy identity is published.
@@ -1388,8 +1473,7 @@ pub(crate) async fn verify_legacy_ref_state(
             ordering > 0 || (ordering == 0 && config.installation_mode == Mode::Hybrid)
         }
     };
-    let switch_baseline = baseline.filter(|_| !reversed);
-    if let Some(baseline) = switch_baseline
+    if let Some(baseline) = baseline.filter(|_| !reversed)
         && let Some(recorded) = switch.as_ref().and_then(|report| report.replay_baseline)
     {
         ensure!(
@@ -1431,7 +1515,25 @@ pub(crate) async fn verify_legacy_ref_state(
             }
         }
     }
-    let has_switch_checkpoint = !reversed && switch.is_some();
+    let replaying_report =
+        if let (true, Some(report), LegacyRefState::Current) = (reversed, &reverse, state) {
+            reverse_report_ahead(conn, report).await?
+        } else {
+            false
+        };
+    if replaying_report {
+        ensure!(
+            config.installation_mode == Mode::ScionOnly && fenced(config)?,
+            "run migrate with the fenced scion_only configuration to recover the 0078 reverse"
+        );
+        ensure!(
+            switch.is_some(),
+            "the reverse report requires its original switch report"
+        );
+        state = LegacyRefState::PendingReverse;
+    }
+    let switch_baseline = baseline.filter(|_| !reversed || replaying_report);
+    let has_switch_checkpoint = switch_baseline.is_some() && switch.is_some();
     let report_inventory = |report: Option<TransitionEvidence>| -> BTreeMap<_, _> {
         report
             .into_iter()
@@ -1439,10 +1541,20 @@ pub(crate) async fn verify_legacy_ref_state(
             .map(|repo| (repo.repository, repo))
             .collect()
     };
-    let (mut reports, historical_switch) = if reversed {
-        (report_inventory(reverse), report_inventory(switch))
+    let (mut reports, historical_switch, mut completed_reverse) = if replaying_report {
+        (
+            report_inventory(switch),
+            BTreeMap::new(),
+            report_inventory(reverse),
+        )
+    } else if reversed {
+        (
+            report_inventory(reverse),
+            report_inventory(switch),
+            BTreeMap::new(),
+        )
     } else {
-        (report_inventory(switch), BTreeMap::new())
+        (report_inventory(switch), BTreeMap::new(), BTreeMap::new())
     };
     let pending_switch = state == LegacyRefState::PendingSwitch;
 
@@ -1455,6 +1567,11 @@ pub(crate) async fn verify_legacy_ref_state(
     let has_trash = root.join("trash").try_exists()?;
     for (id, status) in repository_rows(conn).await? {
         let evidence = reports.remove(&id);
+        let completed = completed_reverse.remove(&id);
+        ensure!(
+            !replaying_report || completed.is_some(),
+            "reverse report is missing repository {id}"
+        );
         let path = if storage.repository_path(id).try_exists()? {
             Some(storage.read_path(id)?)
         } else if has_trash {
@@ -1475,6 +1592,14 @@ pub(crate) async fn verify_legacy_ref_state(
             (0, 0)
         };
         let Some(path) = path else {
+            ensure!(
+                completed.as_ref().is_none_or(|report| {
+                    report.metadata_only
+                        && report.git_refs.is_empty()
+                        && report.replayed_operations.is_empty()
+                }),
+                "reverse report requires the retained Git repository {id}"
+            );
             ensure!(
                 status == "deleted" || (status != "active" && applied == 0 && last_push == 0),
                 "repository {id} is missing its recorded Git storage"
@@ -1583,21 +1708,37 @@ pub(crate) async fn verify_legacy_ref_state(
                     verify_reverse_prefix(conn, id, baseline, evidence.journal_position).await?;
                     replay_after = Some(evidence.journal_position);
                 }
-                if pending_reverse {
-                    reverse_tips = verify_reverse_tail(
-                        conn,
-                        id,
-                        baseline,
-                        evidence.journal_position..=applied as u64,
-                        &records,
-                        &repo,
-                        &refs,
-                    )
-                    .await
-                    .with_context(|| {
-                        format!("repository {id} has an invalid reverse journal tail")
-                    })?;
-                    state = LegacyRefState::PendingReverse;
+                if pending_reverse || completed.is_some() {
+                    let side = githearth_git::layout::existing_cutover_path(&path)?
+                        .with_context(|| format!("missing cutover store for repository {id}"))?;
+                    let mappings = ReverseMappings {
+                        by_revision: revisions
+                            .iter()
+                            .map(|(oid, revision)| (revision.as_str(), oid.as_str()))
+                            .collect(),
+                        side: git::Repository::new(&side),
+                        served: &repo,
+                    };
+                    if let Some(completed) = &completed {
+                        verify_replayed_report(conn, completed, baseline, head, &refs, &mappings)
+                            .await?;
+                    }
+                    if pending_reverse {
+                        reverse_tips = verify_reverse_tail(
+                            conn,
+                            id,
+                            baseline,
+                            evidence.journal_position..=applied as u64,
+                            &records,
+                            &refs,
+                            &mappings,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("repository {id} has an invalid reverse journal tail")
+                        })?;
+                        state = LegacyRefState::PendingReverse;
+                    }
                 }
             } else if config.installation_mode == Mode::ScionOnly {
                 ensure!(
@@ -1711,7 +1852,7 @@ pub(crate) async fn verify_legacy_ref_state(
         }
     }
     ensure!(
-        reports.is_empty(),
+        reports.is_empty() && completed_reverse.is_empty(),
         "cutover report contains unknown repositories"
     );
     Ok(state)
