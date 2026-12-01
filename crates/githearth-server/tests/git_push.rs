@@ -1,5 +1,9 @@
 //! End-to-end push pipeline tests: real Git clients pushing to the in-process
 //! server, plus journal replay into PostgreSQL (ADR 0003).
+#[path = "support/journal.rs"]
+mod journal_support;
+use journal_support::checkpoint_fixture;
+
 use axum::Router;
 use githearth_git::journal::{Journal, Kind, Origin, Record, Update};
 use githearth_git::layout::ObjectFormat;
@@ -1236,6 +1240,130 @@ async fn atomic_and_non_atomic_multi_ref_one_record_per_transaction() {
     fx.pool.close().await;
 }
 
+const BULK_TAG_COUNT: usize = 8_500;
+
+async fn bulk_tag_push(fx: &Fixture, atomic: bool) -> axum::response::Response {
+    use axum::{body::Body, http::Request};
+    use std::io::Write;
+
+    // Send the commands directly so the test exercises the server's receive-pack
+    // and hooks without depending on the local Git client's ref batching.
+    let mut body = Vec::new();
+    let zero = "0".repeat(fx.base_commit.len());
+    for index in 0..BULK_TAG_COUNT {
+        let mut command = format!("{zero} {} refs/tags/release-{index:05}", fx.base_commit);
+        if index == 0 {
+            command.push_str("\0report-status");
+            if atomic {
+                command.push_str(" atomic");
+            }
+        }
+        command.push('\n');
+        write!(body, "{:04x}{command}", command.len() + 4).unwrap();
+    }
+    body.extend_from_slice(b"0000");
+    let pack = git_run(git_cmd(&[
+        "--git-dir",
+        fx.repo_path_str(),
+        "pack-objects",
+        "--stdout",
+    ]))
+    .await;
+    assert!(pack.status.success());
+    body.extend_from_slice(&pack.stdout);
+
+    fx.app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/{}/{}.git/git-receive-pack",
+                fx.org_slug, fx.repo_name
+            ))
+            .header("authorization", basic_auth(&fx.username, "testpass"))
+            .header("content-type", "application/x-git-receive-pack-request")
+            .body(Body::from(body))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn published_bulk_tag_count(fx: &Fixture) -> usize {
+    git_output(git_cmd(&[
+        "--git-dir",
+        fx.repo_path_str(),
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/tags",
+    ]))
+    .await
+    .lines()
+    .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn storage_quota_allows_bulk_non_atomic_tag_push() {
+    use http_body_util::BodyExt;
+
+    let fx = setup(1 << 30).await;
+
+    let response = bulk_tag_push(&fx, false).await;
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let report = String::from_utf8_lossy(&body);
+    assert!(
+        status.is_success() && report.contains("unpack ok"),
+        "{status} {report}"
+    );
+    assert_eq!(
+        report.matches("ok refs/tags/release-").count(),
+        BULK_TAG_COUNT
+    );
+    {
+        let _guard = fx.state.storage.lock_repository(fx.repo_id).await.unwrap();
+        assert_eq!(published_bulk_tag_count(&fx).await, BULK_TAG_COUNT);
+        let records = journal_records(&fx.repo_path);
+        assert_eq!(records.len(), 2 * BULK_TAG_COUNT);
+        for [prepared, outcome] in records.as_chunks::<2>().0 {
+            assert_eq!(prepared.kind, Kind::Prepared);
+            assert_eq!(prepared.updates.len(), 1);
+            assert_eq!(outcome.kind, Kind::Committed);
+        }
+    }
+    cleanup(&fx.storage_root);
+    fx.pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn storage_quota_rejects_oversized_atomic_tag_transaction() {
+    use http_body_util::BodyExt;
+
+    let fx = setup(1 << 30).await;
+
+    let response = bulk_tag_push(&fx, true).await;
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let report = String::from_utf8_lossy(&body);
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{report}");
+    assert_eq!(report, "ref transaction exceeds the journal frame limit");
+    let guard = fx.state.storage.lock_repository(fx.repo_id).await.unwrap();
+    assert_eq!(published_bulk_tag_count(&fx).await, 0);
+    assert!(journal_records(&fx.repo_path).is_empty());
+    let reserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM repository_quota_reservations WHERE repository_id = $1)",
+    )
+    .bind(fx.repo_id)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert!(!reserved);
+    drop(guard);
+    cleanup(&fx.storage_root);
+    fx.pool.close().await;
+}
+
 // ---------------------------------------------------------------------------
 // Replay
 // ---------------------------------------------------------------------------
@@ -1268,7 +1396,7 @@ async fn make_child(fx: &Fixture) -> (String, String) {
 
 async fn append_prepared(fx: &Fixture, actor: Uuid, old: &str, new: &str) -> u64 {
     let mut journal = Journal::open(&fx.repo_path).unwrap();
-    journal
+    let sequence = journal
         .append_prepared(
             Uuid::new_v4(),
             Some(actor),
@@ -1279,7 +1407,9 @@ async fn append_prepared(fx: &Fixture, actor: Uuid, old: &str, new: &str) -> u64
             }],
             None,
         )
-        .unwrap()
+        .unwrap();
+    checkpoint_fixture(&fx.pool, fx.repo_id, &fx.repo_path).await;
+    sequence
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1453,6 +1583,7 @@ async fn replay_marker_lost_does_not_skip_later_records() {
         )
         .unwrap();
     journal.append_marker(op_b, Kind::Committed).unwrap();
+    checkpoint_fixture(&fx.pool, fx.repo_id, &fx.repo_path).await;
 
     let summary = pushes::replay(&fx.state, fx.repo_id).await.unwrap();
     assert_eq!(summary.committed, 2, "both records applied");
@@ -1543,6 +1674,7 @@ async fn replay_diverged_then_next_push_409() {
         )
         .unwrap();
 
+    checkpoint_fixture(&fx.pool, fx.repo_id, &fx.repo_path).await;
     let err = pushes::replay(&fx.state, fx.repo_id).await.unwrap_err();
     assert!(matches!(err, pushes::ReplayError::Diverged { .. }));
 
@@ -1672,6 +1804,7 @@ async fn replay_prepared_plus_aborted_marker_skips() {
         )
         .unwrap();
     journal.append_marker(op, Kind::Aborted).unwrap();
+    checkpoint_fixture(&fx.pool, fx.repo_id, &fx.repo_path).await;
 
     let summary = pushes::replay(&fx.state, fx.repo_id).await.unwrap();
     assert_eq!((summary.committed, summary.aborted), (0, 1));
@@ -2752,6 +2885,7 @@ async fn replay_skips_merge_record_and_applies_following_push() {
         )
         .unwrap();
     journal.append_marker(push_op, Kind::Committed).unwrap();
+    checkpoint_fixture(&fx.pool, fx.repo_id, &fx.repo_path).await;
 
     let summary = pushes::replay(&fx.state, fx.repo_id).await.unwrap();
     assert_eq!(summary.committed, 2);
@@ -2875,8 +3009,8 @@ async fn update_ref_expected_journals_merge_origin_and_replay_records_merge_resu
     .await
     .unwrap();
 
-    let repo_path = fx.repo_path.clone();
-    let hooks_dir = fx.storage_root.join("hooks");
+    let state = fx.state.clone();
+    let repository = fx.repo_id;
     let expected_old = fx.base_commit.clone();
     let new_oid = child.clone();
     let guard = fx
@@ -2886,10 +3020,9 @@ async fn update_ref_expected_journals_merge_origin_and_replay_records_merge_resu
         .lock_owned()
         .await;
     let result = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        githearth_git::merge::update_ref_expected(
-            &repo_path,
-            &hooks_dir,
+        githearth_server::journal_auth::update_ref_expected(
+            &state,
+            repository,
             "refs/heads/main",
             &new_oid,
             &expected_old,
@@ -2897,6 +3030,7 @@ async fn update_ref_expected_journals_merge_origin_and_replay_records_merge_resu
             actor,
             githearth_git::journal::Origin::Merge,
             Duration::from_secs(30),
+            std::sync::Arc::new(guard),
         )
     })
     .await
@@ -3085,17 +3219,16 @@ async fn push_and_merge_serialize_on_the_repository_lock() {
     );
 
     // Move main to the merge commit while holding the lock.
-    let repo_path = fx.repo_path.clone();
-    let hooks_dir = fx.storage_root.join("hooks");
+    let state = fx.state.clone();
+    let repository = fx.repo_id;
     let expected_old = fx.base_commit.clone();
     let new_oid = merge_oid.clone();
     let op = Uuid::new_v4();
     let actor = Uuid::new_v4();
     let result = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        githearth_git::merge::update_ref_expected(
-            &repo_path,
-            &hooks_dir,
+        githearth_server::journal_auth::update_ref_expected(
+            &state,
+            repository,
             "refs/heads/main",
             &new_oid,
             &expected_old,
@@ -3103,6 +3236,7 @@ async fn push_and_merge_serialize_on_the_repository_lock() {
             actor,
             githearth_git::journal::Origin::Merge,
             Duration::from_secs(30),
+            std::sync::Arc::new(guard),
         )
     })
     .await
@@ -3149,6 +3283,7 @@ async fn setup_with_quotas(repository_quota_bytes: u64, organization_quota_bytes
         git_concurrency: 8,
         repository_quota_bytes,
         organization_quota_bytes,
+        housekeeping_grace_seconds: 0,
         ..Config::default()
     };
     let pool = connect(&config).await.unwrap();
@@ -3209,6 +3344,398 @@ async fn setup_with_quotas(repository_quota_bytes: u64, organization_quota_bytes
         base_commit,
         port,
     }
+}
+
+/// An authenticated history large enough to change the quota decision for
+/// an incoming pack. The aborted update never needs to have existed as a ref.
+fn write_old_journal(fx: &Fixture) -> u64 {
+    let operation = Uuid::new_v4();
+    let updates = (0..1024)
+        .map(|i| Update {
+            old: "0".repeat(40),
+            new: fx.base_commit.clone(),
+            reference: format!("refs/tags/legacy-{}-{i}", "x".repeat(80)),
+        })
+        .collect();
+    let mut journal = Journal::open(&fx.repo_path).unwrap();
+    journal
+        .append_prepared(operation, None, updates, None)
+        .unwrap();
+    journal.append_marker(operation, Kind::Aborted).unwrap();
+    std::fs::metadata(fx.repo_path.join("githearth/journal"))
+        .unwrap()
+        .len()
+}
+
+async fn commit_quota_blob(work: &Path, bytes: usize) -> String {
+    let mut blob = vec![0; bytes];
+    let mut urandom = std::fs::File::open("/dev/urandom").unwrap();
+    std::io::Read::read_exact(&mut urandom, &mut blob).unwrap();
+    std::fs::write(work.join("big.bin"), blob).unwrap();
+    let cwd = work.to_str().unwrap();
+    git_ok(git_cmd(&["-C", cwd, "add", "big.bin"])).await;
+    git_ok(git_cmd(&[
+        "-C",
+        cwd,
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-m",
+        "quota blob",
+    ]))
+    .await;
+    git_output(git_cmd(&["-C", cwd, "rev-parse", "HEAD"])).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn storage_quota_concurrent_publications_in_one_organization() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const QUOTA: u64 = 2 * 1024 * 1024;
+    const REFS: usize = 64;
+    let fx = setup_with_quotas(0, QUOTA).await;
+    let (org_id, owner): (Uuid, Uuid) =
+        sqlx::query_as("SELECT organization_id, created_by FROM repositories WHERE id = $1")
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    let other_name = tag("other");
+    let other_id = create_active_repo(&fx.pool, org_id, &other_name, owner).await;
+    let other_path = fx
+        .state
+        .storage
+        .create(other_id, Uuid::new_v4(), ObjectFormat::Sha1)
+        .unwrap();
+    let other_url = format!(
+        "http://{}:testpass@127.0.0.1:{}/{}/{}.git",
+        fx.username, fx.port, fx.org_slug, other_name
+    );
+    let clone = tempfile::tempdir().unwrap();
+    let work = clone.path().to_str().unwrap();
+    git_ok(git_cmd(&["clone", "--", &fx.url(), work])).await;
+    seed_bare(other_path.to_str().unwrap(), work, "main:refs/heads/main").await;
+    commit_quota_blob(clone.path(), 256 * 1024).await;
+
+    // An interrupted publication's expired reservation must free its quota.
+    sqlx::query(
+        "INSERT INTO repository_quota_reservations \
+         (repository_id, operation_id, object_bytes, journal_bytes, expires_at) \
+         VALUES ($1, $2, $3, $3, statement_timestamp() - interval '1 second')",
+    )
+    .bind(other_id)
+    .bind(Uuid::new_v4())
+    .bind(QUOTA as i64)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+
+    // Hold the batch once before quarantine migration and once inside its
+    // first prepared ref transaction. The second repository uses normal hooks.
+    let hooks = fx.storage_root.join("hooks");
+    for hook_name in ["pre-receive", "reference-transaction"] {
+        let hook = hooks.join(hook_name);
+        std::fs::rename(&hook, hook.with_extension("original")).unwrap();
+        std::fs::write(
+            &hook,
+            r#"#!/bin/sh
+input=$(cat)
+printf '%s\n' "$input" | "$0.original" "$@" || exit $?
+case "${0##*/}:${1-}:$input" in
+    pre-receive::*refs/tags/batch-000*|reference-transaction:prepared:*refs/tags/batch-000*)
+        touch "$0.held"
+        for i in $(seq 1 400); do
+            [ ! -e "$0.release" ] || exit 0
+            sleep 0.05
+        done
+        exit 1
+        ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let refspecs = (0..REFS)
+        .map(|i| format!("HEAD:refs/tags/batch-{i:03}"))
+        .collect::<Vec<_>>();
+    let mut batch_command = git_cmd(&["-C", work, "push", "--no-atomic", "origin"]);
+    batch_command.args(&refspecs);
+    let mut batch = tokio::spawn(git_run(batch_command));
+    let wait_for_hold = |hook: &'static str| {
+        let marker = hooks.join(hook).with_extension("held");
+        tokio::time::timeout(Duration::from_secs(20), async move {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    tokio::select! {
+        out = &mut batch => panic!("batch exited before migrating quarantine: {:?}", out.unwrap()),
+        held = wait_for_hold("pre-receive") => held.unwrap(),
+    }
+    let reservation = || {
+        sqlx::query_as::<_, (Option<i64>, i64)>(
+            "SELECT object_bytes, journal_bytes FROM repository_quota_reservations WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+    };
+    let permanent =
+        |repo: &Path| githearth_git::layout::permanent_objects_size(&repo.join("objects")).unwrap();
+    let (projected, remaining) = reservation().await.unwrap();
+    let projected = projected.unwrap() as u64;
+    assert!(projected >= permanent(&fx.repo_path) + 256 * 1024);
+    assert!(remaining > REFS as i64 * 512);
+
+    // Leave room for either kind of reservation on its own. Both must be
+    // charged even though the batch has yet to migrate objects or checkpoint.
+    let ballast = other_path.join("objects/ballast");
+    let slack = remaining as u64 / 2;
+    std::fs::File::create(&ballast)
+        .unwrap()
+        .set_len(QUOTA - projected - permanent(&other_path) - slack)
+        .unwrap();
+    let other_push = || {
+        git_cmd(&[
+            "-C",
+            work,
+            "push",
+            &other_url,
+            "HEAD~:refs/tags/independent",
+        ])
+    };
+    let refused = git_run(other_push()).await;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && stderr.contains("organization storage quota exceeded"),
+        "{stderr}"
+    );
+    std::fs::remove_file(&ballast).unwrap();
+    std::fs::write(hooks.join("pre-receive.release"), "").unwrap();
+
+    tokio::select! {
+        out = &mut batch => panic!("batch exited before the first ref publication: {:?}", out.unwrap()),
+        held = wait_for_hold("reference-transaction") => held.unwrap(),
+    }
+    let (projected, consumed_remaining) = reservation().await.unwrap();
+    assert_eq!(projected, None);
+    assert!(consumed_remaining > 0 && consumed_remaining < remaining);
+    let checkpoint_bytes: i64 = sqlx::query_scalar(
+        "SELECT journal_bytes + reserved_bytes FROM repository_journal_heads WHERE repository_id = $1",
+    )
+    .bind(fx.repo_id)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    // Leave room for the independent update. Counting the migrated objects
+    // twice would exhaust this headroom.
+    std::fs::File::create(&ballast)
+        .unwrap()
+        .set_len(
+            QUOTA
+                - permanent(&fx.repo_path)
+                - permanent(&other_path)
+                - (checkpoint_bytes + consumed_remaining) as u64
+                - 64 * 1024,
+        )
+        .unwrap();
+    // Keep the first transaction paused until the second push has completed.
+    // Holding the organization lock here would hit the PostgreSQL lock timeout.
+    git_ok(other_push()).await;
+    std::fs::write(hooks.join("reference-transaction.release"), "").unwrap();
+    let out = batch.await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut total = 0;
+    for (id, path, expected_frames) in [
+        (fx.repo_id, &fx.repo_path, 2 * REFS),
+        (other_id, &other_path, 2),
+    ] {
+        wait_for_journal_applied(&fx.pool, id, expected_frames as i64).await;
+        let (journal_bytes, outcome_bytes): (i64, i64) = sqlx::query_as(
+            "SELECT journal_bytes, reserved_bytes FROM repository_journal_heads WHERE repository_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(journal_records(path).len(), expected_frames);
+        assert_eq!(
+            journal_bytes as u64,
+            std::fs::metadata(path.join("githearth/journal"))
+                .unwrap()
+                .len()
+        );
+        assert_eq!(outcome_bytes, 0);
+        total += permanent(path) + journal_bytes as u64;
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM repository_quota_reservations WHERE repository_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap());
+    }
+    assert!(total <= QUOTA);
+    cleanup(&fx.storage_root);
+    fx.pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn storage_quota_rejects_combined_overage_before_quarantine_migration() {
+    const QUOTA: u64 = 1_048_576;
+    let fx = setup_with_quota(QUOTA).await;
+    let journal_bytes = write_old_journal(&fx);
+    checkpoint_fixture(&fx.pool, fx.repo_id, &fx.repo_path).await;
+    let objects = fx.repo_path.join("objects");
+    let baseline = QUOTA - journal_bytes - 32 * 1024;
+    let base_objects = githearth_git::layout::permanent_objects_size(&objects).unwrap();
+    std::fs::write(
+        objects.join("ballast"),
+        vec![0; (baseline - base_objects) as usize],
+    )
+    .unwrap();
+
+    let clone = tempfile::tempdir().unwrap();
+    let cd = clone.path().to_str().unwrap();
+    git_ok(git_cmd(&["clone", "--", &fx.url(), cd])).await;
+    let tip = commit_quota_blob(clone.path(), 64 * 1024).await;
+    // The new incompressible blob fits in the object budget, but is too large
+    // for the 32 KiB left after charging the existing journal.
+    assert!(journal_bytes > 64 * 1024);
+    let out = git_run(git_cmd(&["-C", cd, "push", "origin", "main"])).await;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("repository storage quota exceeded"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("pre-receive hook declined"), "{stderr}");
+    assert_eq!(
+        githearth_git::layout::dir_size(&objects, None).unwrap(),
+        baseline
+    );
+    assert!(
+        !fx.state
+            .storage
+            .repository_has_object(fx.repo_id, &tip)
+            .unwrap()
+    );
+    assert_eq!(journal_records(&fx.repo_path).len(), 2);
+
+    git_ok(git_cmd(&[
+        "-C",
+        cd,
+        "push",
+        "origin",
+        "HEAD~:refs/tags/fits",
+    ]))
+    .await;
+    assert_eq!(journal_records(&fx.repo_path).len(), 4);
+    cleanup(&fx.storage_root);
+    fx.pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn storage_quota_overage_at_cutover_allows_rewind_delete_and_housekeeping() {
+    use githearth_server::housekeeping::{self, Outcome};
+
+    const QUOTA: u64 = 1_048_576;
+    let fx = setup_with_quota(QUOTA).await;
+    let clone = tempfile::tempdir().unwrap();
+    let cd = clone.path().to_str().unwrap();
+    git_ok(git_cmd(&["clone", "--", &fx.url(), cd])).await;
+    let tip = commit_quota_blob(clone.path(), 960 * 1024).await;
+    seed_bare(fx.repo_path_str(), cd, "HEAD:refs/heads/rewind").await;
+    seed_bare(fx.repo_path_str(), cd, "HEAD:refs/heads/reclaim").await;
+    let before =
+        githearth_git::layout::permanent_objects_size(&fx.repo_path.join("objects")).unwrap();
+    let journal_bytes = write_old_journal(&fx);
+    assert!(before < QUOTA && before + journal_bytes > QUOTA);
+    sqlx::query("UPDATE repository_journal_heads SET legacy = true WHERE repository_id = $1")
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    githearth_server::journal_auth::anchor_legacy_journals(&fx.state, true)
+        .await
+        .unwrap();
+
+    let usage = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT journal_bytes, reserved_bytes, deletion_bytes FROM repository_journal_heads WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+    };
+    assert_eq!(usage().await.unwrap(), (journal_bytes as i64, 0, 0));
+    let out = git_run(git_cmd(&[
+        "-C",
+        cd,
+        "push",
+        "origin",
+        "HEAD~:refs/tags/extra",
+    ]))
+    .await;
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("repository storage quota exceeded"),
+        "{out:?}"
+    );
+    git_ok(git_cmd(&[
+        "-C",
+        cd,
+        "push",
+        "--force",
+        "origin",
+        "HEAD~:refs/heads/rewind",
+    ]))
+    .await;
+    git_ok(git_cmd(&[
+        "-C", cd, "push", "origin", "--delete", "reclaim",
+    ]))
+    .await;
+    let (after, reserved, deletion) = usage().await.unwrap();
+    assert!(after > journal_bytes as i64 && reserved == 0 && deletion > 0);
+    assert!(
+        fx.state
+            .storage
+            .repository_has_object(fx.repo_id, &tip)
+            .unwrap()
+    );
+
+    let outcome = housekeeping::run_repository_now(&fx.state, fx.repo_id)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+    assert!(
+        !fx.state
+            .storage
+            .repository_has_object(fx.repo_id, &tip)
+            .unwrap()
+    );
+    git_ok(git_cmd(&[
+        "-C",
+        cd,
+        "push",
+        "origin",
+        "HEAD~:refs/tags/extra",
+    ]))
+    .await;
+    assert_eq!(usage().await.unwrap().2, 0);
+    cleanup(&fx.storage_root);
+    fx.pool.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3288,72 +3815,134 @@ async fn storage_quota_refuses_large_push_ref_unchanged_no_journal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
-async fn pushes_without_new_objects_succeed_over_quota() {
-    // Seed 2 MiB of incompressible data past the 1 MiB quota (bypassing the hook),
-    // then push a new ref at an existing commit and delete a branch.
-    let fx = setup_with_quota(1_048_576).await;
+async fn storage_quota_bounds_tag_only_journal_growth_and_reserves_the_outcome() {
+    use std::os::unix::fs::PermissionsExt;
 
-    let work = std::env::temp_dir().join(format!("git-push-quota-seed-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&work).unwrap();
-    let tw = work.to_str().unwrap();
-    git_ok(git_cmd(&["-C", tw, "clone", "--", fx.repo_path_str(), "."])).await;
-    git_ok(git_cmd(&["-C", tw, "checkout", "-b", "extra"])).await;
-    let mut blob = vec![0u8; 2 * 1024 * 1024];
-    let mut urandom = std::fs::File::open("/dev/urandom").unwrap();
-    std::io::Read::read_exact(&mut urandom, &mut blob).unwrap();
-    std::fs::write(work.join("x.bin"), &blob).unwrap();
-    git_ok(git_cmd(&["-C", tw, "add", "x.bin"])).await;
-    git_ok(git_cmd(&[
-        "-C",
-        tw,
-        "-c",
-        "user.name=T",
-        "-c",
-        "user.email=t@t",
-        "commit",
-        "-m",
-        "extra",
-    ]))
+    const QUOTA: u64 = 1_048_576;
+    let fx = setup_with_quotas(0, QUOTA).await;
+    let objects = fx.repo_path.join("objects");
+    let object_bytes = githearth_git::layout::dir_size(&objects, None).unwrap();
+    let ballast_bytes = (QUOTA - object_bytes - 4096) as usize;
+    let ballast = objects.join("quota-ballast");
+    std::fs::write(&ballast, vec![0; ballast_bytes]).unwrap();
+    let clone = tempfile::tempdir().unwrap();
+    let work = clone.path().to_str().unwrap();
+    let (status, login) = request(
+        &fx.app,
+        "POST",
+        "/api/v1/login",
+        None,
+        serde_json::json!({"username": fx.username, "password": "testpass"}),
+    )
     .await;
-    seed_bare(fx.repo_path_str(), tw, "extra:refs/heads/extra").await;
-    let _ = std::fs::remove_dir_all(&work);
-
-    let clone = std::env::temp_dir().join(format!("git-push-quota-del-{}", Uuid::new_v4()));
-    let cd = clone.to_str().unwrap();
-    git_ok(git_cmd(&["clone", "--", &fx.url(), cd])).await;
-
-    // Git still creates a quarantine (with an empty pack/) for this push.
-    git_ok(git_cmd(&[
-        "-C",
-        cd,
-        "push",
-        "origin",
-        "origin/extra:refs/heads/copy",
-    ]))
+    assert_eq!(status, axum::http::StatusCode::OK, "{login}");
+    let (status, token) = request(
+        &fx.app,
+        "POST",
+        "/api/v1/user/tokens",
+        login["token"].as_str(),
+        serde_json::json!({"name": "tag-quota", "scopes": ["repo:write"]}),
+    )
     .await;
-    // A delete-only push sends no pack at all.
-    git_ok(git_cmd(&["-C", cd, "push", "origin", ":extra"])).await;
-
-    let refs_out = git_output(git_cmd(&[
-        "--git-dir",
-        fx.repo_path_str(),
-        "for-each-ref",
-        "--format=%(refname)",
-        "refs/heads/",
-    ]))
-    .await;
-    assert!(
-        !refs_out.lines().any(|l| l == "refs/heads/extra"),
-        "extra branch must be deleted: {refs_out}"
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{token}");
+    let auth = format!(
+        "http.extraHeader=Authorization: {}",
+        basic_auth(&fx.username, token["token"].as_str().unwrap()),
     );
-    assert!(
-        refs_out.lines().any(|l| l == "refs/heads/copy"),
-        "copy must be created: {refs_out}"
-    );
+    let git = |args: &[&str]| git_cmd(&[&["-c", auth.as_str()], args].concat());
+    git_ok(git(&["clone", "--", &fx.url(), work])).await;
 
-    let _ = std::fs::remove_dir_all(&clone);
-    cleanup(&fx.storage_root);
-    fx.pool.close().await;
+    // Pause Git after the authenticated prepare, before it can publish the ref.
+    let hooks = fx.storage_root.join("hooks");
+    let hook = hooks.join("reference-transaction");
+    let original = hooks.join("reference-transaction-original");
+    std::fs::rename(&hook, &original).unwrap();
+    std::fs::write(
+        &hook,
+        r#"#!/bin/sh
+dir=${0%/*}
+"$dir/reference-transaction-original" "$@" || exit $?
+if [ "$1" = prepared ]; then
+    touch "$dir/prepared"
+    for i in $(seq 1 300); do
+        [ ! -e "$dir/release" ] || exit 0
+        sleep 0.05
+    done
+    exit 1
+fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let command = git(&["-C", work, "push", "origin", "HEAD:refs/tags/tag-0"]);
+    let mut publication = tokio::spawn(git_run(command));
+    let prepared = tokio::time::timeout(Duration::from_secs(25), async {
+        while !hooks.join("prepared").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    tokio::select! {
+        result = &mut publication => panic!("push exited before preparation: {:?}", result.unwrap()),
+        result = prepared => result.expect("push did not reach the prepared hook"),
+    }
+    let usage = || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT journal_bytes, reserved_bytes FROM repository_journal_heads WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+    };
+    let (prepared_bytes, reserved) = usage().await.unwrap();
+    assert!(prepared_bytes > 0);
+    assert_eq!(reserved, 512);
+    std::fs::write(&ballast, vec![0; ballast_bytes + 4096]).unwrap();
+    std::fs::write(hooks.join("release"), "").unwrap();
+    let outcome = publication.await.unwrap();
+    assert!(outcome.status.success(), "{:?}", outcome);
+    let (completed_bytes, reserved) = usage().await.unwrap();
+    assert!((1..=512).contains(&(completed_bytes - prepared_bytes)));
+    assert_eq!(reserved, 0);
+    std::fs::rename(&original, &hook).unwrap();
+    std::fs::write(&ballast, vec![0; ballast_bytes]).unwrap();
+
+    for i in 1..20 {
+        let reference = format!("refs/tags/tag-{i}");
+        let before = journal_records(&fx.repo_path).len();
+        let result = git_run(git(&[
+            "-C",
+            work,
+            "push",
+            "origin",
+            &format!("HEAD:{reference}"),
+        ]))
+        .await;
+        if result.status.success() {
+            assert_eq!(journal_records(&fx.repo_path).len(), before + 2);
+            continue;
+        }
+
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("organization storage quota exceeded") || stderr.contains("HTTP 413"),
+            "{stderr}"
+        );
+        assert!(i > 1, "multiple tag-only publications should fit");
+        assert_eq!(journal_records(&fx.repo_path).len(), before);
+        assert!(!fx.repo_path.join(reference).exists());
+        let (bytes, reserved) = usage().await.unwrap();
+        assert_eq!(
+            bytes as u64,
+            std::fs::metadata(fx.repo_path.join("githearth/journal"))
+                .unwrap()
+                .len()
+        );
+        assert_eq!(reserved, 0);
+        cleanup(&fx.storage_root);
+        fx.pool.close().await;
+        return;
+    }
+    panic!("ref-only pushes never hit the journal quota");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4044,3 +4633,6 @@ async fn ordinary_status_completes_while_an_unrelated_push_streams_its_pack() {
     assert_eq!(status, StatusCode::CREATED, "{response}");
     cleanup(&fx.storage_root);
 }
+
+#[path = "git_push/publication_benchmark.rs"]
+mod publication_benchmark;

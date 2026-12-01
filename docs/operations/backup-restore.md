@@ -6,6 +6,12 @@ only proven by restoring it. The M4 manual dump/tar procedure did not stop
 writes and is replaced by these commands (see the correction in
 [m4-qualification.md](../verification/m4-qualification.md)).
 
+Backup format 5 records PostgreSQL journal checkpoints in the encrypted
+manifest. Restore checks them against the database dump and verifies the complete
+journal chains. The checkpoints and recovery bytes travel with PostgreSQL.
+For legacy installations, follow the first-start upgrade procedure before
+taking a format 5 backup. [Journal checkpoint ADR](../decisions/0017-journal-checkpoints.md)
+
 Backup format 4 records the installation mode in the manifest and the
 configuration inside the encrypted archive. Restore reads older Git-backed
 archives as Hybrid and records the mode in the restored configuration and
@@ -18,9 +24,9 @@ before upgrading.
 writes anything. On a filesystem that supports it, the **online** path is used:
 the command briefly gates the running server, drains the writers already in
 flight, records a PostgreSQL snapshot position and one journal position per
-repository, clones the storage root, verifies every journaled client-visible
-ref, and releases the gate. The database dump, storage tar, encryption and
-archive verification then run while writers continue. There is no operator
+repository, clones the storage root, and releases the gate. The database dump
+imports the exported snapshot before full journal and ref verification starts.
+The dump, verification, storage tar and encryption run while writers continue. There is no operator
 maintenance window.
 
 On a filesystem without copy-on-write (or with `backup_snapshot_mode =
@@ -116,6 +122,10 @@ digest, and separately replays each journal to its recorded position. A ref
 that disappears from the snapshot therefore refuses the backup even when no
 journal record names it (a pre-0005 ref, an import or a fork). An archive
 written before `refs_digest` existed is verified against the journal only.
+
+After repository trash expires, format 5 archives the journal and its
+PostgreSQL prefix rows. The retained journal has no Git refs or objects.
+Backup and restore authenticate its complete chain against the recorded head.
 
 The archive is encrypted with AES-256-GCM under an Argon2id-derived key
 (64 MiB of memory, 3 iterations, a fresh salt and nonce per archive). The
@@ -299,8 +309,14 @@ workflow runner credentials, disables restored service accounts and suspends
 restored user accounts pending password reset and access review. Re-enroll
 validated SSH keys and issue new credentials.
 Create replacement service accounts and grant only their verified permissions.
-Select a verified administrator for `reset-admin`, then start `serve` on
-the isolated host. Redeem the new single-use credential. Enable other accounts
+Select a verified administrator for `reset-admin`, then start `serve` with the
+published configuration on the isolated host. For a Hybrid archive in format 4
+or earlier, keep all legacy writers and their Git and hook children stopped and
+start with `serve --legacy-writers-stopped` to anchor the restored journals before
+accepting traffic. The migrations run before recovery include 0072 through 0074.
+See the [journal checkpoint upgrade procedure](../decisions/0017-journal-checkpoints.md#upgrade).
+
+Redeem the new single-use credential. Enable other accounts
 and issue password resets after verifying their identities and permissions.
 
 Before exposing the host to clients, confirm that old credentials are refused
@@ -360,10 +376,9 @@ old audit keys still exist inside older encrypted archives — see
   Other filesystems use the stopped-server or maintenance fence.
 - **Key custody.** Restore encrypted installation data using the key files
   held outside the archive. Follow the [key custody rules](secrets-at-rest.md).
-- **Rotated/archived journals** (`journal.<first>`): backup and restore
-  verification read archived frames when a live recovery marker names a rotated
-  preparation. Missing frames needed to verify that outcome fail verification.
-  Search indexes are rebuilt after restore.
+- **Rotated journals** (`journal.<first>`): format 5 backup and restore verify the
+  complete chain across archived and live frames. Retain every segment with the
+  corresponding database checkpoint. Search indexes are rebuilt after restore.
 - **The advisory PostgreSQL LSN.** It is recorded, not compared.
 - **Original macOS drill.** On 2026-11-16, with Docker
   Desktop 4.97.0 (Engine 29.9.2) on macOS 26.6 arm64, both harnesses ran to

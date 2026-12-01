@@ -23,7 +23,11 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
-    Serve,
+    Serve {
+        /// Confirm that all legacy writers and their Git children are stopped.
+        #[arg(long)]
+        legacy_writers_stopped: bool,
+    },
     /// Serve sparse Scion APIs on a provisioned preview installation.
     ServeScionPreview,
     /// Reconstruct one preview repository's derived indexes from its manifests.
@@ -60,10 +64,7 @@ enum Command {
     },
     /// Internal: dispatched by the Git hooks before any configuration is loaded.
     #[command(hide = true, name = "git-hook")]
-    GitHook {
-        name: String,
-        args: Vec<String>,
-    },
+    GitHook { name: String, args: Vec<String> },
     /// Generate an Ed25519 host key for the embedded SSH server.
     SshKeygen,
     /// Install from a clean host: configuration, directories, host key, schema,
@@ -465,7 +466,7 @@ async fn run(args: Args) -> Result<()> {
     }
     let config = if matches!(
         args.command,
-        Command::Serve
+        Command::Serve { .. }
             | Command::Doctor
             | Command::Migrate { .. }
             | Command::BootstrapAdmin { .. }
@@ -675,14 +676,16 @@ async fn run(args: Args) -> Result<()> {
                 "restored credentials invalidated; reset a verified administrator before serving"
             );
         }
-        Command::Serve if scion => {
+        Command::Serve { .. } if scion => {
             if let Err(message) = doctor::schema_check(&pool).await {
                 bail!("database schema does not match this binary: {message}");
             }
             installation::verify(&pool, &config).await?;
             return serve_scion(config, pool).await;
         }
-        Command::Serve => {
+        Command::Serve {
+            legacy_writers_stopped,
+        } => {
             if let Err(message) = doctor::schema_check(&pool).await {
                 bail!("database schema does not match this binary: {message}");
             }
@@ -707,9 +710,18 @@ async fn run(args: Args) -> Result<()> {
                     "encrypted existing plaintext audit IP keys"
                 );
             }
+            githearth_server::journal_auth::require_legacy_cutover(
+                &pool,
+                &config.storage_root,
+                legacy_writers_stopped,
+            )
+            .await?;
             let mut state = AppState::new(pool, config.clone())
                 .await
                 .context("cannot initialize authentication")?;
+            githearth_server::journal_auth::anchor_legacy_journals(&state, legacy_writers_stopped)
+                .await
+                .context("cannot initialize journal checkpoints")?;
             // The one pin 0046 cannot write (a base is not stored in
             // PostgreSQL) is backfilled before any housekeeping run can be
             // scheduled, so no prune ever races it.
@@ -738,9 +750,6 @@ async fn run(args: Args) -> Result<()> {
             let _outbox = githearth_server::outbox::spawn(state.clone(), jobs_shutdown.clone());
             let jobs = jobs::spawn(state.clone(), registry, jobs_shutdown.clone());
             let ci_reaper = workflows::spawn_reaper(state.pool.clone(), jobs_shutdown.clone());
-            let listener = tokio::net::TcpListener::bind(config.bind)
-                .await
-                .context("cannot bind HTTP listener")?;
             let _ssh = if config.ssh_enabled {
                 ssh::load_host_key(&config.ssh_host_key_path)?;
                 let authenticate = githearth_server::ssh_keys::authenticator(state.pool.clone());
@@ -751,6 +760,8 @@ async fn run(args: Args) -> Result<()> {
             } else {
                 None
             };
+            let service = router(state).into_make_service_with_connect_info::<SocketAddr>();
+            let (listener, shutdown) = listen_http(config.bind).await?;
             tracing::info!(bind = %config.bind, "HTTP server listening; use loopback or a trusted TLS proxy");
             if config.metrics_enabled {
                 tracing::info!(
@@ -758,13 +769,10 @@ async fn run(args: Args) -> Result<()> {
                     "metrics endpoint enabled"
                 );
             }
-            axum::serve(
-                listener,
-                router(state).into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown())
-            .await
-            .context("HTTP server failed")?;
+            axum::serve(listener, service)
+                .with_graceful_shutdown(shutdown)
+                .await
+                .context("HTTP server failed")?;
             // Let in-flight jobs finish and release their leases (ADR 0006).
             jobs_shutdown.cancel();
             let _ = tokio::join!(jobs, ci_reaper);
@@ -1068,17 +1076,16 @@ async fn serve_scion(config: Config, pool: sqlx::PgPool) -> Result<()> {
         githearth_server::secrets::BACKFILL_BATCH,
     )
     .await?;
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let bind = config.bind;
     let state = AppState::for_scion_preview(pool, config).await?;
     let housekeeping_shutdown = tokio_util::sync::CancellationToken::new();
     let housekeeping =
         githearth_server::housekeeping::spawn_scion(state.clone(), housekeeping_shutdown.clone());
-    let result = axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown())
-    .await;
+    let service = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let (listener, shutdown) = listen_http(bind).await?;
+    let result = axum::serve(listener, service)
+        .with_graceful_shutdown(shutdown)
+        .await;
     housekeeping_shutdown.cancel();
     housekeeping.await?;
     result?;
@@ -1558,18 +1565,35 @@ async fn run_maintenance(config: &Config, action: MaintenanceCommand) -> Result<
     Ok(())
 }
 
-async fn shutdown() {
+async fn listen_http(
+    bind: SocketAddr,
+) -> Result<(tokio::net::TcpListener, impl Future<Output = ()>)> {
+    // Startup keeps the default signal disposition until initialization is
+    // complete. Register before listening so a TCP probe cannot race it.
+    let shutdown = shutdown_signal()?;
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .context("cannot bind HTTP listener")?;
+    Ok((listener, shutdown))
+}
+
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
     #[cfg(unix)]
     {
-        if let Ok(mut terminate) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
+                _ = interrupt.recv() => {},
                 _ = terminate.recv() => {},
             }
-            return;
-        }
+        })
     }
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+    }
 }

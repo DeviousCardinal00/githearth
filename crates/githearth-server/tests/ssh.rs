@@ -465,12 +465,7 @@ async fn ssh_push_works() {
     // A temporary storage fault in another repository prevents measuring the
     // organization's total. Repair the fixture's storage and retry the push.
     let sibling = create_active_repo(&pool, org_id, "sibling", account_id).await;
-    let sibling_path = state.storage.repository_path(sibling);
-    std::fs::create_dir_all(sibling_path.parent().unwrap()).unwrap();
-    std::fs::write(&sibling_path, b"storage unavailable").unwrap();
-    git_fail_with(push(), "cannot measure storage quota").await;
-    std::fs::remove_file(&sibling_path).unwrap();
-    state
+    let sibling_path = state
         .storage
         .create(
             sibling,
@@ -478,6 +473,17 @@ async fn ssh_push_works() {
             githearth_git::layout::ObjectFormat::Sha1,
         )
         .unwrap();
+    let objects = sibling_path.join("objects");
+    let saved = sibling_path.join("objects.offline");
+    std::fs::rename(&objects, &saved).unwrap();
+    std::fs::write(&objects, b"storage unavailable").unwrap();
+    git_fail_with(
+        push(),
+        "cannot measure repository storage: objects is not a directory",
+    )
+    .await;
+    std::fs::remove_file(&objects).unwrap();
+    std::fs::rename(saved, &objects).unwrap();
     git_ok(push()).await;
 
     // The push went through the same pipeline as HTTP: ref moved, journaled, replayed.

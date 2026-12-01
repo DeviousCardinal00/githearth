@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
+    KeyShare,
     Share,
     Write,
 }
@@ -23,6 +24,7 @@ pub(crate) async fn organizations(
     mode: Mode,
 ) -> sqlx::Result<Vec<Organization>> {
     let clause = match mode {
+        Mode::KeyShare => "FOR KEY SHARE",
         Mode::Share => "FOR SHARE",
         Mode::Write => "FOR NO KEY UPDATE",
     };
@@ -92,6 +94,16 @@ pub(crate) async fn audit_actor(
             .await?;
     }
     Ok(())
+}
+
+pub(crate) async fn pull_request_state(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT state FROM pull_requests WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .fetch_optional(conn)
+        .await
 }
 
 /// Take the Git storage guards before opening a database transaction.

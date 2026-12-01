@@ -4,6 +4,9 @@ Date: 2026-10-27.
 
 Status: **accepted for M2**. Defines the acknowledgement boundary for `git push` on one node, the repository journal, and how repository metadata in PostgreSQL and repository storage on disk converge after a crash. Replicated pushes (M5) extend the journal; they do not replace it.
 
+[ADR 0017](0017-journal-checkpoints.md) updates the journal publication,
+recovery and backup rules below with PostgreSQL authentication checkpoints.
+
 ## Constraints
 
 From the [metadata contract](../plan/01-metadata-contract.md) and [deployment contract](../plan/03-deployment-contract.md):

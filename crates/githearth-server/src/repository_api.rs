@@ -1394,58 +1394,33 @@ pub(crate) async fn delete(
                 tx.commit().await?;
             }
 
-            // A failed create never produced a directory; a resumed delete may
-            // already have moved it to trash, so a missing source is not an error.
-            // The per-repository lock is held by the blocking worker so a
-            // cancelled request cannot drop it while the directory operator is
-            // still running.
             let repo_id = loaded.repo.id;
-            let storage = state.storage.clone();
-            let guard = storage
+            let guard = state
+                .storage
                 .lock_repository(repo_id)
                 .await
                 .map_err(|_| storage_error())?;
-            let trash_result = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                if was_failed {
-                    return Ok(());
-                }
-                match storage.trash(repo_id) {
-                    Ok(_) => Ok(()),
-                    Err(githearth_git::StorageError::Io(e))
-                        if e.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            })
-            .await
-            .map_err(|_| {
-                ApiError(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "storage operation failed",
-                )
-            })?;
-
-            match trash_result {
-                Ok(_) => {
-                    // Store the response atomically with the mark-deleted step.
-                    let mut tx = state.pool.begin().await?;
-                    repositories::finish_delete(&mut tx, repo_id, loaded.actor_id).await?;
-                    let status = StatusCode::NO_CONTENT;
-                    let body = serde_json::Value::Null;
-                    if !idem.store(&mut tx, status, &body).await? {
-                        return Err(idempotency::claim_lost());
-                    }
-                    tx.commit().await?;
-                    Ok((status, body))
-                }
-                Err(_) => Err(ApiError(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "repository storage unavailable",
-                )),
+            let current = repositories::get(&mut *state.pool.acquire().await?, repo_id).await?;
+            if !was_failed && current.is_some_and(|row| row.status == RepositoryStatus::Deleting)
+            {
+                crate::reconcile::trash_repository(state, repo_id, guard)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(repository_id = %repo_id, %error, "repository delete could not move storage");
+                        ApiError(StatusCode::SERVICE_UNAVAILABLE, "repository storage unavailable")
+                    })?;
             }
+
+            // Store the response atomically with the mark-deleted step.
+            let mut tx = state.pool.begin().await?;
+            repositories::finish_delete(&mut tx, repo_id, loaded.actor_id).await?;
+            let status = StatusCode::NO_CONTENT;
+            let body = serde_json::Value::Null;
+            if !idem.store(&mut tx, status, &body).await? {
+                return Err(idempotency::claim_lost());
+            }
+            tx.commit().await?;
+            Ok((status, body))
         },
     )
     .await?;

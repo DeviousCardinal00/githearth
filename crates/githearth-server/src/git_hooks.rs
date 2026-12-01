@@ -9,36 +9,21 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
-use uuid::Uuid;
 
-use githearth_git::journal::{Journal, Kind, Origin, Principal, Update};
+use githearth_git::journal::Update;
 
 const HOOK_SOCKET: &str = "GITHEARTH_HOOK_SOCKET";
+const JOURNAL_TOKEN: &str = "GITHEARTH_JOURNAL_TOKEN";
+pub(crate) const CHECKPOINT_REQUEST_PREFIX: &str = "checkpoint-v1 ";
 const HOOK_TOKEN: &str = "GITHEARTH_HOOK_TOKEN";
-const HOOK_OPERATION: &str = "GITHEARTH_OPERATION";
-const HOOK_ACTOR: &str = "GITHEARTH_ACTOR";
-const HOOK_ACTOR_KIND: &str = "GITHEARTH_ACTOR_KIND";
-const HOOK_ACTOR_ACCOUNT: &str = "GITHEARTH_ACTOR_ACCOUNT";
-const HOOK_MERGE: &str = "GITHEARTH_MERGE";
-const HOOK_SUGGESTION: &str = "GITHEARTH_SUGGESTION";
 const HOOK_QUOTA_BYTES: &str = "GITHEARTH_QUOTA_BYTES";
 const HOOK_ORGANIZATION_QUOTA_BYTES: &str = "GITHEARTH_ORGANIZATION_QUOTA_BYTES";
-const HOOK_ORGANIZATION_OTHER_BYTES: &str = "GITHEARTH_ORGANIZATION_OTHER_BYTES";
 const REFUSE: &str = "ref updates must go through GitHearth";
 const RESPONSE_LIMIT: u64 = 4096;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
-
-pub(crate) fn set_actor(command: &mut tokio::process::Command, actor: crate::AuditActor) {
-    command
-        .env(HOOK_ACTOR, actor.id.to_string())
-        .env(HOOK_ACTOR_KIND, actor.kind);
-    if let Some(account) = actor.account {
-        command.env(HOOK_ACTOR_ACCOUNT, account.to_string());
-    }
-}
 
 /// Entry point for the `git-hook` subcommand: forwards process stdio.
 pub fn run_process(name: &str, args: &[String]) -> i32 {
@@ -76,14 +61,7 @@ pub fn run(
 }
 
 fn has_hook_env(env: &HashMap<String, String>) -> bool {
-    env.contains_key(HOOK_SOCKET)
-        && env.contains_key(HOOK_TOKEN)
-        && env.contains_key(HOOK_OPERATION)
-        && env.contains_key(HOOK_ACTOR)
-}
-
-fn has_journal_env(env: &HashMap<String, String>) -> bool {
-    env.contains_key(HOOK_OPERATION) && env.contains_key(HOOK_ACTOR)
+    env.contains_key(HOOK_SOCKET) && env.contains_key(HOOK_TOKEN)
 }
 
 fn is_zero(oid: &str) -> bool {
@@ -105,10 +83,13 @@ fn pre_receive(env: &HashMap<String, String>, stdin: &mut dyn Read, stderr: &mut
         let _ = writeln!(stderr, "{REFUSE}");
         return 1;
     }
-    if let Err(message) = check_quota(env) {
-        let _ = writeln!(stderr, "{message}");
-        return 1;
-    }
+    let (object_bytes, incoming_bytes) = match measure_objects(env) {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            let _ = writeln!(stderr, "{message}");
+            return 1;
+        }
+    };
     let socket = env[HOOK_SOCKET].as_str();
     let token = env[HOOK_TOKEN].as_str();
     // The quarantine object directory (unset for a delete-only push): forwarded
@@ -138,7 +119,14 @@ fn pre_receive(env: &HashMap<String, String>, stdin: &mut dyn Read, stderr: &mut
         let ff = !is_zero(old) && !is_zero(new) && fast_forward(old, new);
         updates.push((old.to_owned(), new.to_owned(), reference.to_owned(), ff));
     }
-    match query_policy(socket, token, object_dir, &updates) {
+    match query_policy(
+        socket,
+        token,
+        object_dir,
+        object_bytes,
+        incoming_bytes,
+        &updates,
+    ) {
         Ok(()) => 0,
         Err(reason) => {
             let _ = writeln!(stderr, "{reason}");
@@ -147,19 +135,9 @@ fn pre_receive(env: &HashMap<String, String>, stdin: &mut dyn Read, stderr: &mut
     }
 }
 
-/// Refuses a push that brings new objects into a repository whose `objects/`
-/// plus the incoming quarantine exceed `GITHEARTH_QUOTA_BYTES`, or whose
-/// repository bytes plus the rest of its organization exceed
-/// `GITHEARTH_ORGANIZATION_QUOTA_BYTES` (0 or unset = unlimited for each).
-///
-/// The organization figure is measured by the server (it needs PostgreSQL and
-/// the organization's other repository directories) and passed as
-/// `GITHEARTH_ORGANIZATION_OTHER_BYTES`; the hook only adds it to what it can
-/// see on disk. Merge-created objects are not pushed through this hook: the
-/// merge path measures the same two figures after building the candidate and
-/// refuses the merge before the ref moves (see `merge::execute_intent`), so
-/// every object the server creates is charged to the same quotas.
-fn check_quota(env: &HashMap<String, String>) -> Result<(), String> {
+/// Measure permanent and quarantined objects before asking the server to
+/// reserve the combined storage budget.
+fn measure_objects(env: &HashMap<String, String>) -> Result<(u64, u64), String> {
     let quota: u64 = env
         .get(HOOK_QUOTA_BYTES)
         .and_then(|v| v.parse().ok())
@@ -169,68 +147,43 @@ fn check_quota(env: &HashMap<String, String>) -> Result<(), String> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     if quota == 0 && organization_quota == 0 {
-        return Ok(());
+        return Ok((0, 0));
     }
-    let Some(quarantine) = env.get("GIT_QUARANTINE_PATH") else {
-        return Ok(());
-    };
     let measured = |e: std::io::Error| format!("cannot measure repository size: {e}");
-    // Git creates the quarantine (with an empty pack/) for every non-delete push,
-    // so "brings objects" is decided by bytes, not by entries.
-    let incoming =
-        githearth_git::layout::dir_size(Path::new(quarantine), None).map_err(measured)?;
-    if incoming == 0 {
-        return Ok(());
-    }
-    // Git runs hooks with GIT_DIR="." and an absolute quarantine path inside objects/;
-    // canonicalize both so the quarantine is excluded from objects/ and counted once.
-    let quarantine = Path::new(quarantine).canonicalize().map_err(measured)?;
+    let quarantine = env
+        .get("GIT_QUARANTINE_PATH")
+        .map(|path| Path::new(path).canonicalize())
+        .transpose()
+        .map_err(measured)?;
     let objects = Path::new(env.get("GIT_DIR").map_or(".", String::as_str))
         .join("objects")
         .canonicalize()
         .map_err(measured)?;
-    let used =
-        githearth_git::layout::dir_size(&objects, Some(&quarantine)).map_err(measured)? + incoming;
-    if quota > 0 && used > quota {
-        return Err(format!(
-            "repository storage quota exceeded: {used} of {quota} bytes"
-        ));
-    }
-    if organization_quota > 0 {
-        let other: u64 = env
-            .get(HOOK_ORGANIZATION_OTHER_BYTES)
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let organization = used + other;
-        if organization > organization_quota {
-            return Err(format!(
-                "organization storage quota exceeded: {organization} of {organization_quota} bytes"
-            ));
-        }
-    }
-    Ok(())
+    // A receive-pack quarantine is under objects/. This walk counts it once.
+    let used = githearth_git::layout::permanent_objects_size(&objects).map_err(measured)?;
+    let incoming = quarantine
+        .as_deref()
+        .map(|path| githearth_git::layout::dir_size(path, None))
+        .transpose()
+        .map_err(measured)?
+        .unwrap_or(0);
+    Ok((used.saturating_add(incoming), incoming))
 }
 
 fn query_policy(
     socket: &str,
     token: &str,
     object_dir: &str,
+    object_bytes: u64,
+    incoming_bytes: u64,
     updates: &[(String, String, String, bool)],
 ) -> Result<(), String> {
-    use std::io::ErrorKind;
-    use std::os::unix::net::UnixStream;
-
-    let mut stream =
-        UnixStream::connect(socket).map_err(|e| format!("cannot reach the push service: {e}"))?;
-    stream
-        .set_read_timeout(Some(SOCKET_TIMEOUT))
-        .map_err(|e| format!("cannot reach the push service: {e}"))?;
-    stream
-        .set_write_timeout(Some(SOCKET_TIMEOUT))
-        .map_err(|e| format!("cannot reach the push service: {e}"))?;
-
     let mut request = String::with_capacity(64 + 64 * updates.len());
     request.push_str(token);
+    request.push('\n');
+    request.push_str(&object_bytes.to_string());
+    request.push('\n');
+    request.push_str(&incoming_bytes.to_string());
     request.push('\n');
     request.push_str(object_dir);
     request.push('\n');
@@ -244,6 +197,22 @@ fn query_policy(
         request.push_str(if *ff { "1" } else { "0" });
         request.push('\n');
     }
+    query_service(socket, &request)
+}
+
+fn query_service(socket: &str, request: &str) -> Result<(), String> {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+
+    let mut stream =
+        UnixStream::connect(socket).map_err(|e| format!("cannot reach the push service: {e}"))?;
+    stream
+        .set_read_timeout(Some(SOCKET_TIMEOUT))
+        .map_err(|e| format!("cannot reach the push service: {e}"))?;
+    stream
+        .set_write_timeout(Some(SOCKET_TIMEOUT))
+        .map_err(|e| format!("cannot reach the push service: {e}"))?;
+
     stream
         .write_all(request.as_bytes())
         .map_err(|e| format!("cannot reach the push service: {e}"))?;
@@ -264,16 +233,6 @@ fn query_policy(
         Err(reason.to_owned())
     } else {
         Err(response.to_owned())
-    }
-}
-
-fn repo_path(env: &HashMap<String, String>) -> Option<PathBuf> {
-    let dir = env.get("GIT_DIR")?;
-    let path = PathBuf::from(dir);
-    if path.is_absolute() {
-        Some(path)
-    } else {
-        std::env::current_dir().ok().map(|cwd| cwd.join(path))
     }
 }
 
@@ -324,12 +283,8 @@ fn reference_transaction(
     if !matches!(state, "prepared" | "committed" | "aborted") {
         return 0;
     }
-    if !has_journal_env(env) {
+    let (Some(socket), Some(token)) = (env.get(HOOK_SOCKET), env.get(JOURNAL_TOKEN)) else {
         let _ = writeln!(stderr, "{REFUSE}");
-        return 1;
-    }
-    let Some(repo) = repo_path(env) else {
-        let _ = writeln!(stderr, "cannot determine repository directory");
         return 1;
     };
     let updates = match parse_updates(stdin) {
@@ -339,103 +294,37 @@ fn reference_transaction(
             return 1;
         }
     };
-    match state {
-        "prepared" => {
-            if updates.is_empty() {
-                return 0;
-            }
-            match append_prepared(&repo, env, updates) {
-                Ok(()) => 0,
-                Err(msg) => {
-                    let _ = writeln!(stderr, "cannot record ref transaction: {msg}");
-                    1
-                }
-            }
-        }
-        "committed" | "aborted" => {
-            if updates.is_empty() {
-                return 0;
-            }
-            let kind = if state == "committed" {
-                Kind::Committed
-            } else {
-                Kind::Aborted
-            };
-            match append_marker(&repo, env, kind) {
-                Ok(()) => 0,
-                Err(msg) => {
-                    let _ = writeln!(stderr, "cannot record ref transaction marker: {msg}");
-                    0
-                }
-            }
-        }
-        _ => unreachable!("unknown states returned above"),
+    if updates.is_empty() {
+        return 0;
     }
-}
-
-fn append_prepared(
-    repo: &Path,
-    env: &HashMap<String, String>,
-    updates: Vec<Update>,
-) -> Result<(), String> {
-    let operation =
-        Uuid::parse_str(&env[HOOK_OPERATION]).map_err(|e| format!("invalid operation: {e}"))?;
-    let actor = Uuid::parse_str(&env[HOOK_ACTOR]).map_err(|e| format!("invalid actor: {e}"))?;
-    let principal = match env.get(HOOK_ACTOR_KIND).map(String::as_str) {
-        None | Some("account") => None,
-        Some("service_account") => Some(Principal::ServiceAccount),
-        Some("run") => Some(Principal::Run {
-            account: env
-                .get(HOOK_ACTOR_ACCOUNT)
-                .and_then(|value| Uuid::parse_str(value).ok())
-                .ok_or("invalid run account")?,
-        }),
-        Some(_) => return Err("invalid actor kind".into()),
-    };
-    let origin = if env.get(HOOK_MERGE).is_some_and(|v| v == "1") {
-        Some(Origin::Merge)
-    } else if env.get(HOOK_SUGGESTION).is_some_and(|v| v == "1") {
-        Some(Origin::Suggestion)
-    } else {
-        None
-    };
-    let mut journal = Journal::open(repo).map_err(|e| e.to_string())?;
-    journal
-        .append_prepared_as(operation, Some(actor), principal, updates, origin)
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn append_marker(repo: &Path, env: &HashMap<String, String>, kind: Kind) -> Result<(), String> {
-    let operation =
-        Uuid::parse_str(&env[HOOK_OPERATION]).map_err(|e| format!("invalid operation: {e}"))?;
-    let mut journal = Journal::open(repo).map_err(|e| e.to_string())?;
-    journal
-        .append_marker(operation, kind)
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    let payload = serde_json::to_string(&updates).expect("journal updates serialize");
+    match query_service(
+        socket,
+        &format!("{CHECKPOINT_REQUEST_PREFIX}{token}\n{state}\n{payload}"),
+    ) {
+        Ok(()) => 0,
+        Err(message) if state == "prepared" => {
+            let _ = writeln!(stderr, "cannot record ref transaction: {message}");
+            1
+        }
+        Err(message) => {
+            let _ = writeln!(stderr, "cannot record ref transaction marker: {message}");
+            0
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use uuid::Uuid;
 
     fn env_with(extra: &[(&str, &str)]) -> HashMap<String, String> {
         let mut env = HashMap::new();
         env.insert(HOOK_SOCKET.into(), "/nonexistent/hook.sock".into());
         env.insert(HOOK_TOKEN.into(), "a".repeat(64));
-        env.insert(HOOK_OPERATION.into(), Uuid::new_v4().to_string());
-        env.insert(HOOK_ACTOR.into(), Uuid::new_v4().to_string());
-        for (k, v) in extra {
-            env.insert((*k).into(), (*v).into());
-        }
-        env
-    }
-
-    fn journal_env(extra: &[(&str, &str)]) -> HashMap<String, String> {
-        let mut env = HashMap::new();
-        env.insert(HOOK_OPERATION.into(), Uuid::new_v4().to_string());
-        env.insert(HOOK_ACTOR.into(), Uuid::new_v4().to_string());
+        env.insert(JOURNAL_TOKEN.into(), "b".repeat(64));
         for (k, v) in extra {
             env.insert((*k).into(), (*v).into());
         }
@@ -469,14 +358,6 @@ mod tests {
         }
     }
 
-    /// A temp directory with the `githearth/` subdirectory a repository would
-    /// have, so `Journal::open` can create its journal file.
-    fn temp_repo() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("githearth-hooks-r-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("githearth")).unwrap();
-        dir
-    }
-
     const ZERO: &str = "0000000000000000000000000000000000000000";
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const UPDATE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/heads/main\n";
@@ -503,7 +384,7 @@ mod tests {
 
     #[test]
     fn missing_env_refuses() {
-        for missing in [HOOK_SOCKET, HOOK_TOKEN, HOOK_OPERATION, HOOK_ACTOR] {
+        for missing in [HOOK_SOCKET, HOOK_TOKEN] {
             let mut env = env_with(&[]);
             env.remove(missing);
             let (code, err) = run_with("pre-receive", &[], &env, "");
@@ -513,20 +394,14 @@ mod tests {
     }
 
     #[test]
-    fn reference_transaction_requires_only_operation_and_actor() {
-        for missing in [HOOK_OPERATION, HOOK_ACTOR] {
-            let mut env = journal_env(&[]);
+    fn reference_transaction_requires_socket_and_capability() {
+        for missing in [HOOK_SOCKET, JOURNAL_TOKEN] {
+            let mut env = env_with(&[]);
             env.remove(missing);
             let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
             assert_eq!(code, 1, "missing {missing}");
             assert!(err.contains(REFUSE), "missing {missing}: {err}");
         }
-        // The socket and token are not required for journaling.
-        let repo = temp_repo();
-        let env = journal_env(&[("GIT_DIR", repo.to_str().unwrap())]);
-        let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-        assert_eq!(code, 0, "{err}");
-        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -657,40 +532,14 @@ mod tests {
     }
 
     #[test]
-    fn repo_path_resolves_absolute_and_relative() {
-        let abs = env_with(&[("GIT_DIR", "/tmp/repo")]);
-        assert_eq!(repo_path(&abs), Some(PathBuf::from("/tmp/repo")));
-        let rel = env_with(&[("GIT_DIR", "rel")]);
-        assert_eq!(
-            repo_path(&rel),
-            Some(std::env::current_dir().unwrap().join("rel"))
-        );
-        let none = env_with(&[]);
-        assert_eq!(repo_path(&none), None);
-    }
-
-    #[test]
     fn unknown_reference_transaction_state_does_nothing() {
         let (code, _err) = run_with("reference-transaction", &["preparing"], &env_with(&[]), "");
         assert_eq!(code, 0);
     }
 
     #[test]
-    fn reference_transaction_missing_git_dir_fails() {
-        let mut env = env_with(&[]);
-        env.remove("GIT_DIR");
-        let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-        assert_eq!(code, 1);
-        assert!(
-            err.contains("cannot determine repository directory"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn reference_transaction_stdin_error_fails() {
-        let repo = temp_repo();
-        let env = env_with(&[("GIT_DIR", repo.to_str().unwrap())]);
+        let env = env_with(&[]);
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run(
@@ -707,131 +556,38 @@ mod tests {
                 .unwrap()
                 .contains("cannot read ref updates")
         );
-        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
     fn reference_transaction_empty_updates_do_nothing() {
-        let repo = temp_repo();
-        let env = env_with(&[("GIT_DIR", repo.to_str().unwrap())]);
+        let env = env_with(&[]);
         for state in ["prepared", "committed", "aborted"] {
             let (code, _err) = run_with("reference-transaction", &[state], &env, "");
             assert_eq!(code, 0, "{state}");
         }
-        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
-    fn reference_transaction_prepared_journals_updates() {
-        let repo = temp_repo();
-        let env = env_with(&[("GIT_DIR", repo.to_str().unwrap())]);
-        let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-        assert_eq!(code, 0, "{err}");
-        let journal = Journal::open(&repo).unwrap();
-        let records: Vec<_> = journal.records_after(0).cloned().collect();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].kind, Kind::Prepared);
-        assert_eq!(records[0].updates.len(), 1);
-        assert_eq!(records[0].updates[0].reference, "refs/heads/main");
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    #[test]
-    fn merge_env_sets_origin_on_the_prepared_record() {
-        let repo = temp_repo();
-        let env = journal_env(&[("GIT_DIR", repo.to_str().unwrap()), (HOOK_MERGE, "1")]);
-        let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-        assert_eq!(code, 0, "{err}");
-        let journal = Journal::open(&repo).unwrap();
-        let records: Vec<_> = journal.records_after(0).cloned().collect();
-        assert_eq!(records[0].origin, Some(Origin::Merge));
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    #[test]
-    fn without_merge_env_origin_is_none() {
-        let repo = temp_repo();
-        let env = journal_env(&[("GIT_DIR", repo.to_str().unwrap())]);
-        let (_code, _err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-        let journal = Journal::open(&repo).unwrap();
-        let records: Vec<_> = journal.records_after(0).cloned().collect();
-        assert_eq!(records[0].origin, None);
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    #[test]
-    fn reference_transaction_marker_states_append_marker() {
-        for state in ["committed", "aborted"] {
-            let repo = temp_repo();
-            let env = env_with(&[("GIT_DIR", repo.to_str().unwrap())]);
-            let (code, err) = run_with("reference-transaction", &[state], &env, UPDATE);
-            assert_eq!(code, 0, "{state}: {err}");
-            let journal = Journal::open(&repo).unwrap();
-            let records: Vec<_> = journal.records_after(0).cloned().collect();
-            assert_eq!(records.len(), 1);
-            assert_eq!(
-                records[0].kind,
-                if state == "committed" {
-                    Kind::Committed
-                } else {
-                    Kind::Aborted
-                }
-            );
-            let _ = std::fs::remove_dir_all(&repo);
+    fn reference_transaction_sends_each_stage_to_the_journal_service() {
+        for stage in ["prepared", "committed", "aborted"] {
+            let (path, handle) = mock_server("OK\n");
+            let env = env_with(&[(HOOK_SOCKET, &path)]);
+            let (code, err) = run_with("reference-transaction", &[stage], &env, UPDATE);
+            assert_eq!(code, 0, "{stage}: {err}");
+            handle.join().unwrap();
         }
     }
 
     #[test]
-    fn reference_transaction_bad_operation_or_actor_fails() {
-        for (key, value, msg) in [
-            (HOOK_OPERATION, "not-a-uuid", "invalid operation"),
-            (HOOK_ACTOR, "not-a-uuid", "invalid actor"),
-        ] {
-            let repo = temp_repo();
-            let env = env_with(&[(key, value), ("GIT_DIR", repo.to_str().unwrap())]);
-            let (code, err) = run_with("reference-transaction", &["prepared"], &env, UPDATE);
-            assert_eq!(code, 1, "{key}");
-            assert!(err.contains(msg), "{key}: {err}");
-            let _ = std::fs::remove_dir_all(&repo);
+    fn journal_service_failure_refuses_prepared_and_leaves_markers_best_effort() {
+        for (stage, expected) in [("prepared", 1), ("committed", 0), ("aborted", 0)] {
+            let (path, handle) = mock_server("DENIED checkpoint unavailable\n");
+            let env = env_with(&[(HOOK_SOCKET, &path)]);
+            let (code, err) = run_with("reference-transaction", &[stage], &env, UPDATE);
+            assert_eq!(code, expected, "{stage}");
+            assert!(err.contains("checkpoint unavailable"), "{err}");
+            handle.join().unwrap();
         }
-    }
-
-    #[test]
-    fn reference_transaction_marker_failure_is_best_effort() {
-        // GIT_DIR inside a regular file: the marker append fails but the hook
-        // must still exit 0 (best-effort).
-        let dir = std::env::temp_dir().join(format!("githearth-hooks-m-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let blocker = dir.join("blocker");
-        std::fs::write(&blocker, b"x").unwrap();
-        let env = env_with(&[("GIT_DIR", blocker.join("sub").to_str().unwrap())]);
-        let (code, err) = run_with("reference-transaction", &["committed"], &env, UPDATE);
-        assert_eq!(code, 0);
-        assert!(
-            err.contains("cannot record ref transaction marker"),
-            "{err}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn journal_append_failure_exits_nonzero() {
-        // GIT_DIR points inside a regular file, so Journal::open cannot create
-        // the journal and the prepared append must fail the hook.
-        let dir = std::env::temp_dir().join(format!("githearth-hooks-j-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let blocker = dir.join("blocker");
-        std::fs::write(&blocker, b"x").unwrap();
-        let env = env_with(&[("GIT_DIR", blocker.join("sub").to_str().unwrap())]);
-        let (code, err) = run_with(
-            "reference-transaction",
-            &["prepared"],
-            &env,
-            &format!("{ZERO} {SHA} refs/heads/main\n"),
-        );
-        assert_eq!(code, 1);
-        assert!(err.contains("cannot record ref transaction"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -901,111 +657,33 @@ mod tests {
     }
 
     #[test]
-    fn quota_decisions() {
-        let mib = 1_048_576usize;
-        // (objects, incoming, GIT_DIR present, expected refusal substring)
-        let cases = [
-            (
-                900_000,
-                900_000,
-                true,
-                Some("repository storage quota exceeded: 1800000 of 1048576 bytes"),
-            ),
-            // The quarantine lives inside objects/ and must be counted once: 600k + 300k fits.
-            (600_000, 300_000, true, None),
-            (100_000, 50_000, true, None),
-            // Nothing incoming: allowed even when already over quota.
-            (2 * mib, 0, true, None),
-            (100, 100, false, Some("cannot measure repository size")),
-        ];
-        for (objects, incoming, with_dir, refused) in cases {
-            let (repo, quarantine) = quota_repo(objects, incoming);
-            let (path, server) = mock_server("OK\n");
-            // A relative GIT_DIR like git's "."; run_with does not chdir, so use the absolute path
-            // with a "./" component instead.
-            let git_dir = format!("{}/.", repo.display());
-            let mut pairs = vec![
-                ("GITHEARTH_HOOK_SOCKET", path.as_str()),
-                ("GIT_QUARANTINE_PATH", quarantine.to_str().unwrap()),
-                (HOOK_QUOTA_BYTES, "1048576"),
-            ];
-            let missing = repo.join("missing").display().to_string();
-            pairs.push((
-                "GIT_DIR",
-                if with_dir {
-                    git_dir.as_str()
-                } else {
-                    missing.as_str()
-                },
-            ));
-            let (code, err) = run_with(
-                "pre-receive",
-                &[],
-                &env_with(&pairs),
-                &format!("{ZERO} {SHA} refs/heads/main\n"),
-            );
-            match refused {
-                Some(message) => {
-                    assert_eq!(code, 1, "{objects}/{incoming}: {err}");
-                    assert!(err.contains(message), "{objects}/{incoming}: {err}");
-                    drop(server); // the policy socket was never contacted
-                }
-                None => {
-                    server.join().unwrap();
-                    assert_eq!(code, 0, "{objects}/{incoming}: {err}");
-                }
-            }
-            let _ = std::fs::remove_dir_all(&repo);
-        }
-    }
+    fn quota_measures_permanent_and_quarantine_objects() {
+        let (repo, quarantine) = quota_repo(900_000, 900_000);
+        let git_dir = repo.join(".");
+        let env = env_with(&[
+            ("GIT_QUARANTINE_PATH", quarantine.to_str().unwrap()),
+            (HOOK_QUOTA_BYTES, "1048576"),
+            ("GIT_DIR", git_dir.to_str().unwrap()),
+        ]);
+        assert_eq!(measure_objects(&env).unwrap(), (1_800_000, 900_000));
 
-    #[test]
-    fn organization_quota_decisions() {
-        let mib = 1_048_576usize;
-        // (objects, incoming, other repositories, expected refusal substring)
-        let cases = [
-            // 600k in this repository + 300k incoming + 200k elsewhere = 1.1 MiB.
-            (
-                600_000,
-                300_000,
-                200_000,
-                Some("organization storage quota exceeded: 1100000 of 1048576 bytes"),
-            ),
-            (600_000, 300_000, 50_000, None),
-            // Nothing incoming: allowed even when the tenant is already over.
-            (2 * mib, 0, 5 * mib, None),
-        ];
-        for (objects, incoming, other, refused) in cases {
-            let (repo, quarantine) = quota_repo(objects, incoming);
-            let (path, server) = mock_server("OK\n");
-            let git_dir = format!("{}/.", repo.display());
-            let other = other.to_string();
-            let pairs = vec![
-                ("GITHEARTH_HOOK_SOCKET", path.as_str()),
-                ("GIT_QUARANTINE_PATH", quarantine.to_str().unwrap()),
-                (HOOK_QUOTA_BYTES, "0"),
-                (HOOK_ORGANIZATION_QUOTA_BYTES, "1048576"),
-                (HOOK_ORGANIZATION_OTHER_BYTES, other.as_str()),
-                ("GIT_DIR", git_dir.as_str()),
-            ];
-            let (code, err) = run_with(
-                "pre-receive",
-                &[],
-                &env_with(&pairs),
-                &format!("{ZERO} {SHA} refs/heads/main\n"),
-            );
-            match refused {
-                Some(message) => {
-                    assert_eq!(code, 1, "{objects}/{incoming}/{other}: {err}");
-                    assert!(err.contains(message), "{objects}/{incoming}/{other}: {err}");
-                    drop(server);
-                }
-                None => {
-                    server.join().unwrap();
-                    assert_eq!(code, 0, "{objects}/{incoming}/{other}: {err}");
-                }
-            }
-            let _ = std::fs::remove_dir_all(&repo);
-        }
+        let mut missing = env;
+        missing.insert("GIT_DIR".into(), repo.join("missing").display().to_string());
+        assert!(
+            measure_objects(&missing)
+                .unwrap_err()
+                .contains("cannot measure repository size")
+        );
+
+        let organization_only = env_with(&[
+            ("GIT_QUARANTINE_PATH", quarantine.to_str().unwrap()),
+            (HOOK_ORGANIZATION_QUOTA_BYTES, "1048576"),
+            ("GIT_DIR", git_dir.to_str().unwrap()),
+        ]);
+        assert_eq!(
+            measure_objects(&organization_only).unwrap(),
+            (1_800_000, 900_000)
+        );
+        std::fs::remove_dir_all(repo).unwrap();
     }
 }

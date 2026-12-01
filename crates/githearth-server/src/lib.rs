@@ -1,3 +1,6 @@
+#[cfg(test)]
+extern crate self as githearth_server;
+
 pub mod account_admin;
 mod account_admin_ui;
 pub mod audit;
@@ -34,6 +37,8 @@ mod invitations_ui;
 pub mod issues;
 mod issues_ui;
 pub mod jobs;
+#[doc(hidden)]
+pub mod journal_auth;
 pub mod limits;
 mod locks;
 mod login_throttle;
@@ -147,6 +152,7 @@ tokio::task_local! {
 pub struct AppState {
     pub(crate) scion: Option<Arc<changesets::ChangesetStore>>,
     pub pool: PgPool,
+    pub(crate) checkpoint_pool: PgPool,
     pub(crate) config: Config,
     /// Bound SSH listeners shared by the HTTP and SSH tasks.
     pub(crate) ssh_listeners: Arc<std::sync::atomic::AtomicUsize>,
@@ -171,7 +177,7 @@ pub struct AppState {
     /// `<storage_root>/objects`, so the storage backup carries it.
     pub objects: Arc<dyn githearth_git::object_store::ObjectStore + Send + Sync>,
     // pub so the disconnect integration test can assert the token is released.
-    pub hook_tokens: git_http::HookTokens,
+    pub hook_tokens: Arc<std::sync::Mutex<HashMap<String, git_http::HookCapability>>>,
     pub(crate) hook_socket_path: std::path::PathBuf,
     pub(crate) trusted_proxies: Vec<TrustedProxy>,
     /// Outbound mail. `DisabledTransport` unless SMTP is configured; tests
@@ -331,7 +337,7 @@ impl AppState {
             let socket_path = config
                 .storage_root
                 .join("run")
-                .join(format!("hook-{}.sock", hex::encode(bytes)));
+                .join(format!("jrnl-{}.sock", hex::encode(bytes)));
             let listener = tokio::net::UnixListener::bind(&socket_path)
                 .with_context(|| format!("cannot bind hook socket {}", socket_path.display()))?;
             (socket_path, Some(listener))
@@ -375,6 +381,7 @@ impl AppState {
         );
         let request_limits = Arc::new(limits::Limits::from_config(&config));
         let state = Self {
+            checkpoint_pool: journal_auth::checkpoint_pool(&pool),
             scion,
             pool,
             auth_slots: Arc::new(Semaphore::new(config.auth_concurrency)),
@@ -444,13 +451,22 @@ fn write_hooks(hooks_dir: &std::path::Path, program: &std::path::Path) -> anyhow
     let program = program.display().to_string().replace('\'', "'\\''");
     for name in ["pre-receive", "reference-transaction"] {
         let path = hooks_dir.join(name);
-        let script = format!("#!/bin/sh\nexec '{program}' git-hook {name} \"$@\"\n");
-        std::fs::write(&path, script)?;
+        // Older hook executables require these variables to enable their
+        // file-only writer. The checkpoint hook uses its socket capability.
+        let fence = if name == "reference-transaction" {
+            "unset GITHEARTH_OPERATION GITHEARTH_ACTOR\n"
+        } else {
+            ""
+        };
+        let script = format!("#!/bin/sh\n{fence}exec '{program}' git-hook {name} \"$@\"\n");
+        let temporary = hooks_dir.join(format!(".{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&temporary, script)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))?;
         }
+        std::fs::rename(temporary, path)?;
     }
     Ok(())
 }
@@ -478,9 +494,14 @@ fn clean_stale_sockets(run_dir: &std::path::Path) -> anyhow::Result<()> {
         for entry in std::fs::read_dir(run_dir)?.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("hook-")
+            if name.starts_with("jrnl-")
                 && name.ends_with(".sock")
-                && UnixStream::connect(entry.path()).is_err()
+                && UnixStream::connect(entry.path()).is_err_and(|error| {
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    )
+                })
             {
                 let _ = std::fs::remove_file(entry.path());
             }
@@ -1544,6 +1565,16 @@ impl Actor {
             Actor::Account { account, .. } => AuditActor::account(account.id),
             Actor::ServiceAccount { id, .. } => AuditActor::service_account(*id),
             Actor::Run { id, account, .. } => AuditActor::run(*id, *account),
+        }
+    }
+
+    pub(crate) fn journal_actor(&self) -> (Uuid, Option<githearth_git::journal::Principal>) {
+        use githearth_git::journal::Principal;
+
+        match self {
+            Actor::Account { account, .. } => (account.id, None),
+            Actor::ServiceAccount { id, .. } => (*id, Some(Principal::ServiceAccount)),
+            Actor::Run { id, account, .. } => (*id, Some(Principal::Run { account: *account })),
         }
     }
 }

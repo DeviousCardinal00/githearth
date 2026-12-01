@@ -31,7 +31,7 @@ use githearth_git::{journal, layout::Storage};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{ConnectOptions, PgPool, postgres::PgPoolOptions};
+use sqlx::{ConnectOptions, Connection, PgPool, postgres::PgPoolOptions};
 use std::{
     collections::HashMap,
     ffi::OsStr,
@@ -51,7 +51,7 @@ const MAGIC: &str = "GITHEARTH-BACKUP1";
 /// Version 2 added the required object manifest; version 3 added the
 /// installation-key record. Version 4 records the installation mode.
 /// Older archives are still read as Hybrid.
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const MIN_FORMAT_VERSION: u32 = 1;
 const CHUNK_BYTES: usize = 1 << 20;
 const CIPHER: &str = "AES-256-GCM";
@@ -78,6 +78,9 @@ pub struct RepositoryPosition {
     pub object_format: String,
     pub journal_position: u64,
     pub journal_applied: u64,
+    /// The checkpoint read from the same PostgreSQL snapshot as the dump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_checkpoint: Option<crate::journal_auth::Checkpoint>,
     /// SHA-256 of the whole client-visible ref set (`ref\0oid`, sorted) read
     /// from the live repository at the recorded position, before the storage
     /// snapshot was taken. It is the expected ref set of the snapshot, the
@@ -1117,14 +1120,36 @@ fn refs_digest(refs: &HashMap<String, githearth_core::ObjectId>) -> String {
     format!("sha256:{}", hex::encode(digest.finalize()))
 }
 
+fn snapshot_repository_path(storage: &Storage, id: Uuid, status: &str) -> Result<Option<PathBuf>> {
+    let path = storage.repository_path(id);
+    if path.is_dir() {
+        return Ok(Some(path));
+    }
+    if status == "active" {
+        return Ok(None);
+    }
+    Ok(storage.find_trash(id)?.map(|entry| entry.path))
+}
+
+fn snapshot_evidence_path(storage: &Storage, id: Uuid, status: &str) -> Result<Option<PathBuf>> {
+    // A restore request can mark the row restoring while an expiry sweep
+    // holds the repository lock. After an interruption, replay of that
+    // request will observe the expired directory and revert the row.
+    if matches!(status, "deleted" | "restoring") {
+        return Ok(storage.retained_journal(id)?);
+    }
+    Ok(None)
+}
+
 /// Records the ref digest of every repository from a live storage root. It is
 /// called under the fence or the online gate, before anything is cloned, so it
 /// is the expected ref set of the snapshot that follows.
 fn record_ref_digests(storage_root: &Path, positions: &mut [RepositoryPosition]) -> Result<()> {
     let storage = Storage::open_existing(storage_root)?;
     for position in positions.iter_mut() {
-        let path = storage.repository_path(position.id);
-        let refs = if path.is_dir() {
+        let refs = if let Some(path) =
+            snapshot_repository_path(&storage, position.id, &position.status)?
+        {
             githearth_git::layout::read_refs(&path).map_err(|error| {
                 anyhow::anyhow!(
                     "repository {} refs cannot be read at the recorded position: {error}",
@@ -1148,22 +1173,52 @@ fn record_ref_digests(storage_root: &Path, positions: &mut [RepositoryPosition])
 fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -> Result<()> {
     let storage = Storage::open_existing(storage_root)?;
     for position in positions {
-        let path = storage.repository_path(position.id);
-        if !path.is_dir() {
-            if position.status == "active" {
+        let path = if position.journal_checkpoint.is_some() {
+            snapshot_repository_path(&storage, position.id, &position.status)?
+        } else {
+            let path = storage.repository_path(position.id);
+            path.is_dir().then_some(path)
+        };
+        let evidence = if position.journal_checkpoint.is_some() && path.is_none() {
+            snapshot_evidence_path(&storage, position.id, &position.status)?
+        } else {
+            None
+        };
+        let journal_only = evidence.is_some();
+        let Some(path) = path.or(evidence) else {
+            if position.status == "active"
+                || position.journal_position > 0
+                || position
+                    .journal_checkpoint
+                    .is_some_and(|head| head.sequence > 0)
+            {
                 bail!(
-                    "repository {} is active but the storage snapshot has no directory",
+                    "repository {} has no directory in the storage snapshot at the recorded position",
                     position.id
                 );
             }
             continue;
-        }
-        let actual_position = journal::verify(&path).map_err(|error| {
-            anyhow::anyhow!(
-                "repository {} journal in the snapshot does not verify: {error}",
-                position.id
-            )
-        })?;
+        };
+        let authenticated = position
+            .journal_checkpoint
+            .map(|checkpoint| crate::journal_auth::verify_snapshot(&path, position.id, checkpoint))
+            .transpose()
+            .with_context(|| {
+                format!(
+                    "repository {} journal in the snapshot does not verify",
+                    position.id
+                )
+            })?;
+        let actual_position = if let Some(journal) = &authenticated {
+            journal.last_sequence()
+        } else {
+            journal::verify(&path).with_context(|| {
+                format!(
+                    "repository {} journal in the snapshot does not verify",
+                    position.id
+                )
+            })?
+        };
         if actual_position != position.journal_position {
             bail!(
                 "repository {} journal is at {} in the storage snapshot, but the recorded \
@@ -1173,14 +1228,22 @@ fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -
                 position.journal_position
             );
         }
-        let refs_now = githearth_git::layout::read_refs(&path).map_err(|error| {
-            anyhow::anyhow!(
-                "repository {} refs in the snapshot cannot be read: {error}",
-                position.id
-            )
-        })?;
-        if position.journal_position > 0 {
-            verify_journaled_refs(position, &path, &refs_now)?;
+        let refs_now = if journal_only {
+            HashMap::new()
+        } else {
+            githearth_git::layout::read_refs(&path).map_err(|error| {
+                anyhow::anyhow!(
+                    "repository {} refs in the snapshot cannot be read: {error}",
+                    position.id
+                )
+            })?
+        };
+        if position.journal_position > 0 && !journal_only {
+            let journal = match authenticated {
+                Some(journal) => journal,
+                None => journal::Journal::inspect(&path, false)?,
+            };
+            verify_journaled_refs(position, &journal, &refs_now)?;
         }
         if let Some(expected) = &position.refs_digest {
             let actual = refs_digest(&refs_now);
@@ -1203,15 +1266,9 @@ fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -
 /// every committed update, including deletion, to be the value in `refs_now`.
 fn verify_journaled_refs(
     position: &RepositoryPosition,
-    path: &Path,
+    journal: &journal::Journal,
     refs_now: &HashMap<String, githearth_core::ObjectId>,
 ) -> Result<()> {
-    let journal = githearth_git::journal::Journal::open(path).map_err(|error| {
-        anyhow::anyhow!(
-            "repository {} journal in the snapshot cannot be read: {error}",
-            position.id
-        )
-    })?;
     let records: Vec<githearth_git::journal::Record> = journal
         .records_after(0)
         .filter(|record| record.sequence <= position.journal_position)
@@ -1220,7 +1277,7 @@ fn verify_journaled_refs(
     let mut expected: HashMap<String, githearth_core::ObjectId> = HashMap::new();
     let mut deleted: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Verify every live marker and its binding, regardless of the replay cursor.
-    let outcomes = crate::pushes::journal_outcomes(&journal, &records, refs_now, position.id, 0).map_err(
+    let outcomes = crate::pushes::journal_outcomes(journal, &records, refs_now, position.id, 0).map_err(
         |error| match error {
             crate::pushes::ReplayError::Diverged { sequence, .. } => anyhow::anyhow!(
                 "repository {} journal diverged at sequence {sequence}; the snapshot cannot be verified",
@@ -1631,6 +1688,14 @@ pub fn read_manifest(directory: &Path) -> Result<Manifest> {
     if manifest.format_version >= 4 && manifest.installation_mode.is_none() {
         bail!("the backup manifest is missing its installation mode");
     }
+    if manifest.format_version >= 5
+        && manifest
+            .repositories
+            .iter()
+            .any(|repo| repo.journal_checkpoint.is_none())
+    {
+        bail!("the backup manifest is missing a repository journal checkpoint");
+    }
     Ok(manifest)
 }
 
@@ -1850,11 +1915,19 @@ async fn build_backup(
     // the WAL position, and reads every repository's journal position. The
     // transaction stays open while the dump runs, so the dump is exactly that
     // position even though writers resume before it starts.
-    let mut conn = pool.acquire().await?;
-    sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    // Keep the exporter separate so the pre-dump secret check still has a
+    // pool slot on installations configured with a single connection.
+    let mut exporter = pool.acquire().await?.detach();
+    let mut conn = exporter.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *conn)
         .await
         .context("cannot start the metadata snapshot transaction")?;
+    // Inventory and clone work between queries can exceed the pool default.
+    // This transaction is scoped to the storage snapshot and the dump.
+    sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
+        .execute(&mut *conn)
+        .await?;
     let (database, version, lsn, exported): (String, String, String, String) = sqlx::query_as(
         "SELECT current_database(), current_setting('server_version'), \
                 pg_current_wal_lsn()::text, pg_export_snapshot()",
@@ -1870,10 +1943,13 @@ async fn build_backup(
         exported_snapshot: Some(exported.clone()),
     };
 
+    // Every backup fence has drained writers. A PostgreSQL outage may have
+    // prevented inline replay from repairing the final checkpointed frame
+    // before maintenance paused the reconciler.
     let before_snapshot = if scion_mode {
         Vec::new()
     } else {
-        repository_positions(config, &mut conn).await?
+        repository_positions(config, &mut conn, true).await?
     };
     // The ref digest is read from the live root now, while the gate (or the
     // fence) still holds writers, so it is the expected ref set of everything
@@ -1911,7 +1987,7 @@ async fn build_backup(
     let after_snapshot = if scion_mode {
         Vec::new()
     } else {
-        repository_positions(config, &mut conn).await?
+        repository_positions(config, &mut conn, false).await?
     };
     let objects_after = object_positions(&snapshot_root)?;
     if before_snapshot != after_snapshot {
@@ -1932,18 +2008,6 @@ async fn build_backup(
              publish an inconsistent backup"
         );
     }
-
-    // The snapshot must carry every repository's client-visible refs at the
-    // recorded journal position, not just a set of files that happen to exist.
-    if !scion_mode {
-        verify_snapshot_refs(&snapshot_root, &recorded)?;
-    }
-    let refs_verified = !scion_mode
-        && recorded
-            .iter()
-            .all(|position| position.refs_digest.is_some());
-    let repositories = recorded;
-    let objects = objects_after;
 
     if online {
         drop(command_lock.take());
@@ -1988,8 +2052,17 @@ async fn build_backup(
         &staging.join("database.dump"),
         Some(&exported),
     )?;
-    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-    drop(conn);
+    conn.rollback().await?;
+    drop(exporter);
+
+    // The archive readback below verifies the recorded ref digests and
+    // PostgreSQL checkpoints against the bytes captured in storage.tar.
+    let refs_verified = !scion_mode
+        && recorded
+            .iter()
+            .all(|position| position.refs_digest.is_some());
+    let repositories = recorded;
+    let objects = objects_after;
 
     // A test holds here to lift the fence between the dump and the snapshot.
     crate::testseam::hold("BACKUP_AFTER_DUMP").await;
@@ -2182,8 +2255,9 @@ async fn build_backup(
     })
 }
 
-/// Re-reads the archive and verifies its checksums, storage integrity, and
-/// pairing with the exported database snapshot before publication.
+/// Verifies the archive's checksums and installation identity before publication.
+/// For Hybrid storage, the extracted journal must match the exported database's
+/// checkpoint, and the refs must match the manifest digest and journal replay.
 fn verify_written_archive(
     archive: &Path,
     passphrase: &[u8],
@@ -2257,6 +2331,7 @@ fn archived_configuration(root: &Path, storage: &Path, manifest: &Manifest) -> R
 async fn repository_positions(
     config: &Config,
     conn: &mut sqlx::PgConnection,
+    repair_tail: bool,
 ) -> Result<Vec<RepositoryPosition>> {
     let rows: Vec<(Uuid, String, String, i64, i64)> = sqlx::query_as(
         "SELECT r.id, r.status, r.object_format, r.journal_applied, \
@@ -2277,24 +2352,46 @@ async fn repository_positions(
     }
     let mut positions = Vec::with_capacity(rows.len());
     for (id, status, object_format, journal_applied, max_push) in rows {
-        let path = storage.repository_path(id);
-        let journal_position = if path.is_dir() {
-            journal::verify(&path).map_err(|error| {
-                anyhow::anyhow!("repository {id} has an unreadable journal: {error}")
-            })?
+        let head = crate::journal_auth::read_head(conn, id, false).await?;
+        if head.legacy {
+            bail!("repository {id} needs first-start journal re-anchoring before backup");
+        }
+        let checkpoint = head.checkpoint()?;
+        let path = snapshot_repository_path(&storage, id, &status)?
+            .or(snapshot_evidence_path(&storage, id, &status)?);
+        let journal_position = if let Some(path) = &path {
+            let verified = journal::verify(path);
+            let sequence = match verified {
+                Ok(sequence) if sequence == checkpoint.sequence => sequence,
+                Ok(_) | Err(journal::JournalError::TornTail { .. }) if repair_tail => {
+                    let _guard = storage.lock_repository(id).await?;
+                    crate::journal_auth::repair_snapshot(path, id, &head, checkpoint)
+                        .with_context(|| format!("cannot repair repository {id} journal"))?
+                }
+                result => {
+                    result.with_context(|| format!("repository {id} has an unreadable journal"))?
+                }
+            };
+            if sequence != checkpoint.sequence {
+                bail!(
+                    "repository {id} journal authentication failed at sequence {sequence}; PostgreSQL checkpoint is at {}",
+                    checkpoint.sequence
+                );
+            }
+            sequence
         } else if status == "active" {
             bail!(
-                "repository {id} is active but has no storage directory; refusing to back up an \
-                 inconsistent installation"
+                "repository {id} is active but has no storage directory; refusing to back up an inconsistent installation"
             );
+        } else if checkpoint.sequence > 0 {
+            bail!("repository {id} has a nonempty journal checkpoint but its storage is missing");
         } else {
             0
         };
-        if max_push as u64 > journal_position {
+        if path.is_some() && journal_applied.max(max_push) as u64 > journal_position {
             bail!(
-                "repository {id} has metadata at journal sequence {max_push}, past the storage \
-                 journal position {journal_position}; refusing to back up an inconsistent \
-                 installation"
+                "repository {id} has metadata at journal sequence {}, past the storage                  journal position {journal_position}; refusing to back up an inconsistent installation",
+                journal_applied.max(max_push)
             );
         }
         positions.push(RepositoryPosition {
@@ -2303,6 +2400,7 @@ async fn repository_positions(
             object_format,
             journal_position,
             journal_applied: journal_applied.max(0) as u64,
+            journal_checkpoint: Some(checkpoint),
             refs_digest: None,
         });
     }
@@ -2784,21 +2882,27 @@ async fn verify_restored(pool: &PgPool, storage: &Storage, manifest: &Manifest) 
         .collect();
     for (id, status, journal_applied) in &rows {
         let Some(position) = positions.get(id) else {
-            if *status == "active" {
+            if manifest.format_version >= 5 || *status == "active" {
                 bail!(
-                    "restored database has active repository {id}, but the manifest has no journal \
+                    "restored database has repository {id}, but the manifest has no journal \
                      position for it"
                 );
             }
             continue;
         };
-        let path = storage.repository_path(*id);
-        if !path.is_dir() {
+        let path = if manifest.format_version >= 5 {
+            snapshot_repository_path(storage, *id, status)?
+                .or(snapshot_evidence_path(storage, *id, status)?)
+        } else {
+            let path = storage.repository_path(*id);
+            path.is_dir().then_some(path)
+        };
+        let Some(path) = path else {
             if *status == "active" {
                 bail!("restored database has active repository {id}, but its storage is missing");
             }
             continue;
-        }
+        };
         let actual = journal::verify(&path)
             .map_err(|error| anyhow::anyhow!("repository {id} journal does not verify: {error}"))?;
         if actual != position.journal_position {
@@ -2832,12 +2936,24 @@ async fn verify_restored(pool: &PgPool, storage: &Storage, manifest: &Manifest) 
     }
     for position in &manifest.repositories {
         if !rows.iter().any(|row| row.0 == position.id)
-            && storage.repository_path(position.id).is_dir()
+            && (manifest.format_version >= 5 || storage.repository_path(position.id).is_dir())
         {
             bail!(
                 "manifest repository {} has storage but no metadata row in the restored database",
                 position.id
             );
+        }
+    }
+    if manifest.format_version >= 5 {
+        let mut conn = pool.acquire().await?;
+        for position in &manifest.repositories {
+            let id = position.id;
+            let head = crate::journal_auth::read_head(&mut conn, id, false).await?;
+            if head.legacy || Some(head.checkpoint()?) != position.journal_checkpoint {
+                bail!(
+                    "repository {id} restored PostgreSQL journal checkpoint disagrees with the manifest"
+                );
+            }
         }
     }
     let (_, problems) = storage.check()?;
@@ -3577,23 +3693,37 @@ esac > "$archive"
             object_format: "sha1".into(),
             journal_position: tail,
             journal_applied: tail - 1,
+            journal_checkpoint: None,
             refs_digest: None,
         };
         let refs = HashMap::from([(MARKER_LOST.to_owned(), commit.parse().unwrap())]);
-        verify_journaled_refs(&position, &bare, &refs).unwrap();
+        verify_journaled_refs(
+            &position,
+            &journal::Journal::inspect(&bare, false).unwrap(),
+            &refs,
+        )
+        .unwrap();
 
         let mut extra = refs.clone();
         extra.insert(BRANCH.to_owned(), commit.parse().unwrap());
-        let error = verify_journaled_refs(&position, &bare, &extra)
-            .unwrap_err()
-            .to_string();
+        let error = verify_journaled_refs(
+            &position,
+            &journal::Journal::inspect(&bare, false).unwrap(),
+            &extra,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("was deleted by journal position"), "{error}");
 
         let mut divergent = refs;
         divergent.insert(MARKER_LOST.to_owned(), "2".repeat(40).parse().unwrap());
-        let error = verify_journaled_refs(&position, &bare, &divergent)
-            .unwrap_err()
-            .to_string();
+        let error = verify_journaled_refs(
+            &position,
+            &journal::Journal::inspect(&bare, false).unwrap(),
+            &divergent,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("journal diverged at sequence"), "{error}");
     }
 
@@ -3639,6 +3769,7 @@ esac > "$archive"
                 object_format: "sha1".into(),
                 journal_position: forged,
                 journal_applied: forged - 1,
+                journal_checkpoint: None,
                 refs_digest: None,
             };
             let error = verify_snapshot_refs(directory.path(), &[position])
@@ -3687,6 +3818,7 @@ esac > "$archive"
             object_format: "sha1".into(),
             journal_position: marker,
             journal_applied: prepared,
+            journal_checkpoint: None,
             refs_digest: None,
         };
         fs::write(bare.join(reference), format!("{old}\n")).unwrap();
@@ -3744,6 +3876,7 @@ esac > "$archive"
             object_format: "sha1".into(),
             journal_position: tail,
             journal_applied: committed,
+            journal_checkpoint: None,
             refs_digest: None,
         };
         verify_snapshot_refs(directory.path(), std::slice::from_ref(&position)).unwrap();

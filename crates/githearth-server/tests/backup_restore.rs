@@ -1079,6 +1079,12 @@ fn restore_reproduces_repositories_metadata_keys_and_relationships() {
     let archive = installation.path.join("reproduce.ghbackup");
     installation.maintenance("POST", githearth_server::maintenance::START_PATH);
     wait_drained(&installation);
+    let bare = repo_path(&installation.storage(), repo_id);
+    githearth_git::journal::Journal::open(&bare)
+        .unwrap()
+        .rotate(0, 1)
+        .unwrap();
+    assert!(bare.join("githearth/journal.1").is_file());
     let output = installation.backup(&archive, &key);
     assert!(output.status.success(), "{}", both(&output));
     installation.maintenance("POST", githearth_server::maintenance::STOP_PATH);
@@ -1659,7 +1665,11 @@ fn backup_refuses_a_database_and_repository_tree_that_disagree() {
     let journal = repo.join("githearth/journal");
     let original = fs::read(&journal).unwrap();
     let mut corrupt = original.clone();
-    *corrupt.last_mut().unwrap() ^= 1;
+    // PostgreSQL can reconstruct the final frame. Damage the earlier
+    // preparation to exercise corruption outside the recoverable tail.
+    let inspected = githearth_git::journal::Journal::inspect(&repo, false).unwrap();
+    assert!(inspected.live_frames().len() > 1);
+    corrupt[inspected.live_frames()[0].bytes().len() - 1] ^= 1;
     fs::write(&journal, corrupt).unwrap();
     let output = source.backup(&archive, &key);
     assert!(!output.status.success());
@@ -1674,7 +1684,7 @@ fn backup_refuses_a_database_and_repository_tree_that_disagree() {
     let output = source.backup(&archive, &key);
     assert!(!output.status.success());
     assert!(
-        both(&output).contains("past the storage journal position 0"),
+        both(&output).contains("journal authentication failed"),
         "{}",
         both(&output)
     );
@@ -2142,7 +2152,7 @@ fn manifest_checksums_catch_a_flipped_byte_in_every_part_and_never_hold_the_key(
 
     let (root, header) = open_archive(&archive, secret);
     let manifest = githearth_server::backup::read_manifest(&root).unwrap();
-    assert_eq!(manifest.format_version, 4);
+    assert_eq!(manifest.format_version, 5);
     assert_eq!(
         manifest.installation_mode,
         Some(githearth_server::config::InstallationMode::Hybrid)
@@ -2446,6 +2456,56 @@ fn a_fence_lifted_between_the_dump_and_the_snapshot_aborts_the_backup() {
         !archive.exists(),
         "a backup that lost its fence left an archive behind"
     );
+}
+
+#[test]
+fn a_journal_changed_after_the_dump_aborts_the_fenced_backup() {
+    let mut source = Installation::new("latejournal");
+    source.setup();
+    source.append_config("backup_snapshot_mode = \"fence\"");
+    source.start();
+    let repo = source.create_org_and_repo();
+    let id = repo["id"].as_str().unwrap().parse().unwrap();
+    let work = source.path.join("work");
+    prepare_work(&work);
+    commit_push(&work, "checkpointed before the backup", &source.url());
+    wait_push_count(&source, 1);
+    source.stop();
+
+    let key = key_file(&source.path, "late.key", "late-journal-passphrase");
+    let archive = source.path.join("late.ghbackup");
+    let marker = source.path.join("dump.marker");
+    let child = source
+        .backup_held_at_dump(&archive, &key, &marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_marker(&marker);
+
+    // Leave a structurally valid journal missing only its final frame.
+    let bare = repo_path(&source.storage(), id);
+    let journal = githearth_git::journal::Journal::inspect(&bare, false).unwrap();
+    let last = journal.live_frames().last().unwrap();
+    let path = bare.join("githearth/journal");
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, &original[..original.len() - last.bytes().len()]).unwrap();
+    release(&marker);
+
+    let output = child.wait_with_output().unwrap();
+    let diagnostic = both(&output);
+    assert!(!output.status.success(), "{diagnostic}");
+    assert!(
+        diagnostic.contains("journal in the snapshot does not verify"),
+        "{diagnostic}"
+    );
+    assert!(!archive.exists());
+
+    fs::write(path, original).unwrap();
+    let output = source.backup(&archive, &key);
+    assert!(output.status.success(), "{}", both(&output));
+    assert!(archive.is_file());
 }
 
 fn repo_path(storage: &Path, id: Uuid) -> PathBuf {
