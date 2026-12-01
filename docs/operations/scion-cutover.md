@@ -172,17 +172,19 @@ missing even though the corresponding Git files survived. The 0078 switch
 committed its projection and replay baseline synchronously before publishing
 its report and mode marker.
 
-Migration checks an unapplied journal tail against the ordered Scion
-publications, their principals, both sides of each ref update, and any
-surviving PostgreSQL receipts. For a missing Git mapping, it checks the
-retained revision ref and the replayed commit's Scion revision trailer. If
-the reverse report survived ahead of PostgreSQL, migration checks it against
-the same switch checkpoint, journal, served refs, and Scion publications.
-It then binds the installation with reversal pending and leaves the Git
-journal and PostgreSQL replay records in place.
+Migration checks the reverse journal from the switch checkpoint. It derives
+the exact Git commit for each replayed Scion revision from its manifest,
+payloads, parents, and publication identity and time. Each journal OID must
+match that commit, and each branch update must descend from the preceding
+tip. Migration also checks the served refs, retained revision refs used for
+missing mappings, surviving PostgreSQL mappings and receipts, and the journal
+cursor. If the reverse report survived ahead of PostgreSQL, its mappings and
+refs must match the same proof, including detached publications. Migration
+then binds the installation with reversal pending and leaves the Git journal
+and PostgreSQL replay records in place.
 
-Run `cutover reverse` with the Scion configuration. It rebuilds missing
-mappings from the Scion manifests and payloads, resolves prepared updates
+Run `cutover reverse` with the Scion configuration. It verifies the journal
+again before rebuilding missing mappings, resolves prepared updates
 against the served refs, recreates any lost push receipts and advances the
 cursor. Once the command succeeds, rerun `migrate` with the Hybrid
 configuration.

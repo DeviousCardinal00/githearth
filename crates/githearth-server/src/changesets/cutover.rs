@@ -24,10 +24,18 @@ impl Payloads {
             .publish(&self.root, BTreeMap::from([(digest.clone(), bytes)]))?;
         Ok(digest)
     }
+}
 
-    pub(crate) fn read(&self, digest: &str) -> Result<Vec<u8>> {
-        Ok(self.guard.read(digest)?)
-    }
+/// Cutover holds the offline authority or binding lease. Open the payload
+/// directory without creating files in the storage root being verified.
+pub(crate) fn replay_payloads(
+    root: &Path,
+    repository: Uuid,
+) -> Result<impl Fn(&str) -> Result<Vec<u8>> + use<>> {
+    let root = contents::open_root(root)?;
+    let store = contents::directory(&root, contents::STORE, false)?;
+    let dir = contents::directory(&store, &repository.simple().to_string(), false)?;
+    Ok(move |digest: &str| Ok(contents::read_object(&dir, digest)?.1))
 }
 
 #[derive(Deserialize)]

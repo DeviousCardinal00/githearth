@@ -231,25 +231,35 @@ pub(super) fn measure(
     Ok(bytes)
 }
 
-impl RepositoryDir {
-    fn open_object(&self, id: &str) -> io::Result<File> {
-        if id.parse::<githearth_core::ChangesetId>().is_err() {
-            return Err(io::Error::other("invalid Scion object digest"));
-        }
-        let file = File::from(openat(
-            &self.dir,
-            id,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("Scion object is not a regular file"));
-        }
-        Ok(file)
+fn open_object(dir: &File, id: &str) -> io::Result<File> {
+    if id.parse::<githearth_core::ChangesetId>().is_err() {
+        return Err(io::Error::other("invalid Scion object digest"));
     }
+    let file = File::from(openat(
+        dir,
+        id,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Scion object is not a regular file"));
+    }
+    Ok(file)
+}
 
+pub(super) fn read_object(dir: &File, id: &str) -> io::Result<(File, Vec<u8>)> {
+    let mut file = open_object(dir, id)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if digest(&bytes) != id {
+        return Err(io::Error::other("Scion file digest mismatch"));
+    }
+    Ok((file, bytes))
+}
+
+impl RepositoryDir {
     pub(super) fn verify(&self, id: &str, destination: Option<&mut File>) -> io::Result<()> {
-        let mut file = self.open_object(id)?;
+        let mut file = open_object(&self.dir, id)?;
         let mut hasher = Sha256::new();
         if let Some(destination) = destination {
             let mut buffer = [0; 32 * 1024];
@@ -272,18 +282,8 @@ impl RepositoryDir {
         Ok(())
     }
 
-    fn read_object(&self, id: &str) -> io::Result<(File, Vec<u8>)> {
-        let mut file = self.open_object(id)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        if digest(&bytes) != id {
-            return Err(io::Error::other("Scion file digest mismatch"));
-        }
-        Ok((file, bytes))
-    }
-
     pub(super) fn read(&self, id: &str) -> io::Result<Vec<u8>> {
-        self.read_object(id).map(|(_, bytes)| bytes)
+        read_object(&self.dir, id).map(|(_, bytes)| bytes)
     }
 
     // Verify the full object while retaining only the requested prefix.
@@ -293,7 +293,7 @@ impl RepositoryDir {
         limit: usize,
         deadline: Instant,
     ) -> io::Result<(u64, Vec<u8>)> {
-        let mut file = self.open_object(id)?;
+        let mut file = open_object(&self.dir, id)?;
         let mut hasher = Sha256::new();
         let mut buffer = [0; 32 * 1024];
         let mut bytes = Vec::new();
@@ -326,7 +326,7 @@ impl RepositoryDir {
         objects: BTreeMap<String, Vec<u8>>,
     ) -> io::Result<()> {
         for (id, bytes) in objects {
-            match self.read_object(&id) {
+            match read_object(&self.dir, &id) {
                 // Sync the same file we verified. A prior attempt might have
                 // stopped before making the object or its directory durable.
                 Ok((file, _)) => file.sync_all()?,

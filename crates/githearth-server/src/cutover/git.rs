@@ -377,6 +377,29 @@ impl<'a> Repository<'a> {
         Ok(layout::read_refs(self.path)?)
     }
 
+    pub fn ref_oids(&self) -> Result<BTreeMap<String, String>> {
+        Ok(self
+            .refs()?
+            .into_iter()
+            .map(|(name, oid)| (name, oid.to_string()))
+            .collect())
+    }
+
+    pub fn is_ancestor(&self, old: &str, new: &str) -> Result<bool> {
+        let output = self
+            .command()
+            .args(["merge-base", "--is-ancestor", old, new])
+            .output()?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!(
+                "cannot check Git ancestry: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        }
+    }
+
     pub fn has_commit(&self, oid: &str) -> Result<bool> {
         ensure!(
             crate::pushes::valid_oid(oid),
@@ -633,7 +656,7 @@ impl<'a> Repository<'a> {
         Ok(())
     }
 
-    pub fn replay_mapping(&self, revision: &str) -> Result<Option<String>> {
+    pub fn retained_commit(&self, revision: &str) -> Result<Option<String>> {
         let reference = format!("{}{revision}", layout::CUTOVER_REF_PREFIX);
         let output = self.run(
             &[
@@ -647,10 +670,6 @@ impl<'a> Repository<'a> {
             if let Some((oid, name)) = line.split_once(' ')
                 && name == reference
                 && self.has_commit(oid)?
-                && self
-                    .commit(oid)?
-                    .message
-                    .ends_with(&format!("\n\nScion-Revision: {revision}\n"))
             {
                 return Ok(Some(oid.to_owned()));
             }

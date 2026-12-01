@@ -2898,6 +2898,310 @@ async fn cutover_upgrades_0078_unapplied_reverse_journal() {
     }
 }
 
+fn substitute_reverse_commit(
+    bare: &Path,
+    scratch: &Path,
+    revision: &str,
+    trailer_matches: bool,
+) -> (String, String) {
+    use githearth_git::journal::{Journal, Kind};
+
+    let side = cutover_path(bare);
+    let retention = format!("{CUTOVER_REF_PREFIX}{revision}");
+    let original = oid(&side, &retention);
+    let commit = String::from_utf8(git(bare, &["cat-file", "commit", &original])).unwrap();
+    let (headers, _) = commit.split_once("\n\n").unwrap();
+    let trailer = if trailer_matches { revision } else { "wrong" };
+    let object = scratch.join("different-commit");
+    fs::write(
+        &object,
+        format!("{headers}\n\ndifferent commit message\n\nScion-Revision: {trailer}\n"),
+    )
+    .unwrap();
+    let write = |repo: &Path| {
+        String::from_utf8(git(
+            repo,
+            &[
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                object.to_str().unwrap(),
+            ],
+        ))
+        .unwrap()
+        .trim_end()
+        .to_owned()
+    };
+    let substituted = write(bare);
+    assert_ne!(substituted, original);
+    assert_eq!(write(&side), substituted);
+    git(&side, &["update-ref", &retention, &substituted, &original]);
+    if oid(bare, MAIN) == original {
+        git(bare, &["update-ref", MAIN, &substituted, &original]);
+    }
+
+    let records = githearth_git::journal::read_complete_prefix(bare).unwrap();
+    fs::remove_file(bare.join("githearth/journal")).unwrap();
+    let mut journal = Journal::open(bare).unwrap();
+    for record in records {
+        let sequence = if record.kind == Kind::Prepared {
+            let mut updates = record.updates;
+            for update in &mut updates {
+                if update.old == original {
+                    update.old.clone_from(&substituted);
+                }
+                if update.new == original {
+                    update.new.clone_from(&substituted);
+                }
+            }
+            journal
+                .append_prepared_as(
+                    record.operation,
+                    record.actor,
+                    record.principal,
+                    updates,
+                    record.origin,
+                )
+                .unwrap()
+        } else {
+            journal
+                .append_marker(record.operation, record.kind)
+                .unwrap()
+        };
+        assert_eq!(sequence, record.sequence);
+    }
+    (original, substituted)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
+async fn cutover_rejects_0078_substituted_reverse_commits() {
+    for count in [2, 3] {
+        let f = hybrid_fixture().await;
+        let work = tempfile::tempdir().unwrap();
+        let (_, bare, _) = seeded_repository(&f, work.path());
+        let (hybrid, scion) = mode_configs(&f, work.path());
+        report(&hybrid, "fence").await;
+        let switched = report(&hybrid, "switch").await;
+        let mut tip = scion_tip(&switched, f.repository, MAIN);
+        let mut revisions = Vec::new();
+        for index in 0..count {
+            let name = format!("edit-{index}");
+            tip = f
+                .open()
+                .publish(
+                    &f.actor,
+                    f.repository,
+                    change(
+                        Some(MAIN),
+                        Some(&tip),
+                        std::slice::from_ref(&tip),
+                        &name,
+                        name.as_bytes(),
+                    ),
+                )
+                .await
+                .unwrap()
+                .revision;
+            revisions.push(
+                tip.to_string()
+                    .strip_prefix("scion:sha256:")
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        write_0078_report(
+            &f.root.path().join(".githearth-cutover-switch.json"),
+            switched,
+        );
+        report(&scion, "fence").await;
+        // Let all Git writes finish, then stop at the first PostgreSQL receipt.
+        sqlx::query(
+            "ALTER TABLE repository_pushes ADD CONSTRAINT stop_replay CHECK (false) NOT VALID",
+        )
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+        let output = operations::server_command(&scion)
+            .args(["cutover", "reverse"])
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("stop_replay"),
+            "{stderr}"
+        );
+        sqlx::raw_sql(
+            "ALTER TABLE repository_pushes DROP CONSTRAINT stop_replay;
+             DELETE FROM cutover_revisions WHERE scion_revision IN (SELECT revision FROM scion_operations);",
+        )
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+
+        let relative = bare.strip_prefix(f.root.path()).unwrap();
+        let final_tip = oid(&bare, MAIN);
+        let substitutions: &[(usize, bool)] = if count == 2 {
+            &[(0, true)]
+        } else {
+            &[(0, true), (1, true), (2, true), (1, false)]
+        };
+        let snapshots: Vec<_> = substitutions
+            .iter()
+            .map(|&(index, trailer_matches)| {
+                let snapshot = legacy_snapshot(&f);
+                let path = snapshot.path().join(relative);
+                let (_, substituted) = substitute_reverse_commit(
+                    &path,
+                    work.path(),
+                    &revisions[index],
+                    trailer_matches,
+                );
+                assert_eq!(
+                    &oid(&path, MAIN),
+                    if index == count - 1 {
+                        &substituted
+                    } else {
+                        &final_tip
+                    }
+                );
+                snapshot
+            })
+            .collect();
+        let intact = (count == 2).then(|| legacy_snapshot(&f));
+        rewind_to_0078(&f).await;
+        for snapshot in &snapshots {
+            reject_0078_snapshot(
+                &f,
+                &scion,
+                snapshot.path(),
+                &work.path().join("substituted.toml"),
+                "differs from deterministic replay",
+            )
+            .await;
+        }
+        if let Some(intact) = intact {
+            let substituted = oid(
+                &cutover_path(&snapshots[0].path().join(relative)),
+                &format!("{CUTOVER_REF_PREFIX}{}", revisions[0]),
+            );
+            sqlx::query("INSERT INTO cutover_revisions VALUES ($1, $2, $3)")
+                .bind(f.repository)
+                .bind(substituted)
+                .bind(&revisions[0])
+                .execute(&f.db.pool)
+                .await
+                .unwrap();
+            reject_0078_snapshot(
+                &f,
+                &scion,
+                snapshots[0].path(),
+                &work.path().join("substituted.toml"),
+                "recorded Git commit",
+            )
+            .await;
+            sqlx::query("DELETE FROM cutover_revisions WHERE scion_revision = $1")
+                .bind(&revisions[0])
+                .execute(&f.db.pool)
+                .await
+                .unwrap();
+
+            let records = githearth_git::journal::read_complete_prefix(&bare).unwrap();
+            let prepare = &records[0];
+            let first = &prepare.updates[0];
+            sqlx::query(
+                "INSERT INTO repository_pushes (repository_id, journal_sequence, operation_id, actor_id)
+                 VALUES ($1, 1, $2, $3)",
+            ).bind(f.repository).bind(prepare.operation).bind(prepare.actor)
+                .execute(&f.db.pool).await.unwrap();
+            sqlx::query("INSERT INTO ref_updates VALUES ($1, 1, $2, $3, $4)")
+                .bind(f.repository)
+                .bind(MAIN)
+                .bind(&first.old)
+                .bind(&final_tip)
+                .execute(&f.db.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE repositories SET journal_applied = 2 WHERE id = $1")
+                .bind(f.repository)
+                .execute(&f.db.pool)
+                .await
+                .unwrap();
+            reject_0078_snapshot(
+                &f,
+                &scion,
+                intact.path(),
+                &work.path().join("invalid-receipt.toml"),
+                "disagrees with PostgreSQL push receipts or ref updates",
+            )
+            .await;
+            sqlx::raw_sql("DELETE FROM ref_updates; DELETE FROM repository_pushes;")
+                .execute(&f.db.pool)
+                .await
+                .unwrap();
+            reject_0078_snapshot(
+                &f,
+                &scion,
+                intact.path(),
+                &work.path().join("invalid-cursor.toml"),
+                "cursor is ahead of PostgreSQL push receipts",
+            )
+            .await;
+            sqlx::query("UPDATE repositories SET journal_applied = 0 WHERE id = $1")
+                .bind(f.repository)
+                .execute(&f.db.pool)
+                .await
+                .unwrap();
+        }
+        run_migrate_0078(&f, &scion).await;
+        assert_legacy_handoff_pending(&f, &scion, "reverse").await;
+
+        // Also check the bound source. The command must validate the journal
+        // again before the ordinary Git replay can record a receipt.
+        let journal = bare.join("githearth/journal");
+        let original_journal = fs::read(&journal).unwrap();
+        let (original, _) = substitute_reverse_commit(&bare, work.path(), &revisions[0], true);
+        let output = operations::server_command(&scion)
+            .args(["cutover", "reverse"])
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("differs from deterministic replay"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("fenced-backup recovery"), "{stderr}");
+        assert_legacy_handoff_pending(&f, &scion, "reverse").await;
+        let state: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT journal_applied FROM repositories WHERE id = $1),
+                    (SELECT count(*) FROM repository_pushes WHERE repository_id = $1),
+                    (SELECT count(*) FROM cutover_revisions WHERE repository_id = $1 AND scion_revision = ANY($2))",
+        )
+        .bind(f.repository)
+        .bind(&revisions)
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, (0, 0, 0));
+        fs::write(journal, original_journal).unwrap();
+        git(
+            &cutover_path(&bare),
+            &[
+                "update-ref",
+                &format!("{CUTOVER_REF_PREFIX}{}", revisions[0]),
+                &original,
+            ],
+        );
+        report(&scion, "reverse").await;
+        verify_installation(&f, &hybrid).await;
+        assert_eq!(oid(&bare, MAIN), final_tip);
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via GITHEARTH_TEST_DATABASE_URL"]
 async fn cutover_upgrades_0078_reverse_report_ahead_of_wal() {
@@ -2984,8 +3288,26 @@ async fn cutover_upgrades_0078_reverse_report_ahead_of_wal() {
             .await
             .unwrap();
         }
+        let invalid_report = detached.then(|| {
+            let snapshot = legacy_snapshot(&f);
+            let path = snapshot.path().join(".githearth-cutover-reverse.json");
+            let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            report["repositories"][0]["replayed_revisions"][revision] = json!(initial);
+            write_0078_report(&path, report);
+            snapshot
+        });
         rewind_to_0078(&f).await;
         f.mark(marker);
+        if let Some(snapshot) = invalid_report {
+            reject_0078_snapshot(
+                &f,
+                &scion,
+                snapshot.path(),
+                &work.path().join("invalid-report.toml"),
+                "reverse report replayed revisions differ",
+            )
+            .await;
+        }
         run_migrate_0078(&f, &scion).await;
         assert_legacy_handoff_pending(&f, &scion, "reverse").await;
         let journal = bare.join("githearth/journal");

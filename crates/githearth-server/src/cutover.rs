@@ -27,7 +27,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
-    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -39,6 +38,7 @@ const COMMAND: &str = ".githearth-cutover-command";
 const AUTHORITY: &str = ".githearth-cutover-authority.lock";
 const SERVER: &str = ".githearth-server-lease";
 const SWITCH_REPORT: &str = ".githearth-cutover-switch.json";
+const REVERSE_RECOVERY: &str = "reverse replay could not be verified; see fenced-backup recovery under Recovering a 0078 reversal in docs/operations/scion-cutover.md";
 pub(crate) const REVERSE_REPORT: &str = ".githearth-cutover-reverse.json";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, clap::ValueEnum)]
@@ -352,7 +352,9 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         recover_hybrid_journals(config, &pool).await?;
     }
     if action == Action::Reverse {
-        reverse(config, &pool, &mut report, legacy_switch).await?;
+        reverse(config, &pool, &mut report, legacy_switch)
+            .await
+            .context(REVERSE_RECOVERY)?;
     } else {
         forward(config, &pool, &mut report).await?;
     }
@@ -990,6 +992,8 @@ pub(crate) struct RecoveryEvidence {
     journal_position: u64,
     #[serde(default)]
     replayed_operations: BTreeMap<Uuid, String>,
+    #[serde(default)]
+    replayed_revisions: BTreeMap<String, String>,
 }
 
 impl RecoveryEvidence {
@@ -1093,128 +1097,69 @@ async fn rewind_scion_refs(
     Ok(())
 }
 
-async fn verify_reverse_prefix(
-    conn: &mut PgConnection,
-    id: Uuid,
-    baseline: i64,
-    switch_head: u64,
-) -> Result<()> {
-    let matches: bool = sqlx::query_scalar(
-        "WITH replayed AS (
-             SELECT ref_name, old_oid, new_oid, row_number() OVER (ORDER BY journal_sequence, ref_name) AS n
-             FROM ref_updates WHERE repository_id = $1 AND journal_sequence > $3
-         ), planned AS (
-             SELECT op.ref_name, previous.git_oid AS old_oid, next.git_oid AS new_oid,
-                    row_number() OVER (ORDER BY op.publication_sequence) AS n
-             FROM scion_operations op
-             LEFT JOIN cutover_revisions previous
-               ON previous.repository_id = $1 AND previous.scion_revision = op.previous_revision
-             LEFT JOIN cutover_revisions next
-               ON next.repository_id = $1 AND next.scion_revision = op.revision
-             WHERE op.repository_id = $1 AND op.publication_sequence > $2 AND op.ref_name IS NOT NULL
-         )
-         SELECT EXISTS (SELECT 1 FROM planned) AND NOT EXISTS (
-             SELECT 1 FROM replayed r LEFT JOIN planned p USING (n)
-             WHERE r.ref_name IS DISTINCT FROM p.ref_name
-                OR r.new_oid IS DISTINCT FROM p.new_oid
-                OR NULLIF(r.old_oid, repeat('0', length(r.old_oid))) IS DISTINCT FROM p.old_oid
-         )",
-    )
-    .bind(id)
-    .bind(baseline)
-    .bind(switch_head as i64)
-    .fetch_one(conn)
-    .await?;
-    ensure!(
-        matches,
-        "Git updates after the switch do not match the recorded Scion reverse replay for repository {id}"
-    );
-    Ok(())
-}
-
-#[derive(sqlx::FromRow)]
-struct ReverseUpdate {
-    ref_name: String,
-    revision: String,
-    previous_revision: Option<String>,
-    actor_id: Uuid,
-    actor_kind: String,
-    run_account_id: Option<Uuid>,
-}
-
 struct ReverseMappings<'a> {
-    by_revision: BTreeMap<&'a str, &'a str>,
-    side: git::Repository<'a>,
-    served: &'a git::Repository<'a>,
+    expected: &'a BTreeMap<String, String>,
+    recorded: &'a BTreeMap<String, String>,
+    side: &'a git::Repository<'a>,
 }
 
 impl ReverseMappings<'_> {
-    fn resolve(&self, revision: &str) -> Result<String> {
-        if let Some(oid) = self.by_revision.get(revision) {
-            return Ok((*oid).to_owned());
+    fn resolve(&self, revision: &str) -> Result<&str> {
+        let oid = self
+            .expected
+            .get(revision)
+            .with_context(|| format!("no derived Git commit for Scion revision {revision}"))?;
+        if !self.recorded.contains_key(oid) {
+            // 0078 synced the side store and retention refs before journaling.
+            let retained = self
+                .side
+                .retained_commit(revision)?
+                .with_context(|| format!("no durable Git mapping for Scion revision {revision}"))?;
+            ensure!(
+                retained == *oid,
+                "retained Git commit for Scion revision {revision} differs from deterministic replay (expected {oid}, found {retained})"
+            );
         }
-        // 0078 synced the side store and these refs before journaling any
-        // publication. Only fall back for revisions named by the replay plan.
-        self.side.replay_mapping(revision)?.with_context(|| {
-            format!("no durable Git mapping for Scion revision {revision}; see 0078 recovery in docs/operations/scion-cutover.md")
-        })
+        Ok(oid)
     }
 }
 
-/// Verify the journal writes that can precede the reverse metadata replay.
-/// Return the resulting branch tips so freshness can also check every other ref.
-async fn verify_reverse_tail(
+/// Prove the whole reverse suffix, including updates already covered by the
+/// cursor. The switch checkpoint predates every reverse prepare.
+async fn verify_reverse_journal(
     conn: &mut PgConnection,
-    id: Uuid,
-    baseline: i64,
-    positions: RangeInclusive<u64>,
+    checkpoint: &RecoveryEvidence,
+    applied: u64,
     records: &[Record],
-    refs: &BTreeMap<String, String>,
+    publications: &[PendingPublication],
     mappings: &ReverseMappings<'_>,
-) -> Result<BTreeMap<String, Option<String>>> {
-    let (checkpoint, applied) = positions.into_inner();
-    let mut start = records.partition_point(|record| record.sequence <= applied);
-    // When recovery writes the missing marker, its original read only saw
-    // the prepare. It can advance the database to that prepare first.
-    let mut before_tail = applied;
-    if records[start].prepared_sequence == Some(applied)
-        && start > 0
-        && records[start - 1].sequence == applied
-        && applied > checkpoint
-    {
-        start -= 1;
-        before_tail -= 1;
-    }
-    let tail = &records[start..];
-    let planned = sqlx::query_as::<_, ReverseUpdate>(
-        "SELECT op.ref_name, op.revision, op.previous_revision, op.actor_id, op.actor_kind, op.run_account_id
-         FROM scion_operations op
-         WHERE op.repository_id = $1 AND op.publication_sequence > $2 AND op.ref_name IS NOT NULL
-         ORDER BY op.publication_sequence
-         OFFSET (SELECT count(*) FROM ref_updates
-                 WHERE repository_id = $1 AND journal_sequence > $3 AND journal_sequence <= $4)",
-    )
-    .bind(id)
-    .bind(baseline)
-    .bind(checkpoint as i64)
-    .bind(before_tail as i64)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut planned = planned.iter().peekable();
-    let mut records = tail.iter().peekable();
-    let mut tips = BTreeMap::new();
+    served: &git::Repository<'_>,
+) -> Result<BTreeMap<String, String>> {
+    let head = records.last().map_or(0, |record| record.sequence);
+    let start = records.partition_point(|record| record.sequence <= checkpoint.journal_position);
+    let suffix = &records[start..];
+    let refs = served.ref_oids()?;
+    ensure!(
+        checkpoint.journal_position <= applied
+            && applied <= head
+            && suffix
+                .iter()
+                .zip(checkpoint.journal_position + 1..)
+                .all(|(record, sequence)| record.sequence == sequence),
+        "reverse journal head {head} or database cursor {applied} disagrees with the switch checkpoint"
+    );
+    let mut planned = publications
+        .iter()
+        .filter_map(|publication| Some((publication.ref_name.as_deref()?, publication)))
+        .peekable();
+    let mut records = suffix.iter();
+    let mut tips = checkpoint.git_refs.clone();
     let mut committed = BTreeMap::new();
     let mut operations = BTreeSet::new();
-    ensure!(
-        tail.iter()
-            .zip(before_tail + 1..)
-            .all(|(record, sequence)| record.sequence == sequence),
-        "reverse journal tail has a sequence gap"
-    );
     while let Some(prepared) = records.next() {
-        let next = planned
+        let &(name, next) = planned
             .peek()
-            .context("reverse journal exceeds the durable Scion replay plan; see 0078 recovery in docs/operations/scion-cutover.md")?;
+            .context("reverse journal exceeds the durable Scion replay plan")?;
         let new = mappings.resolve(&next.revision)?;
         let old = next
             .previous_revision
@@ -1224,7 +1169,6 @@ async fn verify_reverse_tail(
         let [update] = prepared.updates.as_slice() else {
             bail!("reverse journal preparation must update one branch");
         };
-        let principal = publication_principal(&next.actor_kind, next.run_account_id)?;
         ensure!(
             prepared.kind == Kind::Prepared
                 && prepared.prepared_sequence.is_none()
@@ -1232,17 +1176,24 @@ async fn verify_reverse_tail(
                 && prepared.operation.get_version() == Some(uuid::Version::Random)
                 && operations.insert(prepared.operation)
                 && prepared.actor == Some(next.actor_id)
-                && prepared.principal == principal
-                && update.reference == next.ref_name
+                && prepared.principal == next.principal()?
+                && update.reference == name
                 && update.new == new
-                && match &old {
-                    Some(old) => &update.old == old,
+                && match old {
+                    Some(old) => update.old == old,
                     None =>
                         update.old.len() == new.len() && update.old.bytes().all(|byte| byte == b'0'),
                 }
-                && mappings.served.has_commit(&new)?,
-            "reverse journal preparation does not match the next recorded Scion publication"
+                && tips.get(name).map(String::as_str) == old
+                && served.has_commit(new)?,
+            "reverse journal preparation does not match the next recorded Scion publication (expected Git commit {new} for {name})"
         );
+        if let Some(old) = old {
+            ensure!(
+                served.is_ancestor(old, new)?,
+                "reverse Git update for {name} does not descend from {old}"
+            );
+        }
         let took_effect = if let Some(marker) = records.next() {
             ensure!(
                 marker.operation == prepared.operation
@@ -1255,47 +1206,83 @@ async fn verify_reverse_tail(
                     && marker.updates.is_empty(),
                 "invalid reverse journal outcome marker"
             );
+            // Recovery may have appended a sequence-bound marker after
+            // its initial read, then advanced the cursor only to the prepare.
+            ensure!(
+                applied != prepared.sequence || marker.prepared_sequence == Some(applied),
+                "reverse journal cursor stops before the outcome marker"
+            );
             marker.kind == Kind::Committed
         } else {
-            let tip = refs.get(&update.reference);
+            let tip = refs.get(name).map(String::as_str);
             ensure!(
-                tip == Some(&new) || tip == old.as_ref(),
-                "served ref {} differs from both sides of the prepared reverse update",
-                update.reference
+                prepared.sequence > applied && (tip == Some(new) || tip == old),
+                "served ref {name} or journal cursor disagrees with the prepared reverse update"
             );
-            tip == Some(&new)
+            tip == Some(new)
         };
         if took_effect {
-            tips.insert(update.reference.clone(), Some(new));
+            tips.insert(name.to_owned(), new.to_owned());
             committed.insert(
                 prepared.sequence as i64,
-                (prepared.operation, next.actor_id),
+                (prepared.operation, next.actor_id, update),
             );
             planned.next();
-        } else {
-            tips.insert(update.reference.clone(), old);
         }
     }
 
-    // Reverse writes the push receipt and advances the cursor in separate
-    // transactions. An already-written receipt must identify this very prepare.
-    let receipts: Vec<(i64, Uuid, Uuid)> = sqlx::query_as(
-        "SELECT journal_sequence, operation_id, actor_id FROM repository_pushes
-         WHERE repository_id = $1 AND (journal_sequence > $2 OR operation_id = ANY($3))",
+    // A receipt and its ref update are written together. The cursor may lag
+    // that transaction, but it must never advance past a missing receipt.
+    let receipts = sqlx::query_as::<
+        _,
+        (
+            i64,
+            Uuid,
+            Uuid,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT p.journal_sequence, p.operation_id, p.actor_id, u.ref_name, u.old_oid, u.new_oid
+         FROM repository_pushes p LEFT JOIN ref_updates u USING (repository_id, journal_sequence)
+         WHERE p.repository_id = $1 AND (p.journal_sequence > $2 OR p.operation_id = ANY($3))",
     )
-    .bind(id)
-    .bind(before_tail as i64)
+    .bind(checkpoint.repository)
+    .bind(checkpoint.journal_position as i64)
     .bind(operations.into_iter().collect::<Vec<_>>())
     .fetch_all(conn)
     .await?;
+    let mut seen = BTreeSet::new();
+    for (sequence, operation, actor, name, old, new) in receipts {
+        ensure!(
+            seen.insert(sequence)
+                && committed.get(&sequence).is_some_and(|&(op, id, update)| {
+                    op == operation
+                        && id == actor
+                        && name.as_ref() == Some(&update.reference)
+                        && old.as_ref() == Some(&update.old)
+                        && new.as_ref() == Some(&update.new)
+                }),
+            "reverse journal disagrees with PostgreSQL push receipts or ref updates"
+        );
+    }
     ensure!(
-        receipts.iter().all(|(sequence, operation, actor)| {
-            committed.get(sequence) == Some(&(*operation, *actor))
-        }) && committed
+        committed
             .keys()
             .filter(|&&sequence| sequence <= applied as i64)
-            .all(|sequence| receipts.iter().any(|(recorded, _, _)| recorded == sequence)),
-        "reverse journal tail disagrees with PostgreSQL push receipts"
+            .all(|sequence| seen.contains(sequence)),
+        "reverse journal cursor is ahead of PostgreSQL push receipts"
+    );
+    for (name, oid) in &tips {
+        ensure!(
+            refs.get(name) == Some(oid),
+            "served ref {name} differs from the proven reverse Git tip {oid}"
+        );
+    }
+    ensure!(
+        refs.len() == tips.len(),
+        "served Git contains refs outside the switch checkpoint and reverse journal"
     );
     Ok(tips)
 }
@@ -1379,22 +1366,16 @@ async fn reverse_report_ahead(
 async fn verify_replayed_report(
     conn: &mut PgConnection,
     report: &RecoveryEvidence,
-    baseline: i64,
+    publications: &[PendingPublication],
     head: u64,
     refs: &BTreeMap<String, String>,
     mappings: &ReverseMappings<'_>,
 ) -> Result<()> {
     let id = report.repository;
-    let publications: BTreeMap<_, _> = sqlx::query_as(
-        "SELECT operation_id, revision FROM scion_operations
-         WHERE repository_id = $1 AND publication_sequence > $2",
-    )
-    .bind(id)
-    .bind(baseline)
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .collect();
+    let publications: BTreeMap<_, _> = publications
+        .iter()
+        .map(|publication| (publication.operation_id, publication.revision.clone()))
+        .collect();
     ensure!(
         !report.metadata_only
             && report.journal_position == head
@@ -1410,10 +1391,17 @@ async fn verify_replayed_report(
             && git_branch_revisions(refs, &report.revisions)? == report.scion_refs,
         "reverse report does not contain the Git mappings for the Scion publications and branch tips in repository {id}"
     );
+    let expected: BTreeMap<_, _> = published
+        .iter()
+        .map(|&revision| Ok((revision.to_owned(), mappings.resolve(revision)?.to_owned())))
+        .collect::<Result<_>>()?;
+    ensure!(
+        report.replayed_revisions == expected,
+        "reverse report replayed revisions differ from deterministic Git commits for repository {id}"
+    );
     for (oid, revision) in &report.revisions {
         ensure!(
-            (mappings.by_revision.contains_key(revision.as_str())
-                || published.contains(revision.as_str()))
+            (mappings.recorded.get(oid) == Some(revision) || published.contains(revision.as_str()))
                 && *oid == mappings.resolve(revision)?,
             "reverse report disagrees with the Git mapping for Scion revision {revision}"
         );
@@ -1659,8 +1647,7 @@ pub(crate) async fn verify_legacy_ref_state(
         };
 
         let mut expected = BTreeMap::new();
-        let mut replay_after = None;
-        let mut reverse_tips = BTreeMap::new();
+        let mut reverse_tips = None;
         if let Some(evidence) = &evidence {
             ensure!(
                 evidence
@@ -1683,60 +1670,66 @@ pub(crate) async fn verify_legacy_ref_state(
                     evidence.scion_refs == projected,
                     "switch report disagrees with the database projected refs for repository {id}"
                 );
-                let mapped_after_switch: BTreeSet<String> = sqlx::query_scalar(
-                    "SELECT revision FROM scion_operations
-                     WHERE repository_id = $1 AND publication_sequence > $2",
-                )
-                .bind(id)
-                .bind(baseline)
-                .fetch_all(&mut *conn)
-                .await?
-                .into_iter()
-                .collect();
-                ensure!(
-                    revisions.iter().all(|(oid, revision)| {
-                        evidence.revisions.contains_key(oid)
-                            || mapped_after_switch.contains(revision)
-                    }),
-                    "switch report is missing database Git mappings for repository {id}"
-                );
-                if evidence.journal_position < head {
+                let publications = pending_publications(conn, id, baseline).await?;
+                verify_switch_mappings(evidence, &revisions, &publications)?;
+                if evidence.journal_position < head
+                    || completed.is_some()
+                    || revisions.len() > evidence.revisions.len()
+                {
                     ensure!(
                         config.installation_mode == Mode::ScionOnly,
                         "switch report disagrees with the database journal head for repository {id}"
                     );
-                    verify_reverse_prefix(conn, id, baseline, evidence.journal_position).await?;
-                    replay_after = Some(evidence.journal_position);
-                }
-                if pending_reverse || completed.is_some() {
-                    let side = githearth_git::layout::existing_cutover_path(&path)?
-                        .with_context(|| format!("missing cutover store for repository {id}"))?;
-                    let mappings = ReverseMappings {
-                        by_revision: revisions
-                            .iter()
-                            .map(|(oid, revision)| (revision.as_str(), oid.as_str()))
-                            .collect(),
-                        side: git::Repository::new(&side),
-                        served: &repo,
-                    };
-                    if let Some(completed) = &completed {
-                        verify_replayed_report(conn, completed, baseline, head, &refs, &mappings)
-                            .await?;
-                    }
-                    if pending_reverse {
-                        reverse_tips = verify_reverse_tail(
+                    let proof = async {
+                        let side = githearth_git::layout::existing_cutover_path(&path)?
+                            .with_context(|| {
+                                format!("missing cutover store for repository {id}")
+                            })?;
+                        let side = git::Repository::new(&side);
+                        let scratch = tempfile::tempdir()?;
+                        let derived = git::Repository::new(scratch.path());
+                        derived.init(githearth_git::layout::detect_object_format(&path)?)?;
+                        let expected = derive_reverse_revisions(
                             conn,
+                            root,
                             id,
-                            baseline,
-                            evidence.journal_position..=applied as u64,
-                            &records,
-                            &refs,
-                            &mappings,
+                            &derived,
+                            &revisions,
+                            &publications,
                         )
-                        .await
-                        .with_context(|| {
-                            format!("repository {id} has an invalid reverse journal tail")
-                        })?;
+                        .await?;
+                        let mappings = ReverseMappings {
+                            expected: &expected,
+                            recorded: &revisions,
+                            side: &side,
+                        };
+                        let tips = verify_reverse_journal(
+                            conn,
+                            evidence,
+                            applied as u64,
+                            &records,
+                            &publications,
+                            &mappings,
+                            &repo,
+                        )
+                        .await?;
+                        if let Some(completed) = &completed {
+                            verify_replayed_report(
+                                conn,
+                                completed,
+                                &publications,
+                                head,
+                                &refs,
+                                &mappings,
+                            )
+                            .await?;
+                        }
+                        Ok::<_, anyhow::Error>(tips)
+                    }
+                    .await
+                    .with_context(|| format!("repository {id}: {REVERSE_RECOVERY}"))?;
+                    reverse_tips = Some(proof);
+                    if pending_reverse {
                         state = LegacyRefState::PendingReverse;
                     }
                 }
@@ -1794,31 +1787,26 @@ pub(crate) async fn verify_legacy_ref_state(
             recovery.verify(&side, &revisions)?;
         }
 
-        for update in updates {
-            let name = update.ref_name;
-            let tip = (!update.new_oid.bytes().all(|byte| byte == b'0')).then_some(update.new_oid);
-            if !reverse_tips.contains_key(&name) {
+        if let Some(tips) = reverse_tips {
+            expected = tips;
+        } else {
+            for update in updates {
+                let name = update.ref_name;
+                let tip =
+                    (!update.new_oid.bytes().all(|byte| byte == b'0')).then_some(update.new_oid);
                 ensure!(
                     refs.get(&name) == tip.as_ref(),
                     "served ref {name} in repository {id} differs from the database at journal sequence {}",
                     update.journal_sequence
                 );
-            }
-            if (switch_baseline.is_none() && !(pending_switch && name.starts_with("refs/heads/")))
-                || replay_after.is_some_and(|position| update.journal_sequence as u64 > position)
-            {
-                if let Some(tip) = tip {
-                    expected.insert(name, tip);
-                } else {
-                    expected.remove(&name);
+                if switch_baseline.is_none() && !(pending_switch && name.starts_with("refs/heads/"))
+                {
+                    if let Some(tip) = tip {
+                        expected.insert(name, tip);
+                    } else {
+                        expected.remove(&name);
+                    }
                 }
-            }
-        }
-        for (name, tip) in reverse_tips {
-            if let Some(tip) = tip {
-                expected.insert(name, tip);
-            } else {
-                expected.remove(&name);
             }
         }
 
@@ -1929,19 +1917,12 @@ async fn reverse(
         };
         let mut conn = pool.acquire().await?;
         let anchors = anchors(&mut conn, repository).await?;
-        item.signed_git_objects = evidence
-            .remove(&repository)
-            .unwrap_or_default()
-            .signed_git_objects;
-        let publications = sqlx::query_as::<_, PendingPublication>(
-            "SELECT operation_id, revision, ref_name, previous_revision, actor_kind, actor_id, run_account_id
-             FROM scion_operations WHERE repository_id = $1 AND publication_sequence > $2
-             ORDER BY publication_sequence",
-        )
-        .bind(repository)
-        .bind(baseline)
-        .fetch_all(&mut *conn)
-        .await?;
+        let checkpoint = evidence.remove(&repository);
+        if let Some(checkpoint) = &checkpoint {
+            item.signed_git_objects
+                .clone_from(&checkpoint.signed_git_objects);
+        }
+        let publications = pending_publications(&mut conn, repository, baseline).await?;
         let active = status == "active";
         let live_path = storage.repository_path(repository);
         let path = if failed {
@@ -1953,7 +1934,7 @@ async fn reverse(
         };
         let mut anchor_revisions = BTreeMap::new();
         let replay = if let Some(path) = path {
-            let mut files = replay_plan(&mut conn, &mut item).await?;
+            item.scion_refs = scion_refs_at(&mut conn, repository, None).await?;
             // The exclusive cutover lease rules out any surviving Git writer.
             storage.remove_stale_locks_at(&path)?;
             storage.prune_empty_ref_dirs_at(&path)?;
@@ -1977,21 +1958,49 @@ async fn reverse(
                     anchor_revisions.insert(oid.clone(), revision.clone());
                 }
             }
-            let existing = revisions
-                .into_iter()
-                .map(|(git, scion)| (scion, git))
-                .collect();
-            let payloads = native::Payloads::open(&config.storage_root, repository)?;
-            let new_revisions = write_revisions(
+            if let Some(checkpoint) = &checkpoint {
+                verify_switch_mappings(checkpoint, &revisions, &publications)?;
+            } else {
+                ensure!(
+                    publications.is_empty(),
+                    "the switch checkpoint is required for reverse replay"
+                );
+            }
+            let expected = derive_reverse_revisions(
                 &mut conn,
+                &config.storage_root,
+                repository,
                 &repo,
-                &payloads,
-                &mut files,
-                existing,
+                &revisions,
                 &publications,
-                &mut item,
             )
             .await?;
+            if let Some(checkpoint) = &checkpoint {
+                let served = git::Repository::new(&path);
+                let records = journal::read_complete_prefix(&path)?;
+                let applied = sqlx::query_scalar::<_, i64>(
+                    "SELECT journal_applied FROM repositories WHERE id = $1",
+                )
+                .bind(repository)
+                .fetch_one(&mut *conn)
+                .await?;
+                verify_reverse_journal(
+                    &mut conn,
+                    checkpoint,
+                    applied as u64,
+                    &records,
+                    &publications,
+                    &ReverseMappings {
+                        expected: &expected,
+                        recorded: &revisions,
+                        side: &repo,
+                    },
+                    &served,
+                )
+                .await?;
+            }
+            let new_revisions =
+                finish_revisions(&repo, expected, &revisions, &publications, &mut item)?;
             Some(RepositoryReplay {
                 path,
                 trash_after_replay: !active && live_path.exists(),
@@ -2046,15 +2055,50 @@ async fn reverse(
 
 type ReplayPlan = BTreeMap<String, (native::ReplayManifest, Identity)>;
 
-async fn replay_plan(conn: &mut PgConnection, item: &mut RepositoryReport) -> Result<ReplayPlan> {
-    let repository = item.repository;
-    item.scion_refs =
-        sqlx::query_as("SELECT name, revision FROM scion_refs WHERE repository_id = $1")
-            .bind(repository)
-            .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .collect();
+async fn pending_publications(
+    conn: &mut PgConnection,
+    repository: Uuid,
+    baseline: i64,
+) -> Result<Vec<PendingPublication>> {
+    Ok(sqlx::query_as::<_, PendingPublication>(
+        "SELECT operation_id, revision, ref_name, previous_revision, actor_kind, actor_id, run_account_id
+         FROM scion_operations WHERE repository_id = $1 AND publication_sequence > $2
+         ORDER BY publication_sequence",
+    )
+    .bind(repository)
+    .bind(baseline)
+    .fetch_all(conn)
+    .await?)
+}
+
+fn verify_switch_mappings(
+    checkpoint: &RecoveryEvidence,
+    recorded: &BTreeMap<String, String>,
+    publications: &[PendingPublication],
+) -> Result<()> {
+    let published: BTreeSet<_> = publications
+        .iter()
+        .map(|publication| &publication.revision)
+        .collect();
+    ensure!(
+        checkpoint
+            .revisions
+            .iter()
+            .all(|(oid, revision)| recorded.get(oid) == Some(revision)),
+        "cutover report contains Git mappings missing from the database for repository {}",
+        checkpoint.repository
+    );
+    ensure!(
+        recorded.iter().all(|(oid, revision)| {
+            checkpoint.revisions.contains_key(oid) || published.contains(revision)
+        }),
+        "switch report is missing database Git mappings for repository {}",
+        checkpoint.repository
+    );
+    Ok(())
+}
+
+async fn replay_plan(conn: &mut PgConnection, repository: Uuid) -> Result<ReplayPlan> {
     let rows = sqlx::query_as::<_, (String, Vec<u8>, Option<String>, Option<String>, i64)>(
         "SELECT revision, manifest, publication_name, publication_email,
                 floor(extract(epoch FROM created_at))::bigint
@@ -2085,20 +2129,30 @@ async fn replay_plan(conn: &mut PgConnection, item: &mut RepositoryReport) -> Re
         .collect()
 }
 
-async fn write_revisions(
+async fn derive_reverse_revisions(
     conn: &mut PgConnection,
+    root: &Path,
+    repository: Uuid,
     repo: &git::Repository<'_>,
-    payloads: &native::Payloads,
-    plan: &mut ReplayPlan,
-    mut existing: BTreeMap<String, String>,
+    recorded: &BTreeMap<String, String>,
     publications: &[PendingPublication],
-    item: &mut RepositoryReport,
 ) -> Result<BTreeMap<String, String>> {
-    let repository = item.repository;
+    let published: BTreeSet<_> = publications
+        .iter()
+        .map(|publication| &publication.revision)
+        .collect();
+    // The switch durably recorded the original Git commits. Re-derive every
+    // later publication, including any previously recorded after a failed reverse.
+    let mut existing: BTreeMap<_, _> = recorded
+        .iter()
+        .filter(|(_, revision)| !published.contains(revision))
+        .map(|(oid, revision)| (revision.clone(), oid.clone()))
+        .collect();
+    let mut plan = replay_plan(conn, repository).await?;
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut waiting = BTreeMap::new();
     let mut ready = Vec::new();
-    for (revision, (manifest, _)) in plan.iter() {
+    for (revision, (manifest, _)) in &plan {
         if existing.contains_key(revision) {
             continue;
         }
@@ -2118,7 +2172,9 @@ async fn write_revisions(
         waiting.insert(revision.clone(), remaining);
     }
     let mut blobs = BTreeMap::new();
-    let mut new_revisions = BTreeMap::new();
+    let payloads = (!ready.is_empty())
+        .then(|| native::replay_payloads(root, repository))
+        .transpose()?;
     while let Some(revision) = ready.pop() {
         let (manifest, identity) = plan
             .remove(&revision)
@@ -2134,10 +2190,11 @@ async fn write_revisions(
             &parents,
             (&manifest.message, &identity),
             snapshot,
-            |digest| payloads.read(digest).map(Cow::Owned),
+            |digest| {
+                payloads.as_ref().context("missing Scion payload reader")?(digest).map(Cow::Owned)
+            },
             &mut blobs,
         )?;
-        new_revisions.insert(revision.clone(), oid.clone());
         existing.insert(revision.clone(), oid);
         waiting.remove(&revision);
         for child in children.remove(&revision).unwrap_or_default() {
@@ -2154,6 +2211,23 @@ async fn write_revisions(
         waiting.is_empty(),
         "Scion replay has missing or cyclic parents"
     );
+    for (oid, revision) in recorded {
+        ensure!(
+            existing.get(revision) == Some(oid),
+            "recorded Git commit {oid} for Scion revision {revision} differs from deterministic replay"
+        );
+    }
+    Ok(existing)
+}
+
+fn finish_revisions(
+    repo: &git::Repository<'_>,
+    existing: BTreeMap<String, String>,
+    recorded: &BTreeMap<String, String>,
+    publications: &[PendingPublication],
+    item: &mut RepositoryReport,
+) -> Result<BTreeMap<String, String>> {
+    let repository = item.repository;
     for publication in publications {
         let revision = &publication.revision;
         let oid = existing
@@ -2178,6 +2252,11 @@ async fn write_revisions(
     repo.verify()
         .with_context(|| format!("validate replayed Git objects for repository {repository}"))?;
     repo.sync()?;
+    let new_revisions = existing
+        .iter()
+        .filter(|(_, oid)| !recorded.contains_key(*oid))
+        .map(|(revision, oid)| (revision.clone(), oid.clone()))
+        .collect();
     item.revisions = existing
         .into_iter()
         .map(|(scion, git)| (git, scion))
