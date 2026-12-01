@@ -414,6 +414,17 @@ pub(crate) fn verify_archived_identity(identity: Option<&Identity>, config: &Con
     Ok(())
 }
 
+pub(crate) fn verify_backup_source(identity: Option<&Identity>, config: &Config) -> Result<()> {
+    let directory = open_root(config)?.context("backup source has no storage root")?;
+    let binding = if identity.is_some() {
+        Binding::Verify
+    } else {
+        Binding::Archive
+    };
+    check_identity(identity, config, Some(&directory), binding)?;
+    Ok(())
+}
+
 fn check_identity(
     identity: Option<&Identity>,
     config: &Config,

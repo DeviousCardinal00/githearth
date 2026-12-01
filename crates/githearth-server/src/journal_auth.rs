@@ -169,6 +169,7 @@ impl From<JournalError> for ReplayError {
 #[derive(sqlx::FromRow)]
 pub(crate) struct Head {
     pub legacy: bool,
+    pub erased: bool,
     sequence: i64,
     digest: Vec<u8>,
     last_frame: Option<Vec<u8>>,
@@ -193,16 +194,51 @@ pub(crate) async fn read_head(
     lock: bool,
 ) -> Result<Head, ReplayError> {
     let query = if lock {
-        "SELECT legacy, sequence, digest, last_frame FROM repository_journal_heads \
+        "SELECT legacy, erased, sequence, digest, last_frame FROM repository_journal_heads \
          WHERE repository_id = $1 FOR UPDATE"
     } else {
-        "SELECT legacy, sequence, digest, last_frame FROM repository_journal_heads \
+        "SELECT legacy, erased, sequence, digest, last_frame FROM repository_journal_heads \
          WHERE repository_id = $1"
     };
     Ok(sqlx::query_as(query)
         .bind(repository)
         .fetch_one(conn)
         .await?)
+}
+
+pub(crate) async fn retire_erased(conn: &mut PgConnection, repository: Uuid) -> sqlx::Result<()> {
+    sqlx::query_scalar::<_, Uuid>(
+        "UPDATE repository_journal_heads SET erased = true, legacy = false, sequence = 0, \
+         digest = DEFAULT, last_frame = NULL, journal_bytes = 0, reserved_bytes = 0, deletion_bytes = 0 \
+         WHERE repository_id = $1 RETURNING repository_id",
+    )
+    .bind(repository)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM repository_journal_prefixes WHERE repository_id = $1")
+        .bind(repository)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM repository_quota_reservations WHERE repository_id = $1")
+        .bind(repository)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+// Format-5 archives can predate the erased flag. Restore verifies the dump
+// before running any migrations on it.
+pub(crate) async fn read_pre_erasure_head(
+    conn: &mut PgConnection,
+    repository: Uuid,
+) -> Result<Head, ReplayError> {
+    Ok(sqlx::query_as(
+        "SELECT legacy, false AS erased, sequence, digest, last_frame \
+         FROM repository_journal_heads WHERE repository_id = $1",
+    )
+    .bind(repository)
+    .fetch_one(conn)
+    .await?)
 }
 
 async fn prefix(
@@ -355,6 +391,9 @@ async fn open_locked(
             "legacy journal requires first-start re-anchoring",
         ));
     }
+    if head.erased {
+        return Err(ReplayError::Invalid("repository journal has been erased"));
+    }
     let checkpoint = head.checkpoint()?;
     if applied > checkpoint.sequence {
         return Err(unauthenticated(applied).into());
@@ -417,7 +456,7 @@ async fn load_locked(
             head,
             journal_applied,
         } = sqlx::query_as(
-            "SELECT h.legacy, h.sequence, h.digest, h.last_frame, r.journal_applied \
+            "SELECT h.legacy, h.erased, h.sequence, h.digest, h.last_frame, r.journal_applied \
              FROM repository_journal_heads h JOIN repositories r ON r.id = h.repository_id \
              WHERE h.repository_id = $1 FOR UPDATE OF h",
         )
@@ -702,8 +741,11 @@ pub async fn anchor_legacy_journals(
     )
     .await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT repository_id FROM repository_journal_heads \
-         WHERE legacy OR journal_bytes IS NULL ORDER BY repository_id",
+        "SELECT h.repository_id FROM repository_journal_heads h \
+         JOIN repositories r ON r.id = h.repository_id \
+         JOIN organizations o ON o.id = r.organization_id \
+         WHERE (h.legacy OR h.journal_bytes IS NULL) AND o.deleted_at IS NULL \
+         ORDER BY h.repository_id",
     )
     .fetch_all(&state.pool)
     .await?;
@@ -725,6 +767,9 @@ pub async fn anchor_legacy_journals(
             .execute(&mut *tx)
             .await?;
         let head = read_head(&mut tx, repository, true).await?;
+        if head.erased {
+            continue;
+        }
         if !head.legacy {
             let uninitialized: bool = sqlx::query_scalar(
                 "SELECT journal_bytes IS NULL FROM repository_journal_heads WHERE repository_id = $1",
@@ -1658,6 +1703,7 @@ mod tests {
         }
         let mut head = Head {
             legacy: false,
+            erased: false,
             sequence: checkpoint.sequence as i64,
             digest: checkpoint.digest.to_vec(),
             last_frame: None,

@@ -81,6 +81,8 @@ pub struct RepositoryPosition {
     /// The checkpoint read from the same PostgreSQL snapshot as the dump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_checkpoint: Option<crate::journal_auth::Checkpoint>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub journal_erased: bool,
     /// SHA-256 of the whole client-visible ref set (`ref\0oid`, sorted) read
     /// from the live repository at the recorded position, before the storage
     /// snapshot was taken. It is the expected ref set of the snapshot, the
@@ -1185,6 +1187,12 @@ fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -
             None
         };
         let journal_only = evidence.is_some();
+        if position.journal_erased && path.as_ref().or(evidence.as_ref()).is_some() {
+            bail!(
+                "repository {} has storage after journal erasure",
+                position.id
+            );
+        }
         let Some(path) = path.or(evidence) else {
             if position.status == "active"
                 || position.journal_position > 0
@@ -1696,6 +1704,15 @@ pub fn read_manifest(directory: &Path) -> Result<Manifest> {
     {
         bail!("the backup manifest is missing a repository journal checkpoint");
     }
+    if manifest.repositories.iter().any(|repo| {
+        repo.journal_erased
+            && (manifest.format_version < 5
+                || repo.status != "deleted"
+                || repo.journal_position != 0
+                || repo.journal_checkpoint != Some(crate::journal_auth::Checkpoint::default()))
+    }) {
+        bail!("the backup manifest has an invalid erased repository journal");
+    }
     Ok(manifest)
 }
 
@@ -1936,6 +1953,7 @@ async fn build_backup(
     .await
     .context("cannot record the PostgreSQL position and export its snapshot")?;
     let identity = installation::database_identity(&mut conn).await?;
+    installation::verify_backup_source(identity.as_ref(), config)?;
     let postgres = PostgresPosition {
         database,
         server_version: version,
@@ -2333,6 +2351,13 @@ async fn repository_positions(
     conn: &mut sqlx::PgConnection,
     repair_tail: bool,
 ) -> Result<Vec<RepositoryPosition>> {
+    let pending_erasure: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM repositories r JOIN organizations o ON o.id = r.organization_id \
+         WHERE o.deleted_at IS NOT NULL AND o.erasure_completed_at IS NULL)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    anyhow::ensure!(!pending_erasure, "repository storage erasure is pending");
     let rows: Vec<(Uuid, String, String, i64, i64)> = sqlx::query_as(
         "SELECT r.id, r.status, r.object_format, r.journal_applied, \
                 COALESCE((SELECT max(p.journal_sequence) FROM repository_pushes p \
@@ -2359,6 +2384,12 @@ async fn repository_positions(
         let checkpoint = head.checkpoint()?;
         let path = snapshot_repository_path(&storage, id, &status)?
             .or(snapshot_evidence_path(&storage, id, &status)?);
+        if head.erased {
+            anyhow::ensure!(
+                status == "deleted" && path.is_none(),
+                "repository {id} has invalid storage or status after journal erasure"
+            );
+        }
         let journal_position = if let Some(path) = &path {
             let verified = journal::verify(path);
             let sequence = match verified {
@@ -2401,6 +2432,7 @@ async fn repository_positions(
             journal_position,
             journal_applied: journal_applied.max(0) as u64,
             journal_checkpoint: Some(checkpoint),
+            journal_erased: head.erased,
             refs_digest: None,
         });
     }
@@ -2890,6 +2922,20 @@ async fn verify_restored(pool: &PgPool, storage: &Storage, manifest: &Manifest) 
             }
             continue;
         };
+        if position.journal_erased {
+            let organization_erased: bool = sqlx::query_scalar(
+                "SELECT o.deleted_at IS NOT NULL AND o.erasure_completed_at IS NOT NULL \
+                 FROM repositories r JOIN organizations o ON o.id = r.organization_id \
+                 WHERE r.id = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+            anyhow::ensure!(
+                *status == "deleted" && organization_erased,
+                "repository {id} has an erased journal without completed organization erasure"
+            );
+        }
         let path = if manifest.format_version >= 5 {
             snapshot_repository_path(storage, *id, status)?
                 .or(snapshot_evidence_path(storage, *id, status)?)
@@ -2946,10 +2992,24 @@ async fn verify_restored(pool: &PgPool, storage: &Storage, manifest: &Manifest) 
     }
     if manifest.format_version >= 5 {
         let mut conn = pool.acquire().await?;
+        let has_erased_column: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute
+             WHERE attrelid = 'repository_journal_heads'::regclass
+               AND attname = 'erased' AND NOT attisdropped)",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
         for position in &manifest.repositories {
             let id = position.id;
-            let head = crate::journal_auth::read_head(&mut conn, id, false).await?;
-            if head.legacy || Some(head.checkpoint()?) != position.journal_checkpoint {
+            let head = if has_erased_column {
+                crate::journal_auth::read_head(&mut conn, id, false).await?
+            } else {
+                crate::journal_auth::read_pre_erasure_head(&mut conn, id).await?
+            };
+            if head.legacy
+                || head.erased != position.journal_erased
+                || Some(head.checkpoint()?) != position.journal_checkpoint
+            {
                 bail!(
                     "repository {id} restored PostgreSQL journal checkpoint disagrees with the manifest"
                 );
@@ -3694,6 +3754,7 @@ esac > "$archive"
             journal_position: tail,
             journal_applied: tail - 1,
             journal_checkpoint: None,
+            journal_erased: false,
             refs_digest: None,
         };
         let refs = HashMap::from([(MARKER_LOST.to_owned(), commit.parse().unwrap())]);
@@ -3770,6 +3831,7 @@ esac > "$archive"
                 journal_position: forged,
                 journal_applied: forged - 1,
                 journal_checkpoint: None,
+                journal_erased: false,
                 refs_digest: None,
             };
             let error = verify_snapshot_refs(directory.path(), &[position])
@@ -3819,6 +3881,7 @@ esac > "$archive"
             journal_position: marker,
             journal_applied: prepared,
             journal_checkpoint: None,
+            journal_erased: false,
             refs_digest: None,
         };
         fs::write(bare.join(reference), format!("{old}\n")).unwrap();
@@ -3877,6 +3940,7 @@ esac > "$archive"
             journal_position: tail,
             journal_applied: committed,
             journal_checkpoint: None,
+            journal_erased: false,
             refs_digest: None,
         };
         verify_snapshot_refs(directory.path(), std::slice::from_ref(&position)).unwrap();

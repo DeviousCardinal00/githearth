@@ -459,6 +459,13 @@ async fn finish_organization(state: &AppState, id: Uuid) -> anyhow::Result<()> {
         })
         .await??;
         let mut tx = state.pool.begin().await?;
+        sqlx::query("SET LOCAL synchronous_commit = on")
+            .execute(&mut *tx)
+            .await?;
+        crate::journal_auth::retire_erased(&mut tx, repository).await?;
+        tx.commit().await?;
+
+        let mut tx = state.pool.begin().await?;
         crate::repositories::close_fork_pull_requests(
             &mut tx,
             repository,

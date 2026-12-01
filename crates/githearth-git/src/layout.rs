@@ -870,10 +870,25 @@ impl Storage {
     /// Permanently clear a tombstoned repository. The caller holds its
     /// lifecycle lock across removal so trash, restore and create cannot race.
     pub fn erase_repository(&self, repository: Uuid, operation: Uuid) -> Result<(), StorageError> {
-        let mut paths = vec![self.repository_path(repository), self.tmp_path(operation)];
         let name = simple(repository);
+        let mut paths = vec![
+            self.repository_path(repository),
+            self.tmp_path(operation),
+            self.root.join("retained-journals").join(&name),
+        ];
+        let mut parents = std::collections::BTreeSet::new();
+        for path in &paths {
+            parents.extend(
+                path.ancestors()
+                    .skip(1)
+                    .take_while(|p| *p != self.root)
+                    .map(Path::to_path_buf),
+            );
+        }
         for tree in ["trash", "orphans"] {
-            for entry in fs::read_dir(self.root.join(tree))? {
+            let path = self.root.join(tree);
+            parents.insert(path.clone());
+            for entry in fs::read_dir(path)? {
                 let entry = entry?;
                 if Self::timestamped(&entry.file_name().to_string_lossy())
                     .is_some_and(|(id, _)| id == name)
@@ -884,14 +899,25 @@ impl Storage {
         }
         for path in paths {
             match self.verified_dir(&path) {
-                Ok(path) => {
+                Ok(canonical) if canonical == path => {
                     fs::remove_dir_all(&path)?;
-                    self.sync_ancestors(&path)?;
                 }
+                Ok(_) => return Err(StorageError::Invalid("unexpected erasure path".into())),
                 Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
+        // Retry the parent syncs even when a previous attempt already unlinked
+        // the directories. Sync children before their parents.
+        for path in parents.into_iter().rev() {
+            match self.verified_dir(&path) {
+                Ok(canonical) if canonical == path => sync_dir(&path)?,
+                Ok(_) => return Err(StorageError::Invalid("unexpected erasure path".into())),
+                Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        sync_dir(&self.root)?;
         Ok(())
     }
 
