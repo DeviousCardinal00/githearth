@@ -314,6 +314,9 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
                 );
                 let unmarked =
                     legacy_switch || matches!(source, CutoverSource::Committed { unmarked: true });
+                if unmarked {
+                    binding.verify_legacy_ref_state(config).await?;
+                }
                 publish_mode(config, &mut binding, target, unmarked).await?;
                 return Ok(report);
             }
@@ -323,6 +326,9 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
             }
             Err(error) => return Err(error.into()),
         }
+    }
+    if legacy_switch {
+        binding.verify_legacy_ref_state(config).await?;
     }
     if transition.is_some() && !legacy_switch {
         ensure!(
@@ -356,6 +362,9 @@ pub async fn run(config: &Config, action: Action) -> Result<Report> {
         if !(legacy_switch && action == Action::Switch) {
             binding.change_profile(mode, target).await?;
             crate::testseam::hold("CUTOVER_PROFILE_COMMITTED").await;
+        }
+        if legacy_switch {
+            binding.verify_legacy_ref_state(config).await?;
         }
         publish_mode(config, &mut binding, target, legacy_switch).await?;
     }
@@ -919,10 +928,36 @@ async fn update_scion_refs(conn: &mut PgConnection, item: &RepositoryReport) -> 
 }
 
 #[derive(Deserialize)]
-struct SwitchEvidence {
+struct TransitionEvidence {
     action: Action,
     authority: Mode,
+    postgres_lsn: Option<String>,
     repositories: Vec<RecoveryEvidence>,
+}
+
+impl TransitionEvidence {
+    fn read(root: &Path, name: &str, action: Action, authority: Mode) -> Result<Option<Self>> {
+        let bytes = match fs::read(root.join(name)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("cannot read {name}")),
+        };
+        let report: Self =
+            serde_json::from_slice(&bytes).with_context(|| format!("invalid {name}"))?;
+        ensure!(
+            report.action == action && report.authority == authority,
+            "invalid {name}"
+        );
+        let mut ids = BTreeSet::new();
+        ensure!(
+            report
+                .repositories
+                .iter()
+                .all(|repo| ids.insert(repo.repository)),
+            "{name} contains duplicate repositories"
+        );
+        Ok(Some(report))
+    }
 }
 
 fn other_ref_tips<'a>(
@@ -943,6 +978,8 @@ pub(crate) struct RecoveryEvidence {
     revisions: BTreeMap<String, String>,
     signed_git_objects: BTreeMap<String, String>,
     git_refs: BTreeMap<String, String>,
+    scion_refs: BTreeMap<String, String>,
+    journal_position: u64,
 }
 
 impl RecoveryEvidence {
@@ -969,98 +1006,399 @@ impl RecoveryEvidence {
 }
 
 pub(crate) fn switch_evidence(root: &Path) -> Result<Option<BTreeMap<Uuid, RecoveryEvidence>>> {
-    let bytes = match fs::read(root.join(SWITCH_REPORT)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("cannot read the cutover switch report"),
-    };
-    let evidence: SwitchEvidence =
-        serde_json::from_slice(&bytes).context("invalid cutover switch report")?;
-    ensure!(
-        evidence.action == Action::Switch && evidence.authority == Mode::ScionOnly,
-        "invalid cutover switch report"
-    );
-    Ok(Some(
-        evidence
-            .repositories
-            .into_iter()
-            .map(|repo| (repo.repository, repo))
-            .collect(),
-    ))
+    Ok(
+        TransitionEvidence::read(root, SWITCH_REPORT, Action::Switch, Mode::ScionOnly)?.map(
+            |report| {
+                report
+                    .repositories
+                    .into_iter()
+                    .map(|repo| (repo.repository, repo))
+                    .collect()
+            },
+        ),
+    )
 }
 
-/// Check the Git inputs needed to resume a 0078 projection or switch before
-/// migration binds a root. An empty Git commit can share all its payloads
-/// with a previous projection, so the Scion inventory alone cannot do this.
-pub(crate) async fn verify_legacy_projection(
+fn git_branch_revisions(
+    refs: &BTreeMap<String, String>,
+    revisions: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    refs.iter()
+        .filter(|(name, _)| name.starts_with("refs/heads/"))
+        .map(|(name, oid)| {
+            let revision = revisions.get(oid).with_context(|| {
+                format!("branch {name} at Git commit {oid} has no Scion mapping")
+            })?;
+            Ok((name.clone(), revision.clone()))
+        })
+        .collect()
+}
+
+async fn scion_refs_at(
     conn: &mut PgConnection,
-    root: &Path,
-    pending_switch: bool,
+    id: Uuid,
+    switch_baseline: Option<i64>,
+) -> Result<BTreeMap<String, String>> {
+    let mut refs: BTreeMap<_, _> =
+        sqlx::query_as("SELECT name, revision FROM scion_refs WHERE repository_id = $1")
+            .bind(id)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+    if let Some(baseline) = switch_baseline {
+        rewind_scion_refs(conn, id, baseline, &mut refs).await?;
+    }
+    Ok(refs)
+}
+
+async fn rewind_scion_refs(
+    conn: &mut PgConnection,
+    id: Uuid,
+    baseline: i64,
+    refs: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    let storage = Storage::open_root(root, Default::default())?;
-    let mut report = switch_evidence(root)?.unwrap_or_default();
-    for (id, status) in repository_rows(conn).await? {
-        let revisions = mapping(conn, id).await?;
-        let evidence = report.remove(&id);
-        if !pending_switch
-            && revisions.is_empty()
-            && evidence.as_ref().is_none_or(|item| item.metadata_only)
-        {
-            continue;
+    // The first publication on each branch records the Git-side tip at
+    // the switch, including branches that did not exist then.
+    let previous: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT DISTINCT ON (ref_name) ref_name, previous_revision
+         FROM scion_operations
+         WHERE repository_id = $1 AND publication_sequence > $2 AND ref_name IS NOT NULL
+         ORDER BY ref_name, publication_sequence",
+    )
+    .bind(id)
+    .bind(baseline)
+    .fetch_all(conn)
+    .await?;
+    for (name, revision) in previous {
+        if let Some(revision) = revision {
+            refs.insert(name, revision);
+        } else {
+            refs.remove(&name);
         }
+    }
+    Ok(())
+}
+
+async fn verify_reverse_prefix(
+    conn: &mut PgConnection,
+    id: Uuid,
+    baseline: i64,
+    switch_head: u64,
+) -> Result<()> {
+    let matches: bool = sqlx::query_scalar(
+        "WITH replayed AS (
+             SELECT ref_name, old_oid, new_oid, row_number() OVER (ORDER BY journal_sequence, ref_name) AS n
+             FROM ref_updates WHERE repository_id = $1 AND journal_sequence > $3
+         ), planned AS (
+             SELECT op.ref_name, previous.git_oid AS old_oid, next.git_oid AS new_oid,
+                    row_number() OVER (ORDER BY op.publication_sequence) AS n
+             FROM scion_operations op
+             LEFT JOIN cutover_revisions previous
+               ON previous.repository_id = $1 AND previous.scion_revision = op.previous_revision
+             LEFT JOIN cutover_revisions next
+               ON next.repository_id = $1 AND next.scion_revision = op.revision
+             WHERE op.repository_id = $1 AND op.publication_sequence > $2 AND op.ref_name IS NOT NULL
+         )
+         SELECT EXISTS (SELECT 1 FROM planned) AND NOT EXISTS (
+             SELECT 1 FROM replayed r LEFT JOIN planned p USING (n)
+             WHERE r.ref_name IS DISTINCT FROM p.ref_name
+                OR r.new_oid IS DISTINCT FROM p.new_oid
+                OR NULLIF(r.old_oid, repeat('0', length(r.old_oid))) IS DISTINCT FROM p.old_oid
+         )",
+    )
+    .bind(id)
+    .bind(baseline)
+    .bind(switch_head as i64)
+    .fetch_one(conn)
+    .await?;
+    ensure!(
+        matches,
+        "Git updates after the switch do not match the recorded Scion reverse replay for repository {id}"
+    );
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct RecordedRefUpdate {
+    ref_name: String,
+    new_oid: String,
+    journal_sequence: i64,
+}
+
+/// Verify the persisted ref state before any legacy identity is published.
+/// A projection records every branch, a transition also records unjournaled
+/// tags, and push receipts record the current tips of subsequently changed refs.
+pub(crate) async fn verify_legacy_ref_state(
+    conn: &mut PgConnection,
+    config: &Config,
+    has_journal: bool,
+    has_projection: bool,
+) -> Result<()> {
+    let root = &config.storage_root;
+    let switch = TransitionEvidence::read(root, SWITCH_REPORT, Action::Switch, Mode::ScionOnly)?;
+    let reverse = TransitionEvidence::read(root, REVERSE_REPORT, Action::Reverse, Mode::Hybrid)?;
+    let baseline: Option<i64> = if has_projection {
+        sqlx::query_scalar("SELECT replay_baseline FROM cutover_site")
+            .fetch_optional(&mut *conn)
+            .await?
+    } else {
+        None
+    };
+    ensure!(
+        baseline.is_some() || (switch.is_none() && reverse.is_none()),
+        "cutover reports have no database switch baseline"
+    );
+
+    // Both reports can survive a subsequent handoff. Only the latest is a
+    // checkpoint for the current Git refs. With no WAL advance between the
+    // reports, the published mode resolves the ordering.
+    let reversed = match (&switch, &reverse) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(switch), Some(reverse)) => {
+            let ordering: i32 = sqlx::query_scalar(
+                "SELECT CASE WHEN $1::pg_lsn > $2::pg_lsn THEN 1
+                             WHEN $1::pg_lsn < $2::pg_lsn THEN -1 ELSE 0 END",
+            )
+            .bind(
+                reverse
+                    .postgres_lsn
+                    .as_deref()
+                    .context("reverse report has no WAL position")?,
+            )
+            .bind(
+                switch
+                    .postgres_lsn
+                    .as_deref()
+                    .context("switch report has no WAL position")?,
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            ordering > 0 || (ordering == 0 && config.installation_mode == Mode::Hybrid)
+        }
+    };
+    let switch_baseline = baseline.filter(|_| !reversed);
+    let has_switch_checkpoint = !reversed && switch.is_some();
+    let report_inventory = |report: Option<TransitionEvidence>| -> BTreeMap<_, _> {
+        report
+            .into_iter()
+            .flat_map(|report| report.repositories)
+            .map(|repo| (repo.repository, repo))
+            .collect()
+    };
+    let (mut reports, historical_switch) = if reversed {
+        (report_inventory(reverse), report_inventory(switch))
+    } else {
+        (report_inventory(switch), BTreeMap::new())
+    };
+
+    if config.installation_mode == Mode::ScionOnly && baseline.is_none() {
+        // A native preview stores its refs only in PostgreSQL.
+        return Ok(());
+    }
+
+    let storage = Storage::open_root(root, Default::default())?;
+    let has_trash = root.join("trash").try_exists()?;
+    for (id, status) in repository_rows(conn).await? {
+        let evidence = reports.remove(&id);
         let path = if storage.repository_path(id).try_exists()? {
             Some(storage.read_path(id)?)
-        } else if root.join("trash").try_exists()? {
+        } else if has_trash {
             storage.find_trash(id)?.map(|entry| entry.path)
         } else {
             None
         };
+        let (applied, last_push): (i64, i64) = if has_journal {
+            sqlx::query_as(
+                "SELECT journal_applied, COALESCE(
+                    (SELECT max(journal_sequence) FROM repository_pushes WHERE repository_id = $1), 0)
+                 FROM repositories WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?
+        } else {
+            (0, 0)
+        };
         let Some(path) = path else {
-            // Expired trash can legitimately leave historical mappings behind.
             ensure!(
-                matches!(status.as_str(), "deleted" | "failed"),
-                "projected Git repository {id} is missing"
+                status == "deleted" || (status != "active" && applied == 0 && last_push == 0),
+                "repository {id} is missing its recorded Git storage"
             );
             continue;
         };
-        let side = githearth_git::layout::existing_cutover_path(&path)?
-            .with_context(|| format!("missing cutover store for repository {id}"))?;
-        let evidence = evidence.unwrap_or_default();
-        evidence.verify(&side, &revisions)?;
-        if pending_switch {
-            let repo = git::Repository::new(&path);
-            repo.verify()?;
-            let git_refs = repo.refs()?;
-            let scion_refs: Vec<(String, String)> =
-                sqlx::query_as("SELECT name, revision FROM scion_refs WHERE repository_id = $1")
-                    .bind(id)
-                    .fetch_all(&mut *conn)
-                    .await?;
+        ensure!(
+            !has_switch_checkpoint || evidence.as_ref().is_some_and(|item| !item.metadata_only),
+            "switch report is missing the ref inventory for Git repository {id}"
+        );
+        let head = githearth_git::journal::verify_complete_prefix(&path)?;
+        ensure!(
+            head == applied as u64 && last_push <= applied,
+            "repository {id} has journal head {head}, but the database records head {applied} and latest push {last_push}"
+        );
+        let revisions = if has_projection {
+            mapping(conn, id).await?
+        } else {
+            BTreeMap::new()
+        };
+        let projected = if has_projection {
+            scion_refs_at(conn, id, switch_baseline).await?
+        } else {
+            BTreeMap::new()
+        };
+
+        let repo = git::Repository::new(&path);
+        let refs: BTreeMap<_, _> = repo
+            .refs()?
+            .into_iter()
+            .map(|(name, oid)| (name, oid.to_string()))
+            .collect();
+        let transition =
+            switch_baseline.is_some() || evidence.as_ref().is_some_and(|item| !item.metadata_only);
+        let updates: Vec<RecordedRefUpdate> = if has_journal {
+            sqlx::query_as(
+                "SELECT DISTINCT ON (ref_name) ref_name, new_oid, journal_sequence
+                 FROM ref_updates WHERE repository_id = $1
+                 ORDER BY ref_name, journal_sequence DESC",
+            )
+            .bind(id)
+            .fetch_all(&mut *conn)
+            .await?
+        } else {
+            Vec::new()
+        };
+
+        let mut expected = BTreeMap::new();
+        let mut replay_after = None;
+        if let Some(evidence) = &evidence {
             ensure!(
-                git_refs
-                    .keys()
-                    .filter(|name| name.starts_with("refs/heads/"))
-                    .count()
-                    == scion_refs.len(),
-                "projected branch inventory differs in Git repository {id}"
+                evidence
+                    .revisions
+                    .iter()
+                    .all(|(oid, revision)| revisions.get(oid) == Some(revision)),
+                "cutover report contains Git mappings missing from the database for repository {id}"
             );
-            for (name, revision) in &scion_refs {
+            ensure!(
+                evidence.journal_position <= head
+                    && (!evidence.metadata_only || evidence.git_refs.is_empty()),
+                "cutover report has an inconsistent journal position or ref inventory for repository {id}"
+            );
+            ensure!(
+                git_branch_revisions(&evidence.git_refs, &revisions)? == evidence.scion_refs,
+                "cutover report Git and Scion branches disagree for repository {id}"
+            );
+            if let Some(baseline) = switch_baseline {
                 ensure!(
-                    git_refs
-                        .get(name)
-                        .and_then(|oid| revisions.get(&oid.to_string()))
-                        == Some(revision),
-                    "projected ref {name} at Scion revision {revision} is missing or differs in Git repository {id}"
+                    evidence.scion_refs == projected,
+                    "switch report disagrees with the database projected refs for repository {id}"
+                );
+                let mapped_after_switch: BTreeSet<String> = sqlx::query_scalar(
+                    "SELECT revision FROM scion_operations
+                     WHERE repository_id = $1 AND publication_sequence > $2",
+                )
+                .bind(id)
+                .bind(baseline)
+                .fetch_all(&mut *conn)
+                .await?
+                .into_iter()
+                .collect();
+                ensure!(
+                    revisions.iter().all(|(oid, revision)| {
+                        evidence.revisions.contains_key(oid)
+                            || mapped_after_switch.contains(revision)
+                    }),
+                    "switch report is missing database Git mappings for repository {id}"
+                );
+                if evidence.journal_position < head {
+                    ensure!(
+                        config.installation_mode == Mode::ScionOnly,
+                        "switch report disagrees with the database journal head for repository {id}"
+                    );
+                    verify_reverse_prefix(conn, id, baseline, evidence.journal_position).await?;
+                    replay_after = Some(evidence.journal_position);
+                }
+            } else if config.installation_mode == Mode::ScionOnly {
+                ensure!(
+                    evidence.scion_refs == projected && evidence.journal_position == head,
+                    "reverse report disagrees with the database projected refs or journal head for repository {id}"
                 );
             }
-            for (name, oid) in &evidence.git_refs {
+            expected.clone_from(&evidence.git_refs);
+            if switch_baseline.is_none() {
+                expected.retain(|name, _| !name.starts_with("refs/heads/"));
+            }
+        }
+        if switch_baseline.is_none() || evidence.is_none() {
+            let by_revision: BTreeMap<_, _> = revisions
+                .iter()
+                .map(|(oid, revision)| (revision, oid))
+                .collect();
+            for (name, revision) in projected {
+                let oid = by_revision.get(&revision).with_context(|| {
+                    format!("projected ref {name} at Scion revision {revision} has no Git mapping")
+                })?;
+                expected.insert(name, (*oid).clone());
+            }
+        }
+
+        let historical = historical_switch.get(&id);
+        if let (Some(switched), Some(reversed), Some(baseline)) = (historical, &evidence, baseline)
+        {
+            let mut at_switch = reversed.scion_refs.clone();
+            rewind_scion_refs(conn, id, baseline, &mut at_switch).await?;
+            ensure!(
+                switched.journal_position <= reversed.journal_position
+                    && at_switch == switched.scion_refs
+                    && git_branch_revisions(&switched.git_refs, &revisions)? == at_switch,
+                "historical switch report does not match the database reverse replay for repository {id}"
+            );
+        }
+
+        let has_projection_state = !revisions.is_empty() || transition;
+        if has_projection_state {
+            let side = githearth_git::layout::existing_cutover_path(&path)?
+                .with_context(|| format!("missing cutover store for repository {id}"))?;
+            let no_evidence = RecoveryEvidence::default();
+            let recovery = historical.or(evidence.as_ref()).unwrap_or(&no_evidence);
+            recovery.verify(&side, &revisions)?;
+        }
+
+        for update in updates {
+            let name = update.ref_name;
+            let tip = (!update.new_oid.bytes().all(|byte| byte == b'0')).then_some(update.new_oid);
+            ensure!(
+                refs.get(&name) == tip.as_ref(),
+                "served ref {name} in repository {id} differs from the database at journal sequence {}",
+                update.journal_sequence
+            );
+            if switch_baseline.is_none()
+                || replay_after.is_some_and(|position| update.journal_sequence as u64 > position)
+            {
+                if let Some(tip) = tip {
+                    expected.insert(name, tip);
+                } else {
+                    expected.remove(&name);
+                }
+            }
+        }
+
+        for (name, oid) in &expected {
+            ensure!(
+                refs.get(name) == Some(oid),
+                "served ref {name} in repository {id} differs from recorded Git tip {oid}"
+            );
+        }
+        for name in refs.keys() {
+            if evidence.is_some() || (has_projection_state && name.starts_with("refs/heads/")) {
                 ensure!(
-                    git_refs
-                        .get(name)
-                        .is_some_and(|tip| tip.to_string() == *oid),
-                    "switch report ref {name} at Git object {oid} is missing or differs in Git repository {id}"
+                    expected.contains_key(name),
+                    "unexpected served ref {name} in repository {id}"
                 );
             }
+        }
+        if switch_baseline.is_some() {
+            repo.verify()?;
             for anchor in anchors(conn, id)
                 .await?
                 .into_iter()
@@ -1074,6 +1412,10 @@ pub(crate) async fn verify_legacy_projection(
             }
         }
     }
+    ensure!(
+        reports.is_empty(),
+        "cutover report contains unknown repositories"
+    );
     Ok(())
 }
 

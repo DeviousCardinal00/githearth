@@ -214,47 +214,6 @@ fn git_repository_inventory(
     Ok(())
 }
 
-async fn verify_legacy_journal_positions(conn: &mut PgConnection, root: &Path) -> Result<()> {
-    let positions: Vec<(Uuid, String, i64)> = sqlx::query_as(
-        "SELECT r.id, r.status, GREATEST(r.journal_applied, p.sequence)
-         FROM repositories r
-         LEFT JOIN (
-             SELECT repository_id, max(journal_sequence) AS sequence
-             FROM repository_pushes GROUP BY repository_id
-         ) p ON p.repository_id = r.id
-         WHERE GREATEST(r.journal_applied, p.sequence) > 0",
-    )
-    .fetch_all(conn)
-    .await?;
-    if positions.is_empty() {
-        return Ok(());
-    }
-    let storage = githearth_git::layout::Storage::open_root(root, Default::default())?;
-    let has_trash = storage_subdirectory(root, "trash")?;
-    for (id, status, required) in positions {
-        let path = if storage.repository_path(id).try_exists()? {
-            Some(storage.read_path(id)?)
-        } else if has_trash {
-            storage.find_trash(id)?.map(|entry| entry.path)
-        } else {
-            None
-        };
-        let Some(path) = path else {
-            ensure!(
-                status == "deleted",
-                "repository {id} has database journal sequence {required} but no Git storage"
-            );
-            continue;
-        };
-        let available = githearth_git::journal::verify_complete_prefix(&path)?;
-        ensure!(
-            available >= required as u64,
-            "repository {id} has database journal sequence {required} beyond the storage journal sequence {available}"
-        );
-    }
-    Ok(())
-}
-
 fn is_0078_payload_staging_name(name: &str) -> bool {
     name.strip_prefix(".tmp-").is_some_and(|suffix| {
         Uuid::parse_str(suffix).is_ok_and(|id| {
@@ -721,6 +680,10 @@ impl CutoverBinding {
         Ok(CutoverSource::Ready)
     }
 
+    pub(crate) async fn verify_legacy_ref_state(&mut self, config: &Config) -> Result<()> {
+        verify_legacy_ref_state(&mut self.conn, config).await
+    }
+
     pub(crate) async fn change_profile(
         &mut self,
         source: InstallationMode,
@@ -861,6 +824,17 @@ pub async fn migrate_confirmed_scion_preview(pool: &PgPool, config: &Config) -> 
     Ok(())
 }
 
+async fn verify_legacy_ref_state(conn: &mut PgConnection, config: &Config) -> Result<()> {
+    let has_journal = has_table(conn, "repository_pushes").await?;
+    let has_projection = has_table(conn, "cutover_revisions").await?;
+    if has_journal || has_projection {
+        crate::cutover::verify_legacy_ref_state(conn, config, has_journal, has_projection)
+            .await
+            .context("legacy Git storage is stale or inconsistent with the database; use the original storage and database")?;
+    }
+    Ok(())
+}
+
 async fn migrate_with_binding(
     pool: &PgPool,
     config: &Config,
@@ -891,34 +865,7 @@ async fn migrate_with_binding(
     let _storage_lock = lock_storage_for_binding(&directory).await?;
     let (identity, pending_switch) = check(&mut conn, config, Some(&directory), binding).await?;
     if identity.as_ref().is_none_or(|id| id.pending_root.is_some()) {
-        const STALE_GIT: &str = "legacy Git storage is stale or inconsistent with the database; use the original storage and database";
-        if pending_switch {
-            let positions = crate::backup::repository_positions(config, &mut conn)
-                .await
-                .context(STALE_GIT)?;
-            let storage = githearth_git::layout::Storage::open_existing(root)?;
-            for position in positions
-                .iter()
-                .filter(|position| position.journal_position > 0)
-            {
-                let path =
-                    crate::backup::repository_git_path(&storage, position.id, &position.status)?
-                        .context("journaled Git repository is missing")?;
-                let refs = githearth_git::layout::read_refs(&path).context(STALE_GIT)?;
-                crate::backup::verify_journaled_refs(position, &path, &refs).context(STALE_GIT)?;
-            }
-        } else if config.installation_mode == InstallationMode::Hybrid
-            && has_table(&mut conn, "repository_pushes").await?
-        {
-            verify_legacy_journal_positions(&mut conn, root)
-                .await
-                .context(STALE_GIT)?;
-        }
-        if has_table(&mut conn, "cutover_revisions").await? {
-            crate::cutover::verify_legacy_projection(&mut conn, root, pending_switch)
-                .await
-                .context(STALE_GIT)?;
-        }
+        verify_legacy_ref_state(&mut conn, config).await?;
     }
     if identity.as_ref().is_none_or(|id| id.pending_root.is_some())
         && has_table(&mut conn, "scion_changesets").await?
@@ -926,8 +873,7 @@ async fn migrate_with_binding(
         let mut expected = scion::inventory(&mut conn)
             .await
             .context("cannot read Scion manifest inventory")?;
-        let verify_projection = (identity.is_none() || pending_switch)
-            && config.installation_mode == InstallationMode::Hybrid
+        let verify_projection = config.installation_mode == InstallationMode::Hybrid
             && storage_subdirectory(root, crate::changesets::ROOT_DIR)?;
         let directory = directory.try_clone()?;
         tokio::task::spawn_blocking(move || {
