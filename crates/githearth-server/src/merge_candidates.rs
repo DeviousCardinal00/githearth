@@ -213,23 +213,11 @@ pub(crate) async fn prepare_candidate(
                 &pull.source_branch,
             )
             .await?;
-            let source_guard = if pull.source_repository_id != repo_id {
-                Some(
-                    state
-                        .storage
-                        .lock_repository(pull.source_repository_id)
-                        .await
-                        .map_err(|_| storage())?,
-                )
-            } else {
-                None
-            };
-            let target_guard = state
-                .storage
-                .lock_repository(repo_id)
-                .await
-                .map_err(|_| storage())?;
-            let guards = Arc::new((source_guard, target_guard));
+            let guards = Arc::new(
+                crate::locks::repository_storage(&state.storage, pull.source_repository_id, repo_id)
+                    .await
+                    .map_err(|_| storage())?,
+            );
             let (head, target) = tips(state, loaded.org_id, repo_id, &pull).await?;
             if head.as_ref() != Some(&input.expected_head_oid)
                 || target.as_ref() != Some(&input.expected_target_oid)
@@ -279,7 +267,7 @@ pub(crate) async fn prepare_candidate(
                 candidate
             } else {
                 let (actor_name, author_name): (String, String) = sqlx::query_as(
-                    "SELECT a.username, b.username FROM accounts a CROSS JOIN accounts b
+                    "SELECT COALESCE(a.username, a.id::text), COALESCE(b.username, b.id::text) FROM accounts a CROSS JOIN accounts b
                      WHERE a.id = $1 AND b.id = $2",
                 )
                 .bind(actor_id)

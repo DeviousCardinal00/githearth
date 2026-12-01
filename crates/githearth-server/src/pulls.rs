@@ -111,11 +111,7 @@ fn cannot_reopen() -> ApiError {
 /// commits between the earlier head check and the review insert must not leave
 /// a review on a closed pull request.
 pub(crate) async fn require_open(conn: &mut PgConnection, id: Uuid) -> Result<(), ApiError> {
-    let state: Option<String> =
-        sqlx::query_scalar("SELECT state FROM pull_requests WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(conn)
-            .await?;
+    let state = crate::locks::pull_request_state(conn, id).await?;
     match state.as_deref() {
         Some("open") => Ok(()),
         _ => Err(not_open()),
@@ -1194,13 +1190,6 @@ pub(crate) async fn create_pull(
                 )
                 .await?;
             }
-            event(
-                &mut tx,
-                Some(loaded.org_id),
-                actor_id,
-                "pull_request.created",
-            )
-            .await?;
             // Request reviews from the changed files' code owners (a durable
             // job; it reads CODEOWNERS from the target branch and the diff). A
             // draft is not ready for review, so owners are requested only once
@@ -1216,6 +1205,14 @@ pub(crate) async fn create_pull(
                 )
                 .await?;
             }
+
+            event(
+                &mut tx,
+                Some(loaded.org_id),
+                actor_id,
+                "pull_request.created",
+            )
+            .await?;
 
             let pull = fetch_pull(&mut tx, id).await?.unwrap();
             let status = StatusCode::CREATED;
@@ -1581,7 +1578,7 @@ async fn update(
                 return Err(not_active());
             }
             let locked: PullJson = sqlx::query_as(&format!(
-                "SELECT {PULL_COLUMNS} FROM pull_requests WHERE id = $1 FOR UPDATE"
+                "SELECT {PULL_COLUMNS} FROM pull_requests WHERE id = $1 FOR NO KEY UPDATE"
             ))
             .bind(pull.id)
             .fetch_one(&mut *tx)
@@ -1636,7 +1633,7 @@ async fn update(
                 ("closed", "open") => "pull_request.reopened",
                 _ => "pull_request.updated",
             };
-            event(&mut tx, Some(loaded.org_id), actor.id, kind).await?;
+            let mut cancelled = false;
 
             // Closing a pull request cancels any queued or validating merge
             // intent; an executing intent is not cancelled here (the ref commit
@@ -1649,16 +1646,7 @@ async fn update(
                 .bind(locked.id)
                 .execute(&mut *tx)
                 .await?;
-                // Closing also cancels any pending auto-merge.
-                crate::auto_merge::cancel_in_tx(
-                    &mut tx,
-                    loaded.org_id,
-                    crate::AuditActor::account(actor.id),
-                    locked.id,
-                    Some("pull request closed"),
-                    None,
-                )
-                .await?;
+                cancelled = crate::auto_merge::remove_pending(&mut tx, locked.id, None).await?;
                 // The retention window starts at the close. A request that
                 // stayed open longer than the window keeps its diff for the
                 // configured period from now, not from its last refresh.
@@ -1666,6 +1654,18 @@ async fn update(
                     &mut tx,
                     locked.id,
                     state.config.housekeeping_pin_retention_days,
+                )
+                .await?;
+            }
+
+            event(&mut tx, Some(loaded.org_id), actor.id, kind).await?;
+            if cancelled {
+                crate::auto_merge::audit_cancellation(
+                    &mut tx,
+                    loaded.org_id,
+                    crate::AuditActor::account(actor.id),
+                    locked.id,
+                    Some("pull request closed"),
                 )
                 .await?;
             }
@@ -1815,7 +1815,7 @@ pub(crate) async fn set_draft(
             // draft value so a no-op transition emits no event or side effect.
             require_open(&mut tx, pull.id).await?;
             let locked: PullJson = sqlx::query_as(&format!(
-                "SELECT {PULL_COLUMNS} FROM pull_requests WHERE id = $1 FOR UPDATE"
+                "SELECT {PULL_COLUMNS} FROM pull_requests WHERE id = $1 FOR NO KEY UPDATE"
             ))
             .bind(pull.id)
             .fetch_one(&mut *tx)
@@ -1833,7 +1833,6 @@ pub(crate) async fn set_draft(
                 } else {
                     "pull_request.ready_for_review"
                 };
-                event(&mut tx, Some(loaded.org_id), actor_id, kind).await?;
                 if draft {
                     // Converting to a draft cancels any queued or validating
                     // merge intent; an executing intent is settled by
@@ -1845,15 +1844,19 @@ pub(crate) async fn set_draft(
                     .bind(pull.id)
                     .execute(&mut *tx)
                     .await?;
-                    crate::auto_merge::cancel_in_tx(
-                        &mut tx,
-                        loaded.org_id,
-                        crate::AuditActor::account(actor_id),
-                        pull.id,
-                        Some("converted to draft"),
-                        None,
-                    )
-                    .await?;
+                    let cancelled =
+                        crate::auto_merge::remove_pending(&mut tx, pull.id, None).await?;
+                    event(&mut tx, Some(loaded.org_id), actor_id, kind).await?;
+                    if cancelled {
+                        crate::auto_merge::audit_cancellation(
+                            &mut tx,
+                            loaded.org_id,
+                            crate::AuditActor::account(actor_id),
+                            pull.id,
+                            Some("converted to draft"),
+                        )
+                        .await?;
+                    }
                 } else {
                     // Now ready for review: request reviews from code owners,
                     // which a draft create skipped (ADR 0009).
@@ -1866,6 +1869,7 @@ pub(crate) async fn set_draft(
                         None,
                     )
                     .await?;
+                    event(&mut tx, Some(loaded.org_id), actor_id, kind).await?;
                 }
             }
 
@@ -2377,6 +2381,7 @@ pub(crate) async fn create_pull_review(
             };
 
             let mut tx = state.pool.begin().await?;
+            crate::locks::audit_actor(&mut tx, crate::AuditActor::account(actor_id)).await?;
             if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
                 return Err(not_active());
             }
@@ -2425,6 +2430,7 @@ pub(crate) async fn create_pull_review(
             // job (ADR 0006, revised for M4.1); this path enqueues nothing, so
             // the one event produces one notification job. The event names the
             // review it created.
+            crate::auto_merge::enqueue_recheck(&mut tx, pull.id, actor_id, 0).await?;
             event_with(
                 &mut tx,
                 Some(loaded.org_id),
@@ -2433,7 +2439,6 @@ pub(crate) async fn create_pull_review(
                 serde_json::json!({ "review_id": id, "pull_request_id": pull.id }),
             )
             .await?;
-            crate::auto_merge::enqueue_recheck(&mut tx, pull.id, actor_id, 0).await?;
 
             let status = StatusCode::CREATED;
             let body = serde_json::to_value(&review).unwrap();
@@ -2516,7 +2521,7 @@ async fn list_review_requests_query(
     sqlx::query_as(&format!(
         "SELECT {REVIEW_REQUEST_COLUMNS} FROM pull_request_review_requests rr \
          JOIN accounts a ON a.id = rr.reviewer_id \
-         WHERE rr.pull_request_id = $1 ORDER BY rr.created_at"
+         WHERE rr.pull_request_id = $1 AND a.deleted_at IS NULL ORDER BY rr.created_at"
     ))
     .bind(pull_id)
     .fetch_all(&mut *conn)
@@ -2566,6 +2571,18 @@ pub(crate) fn reviewer_can_approve(
         .is_allowed()
 }
 
+pub(crate) async fn lock_review_accounts(
+    conn: &mut PgConnection,
+    reviewer: Uuid,
+    requester: Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT id FROM accounts WHERE id = ANY($1) ORDER BY id FOR SHARE")
+        .bind(&[reviewer, requester][..])
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Inserts a review request for `reviewer_id` requested by `requested_by`,
 /// idempotently (`ON CONFLICT DO NOTHING`). A newly inserted request emits the
 /// audit/outbox event, exactly like the JSON endpoint; the review-requested
@@ -2582,7 +2599,8 @@ pub(crate) async fn insert_review_request(
     let request_id = Uuid::new_v4();
     let inserted = sqlx::query(
         "INSERT INTO pull_request_review_requests (pull_request_id, reviewer_id, requested_by, id) \
-         VALUES ($1, $2, $3, $4) ON CONFLICT (pull_request_id, reviewer_id) DO NOTHING",
+         SELECT $1, id, $3, $4 FROM accounts WHERE id = $2 AND deleted_at IS NULL \
+         ON CONFLICT (pull_request_id, reviewer_id) DO NOTHING",
     )
     .bind(pull_id)
     .bind(reviewer_id)
@@ -2737,6 +2755,7 @@ pub(crate) async fn add_review_request(
     }
 
     let mut tx = state.pool.begin().await?;
+    lock_review_accounts(&mut tx, reviewer_id, actor.id).await?;
     if !repositories::lock_active(&mut tx, loaded.repo.id, false).await? {
         return Err(not_active());
     }
@@ -2765,6 +2784,7 @@ pub(crate) async fn remove_review_request(
     require_review_permission(&state, &loaded, &pull)?;
 
     let mut tx = state.pool.begin().await?;
+    crate::locks::audit_actor(&mut tx, crate::AuditActor::account(actor.id)).await?;
     let reviewer_id: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM accounts WHERE username = $1")
             .bind(&username)
@@ -3195,12 +3215,12 @@ pub(crate) async fn apply_pull_suggestion(
     let (actor_username, comment_author_username) = {
         let mut conn = state.pool.acquire().await?;
         let actor_username: String =
-            sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1")
+            sqlx::query_scalar("SELECT COALESCE(username, id::text) FROM accounts WHERE id = $1")
                 .bind(actor_id)
                 .fetch_one(&mut *conn)
                 .await?;
         let comment_author_username: String =
-            sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1")
+            sqlx::query_scalar("SELECT COALESCE(username, id::text) FROM accounts WHERE id = $1")
                 .bind(comment.author_id)
                 .fetch_one(&mut *conn)
                 .await?;
@@ -3346,6 +3366,8 @@ pub(crate) async fn apply_suggestion_record(
 
     let sequence = prepared.sequence as i64;
     let mut tx = conn.begin().await?;
+    let audit_actor = crate::AuditActor::account(actor);
+    crate::locks::audit_actor(&mut tx, audit_actor).await?;
     let inserted = sqlx::query(
         "INSERT INTO repository_pushes (repository_id, journal_sequence, operation_id, actor_id) \
          VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
@@ -3370,28 +3392,35 @@ pub(crate) async fn apply_suggestion_record(
         .bind(&update.new)
         .execute(&mut *tx)
         .await?;
-        if let Some(branch) = update.reference.strip_prefix("refs/heads/") {
-            let locked_pulls =
-                crate::workflows::source_pushed(&mut tx, repository, &[branch], None).await?;
-            crate::auto_merge::apply_source_update(
-                &mut tx,
-                &locked_pulls,
-                repository,
-                &update.reference,
-                &update.old,
-                &update.new,
-                crate::AuditActor::account(actor),
-            )
-            .await?;
-        }
-        let organization_id: Option<Uuid> =
+        let branch = update.reference.strip_prefix("refs/heads/");
+        let locked =
+            crate::workflows::source_pushed(&mut tx, repository, branch.as_slice(), None).await?;
+        let mut source = crate::auto_merge::apply_source_update(
+            &mut tx,
+            &locked,
+            repository,
+            &update.reference,
+            &update.old,
+            &update.new,
+            audit_actor,
+        )
+        .await?;
+        crate::auto_merge::enqueue_source_rechecks(&mut tx, &mut source.retargeted, actor).await?;
+        let organization: Uuid =
             sqlx::query_scalar("SELECT organization_id FROM repositories WHERE id = $1")
                 .bind(repository)
                 .fetch_one(&mut *tx)
                 .await?;
+        crate::locks::audit_chains(
+            &mut tx,
+            std::iter::once(organization).chain(source.cancelled.iter().map(|&(_, org)| org)),
+        )
+        .await?;
+        crate::auto_merge::audit_source_cancellations(&mut tx, source.cancelled, audit_actor)
+            .await?;
         event_with(
             &mut tx,
-            organization_id,
+            Some(organization),
             actor,
             "pull_request.suggestion_applied",
             serde_json::json!({
@@ -3409,18 +3438,16 @@ pub(crate) async fn apply_suggestion_record(
         let audit_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO audit_events (id, organization_id, actor_id, kind) \
-             SELECT $1, r.organization_id, $2, 'repository.pushed' \
-             FROM repositories r WHERE r.id = $3",
+             VALUES ($1, $3, $2, 'repository.pushed')",
         )
         .bind(audit_id)
         .bind(actor)
-        .bind(repository)
+        .bind(organization)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
             "INSERT INTO outbox_events (id, organization_id, kind, payload) \
-             SELECT $1, r.organization_id, 'repository.pushed', $2 \
-             FROM repositories r WHERE r.id = $3",
+             VALUES ($1, $3, 'repository.pushed', $2)",
         )
         .bind(audit_id)
         .bind(serde_json::json!({
@@ -3436,7 +3463,7 @@ pub(crate) async fn apply_suggestion_record(
                 "new": update.new,
             }],
         }))
-        .bind(repository)
+        .bind(organization)
         .execute(&mut *tx)
         .await?;
     }

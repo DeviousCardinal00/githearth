@@ -277,17 +277,52 @@ None of these publishes storage or configuration, and none leaves a database
 behind. `restore` never starts a server; `serve` repeats the same check at
 start-up and refuses to listen with unreadable secrets.
 
-After restoring a format 4 or earlier archive, keep all legacy writers and
-their Git and hook children stopped. Run `githearth-server --config <path> migrate`
-with the published configuration to apply the current migrations, including
-0072 through 0074. Then run
-`githearth-server --config <path> serve --legacy-writers-stopped` to anchor the
-restored journals before accepting traffic. [Journal checkpoint ADR](../decisions/0017-journal-checkpoints.md#upgrade)
+### Recover access before serving
 
-For format 5, start `serve` with the published configuration. After the server
-starts, do a representative clone. The reconciler replays any journal records
-newer than the metadata position. Repositories created after the backup appear
-under `orphans/`.
+The restored database starts with an isolation gate. The server refuses to
+start while the gate is set. Keep the restored host off client networks
+throughout recovery, including any validation after the gate is cleared.
+
+While isolated, reconcile the snapshot with any retained post-snapshot
+revocation and erasure records. Apply later tombstones for accounts,
+organizations and repositories, and reconcile grants, memberships, service
+identities and repository visibility. Where history is missing, establish
+current access from a trusted source. Keep any unverified identity disabled
+and any unverified organization, repository or public visibility quarantined.
+Review restored recovery addresses and external identity links before enabling
+their accounts. Key custody protects stored secrets. The access review covers
+permissions and plaintext identity records restored from the archive.
+
+After that review, run the local recovery command. Run `migrate` first if
+the archive predates the installed schema.
+
+```sh
+githearth-server --config /etc/githearth/config.toml recover-restored-access \
+  --confirm-access-reviewed
+githearth-server --config /etc/githearth/config.toml reset-admin --username VERIFIED_ADMIN
+```
+
+The recovery command atomically invalidates all restored sessions, API tokens
+(including service and run tokens), password reset codes, email challenges and
+pending invitations as it clears the gate. It revokes restored SSH keys and
+workflow runner credentials, disables restored service accounts and suspends
+restored user accounts pending password reset and access review. Re-enroll
+validated SSH keys and issue new credentials.
+Create replacement service accounts and grant only their verified permissions.
+Select a verified administrator for `reset-admin`, then start `serve` with the
+published configuration on the isolated host. For a Hybrid archive in format 4
+or earlier, keep all legacy writers and their Git and hook children stopped and
+start with `serve --legacy-writers-stopped` to anchor the restored journals before
+accepting traffic. The migrations run before recovery include 0072 through 0074.
+See the [journal checkpoint upgrade procedure](../decisions/0017-journal-checkpoints.md#upgrade).
+
+Redeem the new single-use credential. Enable other accounts
+and issue password resets after verifying their identities and permissions.
+
+Before exposing the host to clients, confirm that old credentials are refused
+and use newly issued credentials to clone a Hybrid repository or read a Scion
+revision. The Hybrid reconciler replays journal records newer than the metadata
+position. Repositories created after the backup appear under `orphans/`.
 
 ## Off-host copy
 
@@ -383,9 +418,11 @@ releases did not fence writers. Do not combine it with these commands; use
 ## Scion-only preview
 
 Use the same `backup`, `maintenance` and `restore` commands against an
-explicitly marked Scion only installation. Configure a loopback `bind` and
-`ssh_enabled = false`. Resume service with `serve` and the restored
-configuration.
+explicitly marked Scion-only installation. Configure a loopback `bind` and
+`ssh_enabled = false`. Complete the
+[access recovery steps](#recover-access-before-serving) before starting
+`serve` with the restored configuration. Redeem the reset credential through
+`POST /api/v1/password-reset/redeem`.
 
 The online gate drains sparse writes and scheduled sweeps before exporting
 the PostgreSQL snapshot and cloning storage. The archive checks the
@@ -409,3 +446,27 @@ bytes and the original permissions and protection rules.
 
 Use [portable export and import](interchange-fidelity.md) when the recipient
 needs the portable data contract.
+
+## Portable export and import
+
+Use `githearth-server export --archive EXPORT_DIR` for a portable v3 snapshot
+in either installation mode.
+If the source has historical username reservations, export also requires
+`--reservation-key-file NEW_PRIVATE_FILE`. The exporter creates that file
+with mode 0600 at a new path outside the archive. Keep it in separate
+operator custody. Share the archive and key through separate channels
+when moving an installation.
+
+Use `githearth-server import --archive EXPORT_DIR --storage-root STORAGE_DIR`
+with `GITHEARTH_DATABASE_URL` set to the fresh destination. Supply the matching
+`--reservation-key-file PRIVATE_FILE` when the archive records historical
+reservations. A missing or mismatched key stops import before it creates
+the database or storage. Regenerate pre-release Hybrid v3 archives with the
+updated exporter. Earlier Scion v3 archives carry native history and the
+identity records available when they were exported.
+
+V3 preserves required federation. Import also suspends those organizations
+pending administrator review because this release cannot admit federated
+credentials. `reset-admin` restores local administration and leaves those
+organizations closed. Review federation readiness and the suspension before
+reopening an imported organization.

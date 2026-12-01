@@ -191,7 +191,7 @@ pub async fn link_external_identity(
     }
     let mut tx = pool.begin().await?;
     // Only an account that has itself verified this exact address may be
-    // linked. An unverified account address is not evidence.
+    // linked. Lock the account so an erasure includes the link or prevents it.
     let account: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts \
          WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended FOR NO KEY UPDATE",
@@ -667,6 +667,8 @@ async fn request_recovery(
         return Err(crate::rate_limited());
     }
     let mut tx = state.pool.begin().await?;
+    // Take the account lock before writing a recovery address so erasure can
+    // collect the record or prevent the request.
     let account: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts \
          WHERE email = $1 AND email_verified_at IS NOT NULL AND NOT suspended FOR NO KEY UPDATE",
@@ -907,6 +909,14 @@ pub(crate) async fn confirm_recovery_inner(
     }
     let revoked =
         crate::account_admin::replace_password(&mut tx, account_id, &password_hash, None).await?;
+    // One successful recovery retires the account's other self-service links.
+    sqlx::query(
+        "UPDATE password_reset_tokens SET used_at = clock_timestamp() \
+         WHERE account_id = $1 AND used_at IS NULL AND purpose = 'self_service'",
+    )
+    .bind(account_id)
+    .execute(&mut *tx)
+    .await?;
     event_with(
         &mut tx,
         None,

@@ -19,6 +19,7 @@ pub enum Want {
 #[derive(Clone)]
 pub enum CredentialRef {
     Password,
+    VerifiedPassword([u8; 32]),
     Session,
     Token(Uuid),
     SshKey(Uuid),
@@ -188,7 +189,7 @@ pub async fn admit(
         state,
         verified.id,
         false,
-        CredentialRef::Password,
+        CredentialRef::VerifiedPassword(verified.fingerprint()),
         org_slug,
         repo_name,
         want,
@@ -240,6 +241,7 @@ async fn admit_actor(
 pub struct FetchAdmission {
     pub repository: RepositoryRow,
     pub account: Option<Uuid>,
+    pub(crate) credential: Option<(crate::Actor, CredentialRef)>,
 }
 
 pub async fn admit_fetch(
@@ -254,6 +256,7 @@ pub async fn admit_fetch(
             .map(|a| FetchAdmission {
                 repository: a.repository,
                 account: Some(a.account),
+                credential: Some((a.actor, a.credential)),
             })
     } else {
         admit_anonymous(state, org_slug, repo_name)
@@ -261,8 +264,97 @@ pub async fn admit_fetch(
             .map(|repository| FetchAdmission {
                 repository,
                 account: None,
+                credential: None,
             })
     }
+}
+
+/// Counts one Git admission decision, labelling a refusal by its reason
+/// category (never by its message).
+pub(crate) fn record_admission(state: &AppState, outcome: Result<(), &'static str>) {
+    if let Some(recorder) = &state.recorder {
+        match outcome {
+            Ok(()) => recorder.admission(true, "none"),
+            Err(message) => recorder.admission(false, crate::metrics::admission_reason(message)),
+        }
+    }
+}
+
+/// Refresh the credential and repository decision after the scheduler wait.
+pub(crate) async fn recheck_fetch(
+    state: &AppState,
+    repository: Uuid,
+    organization: Uuid,
+    org_slug: &str,
+    repo_name: &str,
+    identity: Option<(&crate::Actor, &CredentialRef)>,
+) -> Result<(), AuthError> {
+    let Some((actor, credential)) = identity else {
+        let fresh = admit_anonymous(state, org_slug, repo_name).await?;
+        return if fresh.id == repository && fresh.organization_id == organization {
+            Ok(())
+        } else {
+            Err(AuthError(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired credentials",
+            ))
+        };
+    };
+    let unavailable = |_| AuthError(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
+    let unauthorized = || AuthError(StatusCode::UNAUTHORIZED, "invalid or expired credentials");
+    let mut conn = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(unavailable)?;
+    let actor = match credential {
+        CredentialRef::Token(id) => {
+            let (current, _) = crate::lookup_access_token_actor(
+                &mut *conn,
+                None,
+                Some(*id),
+                crate::Transport::Git,
+            )
+            .await
+            .map_err(|e| match e.0 {
+                StatusCode::UNAUTHORIZED => unauthorized(),
+                _ => AuthError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authentication unavailable",
+                ),
+            })?;
+            current
+        }
+        CredentialRef::VerifiedPassword(fingerprint) => {
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = $1 AND NOT suspended
+                 AND NOT must_change_password AND sha256(convert_to(password_hash, 'UTF8')) = $2)",
+            )
+            .bind(actor.account_id())
+            .bind(fingerprint.as_slice())
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(unavailable)?;
+            if !valid {
+                return Err(unauthorized());
+            }
+            actor.clone()
+        }
+        CredentialRef::Password | CredentialRef::Session | CredentialRef::SshKey(_) => {
+            return Err(unauthorized());
+        }
+    };
+    let missing = || AuthError(StatusCode::NOT_FOUND, "not found");
+    let facts = crate::facts::load_actor_in_transaction(&mut conn, &actor, organization)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(missing)?;
+    let current =
+        authorize_account_fetch(state, &mut conn, &facts, org_slug, repo_name, true).await?;
+    if current.id != repository {
+        return Err(missing());
+    }
+    conn.commit().await.map_err(unavailable)
 }
 
 /// The requester of a fetch: a signed-in account (whose facts were already
@@ -376,14 +468,28 @@ async fn authorize_fetch(
     // The account path already loaded its facts, and therefore the organization;
     // the anonymous path looks the organization up by slug.
     let organization = match requester {
-        Requester::Account(facts) => facts.organization.clone(),
+        Requester::Account(facts) => {
+            if crate::facts::federation_unavailable(conn, facts)
+                .await
+                .map_err(unavailable)?
+            {
+                return Err(AuthError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    crate::facts::FEDERATION_UNAVAILABLE,
+                ));
+            }
+            facts.organization.clone()
+        }
         Requester::Anonymous => {
-            let row: Option<(Uuid, bool)> =
-                sqlx::query_as("SELECT id, suspended FROM organizations WHERE slug = $1")
-                    .bind(org_slug)
-                    .fetch_optional(&mut *conn)
-                    .await
-                    .map_err(unavailable)?;
+            let row: Option<(Uuid, bool)> = sqlx::query_as(
+                "SELECT id, suspended OR EXISTS (SELECT 1 FROM organization_identity_policies p
+                     WHERE p.organization_id = o.id AND p.policy = 'required')
+                     FROM organizations o WHERE slug = $1 AND deleted_at IS NULL",
+            )
+            .bind(org_slug)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(unavailable)?;
             match row {
                 Some((id, suspended)) => Organization { id, suspended },
                 None => return Ok(FetchAuth::Denied),
@@ -553,9 +659,15 @@ pub async fn admit_identity(
     let unavailable = |_| AuthError(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
     let mut conn = state.pool.acquire().await.map_err(unavailable)?;
     let organization: Option<Uuid> = sqlx::query_scalar(
-        "SELECT organization_id FROM service_accounts WHERE id = $1 AND disabled_at IS NULL",
+        "SELECT sa.organization_id FROM service_accounts sa
+         JOIN organizations o ON o.id = sa.organization_id
+         JOIN ssh_keys k ON k.service_account_id = sa.id
+         WHERE sa.id = $1 AND sa.disabled_at IS NULL AND NOT o.suspended
+           AND k.id = $2 AND k.revoked_at IS NULL
+           AND (k.expires_at IS NULL OR k.expires_at > clock_timestamp())",
     )
     .bind(service_account)
+    .bind(identity.key_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(unavailable)?;
@@ -867,6 +979,25 @@ pub async fn reload(state: &AppState, admitted: &Admitted) -> Result<Admitted, A
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
         .map_err(unavailable)?;
+    if let crate::Actor::ServiceAccount { id, .. } = &admitted.actor {
+        let valid: bool = match admitted.credential {
+            CredentialRef::Token(token) => sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM access_tokens WHERE id = $1 AND service_account_id = $2
+                 AND revoked_at IS NULL AND expires_at > clock_timestamp())",
+            ).bind(token).bind(id).fetch_one(&mut *conn).await.map_err(unavailable)?,
+            CredentialRef::SshKey(key) => sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM ssh_keys WHERE id = $1 AND service_account_id = $2
+                 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > clock_timestamp()))",
+            ).bind(key).bind(id).fetch_one(&mut *conn).await.map_err(unavailable)?,
+            _ => false,
+        };
+        if !valid {
+            return Err(AuthError(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired credentials",
+            ));
+        }
+    }
     let facts =
         crate::facts::load_actor_in_transaction(&mut conn, &admitted.actor, admitted.organization)
             .await

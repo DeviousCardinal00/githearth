@@ -1,4 +1,4 @@
-use super::{Error, JobSpec, format::refuse, is_owner, settle};
+use super::{Error, JobSpec, RunScope, format::refuse, is_owner, lock_account, settle};
 use crate::jobs::BoxFuture;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -25,7 +25,11 @@ pub async fn enroll(
         .into());
     }
     let mut tx = pool.begin().await?;
-    if !is_owner(&mut tx, organization, owner).await? {
+    if !crate::locks::live_organizations(&mut tx, &[organization], crate::locks::Mode::Share)
+        .await?
+        || !lock_account(&mut tx, owner).await?
+        || !is_owner(&mut tx, organization, owner).await?
+    {
         return Err(refuse("enrollment_denied", "organization owner required").into());
     }
     let id = Uuid::new_v4();
@@ -69,19 +73,23 @@ pub async fn revoke(
     Ok(changed == 1)
 }
 
-async fn lock_runner(
+async fn find_runner(
     conn: &mut PgConnection,
     credential: &str,
+    lock: bool,
 ) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
     if credential.len() != 68 || !credential.starts_with("ghr_") {
         return Ok(None);
     }
     // A concurrent revoke must serialize with the runner write. Expiry is
     // checked again in the fenced update in case time passed acquiring locks.
-    sqlx::query_as(
+    // Recovery clears the marker and revokes restored credentials atomically.
+    let lock_clause = if lock { "FOR SHARE" } else { "" };
+    sqlx::query_as(&format!(
         "SELECT id, organization_id FROM ci_runners WHERE credential_hash = $1
-         AND revoked_at IS NULL AND expires_at > clock_timestamp() FOR SHARE",
-    )
+         AND revoked_at IS NULL AND expires_at > clock_timestamp()
+         AND NOT EXISTS (SELECT 1 FROM restore_access_pending) {lock_clause}",
+    ))
     .bind(&Sha256::digest(credential.as_bytes())[..])
     .fetch_optional(conn)
     .await
@@ -104,8 +112,8 @@ pub struct Claim {
 struct ReadyJob {
     id: Uuid,
     run_id: Uuid,
-    repository_id: Uuid,
-    source_repository_id: Uuid,
+    #[sqlx(flatten)]
+    scope: RunScope,
     commit_oid: String,
     untrusted: bool,
     name: String,
@@ -114,33 +122,88 @@ struct ReadyJob {
 
 /// Claims a due job whose dependencies succeeded, in the credential's org.
 pub async fn claim(pool: &PgPool, credential: &str) -> Result<Option<Claim>, Error> {
-    let mut tx = pool.begin().await?;
-    let Some((runner, organization)) = lock_runner(&mut tx, credential).await? else {
+    let mut skipped = Vec::new();
+    loop {
+        let mut tx = pool.begin().await?;
+        let Some((runner, organization)) = find_runner(&mut tx, credential, false).await? else {
+            return Ok(None);
+        };
+        let candidate: Option<ReadyJob> = sqlx::query_as(
+            "SELECT j.id, c.run_id, r.triggered_by, w.repository_id, w.source_repository_id, w.commit_oid,
+                    w.untrusted, c.name, c.plan
+             FROM jobs j JOIN ci_workflow_jobs c ON c.job_id = j.id
+             JOIN ci_workflow_runs w ON w.run_id = c.run_id JOIN ci_runs r ON r.id = c.run_id
+             JOIN accounts a ON a.id = r.triggered_by
+             JOIN repositories p ON p.id = w.repository_id
+             JOIN repositories s ON s.id = w.source_repository_id
+             JOIN organizations o ON o.id = p.organization_id
+             JOIN organizations so ON so.id = s.organization_id
+             WHERE j.kind = 'ci.workflow' AND j.organization_id = $1
+               AND p.organization_id = $1 AND r.organization_id = $1 AND r.status = 'running'
+               AND a.deleted_at IS NULL AND o.deleted_at IS NULL AND so.deleted_at IS NULL
+               AND p.status = 'active' AND s.status = 'active'
+               AND j.state = 'pending' AND j.not_before <= statement_timestamp()
+               AND j.attempt < j.max_attempts AND j.id <> ALL($2)
+               AND (c.deadline_at IS NULL OR c.deadline_at > statement_timestamp())
+               AND NOT EXISTS (
+                   SELECT 1 FROM ci_workflow_jobs d JOIN jobs dep ON dep.id = d.job_id
+                   WHERE d.run_id = c.run_id AND d.name = ANY(c.needs) AND dep.state <> 'done'
+               )
+             ORDER BY j.not_before, j.id LIMIT 1",
+        )
+        .bind(organization)
+        .bind(&skipped)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(job) = candidate else {
+            return Ok(None);
+        };
+        let claim = claim_job(&mut tx, credential, runner, organization, &job).await?;
+        if let Some(attempt) = claim {
+            tx.commit().await?;
+            return Ok(Some(Claim {
+                job_id: job.id,
+                attempt,
+                run_id: job.run_id,
+                organization_id: organization,
+                repository_id: job.scope.repository_id,
+                source_repository_id: job.scope.source_repository_id,
+                commit_oid: job.commit_oid,
+                untrusted: job.untrusted,
+                name: job.name,
+                plan: job.plan.0,
+            }));
+        }
+        // Release all locks before trying another job, so each attempt starts
+        // at the triggering account even when there are several ready runs.
+        tx.rollback().await?;
+        skipped.push(job.id);
+    }
+}
+
+async fn claim_job(
+    conn: &mut PgConnection,
+    credential: &str,
+    runner: Uuid,
+    organization: Uuid,
+    job: &ReadyJob,
+) -> Result<Option<i32>, Error> {
+    if !job.scope.lock(conn, organization).await?
+        || find_runner(conn, credential, true).await? != Some((runner, organization))
+    {
         return Ok(None);
-    };
-    let candidate: Option<ReadyJob> = sqlx::query_as(
-        "SELECT j.id, c.run_id, w.repository_id, w.source_repository_id, w.commit_oid,
-                w.untrusted, c.name, c.plan
-         FROM jobs j JOIN ci_workflow_jobs c ON c.job_id = j.id
-         JOIN ci_workflow_runs w ON w.run_id = c.run_id JOIN ci_runs r ON r.id = c.run_id
-         JOIN repositories p ON p.id = w.repository_id
-         WHERE j.kind = 'ci.workflow' AND j.organization_id = $1
-           AND p.organization_id = $1 AND r.organization_id = $1 AND r.status = 'running'
-           AND j.state = 'pending' AND j.not_before <= statement_timestamp()
-           AND j.attempt < j.max_attempts
-           AND (c.deadline_at IS NULL OR c.deadline_at > statement_timestamp())
-           AND NOT EXISTS (
-               SELECT 1 FROM ci_workflow_jobs d JOIN jobs dep ON dep.id = d.job_id
-               WHERE d.run_id = c.run_id AND d.name = ANY(c.needs) AND dep.state <> 'done'
-           )
-         ORDER BY j.not_before, j.id LIMIT 1 FOR NO KEY UPDATE OF r SKIP LOCKED",
+    }
+    let running = sqlx::query(
+        "SELECT 1 FROM ci_runs WHERE id = $1 AND status = 'running'
+         FOR NO KEY UPDATE SKIP LOCKED",
     )
-    .bind(organization)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(job) = candidate else {
+    .bind(job.run_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .is_some();
+    if !running {
         return Ok(None);
-    };
+    }
     sqlx::query(
         "UPDATE ci_workflow_jobs SET deadline_at = COALESCE(
              deadline_at, clock_timestamp() + make_interval(mins => $2)
@@ -148,41 +211,26 @@ pub async fn claim(pool: &PgPool, credential: &str) -> Result<Option<Claim>, Err
     )
     .bind(job.id)
     .bind(i32::from(job.plan.timeout_minutes))
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     // Recheck pending after acquiring the run lock. A competing transaction
     // could have changed the job between the claim snapshot and that lock.
-    let attempt: Option<i32> = sqlx::query_scalar(
+    Ok(sqlx::query_scalar(
         "UPDATE jobs j SET state = 'running', attempt = attempt + 1, lease_holder = $2,
          lease_expires_at = LEAST(w.deadline_at, r.expires_at,
                                   clock_timestamp() + $3 * interval '1 second'),
          last_error = NULL, updated_at = clock_timestamp()
          FROM ci_workflow_jobs w, ci_runners r
          WHERE j.id = $1 AND w.job_id = j.id AND r.id = $2 AND j.state = 'pending'
+           AND j.not_before <= clock_timestamp() AND j.attempt < j.max_attempts
            AND r.expires_at > clock_timestamp() AND w.deadline_at > clock_timestamp()
          RETURNING attempt",
     )
     .bind(job.id)
     .bind(runner)
     .bind(LEASE_SECONDS)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(attempt) = attempt else {
-        return Ok(None);
-    };
-    tx.commit().await?;
-    Ok(Some(Claim {
-        job_id: job.id,
-        attempt,
-        run_id: job.run_id,
-        organization_id: organization,
-        repository_id: job.repository_id,
-        source_repository_id: job.source_repository_id,
-        commit_oid: job.commit_oid,
-        untrusted: job.untrusted,
-        name: job.name,
-        plan: job.plan.0,
-    }))
+    .fetch_optional(conn)
+    .await?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,9 +272,17 @@ async fn update(
     outcome: Option<ExecutionOutcome>,
 ) -> Result<bool, Error> {
     let mut tx = pool.begin().await?;
-    let Some((runner, organization)) = lock_runner(&mut tx, credential).await? else {
+    let Some((runner, organization)) = find_runner(&mut tx, credential, false).await? else {
         return Ok(false);
     };
+    let Some(scope) = RunScope::load(&mut tx, organization, claim.run_id).await? else {
+        return Ok(false);
+    };
+    if !scope.lock(&mut tx, organization).await?
+        || find_runner(&mut tx, credential, true).await? != Some((runner, organization))
+    {
+        return Ok(false);
+    }
     if super::lock_run(&mut tx, organization, claim.run_id)
         .await?
         .as_deref()

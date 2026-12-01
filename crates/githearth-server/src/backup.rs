@@ -17,6 +17,7 @@
 use crate::{
     changesets::operations as scion,
     config::{Config, InstallationMode},
+    installation,
 };
 use aes_gcm::{
     Aes256Gcm, Nonce,
@@ -80,6 +81,8 @@ pub struct RepositoryPosition {
     /// The checkpoint read from the same PostgreSQL snapshot as the dump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_checkpoint: Option<crate::journal_auth::Checkpoint>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub journal_erased: bool,
     /// SHA-256 of the whole client-visible ref set (`ref\0oid`, sorted) read
     /// from the live repository at the recorded position, before the storage
     /// snapshot was taken. It is the expected ref set of the snapshot, the
@@ -1184,6 +1187,12 @@ fn verify_snapshot_refs(storage_root: &Path, positions: &[RepositoryPosition]) -
             None
         };
         let journal_only = evidence.is_some();
+        if position.journal_erased && path.as_ref().or(evidence.as_ref()).is_some() {
+            bail!(
+                "repository {} has storage after journal erasure",
+                position.id
+            );
+        }
         let Some(path) = path.or(evidence) else {
             if position.status == "active"
                 || position.journal_position > 0
@@ -1695,6 +1704,15 @@ pub fn read_manifest(directory: &Path) -> Result<Manifest> {
     {
         bail!("the backup manifest is missing a repository journal checkpoint");
     }
+    if manifest.repositories.iter().any(|repo| {
+        repo.journal_erased
+            && (manifest.format_version < 5
+                || repo.status != "deleted"
+                || repo.journal_position != 0
+                || repo.journal_checkpoint != Some(crate::journal_auth::Checkpoint::default()))
+    }) {
+        bail!("the backup manifest has an invalid erased repository journal");
+    }
     Ok(manifest)
 }
 
@@ -1934,6 +1952,8 @@ async fn build_backup(
     .fetch_one(&mut *conn)
     .await
     .context("cannot record the PostgreSQL position and export its snapshot")?;
+    let identity = installation::database_identity(&mut conn).await?;
+    installation::verify_backup_source(identity.as_ref(), config)?;
     let postgres = PostgresPosition {
         database,
         server_version: version,
@@ -2219,7 +2239,7 @@ async fn build_backup(
     // the backup happens: read the written archive back, verify every part,
     // extract the storage snapshot and run the same check `restore` runs.
     // Only then is the operator's output path published.
-    if let Err(error) = verify_written_archive(&archive, passphrase, staging) {
+    if let Err(error) = verify_written_archive(&archive, passphrase, staging, identity.as_ref()) {
         let _ = fs::remove_file(&archive);
         return Err(error);
     }
@@ -2253,11 +2273,15 @@ async fn build_backup(
     })
 }
 
-/// Verifies the written archive before publication. For Hybrid storage, the
-/// extracted journal (including archived segments) must match the checkpoint
-/// captured in the exported PostgreSQL snapshot, and the extracted refs must
-/// match the recorded ref digest and journal replay.
-fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> Result<()> {
+/// Verifies the archive's checksums and installation identity before publication.
+/// For Hybrid storage, the extracted journal must match the exported database's
+/// checkpoint, and the refs must match the manifest digest and journal replay.
+fn verify_written_archive(
+    archive: &Path,
+    passphrase: &[u8],
+    staging: &Path,
+    identity: Option<&installation::Identity>,
+) -> Result<()> {
     let verify = staging.join("verify");
     fs::create_dir_all(&verify)?;
     let payload = verify.join("payload.tar");
@@ -2278,10 +2302,15 @@ fn verify_written_archive(archive: &Path, passphrase: &[u8], staging: &Path) -> 
     verify_parts(&root, &manifest)?;
     let storage_dir = verify.join("storage");
     extract_tar(&root.join("storage.tar"), &storage_dir)?;
-    archived_configuration(&root, &storage_dir, &manifest)?;
+    // The output directory may be reached through a symlink. Resolve the
+    // extracted root before the verifiers open its path without following links.
+    let storage_dir = storage_dir.canonicalize()?;
+    let mut archived = archived_configuration(&root, &storage_dir, &manifest)?;
+    archived.storage_root = storage_dir.clone();
+    installation::verify_archived_identity(identity, &archived)?;
     if let Some(inventory) = &manifest.scion {
         verify_objects(&storage_dir, &manifest.objects)?;
-        return scion::verify_objects(&storage_dir.canonicalize()?, inventory);
+        return scion::verify_objects(&storage_dir, inventory);
     }
     let storage = Storage::open_existing(&storage_dir)?;
     verify_objects(&storage_dir, &manifest.objects)?;
@@ -2322,6 +2351,13 @@ async fn repository_positions(
     conn: &mut sqlx::PgConnection,
     repair_tail: bool,
 ) -> Result<Vec<RepositoryPosition>> {
+    let pending_erasure: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM repositories r JOIN organizations o ON o.id = r.organization_id \
+         WHERE o.deleted_at IS NOT NULL AND o.erasure_completed_at IS NULL)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    anyhow::ensure!(!pending_erasure, "repository storage erasure is pending");
     let rows: Vec<(Uuid, String, String, i64, i64)> = sqlx::query_as(
         "SELECT r.id, r.status, r.object_format, r.journal_applied, \
                 COALESCE((SELECT max(p.journal_sequence) FROM repository_pushes p \
@@ -2348,6 +2384,12 @@ async fn repository_positions(
         let checkpoint = head.checkpoint()?;
         let path = snapshot_repository_path(&storage, id, &status)?
             .or(snapshot_evidence_path(&storage, id, &status)?);
+        if head.erased {
+            anyhow::ensure!(
+                status == "deleted" && path.is_none(),
+                "repository {id} has invalid storage or status after journal erasure"
+            );
+        }
         let journal_position = if let Some(path) = &path {
             let verified = journal::verify(path);
             let sequence = match verified {
@@ -2390,6 +2432,7 @@ async fn repository_positions(
             journal_position,
             journal_applied: journal_applied.max(0) as u64,
             journal_checkpoint: Some(checkpoint),
+            journal_erased: head.erased,
             refs_digest: None,
         });
     }
@@ -2546,6 +2589,56 @@ fn restored_data_key_directory(archived: &Config) -> PathBuf {
         .unwrap_or_else(|| archived.data_key_directory())
 }
 
+pub async fn require_restored_access_clear(pool: &PgPool) -> Result<()> {
+    let pending: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM restore_access_pending)")
+        .fetch_one(pool)
+        .await?;
+    anyhow::ensure!(
+        !pending,
+        "restored installation is isolated; review restored access and run recover-restored-access"
+    );
+    Ok(())
+}
+
+/// Fallback when post-snapshot revocations cannot be replayed. The operator
+/// reviews restored authorization separately before allowing service to resume.
+pub async fn recover_restored_access(pool: &PgPool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let claimed = sqlx::query("DELETE FROM restore_access_pending")
+        .execute(&mut *tx)
+        .await?;
+    anyhow::ensure!(
+        claimed.rows_affected() == 1,
+        "no restored access recovery is pending"
+    );
+    sqlx::raw_sql(
+        "DELETE FROM sessions;
+         UPDATE access_tokens SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
+         UPDATE ssh_keys SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
+         UPDATE ci_runners SET revoked_at = clock_timestamp() WHERE revoked_at IS NULL;
+         UPDATE service_accounts SET disabled_at = clock_timestamp() WHERE disabled_at IS NULL;
+         UPDATE accounts SET suspended = true, must_change_password = true WHERE deleted_at IS NULL;
+         INSERT INTO restored_email_history (account_id, email)
+         SELECT account_id, lower(btrim(email)) FROM (
+             SELECT account_id, email FROM email_verifications
+             UNION ALL SELECT account_id, previous_email FROM email_changes
+             UNION ALL SELECT account_id, new_email FROM email_changes
+             UNION ALL SELECT account_id, email FROM password_reset_tokens
+         ) requests WHERE email IS NOT NULL
+         ON CONFLICT DO NOTHING;
+         DELETE FROM password_reset_tokens;
+         DELETE FROM email_verifications;
+         DELETE FROM email_changes;
+         DELETE FROM email_intents;
+         UPDATE invitations SET expires_at = statement_timestamp()
+            WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > statement_timestamp();",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
     if options.passphrase.is_empty() {
         return Err(ArchiveError::MissingKey.into());
@@ -2661,6 +2754,13 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
             ..Config::default()
         })
         .await?;
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS restore_access_pending (pending boolean PRIMARY KEY CHECK (pending));
+             INSERT INTO restore_access_pending VALUES (true) ON CONFLICT DO NOTHING;",
+        )
+        .execute(&pool)
+        .await
+        .context("cannot isolate the restored database")?;
         let verification = if let Some(expected) = &manifest.scion {
             let mut conn = pool.acquire().await?;
             let actual = scion::inventory(&mut conn).await?;
@@ -2679,6 +2779,10 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
         };
         let verification = match verification {
             Ok(()) => {
+                verify_objects(&staged_storage, &manifest.objects)?;
+                if manifest.scion.is_none() {
+                    verify_snapshot_refs(&staged_storage, &manifest.repositories)?;
+                }
                 let identity_config = Config {
                     storage_root: staged_storage.canonicalize()?,
                     ..archived.clone()
@@ -2728,12 +2832,6 @@ pub async fn run_restore(options: &RestoreOptions) -> Result<RestoreReport> {
         };
         pool.close().await;
         verification?;
-        // Every object's recorded checksum, and the manifest's inventory,
-        // before the storage tree is published to the destination.
-        verify_objects(&staged_storage, &manifest.objects)?;
-        if manifest.scion.is_none() {
-            verify_snapshot_refs(&staged_storage, &manifest.repositories)?;
-        }
 
         archived
             .installation_mode
@@ -2824,6 +2922,20 @@ async fn verify_restored(pool: &PgPool, storage: &Storage, manifest: &Manifest) 
             }
             continue;
         };
+        if position.journal_erased {
+            let organization_erased: bool = sqlx::query_scalar(
+                "SELECT o.deleted_at IS NOT NULL AND o.erasure_completed_at IS NOT NULL \
+                 FROM repositories r JOIN organizations o ON o.id = r.organization_id \
+                 WHERE r.id = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+            anyhow::ensure!(
+                *status == "deleted" && organization_erased,
+                "repository {id} has an erased journal without completed organization erasure"
+            );
+        }
         let path = if manifest.format_version >= 5 {
             snapshot_repository_path(storage, *id, status)?
                 .or(snapshot_evidence_path(storage, *id, status)?)
@@ -2880,10 +2992,24 @@ async fn verify_restored(pool: &PgPool, storage: &Storage, manifest: &Manifest) 
     }
     if manifest.format_version >= 5 {
         let mut conn = pool.acquire().await?;
+        let has_erased_column: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute
+             WHERE attrelid = 'repository_journal_heads'::regclass
+               AND attname = 'erased' AND NOT attisdropped)",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
         for position in &manifest.repositories {
             let id = position.id;
-            let head = crate::journal_auth::read_head(&mut conn, id, false).await?;
-            if head.legacy || Some(head.checkpoint()?) != position.journal_checkpoint {
+            let head = if has_erased_column {
+                crate::journal_auth::read_head(&mut conn, id, false).await?
+            } else {
+                crate::journal_auth::read_pre_erasure_head(&mut conn, id).await?
+            };
+            if head.legacy
+                || head.erased != position.journal_erased
+                || Some(head.checkpoint()?) != position.journal_checkpoint
+            {
                 bail!(
                     "repository {id} restored PostgreSQL journal checkpoint disagrees with the manifest"
                 );
@@ -3392,6 +3518,7 @@ esac > "$archive"
             &archive,
             b"storage-check",
             &directory.path().join("staging"),
+            None,
         )
         .unwrap_err()
         .to_string();
@@ -3627,6 +3754,7 @@ esac > "$archive"
             journal_position: tail,
             journal_applied: tail - 1,
             journal_checkpoint: None,
+            journal_erased: false,
             refs_digest: None,
         };
         let refs = HashMap::from([(MARKER_LOST.to_owned(), commit.parse().unwrap())]);
@@ -3703,6 +3831,7 @@ esac > "$archive"
                 journal_position: forged,
                 journal_applied: forged - 1,
                 journal_checkpoint: None,
+                journal_erased: false,
                 refs_digest: None,
             };
             let error = verify_snapshot_refs(directory.path(), &[position])
@@ -3752,6 +3881,7 @@ esac > "$archive"
             journal_position: marker,
             journal_applied: prepared,
             journal_checkpoint: None,
+            journal_erased: false,
             refs_digest: None,
         };
         fs::write(bare.join(reference), format!("{old}\n")).unwrap();
@@ -3810,6 +3940,7 @@ esac > "$archive"
             journal_position: tail,
             journal_applied: committed,
             journal_checkpoint: None,
+            journal_erased: false,
             refs_digest: None,
         };
         verify_snapshot_refs(directory.path(), std::slice::from_ref(&position)).unwrap();

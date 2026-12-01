@@ -138,6 +138,7 @@ async fn apply_once_true_and_rows_created() {
         .unwrap();
     assert_eq!(ja, 0, "apply_committed must not move the resume mark");
 
+    drop(conn);
     pool.close().await;
 }
 
@@ -180,6 +181,7 @@ async fn apply_twice_no_duplicates() {
             .await
             .unwrap();
     assert_eq!(count, 1);
+    drop(conn);
     pool.close().await;
 }
 
@@ -242,6 +244,7 @@ async fn out_of_order_keeps_highest_watermark() {
             .await
             .unwrap();
     assert_eq!(count, 2);
+    drop(conn);
     pool.close().await;
 }
 
@@ -379,6 +382,7 @@ async fn all_invalid_cases_table_driven() {
             "case '{label}' should be Invalid, got {err:?}"
         );
     }
+    drop(conn);
     pool.close().await;
 }
 
@@ -402,6 +406,7 @@ async fn advance() {
         .await
         .unwrap();
     assert_eq!(ja, 7);
+    drop(conn);
     pool.close().await;
 }
 
@@ -420,6 +425,7 @@ async fn applied_through() {
         pushes::applied_through(&mut conn, repo_id).await.unwrap(),
         42
     );
+    drop(conn);
     pool.close().await;
 }
 
@@ -664,6 +670,7 @@ async fn sha256_oid_accepted() {
             .unwrap()
             .0
     );
+    drop(conn);
     pool.close().await;
 }
 
@@ -732,6 +739,160 @@ async fn check_constraints_in_database() {
     );
 
     pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL"]
+async fn opposite_fork_pushes_cancel_auto_merge_in_chain_order() {
+    use std::time::Duration;
+
+    let pool = pool().await;
+    let mut tenants = [fixture(&pool).await, fixture(&pool).await];
+    tenants.sort_unstable_by_key(|&(org, _, _)| org);
+    let [(low_org, _, _), (high_org, _, _)] = tenants;
+    let mut pulls = Vec::new();
+    let mut pushes = Vec::new();
+    for i in 0..tenants.len() {
+        let (source_org, pusher, _) = tenants[i];
+        let (_, enabler, target) = tenants[1 - i];
+        let source = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO repositories
+             (id, organization_id, name, created_by, operation_id, status, visibility, parent_repository_id)
+             VALUES ($1, $2, 'fork', $3, $4, 'active', 'private', $5)",
+        )
+        .bind(source)
+        .bind(source_org)
+        .bind(pusher)
+        .bind(Uuid::new_v4())
+        .bind(target)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let pull = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO pull_requests (id, repository_id, number, title, author_id,
+                 source_repository_id, source_branch, target_branch)
+             VALUES ($1, $2, 1, 'Fork pull', $3, $4, 'feature', 'main')",
+        )
+        .bind(pull)
+        .bind(target)
+        .bind(pusher)
+        .bind(source)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO auto_merges (pull_request_id, method, source_oid, enabled_by)
+             VALUES ($1, 'merge', $2, $3)",
+        )
+        .bind(pull)
+        .bind(sha1('a'))
+        .bind(enabler)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Materialize both chains before the test takes the lower lock.
+        sqlx::query(
+            "INSERT INTO audit_events (id, organization_id, actor_id, kind)
+             VALUES ($1, $2, $3, 'test.fixture')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(source_org)
+        .bind(pusher)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pulls.push(pull);
+        pushes.push((
+            source,
+            Record {
+                sequence: 1,
+                operation: Uuid::new_v4(),
+                kind: Kind::Prepared,
+                prepared_sequence: None,
+                actor: Some(pusher),
+                principal: None,
+                origin: None,
+                updates: vec![Update {
+                    old: sha1('a'),
+                    new: sha1('b'),
+                    reference: "refs/heads/feature".into(),
+                }],
+            },
+        ));
+    }
+
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT chain FROM audit_chain WHERE chain = $1 FOR UPDATE")
+        .bind(low_org)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let mut running = Vec::new();
+    for (repository, record) in pushes {
+        let mut conn = pool.acquire().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        running.push(tokio::spawn(async move {
+            pushes::apply_committed(&mut conn, repository, &record).await
+        }));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting: bool =
+                    sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1)) > 0")
+                        .bind(pid)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replay is blocked on the lower audit chain");
+    }
+
+    sqlx::query("SELECT chain FROM audit_chain WHERE chain = $1 FOR UPDATE NOWAIT")
+        .bind(high_org)
+        .execute(&mut *gate)
+        .await
+        .expect("neither replay took the higher chain first");
+    gate.commit().await.unwrap();
+    for task in running {
+        let (inserted, retargeted) = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("replay completed")
+            .unwrap()
+            .unwrap();
+        assert!(inserted);
+        assert!(retargeted.is_empty());
+    }
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM auto_merges WHERE pull_request_id = ANY($1)")
+            .bind(&pulls)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+    for (org, _, _) in tenants {
+        let events: Vec<String> = sqlx::query_scalar(
+            "SELECT kind FROM audit_events WHERE organization_id = $1 AND kind <> 'test.fixture'
+             ORDER BY kind",
+        )
+        .bind(org)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            events,
+            ["pull_request.auto_merge_cancelled", "repository.pushed"]
+        );
+    }
 }
 
 #[tokio::test]

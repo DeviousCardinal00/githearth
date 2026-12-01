@@ -348,19 +348,13 @@ pub async fn execute_intent(
         }
     };
 
-    // 2. Serialize every ref writer on the source fork (if any) and then on
-    // this repository. A cross-repository merge reads and fetches the fork's
-    // head, so it must exclude a concurrent push to or deletion of the fork.
-    // The lock order matches fork creation (fork before parent); the target
-    // lock is held to the end.
+    // 2. A cross-repository merge fetches the fork's head. Hold both
+    // storage guards in UUID order through publication and replay.
     let cross_repo = source_repository_id != repository_id;
-    let source_guard = if cross_repo {
-        Some(state.storage.lock_repository(source_repository_id).await?)
-    } else {
-        None
-    };
-    let target_guard = state.storage.lock_repository(repository_id).await?;
-    let guards = Arc::new((source_guard, target_guard));
+    let guards = Arc::new(
+        crate::locks::repository_storage(&state.storage, source_repository_id, repository_id)
+            .await?,
+    );
 
     let repo_path = state.storage.repository_path(repository_id);
     let timeout = Duration::from_secs(state.config.git_timeout_seconds);
@@ -569,12 +563,12 @@ pub async fn execute_intent(
             .fetch_one(&mut *conn)
             .await?;
         let actor_username: String =
-            sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1")
+            sqlx::query_scalar("SELECT COALESCE(username, id::text) FROM accounts WHERE id = $1")
                 .bind(intent.actor_id)
                 .fetch_one(&mut *conn)
                 .await?;
         let pr_author_username: String =
-            sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1")
+            sqlx::query_scalar("SELECT COALESCE(username, id::text) FROM accounts WHERE id = $1")
                 .bind(pull.author_id)
                 .fetch_one(&mut *conn)
                 .await?;

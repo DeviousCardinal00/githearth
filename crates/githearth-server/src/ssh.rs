@@ -24,7 +24,7 @@ use uuid::Uuid;
 // Types (ADR 0005, SSH key authentication and Git admission)
 // ------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SshIdentity {
     pub account: Uuid,
     /// Set when the key belongs to a service account; `account` is then nil.
@@ -33,6 +33,7 @@ pub struct SshIdentity {
     pub read_only: bool,
 }
 
+/// Resolves a key fingerprint to its current identity, with a stable key ID.
 pub type Authenticate = Arc<
     dyn Fn(String) -> BoxFuture<'static, Result<Option<SshIdentity>, sqlx::Error>> + Send + Sync,
 >;
@@ -103,7 +104,7 @@ pub fn parse_command(cmd: &str) -> Option<(Want, String, String)> {
 // ------------------------------------------------------------------
 
 struct ConnectionState {
-    identity: Mutex<Option<SshIdentity>>,
+    identity: Mutex<Option<(SshIdentity, String)>>,
     git_protocol: Mutex<Option<String>>,
     unauthenticated_permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     /// Direct handle to git's stdin, used from the data() callback.
@@ -159,11 +160,14 @@ impl russh::server::Handler for SshHandler {
         _user: &str,
         key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<russh::server::Auth, Self::Error> {
-        let fp = key.public_key.fingerprint(russh::keys::HashAlg::Sha256);
-        let result = (self.authenticate)(fp.to_string()).await?;
+        let fp = key
+            .public_key
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        let result = (self.authenticate)(fp.clone()).await?;
         match result {
             Some(identity) => {
-                *self.conn.identity.lock().unwrap() = Some(identity);
+                *self.conn.identity.lock().unwrap() = Some((identity, fp));
                 Ok(russh::server::Auth::Accept)
             }
             None => Ok(russh::server::Auth::Reject {
@@ -178,7 +182,7 @@ impl russh::server::Handler for SshHandler {
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         let identity = self.conn.identity.lock().unwrap().clone();
-        if let Some(id) = &identity {
+        if let Some((id, _)) = &identity {
             tracing::info!(
                 account_id = %id.account,
                 service_account_id = ?id.service_account,
@@ -248,8 +252,8 @@ impl russh::server::Handler for SshHandler {
         let identity = self.conn.identity.lock().unwrap().clone();
         let git_protocol = self.conn.git_protocol.lock().unwrap().clone();
 
-        let identity = match identity {
-            Some(id) => id,
+        let (identity, fingerprint) = match identity {
+            Some(authenticated) => authenticated,
             None => return refuse(session, channel, b"githearth: repository not found\n"),
         };
 
@@ -299,9 +303,18 @@ impl russh::server::Handler for SshHandler {
         )
         .await
         {
-            Ok(a) => a,
+            Ok(a) => {
+                git_admission::record_admission(&state, Ok(()));
+                a
+            }
             Err(e) => {
+                git_admission::record_admission(&state, Err(e.1));
                 let msg = match e.0 {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                        if e.1 == crate::facts::FEDERATION_UNAVAILABLE =>
+                    {
+                        "githearth: federation-required organization is unavailable\n"
+                    }
                     axum::http::StatusCode::GONE => "githearth: repository is gone\n",
                     axum::http::StatusCode::NOT_FOUND => "githearth: repository not found\n",
                     _ => "githearth: not permitted\n",
@@ -351,7 +364,7 @@ impl russh::server::Handler for SshHandler {
             if let Err(e) = state.storage.remove_stale_locks(repo_id) {
                 tracing::warn!(repository_id = %repo_id, error = %e, "cannot remove stale ref locks");
             }
-            if let Err(_e) = pushes::replay(&state, repo_id).await {
+            if let Err(_e) = pushes::replay_with_deferred_auto_merge(&state, repo_id).await {
                 return refuse(
                     session,
                     channel,
@@ -379,12 +392,13 @@ impl russh::server::Handler for SshHandler {
             operation
                 .zip(repo_guard.as_ref())
                 .map_or((None, None), |(op_id, guard)| {
+                    let (actor, principal) = admitted.actor.journal_actor();
                     let (journal, publication) = crate::journal_auth::Publication::register(
                         &state,
                         repo_id,
                         op_id,
-                        admitted.account,
-                        None,
+                        actor,
+                        principal,
                         None,
                         Arc::new((guard.clone(), maintenance_permit.clone())),
                     );
@@ -421,7 +435,8 @@ impl russh::server::Handler for SshHandler {
 
         if let Some(op_id) = operation {
             let (kind, cred_id) = match &admitted.credential {
-                crate::git_admission::CredentialRef::Password => ("password", None),
+                crate::git_admission::CredentialRef::Password
+                | crate::git_admission::CredentialRef::VerifiedPassword(_) => ("password", None),
                 crate::git_admission::CredentialRef::Session => ("session", None),
                 crate::git_admission::CredentialRef::Token(id) => ("token", Some(*id)),
                 crate::git_admission::CredentialRef::SshKey(id) => ("ssh_key", Some(*id)),
@@ -441,6 +456,34 @@ impl russh::server::Handler for SshHandler {
                     channel,
                     "githearth: repository not found\n".as_bytes(),
                 );
+            }
+        }
+
+        if want == Want::Fetch {
+            // The key and principal must still match the authenticated
+            // connection, and the same repository must still allow fetches.
+            match (self.authenticate)(fingerprint).await {
+                Ok(Some(current)) if current == identity => {}
+                Ok(_) => return refuse(session, channel, b"githearth: repository not found\n"),
+                Err(_) => return refuse(session, channel, b"githearth: service unavailable\n"),
+            }
+            match git_admission::admit_identity(
+                &state,
+                &identity,
+                git_admission::CredentialRef::SshKey(identity.key_id),
+                &org,
+                &repo,
+                Want::Fetch,
+            )
+            .await
+            {
+                Ok(current)
+                    if current.repository.id == repo_id
+                        && current.organization == admitted.organization => {}
+                Err(e) if e.0 == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
+                    return refuse(session, channel, b"githearth: service unavailable\n");
+                }
+                _ => return refuse(session, channel, b"githearth: repository not found\n"),
             }
         }
 
@@ -497,7 +540,6 @@ impl russh::server::Handler for SshHandler {
             tokio::spawn(async move {
                 // The hook token must outlive git, which runs the hooks.
                 let _token_guard = token_guard;
-                let _repo_guard = repo_guard;
                 let _maintenance_permit = maintenance_permit;
                 let exit_code = stream_git_io(
                     channel,
@@ -548,6 +590,7 @@ impl russh::server::Handler for SshHandler {
                     }
                 }
 
+                drop(repo_guard);
                 // exit-status, then EOF, then close: OpenSSH waits for the close.
                 let _ = handle.exit_status_request(channel, exit_code).await;
                 let _ = handle.eof(channel).await;

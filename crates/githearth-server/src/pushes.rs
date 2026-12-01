@@ -91,6 +91,7 @@ pub async fn apply_committed(
     }
 
     let mut tx = conn.begin().await?;
+    crate::locks::audit_actor(&mut tx, actor).await?;
     let rows_affected = sqlx::query(
         "INSERT INTO repository_pushes (repository_id, journal_sequence, operation_id, actor_id)
          VALUES ($1, $2, $3, $4)
@@ -135,21 +136,23 @@ pub async fn apply_committed(
         // A push to a pull request's source branch re-targets or cancels any
         // auto-merge on it (see `auto_merge::apply_source_update`). The re-targeted ids are
         // returned so the caller can re-drive their auto-merge afterward.
+        let mut cancelled = Vec::new();
         for u in &prepared.updates {
-            retargeted.extend(
-                crate::auto_merge::apply_source_update(
-                    &mut tx,
-                    &locked_pulls,
-                    repository_id,
-                    &u.reference,
-                    &u.old,
-                    &u.new,
-                    actor,
-                )
-                .await?,
-            );
+            let update = crate::auto_merge::apply_source_update(
+                &mut tx,
+                &locked_pulls,
+                repository_id,
+                &u.reference,
+                &u.old,
+                &u.new,
+                actor,
+            )
+            .await?;
+            retargeted.extend(update.retargeted);
+            cancelled.extend(update.cancelled);
         }
 
+        crate::auto_merge::enqueue_source_rechecks(&mut tx, &mut retargeted, actor.id).await?;
         // A branch push may move the source branch of open pull requests, so
         // re-request reviews from the changed files' code owners.
         if !branches.is_empty() {
@@ -162,7 +165,7 @@ pub async fn apply_committed(
                 "SELECT pr.id, r.organization_id FROM pull_requests pr \
                  JOIN repositories r ON r.id = pr.repository_id \
                  WHERE pr.source_repository_id = $1 AND pr.state = 'open' AND NOT pr.draft \
-                   AND pr.source_branch = ANY($2)",
+                   AND pr.source_branch = ANY($2) ORDER BY pr.id",
             )
             .bind(repository_id)
             .bind(&branches)
@@ -180,17 +183,27 @@ pub async fn apply_committed(
                 .await?;
             }
         }
+        let organization: Uuid =
+            sqlx::query_scalar("SELECT organization_id FROM repositories WHERE id = $1")
+                .bind(repository_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        crate::locks::audit_chains(
+            &mut tx,
+            std::iter::once(organization).chain(cancelled.iter().map(|&(_, org)| org)),
+        )
+        .await?;
+        crate::auto_merge::audit_source_cancellations(&mut tx, cancelled, actor).await?;
         let audit_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO audit_events (id, organization_id, actor_id, actor_kind, actor_account_id, kind)
-             SELECT $1, r.organization_id, $2, $3, $4, 'repository.pushed'
-             FROM repositories r WHERE r.id = $5",
+             VALUES ($1, $5, $2, $3, $4, 'repository.pushed')",
         )
         .bind(audit_id)
         .bind(actor.id)
         .bind(actor.kind)
         .bind(actor.account)
-        .bind(repository_id)
+        .bind(organization)
         .execute(&mut *tx)
         .await?;
         let credential: Option<(String, Option<Uuid>)> = sqlx::query_as(
@@ -205,8 +218,7 @@ pub async fn apply_committed(
         };
         sqlx::query(
             "INSERT INTO outbox_events (id, organization_id, kind, payload)
-             SELECT $1, r.organization_id, 'repository.pushed', $2
-             FROM repositories r WHERE r.id = $3",
+             VALUES ($1, $3, 'repository.pushed', $2)",
         )
         .bind(audit_id)
         .bind(serde_json::json!({
@@ -224,7 +236,7 @@ pub async fn apply_committed(
                 "new": u.new,
             })).collect::<Vec<_>>(),
         }))
-        .bind(repository_id)
+        .bind(organization)
         .execute(&mut *tx)
         .await?;
     }

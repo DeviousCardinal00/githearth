@@ -936,3 +936,126 @@ async fn admit_account_read_grant_with_want_push_is_refused() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via GITHEARTH_TEST_DATABASE_URL; see docs/foundation.md"]
+async fn queued_http_fetches_recheck_revoked_credentials_before_spawn() {
+    let (pool, owner, org_slug, storage_root) = setup().await;
+    let (org_id, username): (Uuid, String) = sqlx::query_as(
+        "SELECT o.id, a.username FROM organizations o JOIN accounts a ON a.id = $2 WHERE o.slug = $1",
+    )
+    .bind(&org_slug)
+    .bind(owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let repo = create_active_repo(&pool, org_id, "repo", owner).await;
+    set_password(&pool, owner, "correctpass").await;
+    let state = AppState::new(
+        pool.clone(),
+        Config {
+            database_url: std::env::var("GITHEARTH_TEST_DATABASE_URL").unwrap(),
+            storage_root: storage_root.path().to_path_buf(),
+            git_concurrency: 1,
+            git_wait_millis: 10_000,
+            ..Config::default()
+        },
+    )
+    .await
+    .unwrap();
+    state
+        .storage
+        .create(
+            repo,
+            Uuid::new_v4(),
+            githearth_git::layout::ObjectFormat::Sha1,
+        )
+        .unwrap();
+    let app = router(state.clone());
+    let (status, session) = request(
+        &app,
+        "POST",
+        "/api/v1/login",
+        None,
+        None,
+        json!({"username": username, "password": "correctpass"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let session = session["token"].as_str().unwrap();
+    let (status, token) = request(
+        &app,
+        "POST",
+        "/api/v1/user/tokens",
+        Some(session),
+        None,
+        json!({
+            "name": "queued-fetch",
+            "subject": {"kind": "account"},
+            "scopes": ["repo:read"],
+            "audience": ["git"],
+            "resource_set": [{"type": "repository", "id": repo}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{token}");
+    let token_auth = basic_auth(&username, token["token"].as_str().unwrap());
+    let password_auth = basic_auth(&username, "correctpass");
+    let advertisement = format!("/{org_slug}/repo.git/info/refs?service=git-upload-pack");
+    let advertisement_request = |authorization: &str| {
+        Request::get(&advertisement)
+            .header("authorization", authorization)
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(advertisement_request(&password_auth))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let permit = state.git_scheduler.acquire(org_id).await;
+    let queued = [
+        advertisement_request(&token_auth),
+        advertisement_request(&password_auth),
+        Request::post(format!("/{org_slug}/repo.git/git-upload-pack"))
+            .header("authorization", token_auth)
+            .body(Body::empty())
+            .unwrap(),
+    ]
+    .map(|request| tokio::spawn(app.clone().oneshot(request)));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let mut metrics = String::new();
+            githearth_server::metrics::render(&state, &[], &mut metrics, &mut 0).await;
+            if metrics.contains(
+                "githearth_git_admissions_total{outcome=\"succeeded\",reason=\"none\"} 4\n",
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("all queued fetches must reach admission while the slot is held");
+    let (status, _) = request(
+        &app,
+        "DELETE",
+        &format!("/api/v1/user/tokens/{}", token["id"].as_str().unwrap()),
+        Some(session),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    set_password(&pool, owner, "rotated-password").await;
+    drop(permit);
+    for response in queued {
+        let response = response.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers().contains_key("www-authenticate"));
+    }
+}

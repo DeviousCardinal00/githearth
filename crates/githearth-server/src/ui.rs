@@ -441,6 +441,22 @@ pub(crate) fn unavailable_page(username: Option<&str>) -> UiError {
     ))
 }
 
+pub(crate) fn federation_unavailable_page(username: Option<&str>) -> UiError {
+    UiError(Box::new(
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Html(render_page(
+                "Unavailable",
+                username,
+                None,
+                false,
+                "<h1>Federation-required organization is unavailable</h1>",
+            )),
+        )
+            .into_response(),
+    ))
+}
+
 fn busy_page() -> UiError {
     UiError(Box::new(
         (
@@ -766,6 +782,9 @@ async fn logout_submit(
         .begin()
         .await
         .map_err(|_| unavailable_page(Some(&account.username)))?;
+    crate::locks::audit_actor(&mut tx, crate::AuditActor::account(account.id))
+        .await
+        .map_err(|_| unavailable_page(Some(&account.username)))?;
     if sqlx::query("DELETE FROM sessions WHERE token_hash=$1")
         .bind(&token_hash)
         .execute(&mut *tx)
@@ -860,6 +879,12 @@ async fn organization(
         .await
         .map_err(|_| unavailable_page(Some(&account.username)))?
         .ok_or_else(|| not_found_page(Some(&account.username)))?;
+    if facts::federation_unavailable(&mut conn, &facts)
+        .await
+        .map_err(|_| unavailable_page(Some(&account.username)))?
+    {
+        return Err(federation_unavailable_page(Some(&account.username)));
+    }
     let org_read = state
         .authz
         .authorize(&facts.request(
@@ -1470,6 +1495,9 @@ async fn repository(
                         .await
                     {
                         Ok(loaded) => loaded,
+                        Err(e) if e.message() == facts::FEDERATION_UNAVAILABLE => {
+                            return Err(federation_unavailable_page(Some(&account.username)));
+                        }
                         Err(e) if repository_api::is_moved_away(&e) => {
                             return Err(moved_away_page(Some(&account.username)));
                         }

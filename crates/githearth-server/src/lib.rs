@@ -20,6 +20,7 @@ pub mod dns;
 pub mod doctor;
 mod edits;
 pub mod email_verification;
+mod erasure;
 pub mod export;
 pub mod facts;
 pub mod fairness;
@@ -39,6 +40,7 @@ pub mod jobs;
 #[doc(hidden)]
 pub mod journal_auth;
 pub mod limits;
+mod locks;
 mod login_throttle;
 pub mod mail;
 pub mod maintenance;
@@ -65,6 +67,7 @@ pub mod repositories;
 pub mod repository_api;
 pub mod repository_restore;
 pub mod secrets;
+mod service_accounts;
 mod settings_ui;
 pub mod setup;
 pub mod ssh;
@@ -565,10 +568,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/me", get(me))
-        .route(
-            "/api/v1/password-reset/redeem",
-            post(account_admin::redeem_password_reset),
-        )
+        .merge(account_admin::recovery_router())
         .merge(browse::router())
         .merge(tokens::router());
     let json = if preview {
@@ -602,6 +602,8 @@ pub fn router(state: AppState) -> Router {
             .merge(audit::router())
             .merge(ui::router())
             .merge(account_admin::router())
+            .merge(erasure::router())
+            .merge(service_accounts::router())
             .merge(email_verification::router())
             .merge(identity::router())
             .merge(notification_email::router())
@@ -1184,11 +1186,13 @@ pub async fn reset_admin(pool: &PgPool, username: &str) -> anyhow::Result<ResetC
     sqlx::query("SELECT pg_advisory_xact_lock(706918231)")
         .execute(&mut *tx)
         .await?;
-    let id: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM accounts WHERE username = $1 FOR NO KEY UPDATE")
-            .bind(username)
-            .fetch_optional(&mut *tx)
-            .await?;
+    account_admin::lock_enabled_admins(&mut tx).await?;
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE username = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
+    )
+    .bind(username)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some(id) = id else {
         anyhow::bail!("no account named `{username}`; create one with bootstrap-admin first");
     };
@@ -1288,6 +1292,12 @@ pub(crate) async fn verify_password(
 pub(crate) struct VerifiedPassword {
     pub(crate) id: Uuid,
     hash: String,
+}
+
+impl VerifiedPassword {
+    fn fingerprint(&self) -> [u8; 32] {
+        Sha256::digest(self.hash.as_bytes()).into()
+    }
 }
 
 /// Verifies a password while holding a caller-supplied authentication slot.
@@ -1557,6 +1567,16 @@ impl Actor {
             Actor::Run { id, account, .. } => AuditActor::run(*id, *account),
         }
     }
+
+    pub(crate) fn journal_actor(&self) -> (Uuid, Option<githearth_git::journal::Principal>) {
+        use githearth_git::journal::Principal;
+
+        match self {
+            Actor::Account { account, .. } => (account.id, None),
+            Actor::ServiceAccount { id, .. } => (*id, Some(Principal::ServiceAccount)),
+            Actor::Run { id, account, .. } => (*id, Some(Principal::Run { account: *account })),
+        }
+    }
 }
 
 /// Authenticates a Bearer credential. A session token yields its real
@@ -1659,7 +1679,7 @@ pub async fn authenticate_access_token_actor(
     token_hash: Vec<u8>,
     transport: Transport,
 ) -> ApiResult<(Actor, Uuid)> {
-    let result = lookup_access_token_actor(pool, &token_hash, transport).await?;
+    let result = lookup_access_token_actor(pool, Some(&token_hash), None, transport).await?;
     touch_token(pool, &token_hash).await;
     Ok(result)
 }
@@ -1679,7 +1699,7 @@ pub(crate) async fn revalidate_api_credential(
             })
         }
         Credential::AccessToken { token_hash } => {
-            lookup_access_token_actor(conn, token_hash, Transport::Api)
+            lookup_access_token_actor(conn, Some(token_hash), None, Transport::Api)
                 .await
                 .map(|(actor, _)| actor)
         }
@@ -1688,7 +1708,8 @@ pub(crate) async fn revalidate_api_credential(
 
 async fn lookup_access_token_actor<'e>(
     executor: impl sqlx::PgExecutor<'e>,
-    token_hash: &[u8],
+    token_hash: Option<&[u8]>,
+    token_id: Option<Uuid>,
     transport: Transport,
 ) -> ApiResult<(Actor, Uuid)> {
     let row = sqlx::query(
@@ -1698,18 +1719,22 @@ async fn lookup_access_token_actor<'e>(
                   OR (t.legacy_deadline IS NOT NULL AND t.legacy_deadline <= clock_timestamp())) AS expired, \
                 a.id AS a_id, a.username, a.is_admin, a.suspended AS a_suspended, \
                 a.must_change_password AS a_mcp, \
-                sa.organization_id AS sa_org, (sa.disabled_at IS NOT NULL) AS sa_disabled, \
+                sa.organization_id AS sa_org, (sa.disabled_at IS NOT NULL OR so.suspended) AS sa_disabled, \
                 r.organization_id AS run_org, r.triggered_by, r.status AS run_status, \
-                (r.ended_at IS NOT NULL) AS run_ended, \
+                (r.ended_at IS NOT NULL OR ro.suspended) AS run_ended, \
                 ar.suspended AS ar_suspended, ar.must_change_password AS ar_mcp \
          FROM access_tokens t \
          LEFT JOIN accounts a ON a.id = t.account_id \
          LEFT JOIN service_accounts sa ON sa.id = t.service_account_id \
+         LEFT JOIN organizations so ON so.id = sa.organization_id \
          LEFT JOIN ci_runs r ON r.id = t.run_id \
+         LEFT JOIN organizations ro ON ro.id = r.organization_id \
          LEFT JOIN accounts ar ON ar.id = r.triggered_by \
-         WHERE t.token_hash = $1 AND t.revoked_at IS NULL",
+         WHERE t.token_hash = COALESCE($1, (SELECT token_hash FROM access_tokens WHERE id = $2))
+           AND t.revoked_at IS NULL",
     )
     .bind(token_hash)
+    .bind(token_id)
     .fetch_optional(executor)
     .await?
     .ok_or_else(unauthorized)?;
@@ -1893,6 +1918,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<
     let token_hash = credential.hash();
     let (account, _) = authenticate_credential(&state.pool, credential).await?;
     let mut tx = state.pool.begin().await?;
+    crate::locks::audit_actor(&mut tx, AuditActor::account(account.id)).await?;
     sqlx::query("DELETE FROM sessions WHERE token_hash=$1")
         .bind(token_hash)
         .execute(&mut *tx)
@@ -1990,7 +2016,8 @@ async fn list_organizations(
     if !(1..=100).contains(&limit) {
         return Err(invalid());
     }
-    Ok(Json(sqlx::query_as::<_, Organization>("SELECT o.id,o.slug,o.name,m.role FROM organizations o JOIN memberships m ON m.organization_id=o.id WHERE m.account_id=$1 AND NOT o.suspended AND ($2::uuid IS NULL OR o.id > $2) ORDER BY o.id LIMIT $3")
+    Ok(Json(sqlx::query_as::<_, Organization>("SELECT o.id,o.slug,o.name,m.role FROM organizations o JOIN memberships m ON m.organization_id=o.id WHERE m.account_id=$1 AND NOT o.suspended
+        AND NOT EXISTS (SELECT 1 FROM organization_identity_policies p WHERE p.organization_id = o.id AND p.policy = 'required') AND ($2::uuid IS NULL OR o.id > $2) ORDER BY o.id LIMIT $3")
         .bind(account.id).bind(page.after).bind(limit).fetch_all(&state.pool).await?))
 }
 async fn read_organization(
@@ -2005,6 +2032,12 @@ async fn read_organization(
     let Some(facts) = facts::load(&mut conn, account.id, id).await? else {
         return Err(not_found());
     };
+    if facts::federation_unavailable(&mut conn, &facts).await? {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            facts::FEDERATION_UNAVAILABLE,
+        ));
+    }
     let decision = state.authz.authorize(&facts.request(
         githearth_authz::Action::OrganizationRead,
         Resource::Organization,
@@ -2110,7 +2143,7 @@ async fn write_event(
     extra: serde_json::Value,
     metadata: Option<serde_json::Value>,
 ) -> Result<(), sqlx::Error> {
-    // At most one audit chain per transaction, or the site chain last (lock order).
+    crate::locks::audit_actor(tx, actor).await?;
     let id = Uuid::new_v4();
     let client_ip = CLIENT_IP.try_with(|ip| ip.to_string()).ok();
     // The digest only hides the IP once its key is deleted: IPv4 is

@@ -184,12 +184,16 @@ async fn apply_outcome(
     };
 
     let mut tx = state.pool.begin().await?;
+    crate::locks::organizations(
+        &mut tx,
+        &[claim.organization_id],
+        crate::locks::Mode::KeyShare,
+    )
+    .await?;
+    crate::locks::audit_actor(&mut tx, crate::AuditActor::account(claim.actor_id)).await?;
     if new_state == "stale" {
         // Match close and intent creation, which lock the pull before the intent.
-        sqlx::query("SELECT id FROM pull_requests WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(claim.pull_request_id)
-            .execute(&mut *tx)
-            .await?;
+        crate::locks::pull_request_state(&mut tx, claim.pull_request_id).await?;
     }
     let pull_id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE merge_intents SET state = $1, failure_reason = $2, updated_at = now() \
@@ -206,11 +210,11 @@ async fn apply_outcome(
     .await?;
 
     if let Some(pull_id) = pull_id {
-        crate::event(&mut tx, Some(claim.organization_id), claim.actor_id, kind).await?;
         if new_state == "stale" {
             crate::auto_merge::enqueue_recheck(&mut tx, pull_id, claim.actor_id, recheck_delay)
                 .await?;
         }
+        crate::event(&mut tx, Some(claim.organization_id), claim.actor_id, kind).await?;
     }
     tx.commit().await?;
     Ok(())

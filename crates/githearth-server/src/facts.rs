@@ -192,16 +192,41 @@ pub(crate) async fn organization(
     conn: &mut PgConnection,
     organization_id: Uuid,
 ) -> Result<Option<Organization>, sqlx::Error> {
-    Ok(
-        sqlx::query("SELECT suspended FROM organizations WHERE id = $1")
-            .bind(organization_id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .map(|row| Organization {
-                id: organization_id,
-                suspended: row.get("suspended"),
-            }),
+    Ok(sqlx::query(
+        "SELECT suspended OR EXISTS (
+                 SELECT 1 FROM organization_identity_policies p
+                 WHERE p.organization_id = o.id AND p.policy = 'required'
+             ) AS suspended FROM organizations o WHERE id = $1 AND deleted_at IS NULL",
     )
+    .bind(organization_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .map(|row| Organization {
+        id: organization_id,
+        suspended: row.get("suspended"),
+    }))
+}
+
+// This branch admits local credentials. A required organization stays closed
+// until a verified federated credential can be carried through admission.
+pub(crate) const FEDERATION_UNAVAILABLE: &str = "federation-required organization is unavailable";
+
+pub(crate) async fn federation_unavailable(
+    conn: &mut PgConnection,
+    facts: &Facts,
+) -> sqlx::Result<bool> {
+    if !facts.organization.suspended
+        || !facts.account.organizations.contains(&facts.organization.id)
+    {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM organizations o JOIN organization_identity_policies p
+         ON p.organization_id = o.id WHERE o.id = $1 AND o.deleted_at IS NULL AND p.policy = 'required')",
+    )
+    .bind(facts.organization.id)
+    .fetch_one(conn)
+    .await
 }
 
 async fn account_row(
@@ -239,7 +264,7 @@ pub(crate) async fn account_snapshot(
     let Some(organization) = organization(conn, organization_id).await? else {
         return Ok(None);
     };
-    let Some((mut account, _must_change)) = account_row(conn, account_id).await? else {
+    let Some((mut account, must_change)) = account_row(conn, account_id).await? else {
         return Ok(None);
     };
     let member: bool = sqlx::query_scalar(
@@ -268,6 +293,7 @@ pub(crate) async fn account_snapshot(
         vec![]
     };
     account.teams = direct;
+    account.suspended |= must_change;
     account.confinement = confinement;
     let teams = teams(conn, account_id, organization_id).await?;
     let grants = account_grants(conn, account_id, organization_id).await?;
@@ -361,7 +387,7 @@ async fn load_run(
     let account_id: Uuid = row.get("triggered_by");
     let ended = row.get::<bool, _>("ended") || row.get::<String, _>("status") != "running";
     // Reuse the account snapshot's facts for the triggering account.
-    let mut facts = account_snapshot(
+    let Some(mut facts) = account_snapshot(
         conn,
         account_id,
         organization_id,
@@ -370,7 +396,9 @@ async fn load_run(
         None,
     )
     .await?
-    .expect("run organization and account were just checked");
+    else {
+        return Ok(None);
+    };
     let run = Run {
         id: run_id,
         organization: organization_id,

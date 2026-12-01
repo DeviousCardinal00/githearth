@@ -197,6 +197,12 @@ pub(crate) async fn load(
     let Some(facts) = facts::load(&mut conn, account.id, org_id).await? else {
         return Err(not_found());
     };
+    if facts::federation_unavailable(&mut conn, &facts).await? {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            facts::FEDERATION_UNAVAILABLE,
+        ));
+    }
     Ok(Loaded {
         org_id,
         slug: org_slug.to_owned(),
@@ -226,10 +232,7 @@ pub(crate) async fn lock_organization(
     conn: &mut PgConnection,
     org_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT 1 FROM organizations WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(org_id)
-        .execute(conn)
-        .await?;
+    crate::locks::organizations(conn, &[org_id], crate::locks::Mode::Write).await?;
     Ok(())
 }
 
@@ -315,52 +318,52 @@ async fn pause_mutation(org_id: Uuid) {
     tokio::time::sleep(Duration::from_millis(millis)).await;
 }
 
-async fn owner_count(conn: &mut PgConnection, org_id: Uuid) -> Result<i64, sqlx::Error> {
-    // The authoritative owner set is the grants, not the membership cache:
-    // owner grants on a team count, because members of the team hold the owner
-    // actions the rule protects.
-    sqlx::query_scalar(
-        "SELECT count(*) FROM grants \
-         WHERE scope_kind = 'organization' AND scope_id = $1 AND role = 'owner' \
-         AND repository_id IS NULL AND revoked_at IS NULL \
-         AND (expires_at IS NULL OR expires_at > clock_timestamp())",
-    )
-    .bind(org_id)
-    .fetch_one(conn)
-    .await
-}
+// Match the policy engine's inherited team grants. Keep the unfiltered
+// owner set so a suspended last owner cannot be erased without a successor.
+const OWNER_ACCOUNTS: &str = "
+    WITH RECURSIVE owner_grants AS (
+        SELECT subject_kind, subject_id FROM grants
+        WHERE scope_kind = 'organization' AND scope_id = $1 AND role = 'owner'
+          AND repository_id IS NULL AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > clock_timestamp())
+    ), owner_teams AS (
+        SELECT subject_id AS id FROM owner_grants WHERE subject_kind = 'team'
+        UNION
+        SELECT t.id FROM teams t JOIN owner_teams p ON t.parent_id = p.id
+        WHERE t.organization_id = $1
+    ), owners AS (
+        SELECT subject_id AS id FROM owner_grants WHERE subject_kind = 'account'
+        UNION
+        SELECT tm.account_id FROM team_members tm JOIN owner_teams t ON t.id = tm.team_id
+    ) ";
 
-/// Owner grants a live member can actually exercise, excluding `excluded`:
-/// an account grant whose subject is still a member, or a team grant with at
-/// least one team member who is still a member of the organization. A team
-/// grant with no members is not a reachable owner, so removing the last path
-/// to it would leave the organization ownerless even though the grant row is
-/// still active.
 pub(crate) async fn reachable_owner_count(
     conn: &mut PgConnection,
     org_id: Uuid,
     excluded: Uuid,
 ) -> Result<i64, sqlx::Error> {
-    // A quick total keeps the common case (no owners at all) cheap; the
-    // reachable count below is the rule.
-    if owner_count(&mut *conn, org_id).await? == 0 {
-        return Ok(0);
-    }
-    sqlx::query_scalar(
-        "SELECT count(*) FROM grants g \
-         WHERE g.scope_kind = 'organization' AND g.scope_id = $1 AND g.role = 'owner' \
-         AND g.repository_id IS NULL AND g.revoked_at IS NULL \
-         AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp()) \
-         AND ((g.subject_kind = 'account' AND g.subject_id <> $2 \
-               AND EXISTS (SELECT 1 FROM memberships m \
-                           WHERE m.organization_id = $1 AND m.account_id = g.subject_id)) \
-           OR (g.subject_kind = 'team' AND EXISTS ( \
-                 SELECT 1 FROM team_members tm JOIN memberships m \
-                   ON m.organization_id = $1 AND m.account_id = tm.account_id \
-                 WHERE tm.team_id = g.subject_id AND tm.account_id <> $2)))",
-    )
+    sqlx::query_scalar(&format!(
+        "{OWNER_ACCOUNTS}
+         SELECT count(*) FROM owners o JOIN accounts a ON a.id = o.id
+         JOIN memberships m ON m.organization_id = $1 AND m.account_id = o.id
+         WHERE o.id <> $2 AND NOT a.suspended AND NOT a.must_change_password"
+    ))
     .bind(org_id)
     .bind(excluded)
+    .fetch_one(conn)
+    .await
+}
+
+pub(crate) async fn owns_organization(
+    conn: &mut PgConnection,
+    org: Uuid,
+    account: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(&format!(
+        "{OWNER_ACCOUNTS} SELECT EXISTS (SELECT 1 FROM owners WHERE id = $2)"
+    ))
+    .bind(org)
+    .bind(account)
     .fetch_one(conn)
     .await
 }

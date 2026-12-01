@@ -296,6 +296,7 @@ pub(crate) async fn enable_auto_merge(
             .bind(actor_id)
             .execute(&mut *tx)
             .await?;
+            enqueue_recheck(&mut tx, pull.id, actor_id, 0).await?;
             crate::event(
                 &mut tx,
                 Some(loaded.org_id),
@@ -303,8 +304,6 @@ pub(crate) async fn enable_auto_merge(
                 "pull_request.auto_merge_enabled",
             )
             .await?;
-
-            enqueue_recheck(&mut tx, pull.id, actor_id, 0).await?;
 
             let row: AutoMergeJson = sqlx::query_as(&format!(
                 "SELECT {AUTO_MERGE_COLUMNS} FROM auto_merges WHERE pull_request_id = $1"
@@ -448,6 +447,18 @@ pub(crate) async fn cancel_in_tx(
     reason: Option<&str>,
     generation: Option<Uuid>,
 ) -> Result<bool, sqlx::Error> {
+    let deleted = remove_pending(tx, pull_request_id, generation).await?;
+    if deleted {
+        audit_cancellation(tx, org_id, actor, pull_request_id, reason).await?;
+    }
+    Ok(deleted)
+}
+
+pub(crate) async fn remove_pending(
+    tx: &mut Transaction<'_, Postgres>,
+    pull_request_id: Uuid,
+    generation: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
     let deleted = sqlx::query(
         "DELETE FROM auto_merges WHERE pull_request_id = $1
            AND generation = COALESCE($2, (SELECT generation FROM auto_merges WHERE pull_request_id = $1))",
@@ -458,21 +469,28 @@ pub(crate) async fn cancel_in_tx(
     .await?
     .rows_affected()
         > 0;
-    if deleted {
-        let mut extra = serde_json::json!({ "pull_request_id": pull_request_id });
-        if let Some(reason) = reason {
-            extra["reason"] = serde_json::json!(reason);
-        }
-        crate::event_with_actor(
-            tx,
-            Some(org_id),
-            actor,
-            "pull_request.auto_merge_cancelled",
-            extra,
-        )
-        .await?;
-    }
     Ok(deleted)
+}
+
+pub(crate) async fn audit_cancellation(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    actor: AuditActor,
+    pull_request_id: Uuid,
+    reason: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let mut extra = serde_json::json!({ "pull_request_id": pull_request_id });
+    if let Some(reason) = reason {
+        extra["reason"] = serde_json::json!(reason);
+    }
+    crate::event_with_actor(
+        tx,
+        Some(org_id),
+        actor,
+        "pull_request.auto_merge_cancelled",
+        extra,
+    )
+    .await
 }
 
 pub(crate) enum Recheck {
@@ -698,11 +716,48 @@ pub(crate) async fn enqueue_status_trigger(
     Ok(())
 }
 
+#[derive(Default)]
+pub(crate) struct SourceUpdate {
+    pub retargeted: Vec<Uuid>,
+    pub cancelled: Vec<(Uuid, Uuid)>,
+}
+
+pub(crate) async fn audit_source_cancellations(
+    tx: &mut Transaction<'_, Postgres>,
+    cancelled: Vec<(Uuid, Uuid)>,
+    actor: AuditActor,
+) -> Result<(), sqlx::Error> {
+    for (pull_request_id, organization) in cancelled {
+        audit_cancellation(
+            tx,
+            organization,
+            actor,
+            pull_request_id,
+            Some("head changed"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn enqueue_source_rechecks(
+    tx: &mut Transaction<'_, Postgres>,
+    pulls: &mut [Uuid],
+    actor: Uuid,
+) -> Result<(), sqlx::Error> {
+    // Status-triggered rechecks can touch the same rows without pull locks.
+    pulls.sort_unstable();
+    for &pull in pulls.iter() {
+        enqueue_recheck(tx, pull, actor, 0).await?;
+    }
+    Ok(())
+}
+
 /// Apply a committed journal ref update to auto-merges at its expected old
 /// tip. An enabler's update retargets and schedules a recheck. Any other
 /// change, including a ref deletion, cancels. Return the retargeted pulls for
-/// callers that also recheck immediately. The caller already holds the pull
-/// locks for the entire journal record.
+/// callers that also recheck immediately. The caller holds the pull locks and
+/// batches cancellation audits with the other events for the journal record.
 pub(crate) async fn apply_source_update(
     tx: &mut Transaction<'_, Postgres>,
     locked_pulls: &[Uuid],
@@ -711,12 +766,12 @@ pub(crate) async fn apply_source_update(
     old_oid: &str,
     new_oid: &str,
     actor: crate::AuditActor,
-) -> Result<Vec<Uuid>, sqlx::Error> {
+) -> Result<SourceUpdate, sqlx::Error> {
     let Some(branch) = ref_name.strip_prefix("refs/heads/") else {
-        return Ok(Vec::new());
+        return Ok(SourceUpdate::default());
     };
     if old_oid == new_oid || locked_pulls.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SourceUpdate::default());
     }
     let pulls: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM pull_requests
@@ -742,10 +797,13 @@ pub(crate) async fn apply_source_update(
     .fetch_all(&mut **tx)
     .await?;
 
-    let cancelled: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM auto_merges
-         WHERE pull_request_id = ANY($1) AND source_oid = $2 AND (enabled_by <> $3 OR $4)
-         RETURNING pull_request_id",
+    // Cancellation belongs to the pull's target organization, which can
+    // differ from the organization receiving the push.
+    let cancelled = sqlx::query_as(
+        "DELETE FROM auto_merges am USING pull_requests p, repositories r
+         WHERE am.pull_request_id = ANY($1) AND am.source_oid = $2 AND (am.enabled_by <> $3 OR $4)
+           AND p.id = am.pull_request_id AND r.id = p.repository_id
+         RETURNING p.id, r.organization_id",
     )
     .bind(&pulls)
     .bind(old_oid)
@@ -754,30 +812,10 @@ pub(crate) async fn apply_source_update(
     .fetch_all(&mut **tx)
     .await?;
 
-    for &pull_id in &retargeted {
-        enqueue_recheck(tx, pull_id, actor.id, 0).await?;
-    }
-    for pull_request_id in cancelled {
-        // Audit under the pull request's own (target) repository's
-        // organization: for a cross-repository pull the push lands on the
-        // fork, a different organization than the pull belongs to.
-        let org_id: Uuid = sqlx::query_scalar(
-            "SELECT r.organization_id FROM pull_requests pr \
-                 JOIN repositories r ON r.id = pr.repository_id WHERE pr.id = $1",
-        )
-        .bind(pull_request_id)
-        .fetch_one(&mut **tx)
-        .await?;
-        crate::event_with_actor(
-            tx,
-            Some(org_id),
-            actor,
-            "pull_request.auto_merge_cancelled",
-            serde_json::json!({ "pull_request_id": pull_request_id, "reason": "head changed" }),
-        )
-        .await?;
-    }
-    Ok(retargeted)
+    Ok(SourceUpdate {
+        retargeted,
+        cancelled,
+    })
 }
 
 #[cfg(test)]

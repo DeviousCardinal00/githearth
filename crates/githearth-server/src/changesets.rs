@@ -399,6 +399,7 @@ impl ChangesetStore {
             sqlx::query("SET LOCAL synchronous_commit = on")
                 .execute(&mut *tx)
                 .await?;
+            crate::locks::audit_actor(&mut tx, author).await?;
             // This row lock also fences COMMIT if its acknowledgement was lost.
             let repo = repositories::lock_row(&mut tx, repository, true)
                 .await?

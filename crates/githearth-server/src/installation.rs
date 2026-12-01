@@ -19,7 +19,7 @@ const MARKER: &str = ".githearth-storage-id";
 pub(crate) const STORAGE_LOCK: &str = ".githearth-installation.lock";
 const DATABASE_LOCK: i64 = 0x4748_5052_4f46_494c;
 #[derive(sqlx::FromRow)]
-struct Identity {
+pub(crate) struct Identity {
     profile: String,
     storage_id: Uuid,
     pending_root: Option<String>,
@@ -35,7 +35,7 @@ async fn has_table(conn: &mut PgConnection, table: &str) -> Result<bool> {
     .context("cannot inspect installation schema")
 }
 
-async fn database_identity(conn: &mut PgConnection) -> Result<Option<Identity>> {
+pub(crate) async fn database_identity(conn: &mut PgConnection) -> Result<Option<Identity>> {
     if !has_table(conn, "installation_identity").await? {
         return Ok(None);
     }
@@ -158,7 +158,15 @@ fn storage_subdirectory(root: &Path, name: &str) -> Result<bool> {
     }
 }
 
-fn git_repository_inventory(root: &Path, repositories: &BTreeMap<Uuid, String>) -> Result<()> {
+struct LegacyRepository {
+    status: String,
+    pending_org_erasure: bool,
+}
+
+fn git_repository_inventory(
+    root: &Path,
+    repositories: &BTreeMap<Uuid, LegacyRepository>,
+) -> Result<()> {
     let mut live = BTreeSet::new();
     let has_live = storage_subdirectory(root, "repositories")?;
     let has_trash = storage_subdirectory(root, "trash")?;
@@ -175,10 +183,12 @@ fn git_repository_inventory(root: &Path, repositories: &BTreeMap<Uuid, String>) 
                 storage
                     .read_path(id)
                     .context("invalid legacy Git repository path")?;
+                // Organization erasure commits tombstones before the
+                // reconciler removes the repositories from disk.
                 ensure!(
                     repositories
                         .get(&id)
-                        .is_some_and(|status| status != "deleted"),
+                        .is_some_and(|repo| repo.status != "deleted" || repo.pending_org_erasure),
                     "Git storage contains repository {id} without a live database row; use the original storage and database"
                 );
             }
@@ -193,13 +203,38 @@ fn git_repository_inventory(root: &Path, repositories: &BTreeMap<Uuid, String>) 
             }
         }
     }
-    for (id, status) in repositories {
+    for (id, repo) in repositories {
         // Startup can resume interrupted operations or honor a failed or
         // deleted row even when neither a live nor a trashed directory exists.
         ensure!(
-            status != "active" || live.contains(id),
+            repo.status != "active" || live.contains(id),
             "database repository {id} is missing from legacy Git storage; use the original storage and database"
         );
+    }
+    Ok(())
+}
+
+fn check_scion_git_directories(directory: &File) -> Result<()> {
+    use rustix::fs::{Dir, Mode, OFlags, openat};
+
+    for name in ["repositories", "trash", "orphans", "tmp"] {
+        let subdirectory = match openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(error) => return Err(error).with_context(|| format!("cannot inspect {name}/")),
+        };
+        // Earlier Scion previews initialized these Git directories on startup.
+        for entry in Dir::read_from(&subdirectory)? {
+            ensure!(
+                matches!(entry?.file_name().to_bytes(), b"." | b".."),
+                "storage contains a Git repository layout in {name}/; use the original Scion storage"
+            );
+        }
     }
     Ok(())
 }
@@ -261,12 +296,40 @@ async fn check_legacy(
     } else {
         BTreeSet::new()
     };
-    let repositories: BTreeMap<Uuid, String> = if has_repositories {
-        sqlx::query_as("SELECT id, status FROM repositories")
+    let repositories: BTreeMap<Uuid, LegacyRepository> = if has_repositories {
+        // The older Git baseline predates organization erasure. Inspect the
+        // source schema before referring to its erasure columns.
+        let has_org_erasure = config.installation_mode == InstallationMode::Hybrid
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass(format('%I.organizations', current_schema()))
+                      AND attname = 'erasure_completed_at' AND NOT attisdropped
+                )",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .context("cannot inspect legacy organization erasure schema")?;
+        let query = if has_org_erasure {
+            "SELECT r.id, r.status, o.deleted_at IS NOT NULL AND o.erasure_completed_at IS NULL
+             FROM repositories r JOIN organizations o ON o.id = r.organization_id"
+        } else {
+            "SELECT id, status, false FROM repositories"
+        };
+        sqlx::query_as::<_, (Uuid, String, bool)>(query)
             .fetch_all(&mut *conn)
             .await
             .context("cannot read legacy database repository inventory")?
             .into_iter()
+            .map(|(id, status, pending_org_erasure)| {
+                (
+                    id,
+                    LegacyRepository {
+                        status,
+                        pending_org_erasure,
+                    },
+                )
+            })
             .collect()
     } else {
         BTreeMap::new()
@@ -286,10 +349,9 @@ async fn check_legacy(
         return git_repository_inventory(root, &repositories);
     }
 
-    ensure!(
-        !storage_subdirectory(root, "repositories")? && !storage_subdirectory(root, "trash")?,
-        "storage contains a Git repository layout; use the original Scion storage"
-    );
+    if let Some(directory) = directory {
+        check_scion_git_directories(directory)?;
+    }
     let confirmed = matches!(binding, Binding::ConfirmScionPreview);
     let legacy_database = has_repositories || has_table(conn, "_sqlx_migrations").await?;
     if !legacy_database && !confirmed && !storage_subdirectory(root, crate::changesets::ROOT_DIR)? {
@@ -326,7 +388,7 @@ async fn check_legacy(
         confirmed
             || repositories
                 .iter()
-                .all(|(id, status)| status == "deleted" || history.contains(id)),
+                .all(|(id, repo)| repo.status == "deleted" || history.contains(id)),
         "legacy repositories without Scion history require offline verification; see the upgrade guide for `migrate --confirm-original-scion-preview-pairing`"
     );
     Ok(())
@@ -338,8 +400,38 @@ async fn check(
     directory: Option<&File>,
     binding: Binding,
 ) -> Result<Option<Identity>> {
-    let allow_pending = !matches!(binding, Binding::Verify);
     let identity = database_identity(conn).await?;
+    let marked = check_identity(identity.as_ref(), config, directory, binding)?;
+    if identity.is_none() {
+        check_legacy(conn, config, directory, marked, binding).await?;
+    }
+    Ok(identity)
+}
+
+pub(crate) fn verify_archived_identity(identity: Option<&Identity>, config: &Config) -> Result<()> {
+    let directory = open_root(config)?.context("archive has no storage root")?;
+    check_identity(identity, config, Some(&directory), Binding::Archive)?;
+    Ok(())
+}
+
+pub(crate) fn verify_backup_source(identity: Option<&Identity>, config: &Config) -> Result<()> {
+    let directory = open_root(config)?.context("backup source has no storage root")?;
+    let binding = if identity.is_some() {
+        Binding::Verify
+    } else {
+        Binding::Archive
+    };
+    check_identity(identity, config, Some(&directory), binding)?;
+    Ok(())
+}
+
+fn check_identity(
+    identity: Option<&Identity>,
+    config: &Config,
+    directory: Option<&File>,
+    binding: Binding,
+) -> Result<bool> {
+    let allow_pending = !matches!(binding, Binding::Verify);
     let root = &config.storage_root;
     let (marked, storage_id) = match directory {
         Some(directory) => (
@@ -348,23 +440,23 @@ async fn check(
         ),
         None => (false, None),
     };
-    match &identity {
-        Some(binding) => {
-            check_profile(config, &binding.profile)?;
+    match identity {
+        Some(identity) => {
+            check_profile(config, &identity.profile)?;
             if allow_pending
                 && storage_id.is_none()
                 && marked
-                && let (Some(pending), Some(directory)) = (&binding.pending_root, directory)
+                && let (Some(pending), Some(directory)) = (&identity.pending_root, directory)
                 && *pending == root_fingerprint(directory, root)?
             {
-                return Ok(identity);
+                return Ok(marked);
             }
             ensure!(
-                marked && storage_id == Some(binding.storage_id),
+                marked && storage_id == Some(identity.storage_id),
                 "database and storage installation identities differ; use the matching storage root"
             );
             ensure!(
-                allow_pending || binding.pending_root.is_none(),
+                allow_pending || identity.pending_root.is_none(),
                 "installation identity is pending; finish setup or run migrate"
             );
         }
@@ -377,10 +469,9 @@ async fn check(
                 storage_id.is_none(),
                 "storage belongs to a different database installation"
             );
-            check_legacy(conn, config, directory, marked, binding).await?;
         }
     }
-    Ok(identity)
+    Ok(marked)
 }
 
 pub async fn verify(pool: &PgPool, config: &Config) -> Result<()> {
@@ -395,8 +486,8 @@ pub async fn verify(pool: &PgPool, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn publish(directory: &File, id: Uuid) -> Result<()> {
-    use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, unlinkat};
+fn publish(directory: &File, id: Uuid, replace: bool) -> Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, renameat, unlinkat};
     let temporary = format!(
         "{}{}",
         InstallationMode::MARKER_TEMP_PREFIX,
@@ -411,13 +502,17 @@ fn publish(directory: &File, id: Uuid) -> Result<()> {
     let result = (|| -> Result<()> {
         writeln!(file, "{id}")?;
         file.sync_all()?;
-        linkat(
-            directory,
-            temporary.as_str(),
-            directory,
-            MARKER,
-            AtFlags::empty(),
-        )?;
+        if replace {
+            renameat(directory, temporary.as_str(), directory, MARKER)?;
+        } else {
+            linkat(
+                directory,
+                temporary.as_str(),
+                directory,
+                MARKER,
+                AtFlags::empty(),
+            )?;
+        }
         Ok(())
     })();
     let _ = unlinkat(directory, temporary.as_str(), AtFlags::empty());
@@ -469,7 +564,7 @@ async fn finish_binding(
         return Ok(());
     }
     if storage_identity(directory)?.is_none() {
-        publish(directory, identity.storage_id)?;
+        publish(directory, identity.storage_id, false)?;
     }
     directory.sync_all()?;
     sqlx::query("UPDATE installation_identity SET pending_root = NULL")
@@ -562,8 +657,8 @@ async fn migrate_with_binding(
     finish_binding(&mut conn, &directory, identity).await
 }
 
-/// Import and restore have already checked the archive profile and inventory
-/// and own both destinations. Older backups still need the normal upgrade.
+/// Import and restore own both destinations and have checked the archive profile
+/// and inventory. Older backups still need the normal upgrade.
 pub(crate) async fn bind_archive(pool: &PgPool, config: &Config) -> Result<()> {
     let mut conn = lock_database(pool).await?;
     let directory = open_root(config)?.context("archive has no storage root")?;
@@ -573,11 +668,23 @@ pub(crate) async fn bind_archive(pool: &PgPool, config: &Config) -> Result<()> {
         config
             .installation_mode
             .record_in_locked_storage(&config.storage_root, &directory)?;
-        let identity = match identity {
-            Some(identity) => identity,
-            None => reserve_binding(&mut conn, config, &directory).await?,
-        };
-        finish_binding(&mut conn, &directory, identity).await?;
+        if identity.is_some() {
+            // The archived pair matched. Give the staged restore its own
+            // identity so it cannot be served or recovered with source storage.
+            let id = Uuid::new_v4();
+            let mut tx = conn.begin().await?;
+            sqlx::query("UPDATE installation_identity SET storage_id = $1, pending_root = NULL")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .context("cannot reassign restored installation identity")?;
+            publish(&directory, id, true)?;
+            directory.sync_all()?;
+            tx.commit().await?;
+        } else {
+            let identity = reserve_binding(&mut conn, config, &directory).await?;
+            finish_binding(&mut conn, &directory, identity).await?;
+        }
     }
     Ok(())
 }

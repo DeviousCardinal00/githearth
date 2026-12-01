@@ -32,6 +32,10 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/user/tokens", post(create).get(list))
         .route("/api/v1/user/tokens/{id}", delete(revoke))
+        .route(
+            "/api/v1/user/tokens/{id}/rotate",
+            post(rotate_service_token),
+        )
 }
 
 /// The scopes a token may carry. The two legacy scopes keep their old meaning;
@@ -44,7 +48,7 @@ const DEFAULT_EXPIRY_SECONDS: i64 = 3_600;
 const MAX_EXPIRY_SECONDS: i64 = 86_400;
 
 /// Authenticates a session only: an access token must not manage tokens.
-async fn session_auth(
+pub(crate) async fn session_auth(
     pool: &sqlx::PgPool,
     headers: &HeaderMap,
 ) -> ApiResult<(crate::Account, u64)> {
@@ -63,7 +67,7 @@ fn scope_ok(scopes: &[String], allowed: &[&str]) -> bool {
         && scopes.iter().all(|s| allowed.contains(&s.as_str()))
 }
 
-fn name_ok(name: &str) -> bool {
+pub(crate) fn name_ok(name: &str) -> bool {
     (1..=100).contains(&name.chars().count()) && !name.trim().is_empty() && !has_nul(name)
 }
 
@@ -143,8 +147,20 @@ struct Subject {
     organization: Option<Uuid>,
 }
 
+async fn lock_token_organization(conn: &mut sqlx::PgConnection, id: Uuid) -> ApiResult<()> {
+    let rows = crate::locks::organizations(conn, &[id], crate::locks::Mode::Share).await?;
+    if rows
+        .first()
+        .is_some_and(|row| !row.deleted && !row.suspended)
+    {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::FORBIDDEN, "not permitted"))
+    }
+}
+
 async fn resolve_subject(
-    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
     caller: Uuid,
     subject: Option<SubjectInput>,
 ) -> ApiResult<Subject> {
@@ -154,18 +170,38 @@ async fn resolve_subject(
             organization: None,
         }),
         SubjectInput::ServiceAccount { id } => {
-            let row: Option<(Uuid, bool)> = sqlx::query_as(
-                "SELECT sa.organization_id, (sa.disabled_at IS NOT NULL) \
-                 FROM service_accounts sa JOIN memberships m ON m.organization_id = sa.organization_id \
-                 WHERE sa.id = $1 AND m.account_id = $2 AND m.role = 'owner'",
+            let denied = || ApiError(StatusCode::FORBIDDEN, "not permitted");
+            let organization: Uuid =
+                sqlx::query_scalar("SELECT organization_id FROM service_accounts WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .ok_or_else(denied)?;
+            lock_token_organization(conn, organization).await?;
+            // Membership mutations take the organization write lock.
+            sqlx::query(
+                "SELECT 1 FROM accounts a WHERE a.id = $1 AND NOT a.suspended
+                   AND NOT a.must_change_password AND a.deleted_at IS NULL
+                   AND EXISTS (SELECT 1 FROM memberships m
+                               WHERE m.organization_id = $2 AND m.account_id = a.id AND m.role = 'owner')
+                   AND NOT EXISTS (SELECT 1 FROM organization_identity_policies p
+                                   WHERE p.organization_id = $2 AND p.policy = 'required')
+                 FOR SHARE",
+            )
+            .bind(caller)
+            .bind(organization)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(denied)?;
+            let disabled: bool = sqlx::query_scalar(
+                "SELECT disabled_at IS NOT NULL FROM service_accounts
+                 WHERE id = $1 AND organization_id = $2 FOR SHARE",
             )
             .bind(id)
-            .bind(caller)
-            .fetch_optional(pool)
-            .await?;
-            let Some((organization, disabled)) = row else {
-                return Err(ApiError(StatusCode::FORBIDDEN, "not permitted"));
-            };
+            .bind(organization)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(denied)?;
             if disabled {
                 return Err(ApiError(
                     StatusCode::FORBIDDEN,
@@ -180,18 +216,31 @@ async fn resolve_subject(
         SubjectInput::Run { id } => {
             // Workflow credentials belong to the execution boundary. Keep the
             // existing token endpoint for independently managed run subjects.
-            let row: Option<(Uuid, String, bool)> = sqlx::query_as(
-                "SELECT organization_id, status, (ended_at IS NOT NULL) \
-                 FROM ci_runs WHERE id = $1 AND triggered_by = $2
-                   AND NOT EXISTS (SELECT 1 FROM ci_workflow_runs WHERE run_id = ci_runs.id)",
+            let denied = || ApiError(StatusCode::FORBIDDEN, "not permitted");
+            let organization: Uuid = sqlx::query_scalar(
+                "SELECT organization_id FROM ci_runs WHERE id = $1 AND triggered_by = $2",
             )
             .bind(id)
             .bind(caller)
-            .fetch_optional(pool)
-            .await?;
-            let Some((organization, status, ended)) = row else {
-                return Err(ApiError(StatusCode::FORBIDDEN, "not permitted"));
-            };
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(denied)?;
+            lock_token_organization(conn, organization).await?;
+            if !crate::workflows::lock_account(conn, caller).await? {
+                return Err(denied());
+            }
+            let (status, ended): (String, bool) = sqlx::query_as(
+                "SELECT status, ended_at IS NOT NULL FROM ci_runs
+                 WHERE id = $1 AND triggered_by = $2 AND organization_id = $3
+                   AND NOT EXISTS (SELECT 1 FROM ci_workflow_runs WHERE run_id = $1)
+                 FOR SHARE",
+            )
+            .bind(id)
+            .bind(caller)
+            .bind(organization)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(denied)?;
             if ended || status != "running" {
                 return Err(ApiError(StatusCode::FORBIDDEN, "run has ended"));
             }
@@ -262,7 +311,7 @@ async fn create_request_with_key(
     if !name_ok(&input.name) {
         return Err(invalid());
     }
-    let subject = resolve_subject(&state.pool, account_id, input.subject.clone()).await?;
+    let subject_input = input.subject.clone();
     let service_account_id = match &input.subject {
         Some(SubjectInput::ServiceAccount { id }) => Some(*id),
         _ => None,
@@ -302,7 +351,7 @@ async fn create_request_with_key(
         )
     } else {
         // Legacy two-scope token, account subject only.
-        if !matches!(subject.kind, "account")
+        if !matches!(subject_input, None | Some(SubjectInput::Account))
             || !scope_ok(&input.scopes, &LEGACY_SCOPES)
             || input.expires_in_seconds.is_some()
         {
@@ -338,13 +387,11 @@ async fn create_request_with_key(
         )
     };
 
-    let mut bytes = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
-    let plaintext = format!("gth_{}", hex::encode(bytes));
-    let token_hash = Sha256::digest(plaintext.as_bytes()).to_vec();
+    let (plaintext, token_hash) = new_token_secret();
     let id = Uuid::new_v4();
 
     let mut tx = state.pool.begin().await?;
+    let subject = resolve_subject(&mut tx, account_id, subject_input).await?;
     let inserted = sqlx::query(&format!(
         "INSERT INTO access_tokens \
          (id, account_id, service_account_id, run_id, subject_kind, name, token_hash, scopes, \
@@ -512,6 +559,86 @@ async fn resolve_resource_set(
     Ok(serde_json::Value::Array(resolved))
 }
 
+fn new_token_secret() -> (String, Vec<u8>) {
+    let mut bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+    let plaintext = format!("gth_{}", hex::encode(bytes));
+    let hash = Sha256::digest(plaintext.as_bytes()).to_vec();
+    (plaintext, hash)
+}
+
+async fn rotate_service_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(previous): AxumPath<Uuid>,
+) -> ApiResult<(StatusCode, Json<CreatedToken>)> {
+    let (account, age) = session_auth(&state.pool, &headers).await?;
+    if age > state.fresh_auth().as_secs() {
+        return Err(crate::reauthentication_required());
+    }
+    let not_found = || ApiError(StatusCode::NOT_FOUND, "token not found");
+    let mut tx = state.pool.begin().await?;
+    let service: Uuid = sqlx::query_scalar(
+        "SELECT service_account_id FROM access_tokens
+         WHERE id = $1 AND service_account_id IS NOT NULL",
+    )
+    .bind(previous)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(not_found)?;
+    let subject = resolve_subject(
+        &mut tx,
+        account.id,
+        Some(SubjectInput::ServiceAccount { id: service }),
+    )
+    .await?;
+    let (plaintext, token_hash) = new_token_secret();
+    let id = Uuid::new_v4();
+    let row: TokenMeta = sqlx::query_as(&format!(
+        "WITH retired AS (
+             UPDATE access_tokens SET revoked_at = clock_timestamp()
+             WHERE id = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp()
+             RETURNING service_account_id, subject_kind, name, scopes, expires_at, resource_set, audience
+         )
+         INSERT INTO access_tokens
+             (id, token_hash, service_account_id, subject_kind, name, scopes, expires_at,
+              resource_set, audience, legacy)
+         SELECT $2, $3, service_account_id, subject_kind, name, scopes, expires_at,
+                resource_set, audience, false FROM retired
+         RETURNING {TOKEN_COLUMNS}"
+    ))
+    .bind(previous)
+    .bind(id)
+    .bind(token_hash)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(not_found)?;
+    event_with_actor(
+        &mut tx,
+        subject.organization,
+        AuditActor::service_account(service),
+        "token.rotated",
+        serde_json::json!({"previous_token_id": previous, "token_id": id, "operator_id": account.id}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedToken {
+            id,
+            name: row.name,
+            scopes: row.scopes,
+            subject_kind: row.subject_kind,
+            resource_set: row.resource_set,
+            audience: row.audience,
+            legacy: false,
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+            token: plaintext,
+        }),
+    ))
+}
+
 async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -574,15 +701,16 @@ pub(crate) async fn revoke_token(state: &AppState, account_id: Uuid, id: Uuid) -
     let Some(row) = row else {
         return Err(ApiError(StatusCode::NOT_FOUND, "token not found"));
     };
-    sqlx::query("UPDATE access_tokens SET revoked_at = clock_timestamp() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
     let actor = match row.get::<String, _>("subject_kind").as_str() {
         "service_account" => AuditActor::service_account(row.get("service_account_id")),
         "run" => AuditActor::run(row.get("run_id"), row.get("triggered_by")),
         _ => AuditActor::account(row.get("account_id")),
     };
+    crate::locks::audit_actor(&mut tx, actor).await?;
+    sqlx::query("UPDATE access_tokens SET revoked_at = clock_timestamp() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     event_with_actor(
         &mut tx,
         row.get("organization"),

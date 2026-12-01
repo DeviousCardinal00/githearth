@@ -41,6 +41,12 @@ enum Command {
         #[arg(long)]
         confirm_original_scion_preview_pairing: bool,
     },
+    /// Invalidate restored credentials and release the restore isolation gate.
+    RecoverRestoredAccess {
+        /// Confirm that restored identities, permissions and public visibility were reviewed.
+        #[arg(long, required = true)]
+        confirm_access_reviewed: bool,
+    },
     /// Run read-only preflight checks against configuration, storage, database, and Git.
     Doctor,
     /// Create the first admin; password is read from stdin (never command arguments).
@@ -112,8 +118,11 @@ enum Command {
         key_stdin: bool,
     },
     /// Write the versioned export contract (U30a): JSON Lines metadata, native
-    /// Git history and an object manifest with checksums.
+    /// Git or Scion history and an object manifest with checksums.
     Export {
+        /// New file outside the archive for the key needed to import historical username reservations.
+        #[arg(long)]
+        reservation_key_file: Option<PathBuf>,
         /// New directory to write; it must not exist or must be empty.
         #[arg(long)]
         archive: PathBuf,
@@ -126,6 +135,9 @@ enum Command {
     /// Import an export into a fresh installation. The destination database
     /// must not exist and the storage root must be missing or empty.
     Import {
+        /// Separate operator-held key file required for historical username reservations.
+        #[arg(long)]
+        reservation_key_file: Option<PathBuf>,
         #[arg(long)]
         archive: PathBuf,
         #[arg(long)]
@@ -371,10 +383,17 @@ async fn run(args: Args) -> Result<()> {
     if let Command::Import {
         archive,
         storage_root,
+        reservation_key_file,
         installation_mode,
     } = args.command
     {
-        return run_import(archive, storage_root, installation_mode.as_deref()).await;
+        return run_import(
+            archive,
+            storage_root,
+            installation_mode.as_deref(),
+            reservation_key_file,
+        )
+        .await;
     }
     if let Command::Restore {
         archive,
@@ -456,6 +475,7 @@ async fn run(args: Args) -> Result<()> {
             | Command::Housekeeping { .. }
             | Command::Export { .. }
             | Command::ResetAdmin { .. }
+            | Command::RecoverRestoredAccess { .. }
             | Command::Workflow { .. }
     ) {
         Config::load_operations(args.config.as_deref())?
@@ -465,10 +485,11 @@ async fn run(args: Args) -> Result<()> {
     if let Command::Export {
         archive,
         storage_root,
+        reservation_key_file,
         git,
     } = args.command
     {
-        return run_export(config, archive, storage_root, git).await;
+        return run_export(config, archive, storage_root, git, reservation_key_file).await;
     }
     if let Command::Backup {
         output,
@@ -635,6 +656,26 @@ async fn run(args: Args) -> Result<()> {
             }
         }
         Command::SshKeygen => unreachable!("handled above"),
+        Command::RecoverRestoredAccess {
+            confirm_access_reviewed: _,
+        } => {
+            if let Err(message) = doctor::schema_check(&pool).await {
+                bail!("database schema does not match this binary: {message}");
+            }
+            installation::verify(&pool, &config).await?;
+            githearth_server::backup::recover_restored_access(&pool)
+                .await
+                .map_err(|error| {
+                    if error.is::<sqlx::Error>() {
+                        anyhow::anyhow!("restored access recovery failed; inspect the database")
+                    } else {
+                        error
+                    }
+                })?;
+            println!(
+                "restored credentials invalidated; reset a verified administrator before serving"
+            );
+        }
         Command::Serve { .. } if scion => {
             if let Err(message) = doctor::schema_check(&pool).await {
                 bail!("database schema does not match this binary: {message}");
@@ -649,6 +690,7 @@ async fn run(args: Args) -> Result<()> {
                 bail!("database schema does not match this binary: {message}");
             }
             installation::verify(&pool, &config).await?;
+            githearth_server::backup::require_restored_access_clear(&pool).await?;
             // A wrong or missing installation key must stop start-up here,
             // before a listener accepts a request: starting with unreadable
             // secrets would be silent data loss. A fresh installation with no
@@ -1025,6 +1067,7 @@ async fn run(args: Args) -> Result<()> {
 }
 
 async fn serve_scion(config: Config, pool: sqlx::PgPool) -> Result<()> {
+    githearth_server::backup::require_restored_access_clear(&pool).await?;
     let keys = githearth_server::secrets::InstallationKeySet::from_config(&config)?;
     githearth_server::secrets::startup_with_data_keys(
         &pool,
@@ -1247,6 +1290,7 @@ async fn run_export(
     archive: PathBuf,
     storage_root: Option<PathBuf>,
     git: bool,
+    reservation_key_file: Option<PathBuf>,
 ) -> Result<()> {
     if git {
         githearth_server::export::check_interchange(
@@ -1256,6 +1300,7 @@ async fn run_export(
     }
     let options = githearth_server::export::ExportOptions {
         archive,
+        reservation_key_file,
         database_url: config.database_url.clone(),
         storage_root: storage_root.unwrap_or_else(|| config.storage_root.clone()),
         installation_mode: config.installation_mode,
@@ -1273,7 +1318,12 @@ async fn run_export(
     Ok(())
 }
 
-async fn run_import(archive: PathBuf, storage_root: PathBuf, mode: Option<&str>) -> Result<()> {
+async fn run_import(
+    archive: PathBuf,
+    storage_root: PathBuf,
+    mode: Option<&str>,
+    reservation_key_file: Option<PathBuf>,
+) -> Result<()> {
     use githearth_server::config::InstallationMode;
     let mode = mode.map(|mode| match mode {
         "hybrid" => InstallationMode::Hybrid,
@@ -1291,6 +1341,7 @@ async fn run_import(archive: PathBuf, storage_root: PathBuf, mode: Option<&str>)
         })?;
     let options = githearth_server::export::ImportOptions {
         archive,
+        reservation_key_file,
         database_url,
         storage_root,
     };
@@ -1305,8 +1356,8 @@ async fn run_import(archive: PathBuf, storage_root: PathBuf, mode: Option<&str>)
         report.objects
     );
     println!(
-        "no password hashes, tokens, keys or configuration were imported; run `reset-admin` \
-         for an administrator and `setup` supplies the rest of a fresh host"
+        "run `reset-admin` for an administrator and `setup` to configure a fresh host. \
+         Re-issue service access tokens and enroll SSH keys after import."
     );
     Ok(())
 }
@@ -1354,6 +1405,9 @@ async fn run_restore(
         report.key_id
     );
     println!("database-to-storage consistency verified; nothing was published before it passed");
+    println!(
+        "restored installation is isolated; review restored access and run recover-restored-access"
+    );
     if report.shredded_data_keys > 0 {
         println!(
             "{} per-account/organization data key(s) were shredded before this archive was taken; \
@@ -1439,6 +1493,7 @@ async fn run_workflow(pool: &sqlx::PgPool, action: WorkflowCommand) -> Result<()
             println!("runner revoked = {revoked}");
         }
         WorkflowCommand::WorkOnce => {
+            githearth_server::backup::require_restored_access_clear(pool).await?;
             let mut credential = String::new();
             io::stdin().take(128).read_to_string(&mut credential)?;
             if workflows::work_once(pool, credential.trim_end(), &workflows::UnavailableExecutor)

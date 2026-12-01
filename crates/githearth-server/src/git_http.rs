@@ -81,33 +81,35 @@ async fn info_refs(
         }
     };
 
-    let (repo_id, organization, account) = match want {
+    let (repo_id, organization, account, fetch_credential) = match want {
         git_admission::Want::Fetch => {
             let admission = git_admission::admit_fetch(&state, &headers, &org, repo_name)
                 .await
-                .inspect(|_| record_admission(&state, Ok(())))
+                .inspect(|_| git_admission::record_admission(&state, Ok(())))
                 .map_err(|e| {
-                    record_admission(&state, Err(e.1));
+                    git_admission::record_admission(&state, Err(e.1));
                     GitHttpError::Auth(e.0, e.1)
                 })?;
             (
                 admission.repository.id,
                 admission.repository.organization_id,
                 admission.account,
+                admission.credential,
             )
         }
         git_admission::Want::Push => {
             let admitted = git_admission::admit(&state, &headers, &org, repo_name, want)
                 .await
-                .inspect(|_| record_admission(&state, Ok(())))
+                .inspect(|_| git_admission::record_admission(&state, Ok(())))
                 .map_err(|e| {
-                    record_admission(&state, Err(e.1));
+                    git_admission::record_admission(&state, Err(e.1));
                     GitHttpError::Auth(e.0, e.1)
                 })?;
             (
                 admitted.repository.id,
                 admitted.organization,
                 Some(admitted.account),
+                None,
             )
         }
     };
@@ -146,6 +148,21 @@ async fn info_refs(
         );
         GitHttpError::ServerError
     })?;
+
+    if is_fetch {
+        git_admission::recheck_fetch(
+            &state,
+            repo_id,
+            organization,
+            &org,
+            repo_name,
+            fetch_credential
+                .as_ref()
+                .map(|(actor, credential)| (actor, credential)),
+        )
+        .await
+        .map_err(|e| GitHttpError::Auth(e.0, e.1))?;
+    }
 
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
@@ -209,9 +226,9 @@ async fn upload_pack(
 
     let admission = git_admission::admit_fetch(&state, &headers, &org, repo_name)
         .await
-        .inspect(|_| record_admission(&state, Ok(())))
+        .inspect(|_| git_admission::record_admission(&state, Ok(())))
         .map_err(|e| {
-            record_admission(&state, Err(e.1));
+            git_admission::record_admission(&state, Err(e.1));
             GitHttpError::Auth(e.0, e.1)
         })?;
     let repo_id = admission.repository.id;
@@ -262,6 +279,20 @@ async fn upload_pack(
             );
             GitHttpError::ServerError
         })?;
+
+    git_admission::recheck_fetch(
+        &state,
+        repo_id,
+        organization,
+        &org,
+        repo_name,
+        admission
+            .credential
+            .as_ref()
+            .map(|(actor, credential)| (actor, credential)),
+    )
+    .await
+    .map_err(|e| GitHttpError::Auth(e.0, e.1))?;
 
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
@@ -387,9 +418,9 @@ async fn receive_pack(
     let admitted =
         git_admission::admit(&state, &headers, &org, repo_name, git_admission::Want::Push)
             .await
-            .inspect(|_| record_admission(&state, Ok(())))
+            .inspect(|_| git_admission::record_admission(&state, Ok(())))
             .map_err(|e| {
-                record_admission(&state, Err(e.1));
+                git_admission::record_admission(&state, Err(e.1));
                 GitHttpError::Auth(e.0, e.1)
             })?;
 
@@ -531,23 +562,14 @@ pub(crate) async fn receive_admitted(
             GitHttpError::ServerError
         })?;
 
-    let actor = admitted.actor.audit_actor();
-    let principal = match &admitted.actor {
-        crate::Actor::Account { .. } => None,
-        crate::Actor::ServiceAccount { .. } => {
-            Some(githearth_git::journal::Principal::ServiceAccount)
-        }
-        crate::Actor::Run { account, .. } => {
-            Some(githearth_git::journal::Principal::Run { account: *account })
-        }
-    };
+    let (actor, principal) = admitted.actor.journal_actor();
     let repo_guard = Arc::new(repo_guard);
     let maintenance_permit = Arc::new(maintenance_permit);
     let (journal_guard, publication) = crate::journal_auth::Publication::register(
         &state,
         repo_id,
         operation,
-        actor.id,
+        actor,
         principal,
         None,
         Arc::new((repo_guard.clone(), maintenance_permit.clone())),
@@ -578,7 +600,8 @@ pub(crate) async fn receive_admitted(
     // is refused, never leaving an untraced push. Fetches insert nothing.
     {
         let (kind, cred_id) = match &admitted.credential {
-            git_admission::CredentialRef::Password => ("password", None),
+            git_admission::CredentialRef::Password
+            | git_admission::CredentialRef::VerifiedPassword(_) => ("password", None),
             git_admission::CredentialRef::Session => ("session", None),
             git_admission::CredentialRef::Token(id) => ("token", Some(*id)),
             git_admission::CredentialRef::SshKey(id) => ("ssh_key", Some(*id)),
@@ -1006,7 +1029,36 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
                 incoming_bytes,
                 &updates,
             )
-            .await
+            .await?;
+        let operation = admitted.publication.operation();
+        if let (crate::Actor::ServiceAccount { .. }, git_admission::CredentialRef::SshKey(key)) =
+            (&fresh.actor, &fresh.credential)
+        {
+            // Record admission before receive-pack can move any refs. The
+            // pushed event is still emitted only for a committed transaction.
+            let audit = async {
+                let mut tx = state.pool.begin().await?;
+                crate::event_with_actor(
+                    &mut tx,
+                    Some(fresh.organization),
+                    fresh.actor.audit_actor(),
+                    "repository.push_admitted",
+                    serde_json::json!({
+                        "repository_id": fresh.repository.id,
+                        "operation_id": operation,
+                        "credential_kind": "ssh_key",
+                        "credential_id": key,
+                    }),
+                )
+                .await?;
+                tx.commit().await
+            };
+            audit.await.map_err(|error| {
+                tracing::warn!(%operation, %error, "cannot audit service SSH push admission");
+                "cannot audit push admission".to_owned()
+            })?;
+        }
+        Ok(())
     })
     .await;
 
@@ -1027,17 +1079,6 @@ async fn handle_hook_connection(mut stream: tokio::net::UnixStream, state: AppSt
     };
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.shutdown().await;
-}
-
-/// Counts one Git admission decision, labelling a refusal by its reason
-/// category (never by its message).
-fn record_admission(state: &AppState, outcome: Result<(), &'static str>) {
-    if let Some(recorder) = &state.recorder {
-        match outcome {
-            Ok(()) => recorder.admission(true, "none"),
-            Err(message) => recorder.admission(false, crate::metrics::admission_reason(message)),
-        }
-    }
 }
 
 /// Parse the ref-update lines after the leading token line.
