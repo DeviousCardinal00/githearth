@@ -3,6 +3,7 @@ use crate::{
     MIGRATOR,
     changesets::operations as scion,
     config::{Config, InstallationMode},
+    cutover::LegacyRefState,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sqlx::{Connection, PgConnection, PgPool};
@@ -25,6 +26,8 @@ struct Identity {
     storage_id: Uuid,
     pending_root: Option<String>,
     cutover_source: Option<String>,
+    legacy_cutover_pending: Option<String>,
+    has_legacy_cutover_pending: bool,
 }
 
 async fn has_table(conn: &mut PgConnection, table: &str) -> Result<bool> {
@@ -43,7 +46,9 @@ async fn database_identity(conn: &mut PgConnection) -> Result<Option<Identity>> 
     }
     // Older archives and installations may still have the 0079 table shape.
     sqlx::query_as(
-        "SELECT profile, storage_id, pending_root, to_jsonb(i)->>'cutover_source' AS cutover_source
+        "SELECT profile, storage_id, pending_root, to_jsonb(i)->>'cutover_source' AS cutover_source,
+                to_jsonb(i)->>'legacy_cutover_pending' AS legacy_cutover_pending,
+                to_jsonb(i) ? 'legacy_cutover_pending' AS has_legacy_cutover_pending
          FROM installation_identity i",
     )
     .fetch_optional(conn)
@@ -476,6 +481,14 @@ async fn check(
 ) -> Result<(Option<Identity>, bool)> {
     let allow_pending = !matches!(binding, Binding::Verify);
     let identity = database_identity(conn).await?;
+    if let Some(identity) = &identity
+        && let Some(action) = &identity.legacy_cutover_pending
+    {
+        bail!(
+            "resume cutover with `cutover {action}` using the {} configuration",
+            identity.profile
+        );
+    }
     if let Some(source) = identity
         .as_ref()
         .and_then(|id| id.cutover_source.as_deref())
@@ -485,6 +498,19 @@ async fn check(
         } else {
             "reverse"
         };
+        if let Some(id) = &identity
+            && upgrading_pending_cutover(id, binding)
+        {
+            let directory = directory.context("cutover storage root is missing")?;
+            ensure!(
+                source == config.installation_mode.as_str()
+                    && storage_identity(directory)? == Some(id.storage_id)
+                    && InstallationMode::read_storage_at(directory, &config.storage_root)?
+                        .is_none_or(|mode| mode.as_str() == source || mode.as_str() == id.profile),
+                "run migrate using the recorded {source} source configuration and matching storage"
+            );
+            return Ok((identity, false));
+        }
         if source == "hybrid"
             && directory.is_some_and(|directory| {
                 matches!(
@@ -677,11 +703,19 @@ impl CutoverBinding {
             marker == Some(source),
             "database and storage installation modes differ"
         );
+        if let Some(action) = identity.legacy_cutover_pending {
+            ensure!(
+                destination.is_some(),
+                "resume cutover with `cutover {action}` using the {} configuration",
+                source.as_str()
+            );
+        }
         Ok(CutoverSource::Ready)
     }
 
     pub(crate) async fn verify_legacy_ref_state(&mut self, config: &Config) -> Result<()> {
-        verify_legacy_ref_state(&mut self.conn, config).await
+        verify_legacy_ref_state(&mut self.conn, config).await?;
+        Ok(())
     }
 
     pub(crate) async fn change_profile(
@@ -691,7 +725,8 @@ impl CutoverBinding {
     ) -> Result<()> {
         let mut tx = begin_durable(&mut self.conn).await?;
         let changed = sqlx::query(
-            "UPDATE installation_identity SET profile = $1, cutover_source = $2
+            "UPDATE installation_identity
+             SET profile = $1, cutover_source = $2, legacy_cutover_pending = NULL
              WHERE profile = $2 AND pending_root IS NULL
                AND (cutover_source IS NULL OR cutover_source = $1)",
         )
@@ -764,6 +799,8 @@ async fn reserve_binding(
         storage_id: id,
         pending_root: Some(root),
         cutover_source: None,
+        legacy_cutover_pending: None,
+        has_legacy_cutover_pending: true,
     })
 }
 
@@ -771,7 +808,7 @@ async fn finish_binding(
     conn: &mut PgConnection,
     directory: &File,
     identity: Identity,
-    pending_switch: bool,
+    outcome: MigrationOutcome,
 ) -> Result<()> {
     if identity.pending_root.is_none() {
         return Ok(());
@@ -781,23 +818,43 @@ async fn finish_binding(
     }
     directory.sync_all()?;
     let mut tx = begin_durable(conn).await?;
-    sqlx::query(if pending_switch {
-        "UPDATE installation_identity
-         SET pending_root = NULL, profile = 'scion_only', cutover_source = 'hybrid'"
-    } else {
-        "UPDATE installation_identity SET pending_root = NULL"
-    })
-    .execute(&mut *tx)
-    .await
-    .context("cannot finalize installation identity")?;
+    let update = match outcome {
+        MigrationOutcome::PendingSwitch => sqlx::query(
+            "UPDATE installation_identity
+             SET pending_root = NULL, profile = 'scion_only', cutover_source = 'hybrid'",
+        ),
+        MigrationOutcome::PendingMarkedSwitch | MigrationOutcome::PendingReverse => sqlx::query(
+            "UPDATE installation_identity SET pending_root = NULL, legacy_cutover_pending = $1",
+        )
+        .bind(if outcome == MigrationOutcome::PendingMarkedSwitch {
+            "switch"
+        } else {
+            "reverse"
+        }),
+        MigrationOutcome::Bound => {
+            sqlx::query("UPDATE installation_identity SET pending_root = NULL")
+        }
+    };
+    update
+        .execute(&mut *tx)
+        .await
+        .context("cannot finalize installation identity")?;
     tx.commit().await?;
     Ok(())
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MigrationOutcome {
     Bound,
     PendingSwitch,
+    PendingMarkedSwitch,
+    PendingReverse,
+}
+
+fn upgrading_pending_cutover(identity: &Identity, binding: Binding) -> bool {
+    matches!(binding, Binding::Migrate)
+        && identity.cutover_source.is_some()
+        && !identity.has_legacy_cutover_pending
 }
 
 pub async fn migrate(
@@ -824,15 +881,18 @@ pub async fn migrate_confirmed_scion_preview(pool: &PgPool, config: &Config) -> 
     Ok(())
 }
 
-async fn verify_legacy_ref_state(conn: &mut PgConnection, config: &Config) -> Result<()> {
+async fn verify_legacy_ref_state(
+    conn: &mut PgConnection,
+    config: &Config,
+) -> Result<LegacyRefState> {
     let has_journal = has_table(conn, "repository_pushes").await?;
     let has_projection = has_table(conn, "cutover_revisions").await?;
     if has_journal || has_projection {
-        crate::cutover::verify_legacy_ref_state(conn, config, has_journal, has_projection)
+        return crate::cutover::verify_legacy_ref_state(conn, config, has_journal, has_projection)
             .await
-            .context("legacy Git storage is stale or inconsistent with the database; use the original storage and database")?;
+            .context("legacy Git storage is stale or inconsistent with the database; use the original storage and database");
     }
-    Ok(())
+    Ok(LegacyRefState::Current)
 }
 
 async fn migrate_with_binding(
@@ -864,9 +924,11 @@ async fn migrate_with_binding(
     }
     let _storage_lock = lock_storage_for_binding(&directory).await?;
     let (identity, pending_switch) = check(&mut conn, config, Some(&directory), binding).await?;
-    if identity.as_ref().is_none_or(|id| id.pending_root.is_some()) {
-        verify_legacy_ref_state(&mut conn, config).await?;
-    }
+    let legacy_state = if identity.as_ref().is_none_or(|id| id.pending_root.is_some()) {
+        verify_legacy_ref_state(&mut conn, config).await?
+    } else {
+        LegacyRefState::Current
+    };
     if identity.as_ref().is_none_or(|id| id.pending_root.is_some())
         && has_table(&mut conn, "scion_changesets").await?
     {
@@ -897,6 +959,18 @@ async fn migrate_with_binding(
     let identity = reserve_binding(&mut tx, config, &directory, identity).await?;
     tx.commit().await?;
 
+    if upgrading_pending_cutover(&identity, binding) {
+        // An 0081 cutover may need the new schema to finish publication.
+        // Keep both its committed profile and its source marker in place.
+        return Ok(if config.installation_mode == InstallationMode::ScionOnly {
+            MigrationOutcome::PendingReverse
+        } else if InstallationMode::read_storage_at(&directory, root)?.is_none() {
+            MigrationOutcome::PendingSwitch
+        } else {
+            MigrationOutcome::PendingMarkedSwitch
+        });
+    }
+
     // Leave the legacy marker absent so a retry can recover the original
     // switch after the storage identity and pending handoff become durable.
     if !pending_switch {
@@ -905,12 +979,17 @@ async fn migrate_with_binding(
             .record_in_locked_storage(root, &directory)?;
     }
 
-    finish_binding(&mut conn, &directory, identity, pending_switch).await?;
-    Ok(if pending_switch {
+    let outcome = if pending_switch {
         MigrationOutcome::PendingSwitch
     } else {
-        MigrationOutcome::Bound
-    })
+        match legacy_state {
+            LegacyRefState::Current => MigrationOutcome::Bound,
+            LegacyRefState::PendingSwitch => MigrationOutcome::PendingMarkedSwitch,
+            LegacyRefState::PendingReverse => MigrationOutcome::PendingReverse,
+        }
+    };
+    finish_binding(&mut conn, &directory, identity, outcome).await?;
+    Ok(outcome)
 }
 
 /// Import and restore have already checked the archive profile and inventory
@@ -927,7 +1006,7 @@ pub(crate) async fn bind_archive(pool: &PgPool, config: &Config) -> Result<()> {
         config
             .installation_mode
             .record_in_locked_storage(&config.storage_root, &directory)?;
-        finish_binding(&mut conn, &directory, identity, false).await?;
+        finish_binding(&mut conn, &directory, identity, MigrationOutcome::Bound).await?;
     }
     Ok(())
 }

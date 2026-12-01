@@ -132,6 +132,9 @@ offline writes, and backups while the handoff is pending. If the process
 exited after finalizing, use `doctor` with the destination configuration to
 verify the installation identity and recover the saved report from storage.
 
+If upgrading an installation with a handoff already pending on schema 0081,
+run `migrate` with the recorded source configuration before retrying cutover.
+
 With schema 0078, a switch from an unmarked Hybrid root could commit the
 replay baseline before publishing the report and Scion mode marker. Stop
 the service and run `migrate` with the original Hybrid configuration. If the
@@ -142,6 +145,23 @@ To return directly to Hybrid, run `cutover reverse` with the Scion
 configuration. The command fences Scion and publishes the Hybrid marker
 even if the switch report was never written. After either command succeeds,
 rerun `migrate` with the resulting configuration to finish post-migration work.
+
+An interrupted 0078 reversal can leave the Git journal ahead of PostgreSQL.
+Run `migrate` with the fenced Scion configuration. Migration checks the journal
+suffix against the ordered Scion publications, their principals and mapped Git
+commits, and the live refs. It binds the installation with reversal pending.
+Run `cutover reverse` with that Scion configuration to recover the journal
+outcomes and finish publishing Hybrid mode. Replay stays in the fenced cutover
+command, where it can resolve ref updates and apply their PostgreSQL receipts
+through normal Git journal recovery.
+
+A later 0078 switch can commit a newer replay baseline while the previous
+switch and reverse reports are still on disk. Migration uses the previous
+reverse report's recorded publications to associate those reports with their
+handoff and checks the Git refs against the newer projection. Run `migrate`
+with the fenced Hybrid configuration, then `cutover switch` to rebuild the
+report and finish the pending handoff. After either handoff, rerun `migrate`
+with the resulting configuration to finish post-migration work.
 
 ## JSON report version 1
 
@@ -155,6 +175,7 @@ storage root before changing the mode marker. Keep the reports private.
 | `late_write_handling` | Fence or listener result. An operator can verify enforcement by probing a write. |
 | `metadata_matches`, `metadata` | Verification requires equal before/after relationship records and a verified mapping for every reported anchor. The canonical records keep their database IDs and original Git anchors. Review records also include the candidate ID, when present. |
 | `postgres_lsn`, `scion_revisions_sha256` | Observed PostgreSQL WAL position and digest of the native revision inventory. |
+| `replay_baseline` | Scion publication sequence at the switch. The corresponding switch and reverse reports carry the same baseline. Reports produced by 0078 omit this field. |
 | `repositories[].journal_position`, `git_refs`, `scion_refs` | Git journal high-water mark and named tips in both modes. |
 | `repositories[].revisions`, `imported` | Git OID to raw Scion digest mapping and number of newly projected commits in this pass. Prefix a Scion digest with `scion:sha256:` for the source API. |
 | `repositories[].signed_git_objects`, `native_signed_objects` | Git OIDs and SHA-256 digests of original signed object bytes, and whether the native projection has signature fields. |
